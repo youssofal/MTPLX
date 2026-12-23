@@ -812,7 +812,7 @@ def test_paged_cow_ensure_tail_writable_graph_cache_and_runner_acceptance() -> N
     assert isinstance(w0_init, mx.array) and w0_init.shape == (4,)
     assert p_batch._pool_cap == 64
     pt_init = p_batch.replay_page_table(bucket_pages=True)
-    assert pt_init.shape == (4, 16)
+    assert pt_init.shape == (4, 64)
     pinned_shape = p_batch.k_pages.shape
 
     # Compiled step helpers over _GraphCache vs _PagedGraphCache.
@@ -864,7 +864,7 @@ def test_paged_cow_ensure_tail_writable_graph_cache_and_runner_acceptance() -> N
         assert p_batch._pool_cap == 64
         assert p_batch.k_pages.shape == pinned_shape
         assert id(p_batch.k_pages) == pre_k_id
-        assert pt.shape == (4, 16)
+        assert pt.shape == pt_init.shape
 
         x_step = (mx.random.normal((4, w, args.hidden_size)) * 0.1).astype(mx.bfloat16)
         offsets_mx = mx.array(p_batch.offsets, dtype=mx.int32)
@@ -2134,8 +2134,8 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         # 2 shared + 6*1 private (768=2*256+256) + 318 private (81900=2*256+318*256) = 326 live pages -> 384 cap
         # vs 7 * 320 = 2,240 dense pages (12.65 GiB)!
         assert qsa_bs._pool_cap <= qwen4_paged_pool_cap(2 + 6 * 2 + 319)
-        # The draft head is one layer. Its bank stays contiguous beside the pool.
-        assert len(dr_bs._active_mtp_cache) == 1 and type(dr_bs._active_mtp_cache[0]) is BatchedQSACache
+        # The draft head is one layer, in a pool of its own beside the trunk's.
+        assert len(dr_bs._active_mtp_cache) == 1 and isinstance(dr_bs._active_mtp_cache[0], PagedBatchedQSACache)
 
     # 3. Penalty=0.0 fast path: all 8 admit within 11.35 GiB, resolve to W=1, and stay paged!
     sched_ok, dr_ok, cap_ok = _build_env()
@@ -2172,7 +2172,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     assert isinstance(dr_m4._active_cache[0], PagedBatchedQSACache)
     assert dr_m4._active_cache[0].shared_page_count == 2
     assert dr_m4._active_mtp_cache is not None
-    assert type(dr_m4._active_mtp_cache[0]) is BatchedQSACache
+    assert isinstance(dr_m4._active_mtp_cache[0], PagedBatchedQSACache)
 
     # 5. R3 P1 cancel race & active drain owner MUST refuse multi-slot dense conversion!
     for cancel_target in ("long", "short"):

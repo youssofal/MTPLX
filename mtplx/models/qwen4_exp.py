@@ -7932,8 +7932,11 @@ def _stable_pool_cap(needed: int, *, native_bucketed: bool = False) -> int:
     return cap
 
 
-def _bucket_max_pages(needed: int, *, min_bucket: int = 16) -> int:
-    """Geometrically bucket paged page_table width (16, 32, 64, 128, ...)."""
+def _bucket_max_pages(needed: int, *, min_bucket: int = 64) -> int:
+    """Width of a group's page table: 64 pages (16K tokens), then 128, 256 and so on.
+
+    Every width is another compiled round. Scoring 64 pages of blocks costs a
+    short group nothing it could notice."""
     n = max(1, int(needed))
     cap = max(1, int(min_bucket))
     while cap < n:

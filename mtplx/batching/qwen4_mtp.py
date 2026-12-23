@@ -353,6 +353,8 @@ def _blocks(entry, end):
     # Invalid blocks are masked by the live per-row offsets in pooled_block_scores.
     if end // entry.ratio <= entry.indexer_budget // entry.ratio:
         return 0
+    if getattr(entry, "is_paged", False):
+        return _capacity(entry)[1] * int(entry.bpp)
     return int(entry.pooled.shape[1])
 
 
@@ -494,7 +496,7 @@ class _Runner:
                 weights=_weights, pin_operands=True, settle_copies=True,
                 split=_resolve_round_split(),
                 transform_recording=transform,
-                family_warm_calls=0,
+                family_spans_rows=True,
             )
             # A one-row survivor lazily builds the draft head's hyper-connection
             # packs after the multi-row site's initial pin. Both tapes must see
@@ -615,11 +617,12 @@ class _Runner:
             return self._decline(slots, "unbound_cache", depth=depth)
         lead = target[self.lm.model.fa_idx]
         head = None if is_ar else draft[0]
-        if head is not None and getattr(head, "is_paged", False):
-            return self._decline(slots, "paged_draft_unsupported", depth=depth)
+        head_paged = head is not None and getattr(head, "is_paged", False)
         is_paged, paged_err = _paged_target_support(target, self.lm.model.layers)
         if paged_err is not None:
             return self._decline(slots, paged_err, depth=depth)
+        if head_paged and not is_paged:
+            return self._decline(slots, "paged_draft_unsupported", depth=depth)
         n_real = len(slots)
         width = 1 + int(depth)
         bucket_n = ar_batch_bucket(n_real) if is_ar else n_real
@@ -672,15 +675,30 @@ class _Runner:
                 else:
                     extra_list.extend((pt, wp[0], wp[1]))
             paged_extra = tuple(extra_list)
-            pool_cap = int(lead._pool_cap)
             max_pages = int(paged_extra[0].shape[1]) if paged_extra else 1
             dense_cap = min(
                 max_pages * int(lead.page_size),
                 int(lead.indexer_budget or 2048) + int(lead.page_size),
             )
-            paged_spec = (int(lead.page_size), dense_cap)
-            cap_key = ("paged", int(lead.page_size), pool_cap, max_pages)
-            if not is_ar and d_end > binding.draft_cap:
+            head_cap = None
+            if head_paged:
+                # The draft and the repair after the check write rows d to d + depth.
+                idx = self.lm.mtp.layers[0].self_attn.indexer
+                head.indexer_budget = idx.ratio * idx.block_topk
+                if any(p != o // idx.ratio for o, p in zip(head.offsets, head.pooled_lens)):
+                    idx._extend_pooled_batched(head, head.offsets)
+                wp = head.ensure_tail_pages_writable(width, bucket_pool=True)
+                pt = head.replay_page_table(bucket_pages=True)
+                paged_extra += (pt, *wp)
+                head_cap = min(
+                    int(pt.shape[1]) * int(head.page_size), int(head.indexer_budget) + int(head.page_size)
+                )
+                binding.draft_cap = _capacity(head)
+            paged_spec = (int(lead.page_size), dense_cap, head_cap)
+            # Not how many pages the pool holds: a row is reached by its page
+            # number, and a pool that grows keeps its programs.
+            cap_key = ("paged", int(lead.page_size), max_pages)
+            if not is_ar and not head_paged and d_end > binding.draft_cap:
                 from .admission import qwen4_batch_rows
 
                 reserved = max(getattr(s, "reserved_tokens", 0) for s in slots)
@@ -991,6 +1009,7 @@ class _Runner:
                 paged_page_size=paged_spec[0] if paged_spec is not None else None,
                 paged_dense_cap=paged_spec[1] if paged_spec is not None else None,
                 short_head=self.short_head if short else None,
+                draft_dense_cap=paged_spec[2] if paged_spec is not None else None,
             )
             if is_ar:
                 program = None, graph.compile("ar_ssd" if self.aux else "ar")
@@ -1044,6 +1063,7 @@ class _Runner:
             t_draft = time.perf_counter_ns()
             proposed = self._execute(
                 "draft", geometry, first, [cursor, hidden, draws], draft, None, stages,
+                extra_inputs=extra_inputs[-3:] if getattr(draft[0], "is_paged", False) else (),
             )
             draft_ns = time.perf_counter_ns() - t_draft
             stages["sep_draft_ns"] = stages.get("sep_draft_ns", 0) + draft_ns
@@ -1104,6 +1124,10 @@ class _TraceDeclined(Exception):
 
 
 def _capacity(entry):
+    """What of a bank's size is part of a step: a rectangle's rows, a page table's width."""
+
+    if getattr(entry, "is_paged", False):
+        return "paged", int(entry.replay_page_table(bucket_pages=True).shape[1])
     return min(entry.keys.shape[2], entry.raw_keys.shape[1], entry.pooled.shape[1] * entry.ratio)
 
 

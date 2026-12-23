@@ -452,7 +452,9 @@ def to_spec(ir: ProgramIR) -> tuple:
         )
         return row if alias is None else row + (alias,)
 
-    inputs = [array(arr, None) for arr in ir.inputs]
+    inputs = [
+        array(arr, None) + ((True,) if index in ir.page_inputs else ()) for index, arr in enumerate(ir.inputs)
+    ]
     outputs = [
         array(arr, int(ir.output_alias.get(index, -1))) for index, arr in enumerate(ir.outputs)
     ]

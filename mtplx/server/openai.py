@@ -41323,6 +41323,17 @@ class _Qwen4BatchedExecutionDriver:
             and any(getattr(e, "is_paged", False) for e in self._active_cache)
         )
 
+    def _merged_draft_head(self, ids: Sequence[int], limits: dict[str, int]) -> list[Any]:
+        """The group's draft history, on pages like the context it drafts for: each stream
+        pays for what it wrote, not for the longest of them."""
+        from mtplx.models.qwen4_exp import merge_qwen4_caches, regroup_by_layer
+
+        [head] = regroup_by_layer(
+            lambda *rows: merge_qwen4_caches(rows, paged=self._active_cache_is_paged(), **limits),
+            *(self._slot_single_mtp_caches.pop(sid) for sid in ids),
+        )
+        return head
+
     def _scheduler_obj(self) -> Any | None:
         return getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
 
@@ -41373,9 +41384,7 @@ class _Qwen4BatchedExecutionDriver:
                 if self._cohort_prefers_ar_locked(ids):
                     self._active_mtp_cache = None
                 else:
-                    self._active_mtp_cache = drop_qwen4_batch_slots(
-                        self._active_mtp_cache, keep, paged=False, **limits
-                    )
+                    self._active_mtp_cache = drop_qwen4_batch_slots(self._active_mtp_cache, keep, **limits)
         else:
             self._active_cache = self._active_mtp_cache = None
         self._active_slot_ids = ids
@@ -41485,10 +41494,7 @@ class _Qwen4BatchedExecutionDriver:
                 and not self._cohort_prefers_ar_locked(req_ids)
                 and self._cohort_has_mtp(req_ids)
             ):
-                mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                self._active_mtp_cache = merge_qwen4_caches(
-                    mtp_caches, paged=False, **self._cohort_limits(req_ids)
-                )
+                self._active_mtp_cache = self._merged_draft_head(req_ids, self._cohort_limits(req_ids))
             return
 
         limits = self._cohort_limits(req_ids)
@@ -41510,10 +41516,7 @@ class _Qwen4BatchedExecutionDriver:
                     and not self._cohort_prefers_ar_locked(req_ids)
                 ):
                     if self._cohort_has_mtp(req_ids):
-                        mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                        self._active_mtp_cache = merge_qwen4_caches(
-                            mtp_caches, paged=False, **limits
-                        )
+                        self._active_mtp_cache = self._merged_draft_head(req_ids, limits)
                     else:
                         self._prune_unaligned_private_mtp(req_ids)
                 return
@@ -41548,9 +41551,10 @@ class _Qwen4BatchedExecutionDriver:
                         and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
                         and all(draft_fits.values())
                     ):
-                        new_mtp = [self._slot_single_mtp_caches.pop(sid) for sid in joining]
-                        self._active_mtp_cache = append_qwen4_slot_caches(
-                            self._active_mtp_cache, new_mtp, paged=False, **limits
+                        head, self._active_mtp_cache = self._active_mtp_cache, None
+                        [self._active_mtp_cache] = regroup_by_layer(
+                            lambda group, *new: append_qwen4_slot_caches(group, new, paged=paged, **limits),
+                            head, *(self._slot_single_mtp_caches.pop(sid) for sid in joining),
                         )
                     else:
                         # Preserve existing slots' private MTP caches so mixed AR ticks
@@ -41574,10 +41578,7 @@ class _Qwen4BatchedExecutionDriver:
                                 self._slot_mtp_position_bases.pop(sid, None)
                         self._active_mtp_cache = None
                 elif self._cohort_has_mtp(req_ids):
-                    mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-                    self._active_mtp_cache = merge_qwen4_caches(
-                        mtp_caches, paged=False, **limits
-                    )
+                    self._active_mtp_cache = self._merged_draft_head(req_ids, limits)
                 else:
                     self._prune_unaligned_private_mtp(req_ids)
                 self._active_slot_ids = req_ids
@@ -41595,10 +41596,7 @@ class _Qwen4BatchedExecutionDriver:
         if paged:
             self._sync_scheduler_layout_state(req_ids, is_paged=True)
         if not self._cohort_prefers_ar_locked(req_ids) and self._cohort_has_mtp(req_ids):
-            mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
-            self._active_mtp_cache = merge_qwen4_caches(
-                mtp_caches, paged=False, **limits
-            )
+            self._active_mtp_cache = self._merged_draft_head(req_ids, limits)
         else:
             self._prune_unaligned_private_mtp(req_ids)
             self._active_mtp_cache = None

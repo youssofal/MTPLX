@@ -1349,7 +1349,7 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
         held = dr_m._active_cache[0]
         assert type(held) is (PagedBatchedQSACache if len(cohort_ids) > 1 else BatchedQSACache)
         assert len(cohort_ids) == 1 or held.shared_page_count == 2
-        assert dr_m._active_mtp_cache is not None and type(dr_m._active_mtp_cache[0]) is BatchedQSACache
+        assert dr_m._active_mtp_cache is not None and type(dr_m._active_mtp_cache[0]) is type(held)
 
     # 2. 128K draft window (offset=8192 + base=122879 == 131071) publishes 32 draft pages and restores.
     def _tiny_qsa(length: int) -> QSACache:
@@ -1760,7 +1760,8 @@ def test_r2_p0_1_staggered_ar_join_and_cancel_shrink_layout_pricing_parity() -> 
     shared_512 = tuple((i * 11 + 5) % 400 + 1 for i in range(512))
     for j in range(8):
         prompt = shared_512 + tuple(((j + 3) * 19 + k) % 400 + 1 for k in range(88))
-        sl = s3.submit(_driver_spec(f"stag-bf16-{j}", prompt, sfx=512, out=16))
+        # Long answers: on a busy Mac the first ones must still be writing when the eighth has read.
+        sl = s3.submit(_driver_spec(f"stag-bf16-{j}", prompt, sfx=512, out=400))
         _advance(s3, dr3, j + 1)
         assert sl.prefix_restored_tokens == (512 if j else 0)
         if j >= 1:

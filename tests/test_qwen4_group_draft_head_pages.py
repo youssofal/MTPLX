@@ -1,0 +1,83 @@
+"""The draft head's context on pages drafts and repairs exactly like one rectangle per group."""
+
+from __future__ import annotations
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mtplx.batching.qwen4_mtp_graph import RoundGraph
+from mtplx.models import qwen4_exp as q4
+from tests.test_v321_w2a3_native_ar_64lane import _build_mini_qwen4_lm
+
+PAGE = 16
+
+
+def _single(rows: int, seed: int, dtype) -> q4.QSACache:
+    cache = q4.QSACache(4)
+    keys = mx.random.split(mx.random.key(seed), 4)
+    cache.kv.keys = mx.random.normal((1, 2, rows, 32), key=keys[0]).astype(dtype)
+    cache.kv.values = mx.random.normal((1, 2, rows, 32), key=keys[1]).astype(dtype)
+    cache.raw_keys = mx.random.normal((1, rows, 32), key=keys[2]).astype(dtype)
+    cache.pooled = mx.random.normal((1, rows // 4, 32), key=keys[3]).astype(dtype)
+    cache.kv.offset, cache.pooled_len = rows, rows // 4
+    return cache
+
+
+def _rows(cache, slot: int, upto: int) -> list[np.ndarray]:
+    one = q4.extract_qwen4_slot_cache([cache], slot)[0]
+    return [np.array(a.astype(mx.float32)) for a in (one.kv.keys[:, :, :upto], one.kv.values[:, :, :upto], one.raw_keys[:, :upto])]
+
+
+@pytest.mark.parametrize("lengths", [(40, 46, 31), (9, 14, 15)], ids=["block scores", "short"])
+@pytest.mark.parametrize("depth", [1, 3])
+def test_a_paged_head_drafts_what_a_rectangle_drafts(lengths, depth) -> None:
+    lm = _build_mini_qwen4_lm(page_budget=16)
+    lm.set_dtype(mx.float32)
+    n, width = len(lengths), depth + 1
+    mx.random.seed(5)
+    hidden = mx.random.normal((n, 1, lm.args.hidden_size * lm.args.hc_count))
+    draws = mx.random.uniform(shape=(n, 3, width))
+    cursor = mx.array([[7 + i, 0, rows, 0] for i, rows in enumerate(lengths)], dtype=mx.int32)
+    singles = [_single(rows, 20 + i, mx.float32) for i, rows in enumerate(lengths)]
+    long = max(lengths) + width > 16
+
+    def run(paged: bool):
+        head = q4.merge_qwen4_caches([[c] for c in singles], paged=paged, page_size=PAGE)[0]
+        head.indexer_budget = 16
+        if paged:
+            pages = (head.replay_page_table(), *head.ensure_tail_pages_writable(width))
+            pages = (head.replay_page_table(), *pages[1:])
+            table = int(pages[0].shape[1])
+            graph = RoundGraph(
+                lm, depth, (None,) * n, 0, table * head.bpp if long else 0,
+                paged_page_size=PAGE, paged_dense_cap=PAGE, draft_dense_cap=min(table * PAGE, 16 + PAGE),
+            )
+            leaves = head.k_pages, head.v_pages, head.raw_pages, head.pooled_pages
+        else:
+            pages = ()
+            head._ensure_kv_capacity(64, head.keys, head.values)
+            head._ensure_raw_capacity(64, head.raw_keys)
+            head._ensure_pooled_capacity(16, head.raw_keys)
+            graph = RoundGraph(lm, depth, (None,) * n, 0, int(head.pooled.shape[1]) if long else 0)
+            leaves = head.keys, head.values, head.raw_keys, head.pooled
+        ids, *rest = graph.draft(cursor, hidden, draws, *leaves, *pages)
+        bank = rest[-4:]
+        # The check's repair: the same rows again from the target's hidden states, one row on.
+        cache = graph._head_cache(tuple(bank), cursor[:, 2] + 1, cursor[:, 2], pages)
+        wide = mx.random.normal((n, depth, hidden.shape[-1]), key=mx.random.key(9))
+        graph._history(cache, wide, ids[:, 1:])
+        bank = cache.leaves()
+        mx.eval(ids, bank)
+        for name, leaf in zip(("k_pages", "v_pages", "raw_pages", "pooled_pages") if paged else ("keys", "values", "raw_keys", "pooled"), bank):
+            setattr(head, name, leaf)
+        head.offsets = [rows + width for rows in lengths]
+        head.pooled_lens = [rows // 4 for rows in lengths]
+        return np.array(ids), [_rows(head, i, rows + width) for i, rows in enumerate(lengths)]
+
+    ids, banks = run(False)
+    paged_ids, paged_banks = run(True)
+    assert (ids == paged_ids).all()
+    for a, b in zip(banks, paged_banks):
+        for x, y in zip(a, b):
+            np.testing.assert_allclose(x, y, atol=1e-5)
