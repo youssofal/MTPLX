@@ -10,7 +10,7 @@ from statistics import fmean, median
 
 _HARDWARE = {
     "gpu_freq_mhz": "GPU MHz", "gpu_active_residency_pct": "busy %",
-    "gpu_power_w": "GPU W", "cpu_power_w": "CPU W", "own_cpu_w": "of it MTPLX W", "package_w": "package W",
+    "gpu_power_w": "GPU W", "cpu_power_w": "CPU W", "own_cpu_w": "MTPLX server W", "package_w": "package W",
     "gpu_cltm_clamped_pct": "clamped %", "gpu_temp_avg_c": "GPU °C",
     "soc_hotspot_temp_c": "hotspot °C", "fan_rpm": "fan RPM", "telemetry_age_s": "age s",
 }
@@ -234,4 +234,7 @@ def format_dips(result: dict) -> str:
                     extra.append(f"{stage} native {pct:.2f}%")
             if extra:
                 lines.append("             " + "  ".join(extra))
+    if any("own_cpu_w" in w[side] for w in result["windows"] for side in ("before", "after")):
+        lines.append("  CPU W is the chip's meter. MTPLX server W is macOS's count for our server alone. Such counts add up")
+        lines.append("  to about 60% of the meter over all programs (M5 Max), so the difference is not all other programs.")
     return "\n".join(lines)

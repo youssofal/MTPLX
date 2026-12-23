@@ -360,7 +360,8 @@ class FlightRecorder:
         dt = event["ts"] - prev["ts"]
         if not 0 < dt <= 2.5:
             return
-        # own_cpu_w is this process's part of cpu_power_w: the rest is other programs.
+        # own_cpu_w is macOS's own count for this server alone. The counts of all programs add up to
+        # less than the chip's meter behind cpu_power_w, so the difference is not all other programs.
         for section, label in (("cpu", "cpu_power_w"), ("own_cpu", "own_cpu_w"), ("gpu", "gpu_power_w"), ("package", "package_w")):
             key = section + "_total_j"
             if key in prev and key in event and event[key] > prev[key]:
