@@ -182,12 +182,8 @@ def install(layers, proofs) -> dict:
     """Bind the step to every layer it is right for on this Mac. One check per kind of layer, at load: a new
     group size then has nothing left to prove while the agents wait."""
     report = {"cut": CUT, "layers": len(layers), "from_rows": {}, "declined": {}}
-    if not launch_cuts.requested(CUT):
-        report["declined"]["switched off"] = len(layers)
-        return report
     if not (launch_cuts.on_gpu() and nax_detect.nax_available()):
         report["declined"]["no matrix unit"] = len(layers)
-        launch_cuts.model_verdict(CUT, "no matrix unit on this GPU")
         return report
     shader = hashlib.sha256(_SOURCE.read_bytes()).hexdigest()[:16]  # a proof is for these kernels only
     kinds = {}
@@ -200,12 +196,13 @@ def install(layers, proofs) -> dict:
         key = [shader, *map(str, mg.packing_of(block)), *map(str, mg.geometry_of(block, layer=layer)), _NAMES[mg._stream_dtype_of(block)]]
         kinds.setdefault(tuple(key), []).append(block)
     for key, blocks in kinds.items():
-        right, reason = proofs.verdict(CUT, list(key), lambda: _check(blocks[0]))
+        right, reason = proofs.decide(CUT, list(key), lambda: _check(blocks[0]))
         first = _first_rows(blocks[0])
         for block in blocks:
             setattr(block, _ATTR, (first, mg._stream_dtype_of(block)) if right else None)
         if not right:
             report["declined"][str(reason)] = report["declined"].get(str(reason), 0) + len(blocks)
+            launch_cuts.declined(CUT, str(reason), at_install=True)
         else:
             report["from_rows"][first] = report["from_rows"].get(first, 0) + len(blocks)
     return report
