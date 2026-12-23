@@ -28,12 +28,13 @@ def test_a_fresh_groups_first_choice_comes_before_the_depths_it_may_move_to() ->
     plan = gr.steps(planner, 2)
     plan, plain = plan[:-len(gr.PLAIN)], plan[-len(gr.PLAIN):]
     assert plain == [(16_384, n, 0) for n in (12, 16, 24, 32)]
-    assert len(plan) == len(set(plan)) == len(gr.CHATS) * sum(min(2, most_drafts(n)) for n in gr.AGENTS)
+    assert len(plan) == len(set(plan)) == len(gr.CHATS) * (1 + sum(min(2, most_drafts(n)) for n in gr.AGENTS))
+    assert all(d or n == 1 for _, n, d in plan)
     assert all(n * (1 + d) <= 16 for _, n, d in plan)
     first = {n: planner.choose_depth(n, min(2, most_drafts(n)), min_depth=1, mode_key="sampled") for n in gr.AGENTS}
     picks = [d == first[n] for _, n, d in plan]
     assert picks == sorted(picks, reverse=True)
-    assert [n for _, n, _ in plan[:3]] == [2, 4, 3]
+    assert [n for _, n, _ in plan[:3]] == [2, 4, 1]
 
 
 @pytest.fixture
@@ -77,7 +78,7 @@ def test_only_groups_that_fit_this_server_are_rehearsed(fake_engine) -> None:
     state, _ = _server(_build_mini_qwen4_lm(), lanes=3, drafts=1)
     state.context_window = 16_384
     assert gr.run(state, lambda: False) is True
-    assert {n for *_, n, _ in fake_engine} == {2, 3} and {d for *_, d in fake_engine} == {1}
+    assert {n for *_, n, _ in fake_engine} == {1, 2, 3} and {d for *_, d in fake_engine} == {0, 1}
     assert {pages for pages, *_ in fake_engine} == {64}
 
 
