@@ -177,6 +177,44 @@ def test_loaded_slots_hold_the_packs_experts_and_busy_ones_stay(tmp_path, size):
 
 
 @needs_engine
+@pytest.mark.parametrize("slots", [12, 24, 60])
+def test_every_pick_of_a_prompt_meets_its_own_expert(tmp_path, monkeypatch, slots):
+    """Reads, reused places and the order of the output, with the multiplies replaced by a look at the expert."""
+
+    monkeypatch.setattr(expert_stream, "GROUP", 5)
+    monkeypatch.setattr(expert_stream, "STAGE", 2)
+    monkeypatch.setattr(expert_stream, "_PICKS_AT_ONCE", 300)
+    shards = _pack(tmp_path)
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [slots, 40], uncached=False)
+    layer, mark, rng = stream.layer(3), np.array(_resident(shards, 3, 64)[0])[:, 0, 0], np.random.default_rng(slots)
+
+    def look(z, rows, offsets, arrays, settings):
+        assert offsets[-1] == len(rows) and len(offsets) == arrays[0].shape[0] + 1
+        places = mx.array(np.repeat(np.arange(len(offsets) - 1), np.diff(offsets)))
+        slow = (mx.random.uniform(shape=(300, 300)) @ mx.random.uniform(shape=(300, 300))).sum() * 0
+        return mx.stack([arrays[0][places, 0, 0] + slow.astype(mx.uint32), z[mx.array(rows), 0].astype(mx.uint32)], axis=1)
+
+    monkeypatch.setattr(layer, "_group", look)
+    with mx.stream(mx.cpu):
+        for rows in (33, 400, 700, 40, 1500, 64):
+            ids = np.argsort(-(rng.gumbel(size=(rows, 64)) + 3 * rng.normal(size=64)), axis=1)[:, :4]
+            order = np.argsort(ids.reshape(-1), kind="stable").astype(np.uint32)
+            z = mx.broadcast_to(mx.arange(rows)[:, None], (rows, 8)).astype(mx.float32)
+            ahead = expert_stream.Ahead(mx.array(ids.astype(np.int32)), None, None, None, mx.array(order), False)
+            halves = [(z[: rows // 2],), (z[rows // 2 :], z * 1)] if rows > 100 else [(z,)]
+            got = np.array(layer._wide(halves, ahead, {}))
+            np.testing.assert_array_equal(got[..., 0], mark[ids])
+            np.testing.assert_array_equal(got[..., 1], np.arange(rows)[:, None].repeat(4, 1))
+            # What stays in memory is what the text used most.
+            held = np.array(stream.bank.resident(0)) >= 0
+            counts = np.bincount(ids.reshape(-1), minlength=64)
+            assert held.sum() == min(slots, held.sum() + (~held & (counts > 0)).sum())
+            if rows >= 700:
+                assert counts[held].min() + 0.1 * rows >= counts[~held].max()
+    assert stream.bank.error() == ""
+
+
+@needs_engine
 @pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("size", [{}, KERNEL_SIZE], ids=["pack order", "kernel layout"])
@@ -235,19 +273,22 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     """Two layers, each asking while other work runs, recorded once and replayed on new picks."""
 
     shards, dtype = _pack(tmp_path, **KERNEL_SIZE), mx.bfloat16
-    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [16, 21], uncached=False)
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [16, 21], uncached=False, row_picks=4)
     whole = [_resident(shards, layer, 64) for layer in (3, 6)]
     mx.random.seed(5)
     gates = [mx.random.normal((256, 64)) for _ in range(2)]
     norm = mx.ones((256,), dtype=dtype)
     mx.eval(gates, norm)
+    layers = [stream.layer(3), stream.layer(6)]
+    layers[0].next = layers[1]
+    layers[0].guess_next = lambda x: moe.moe_router_topk(x.astype(mx.float32) @ gates[1], top_k=4)
 
     def round_(z, streamed):
-        for index, sublayer in enumerate((3, 6)):
+        for index in range(2):
             route = moe.moe_router_topk(z.astype(mx.float32) @ gates[index], top_k=4)
             if streamed:
-                layer = stream.layer(sublayer)
-                ahead = layer.begin(route)
+                layer = layers[index]
+                ahead = layer.begin(route, z)
                 front = mx.depends(z, ahead.asked) + 1
                 routed = layer.finish(z, ahead, norm, eps=1e-5, clamp_scale=16.0, output_signs=None, after=(front,))
             else:
@@ -257,7 +298,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
         return z
 
     site = ReplaySite("test.experts")
-    site.pin_from(lambda: [*stream.arrays, stream.bank.mailbox, *gates, norm])
+    site.pin_from(lambda: [*stream.arrays, stream.bank.mailbox, stream.nobody, *gates, norm])
     native = 0
     for call in range(16):
         z = mx.random.normal((rows, 256)).astype(dtype)
@@ -272,9 +313,129 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
         mx.eval(got)
         want = round_(z, False)
         assert mx.array_equal(want.view(mx.uint16), got.view(mx.uint16)), (call, ticket.native)
-    assert native >= 8, site.report()
+    assert native >= 8, json.dumps(site.report(), default=str)
     stats = stream.bank.stats()
     assert stats["misses"] > 0 and stream.bank.error() == ""
+    assert stats["ordered_early"] >= stats["ordered_early_right"] > 0  # the second layer's, named by its router early
+
+
+def _whole_and_streamed(folder: Path, dtype, *, mtp_layers: int = 0) -> tuple:
+    """A tiny Nano with all of its experts in memory, the same one streamed, and the stream."""
+
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    from mtplx.models.nemochonk import Model, ModelArgs
+
+    pattern = "M-M*EMEM*EM-"
+    routed = [at for at, kind in enumerate(pattern) if kind == "E"]
+    args = ModelArgs(
+        vocab_size=192, hidden_size=64, intermediate_size=128, hybrid_layer_pattern=pattern,
+        gdp_n_qk_heads=2, gdp_n_v_heads=4, gdp_qk_head_dim=16, gdp_v_head_dim=16, gdp_num_householder=3,
+        num_attention_heads=4, num_key_value_heads=1, head_dim=32, dsa_index_n_heads=2, dsa_index_head_dim=32, dsa_topk=4,
+        moe_num_experts=64, moe_num_experts_per_tok=4, moe_latent_dim=32, moe_expert_hidden_dim=64,
+        moe_experts_format="mxfp4", mtp_num_layers=mtp_layers, mtp_depth=3, mtp_dsa_topk=4,
+        mtp_dsa_index_n_heads=2, mtp_dsa_index_head_dim=32,
+    )
+    shards, models = _pack(folder, layers=routed), []
+    for streamed in (False, True):
+        mx.random.seed(7)
+        model = Model(args)
+        in_fp32 = ("_logit", "A_log", "dt_bias", "router_biases")
+        model.update(tree_unflatten([
+            (name, (value + mx.random.normal(value.shape) * 0.08).astype(mx.float32 if name.endswith(in_fp32) else dtype))
+            for name, value in tree_flatten(model.parameters()) if mx.issubdtype(value.dtype, mx.floating)
+        ]))
+        if streamed:
+            stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [20, 24, 30], uncached=False, row_picks=4)
+            model.attach_expert_stream(stream)
+        else:
+            for sublayer in routed:
+                mlp = model.model.layers[args.sublayer_to_block[sublayer]].mlp
+                mlp.w1.weight, mlp.w1.scales, mlp.w2.weight, mlp.w2.scales = _resident(shards, sublayer, 64)
+        mx.eval(model.parameters())
+        models.append(model)
+    return *models, stream
+
+
+@needs_engine
+@pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_a_chat_through_the_real_loop_gives_the_whole_models_tokens(tmp_path, monkeypatch, dtype, temperature):
+    """Long and short prompts, drafts, checks MLX compiles and checks the engine replays, one request after another."""
+
+    from types import SimpleNamespace
+
+    from mtplx import generation
+    from mtplx.runtime import MTPContract, MTPLXRuntime
+    from mtplx.sampling import SamplerConfig
+
+    monkeypatch.setattr(expert_stream, "STEP", 48)
+    whole, split, stream = _whole_and_streamed(tmp_path, dtype, mtp_layers=1)
+    tokenizer = SimpleNamespace(eos_token_id=0, eos_token_ids={0}, encode=lambda t: [3, 9, 1, 5], decode=lambda ids, **kw: "")
+    sampler, rng = SamplerConfig(temperature, 0.95, 20), np.random.default_rng(3)
+    prompts = [rng.integers(1, 192, count).tolist() for count in (200, 5, 40, 120)]
+
+    def answers(model):
+        rt = MTPLXRuntime(model, tokenizer, tmp_path, True, MTPContract(), backend_id="nemochonk", config={})
+        return [
+            generation.generate_mtpk(
+                rt, prompt, max_tokens=60, sampler=sampler, draft_sampler=sampler, speculative_depth=2, seed=seed,
+                stop_token_ids=set(), verify_strategy="capture_commit", mtp_cache_policy="persistent",
+                mtp_history_policy="committed", mtp_hidden_variant="post_norm",
+            )
+            for seed, prompt in enumerate(prompts)
+        ]
+
+    want, got = answers(whole), answers(split)
+    assert [a.tokens for a in got] == [a.tokens for a in want]
+    assert stream.bank.error() == "" and stream.bank.stats()["misses"] > 0
+    assert sum(a.stats.verify_native_rounds for a in got) > 0, [a.stats.v3_runtime_receipt for a in got]
+
+
+@needs_engine
+@pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_long_prompt_read_side_by_side_leaves_the_resident_models_bits(tmp_path, monkeypatch, dtype):
+    """Steps that share one trip through the experts against the whole model reading them one by one."""
+
+    from types import SimpleNamespace
+
+    from mtplx import generation
+
+    monkeypatch.setattr(expert_stream, "STEP", 48)
+    whole, split, stream = _whole_and_streamed(tmp_path, dtype)
+    one, other = whole.make_cache(), split.make_cache()
+    tokens = mx.random.randint(0, 192, (1, 200))
+    want = mx.concatenate([whole.model(tokens[:, step], cache=one) for step in expert_stream.ExpertStream.steps(200)], axis=1)
+    got = split.model(tokens, cache=other)
+    assert mx.array_equal(want.view(mx.uint16), got.view(mx.uint16))
+    # Checkpoints inside a pass are what the whole model's steps record: within a step and at its end.
+    more, left = mx.random.randint(0, 192, (1, 180)), {}
+    hooks = generation._resolve_inforward_boundary_hooks(SimpleNamespace(model=split))
+    with generation._inforward_capture_scope(hooks, (270, 296, 376), 200, 380) as rows:
+        got = split.model(more, cache=other)
+    captured = hooks[1](other)
+    assert rows == (70, 96, 176) and sorted(captured) == list(rows)
+    for step in stream.steps(180):
+        inside = [row - step.start for row in rows if step.start < row < step.stop]
+        with whole.boundary_capture_scope(inside):
+            want = whole.model(more[:, step], cache=one)
+        left |= {step.start + row: states for row, states in whole.take_boundary_captures(one).items()}
+        if step.stop in rows:
+            left[step.stop] = generation.snapshot_untrimmable_cache(one).states
+    assert mx.array_equal(want.view(mx.uint16), got[:, -want.shape[1] :].view(mx.uint16))
+    for row in rows:
+        kept = generation._boundary_snapshot_from_capture(other, captured[row], 200 + row)
+        for entry, mine, theirs, meta in zip(other, kept.states, left[row], kept.meta_states):
+            assert (mine is None) == (theirs is None)
+            assert mine is None or all(mx.array_equal(a, b) for a, b in zip(mine, theirs))
+            assert mine is None or entry.can_restore_boundary(mine, meta, 200 + row)
+    for _ in range(3):  # the conversation goes on from the same state
+        more = mx.random.randint(0, 192, (1, 3))
+        want, got = whole.model(more, cache=one), split.model(more, cache=other)
+        assert mx.array_equal(want.view(mx.uint16), got.view(mx.uint16))
+    assert stream.bank.error() == ""
 
 
 @needs_engine
@@ -288,6 +449,34 @@ def test_a_pack_that_vanishes_is_an_error_not_a_wrong_answer(tmp_path):
     assert "could not be read" in stream.bank.error()
     with pytest.raises(RuntimeError, match="could not be read"):
         stream.layer(3).begin((mx.zeros((1, 4), mx.int32), mx.zeros((1, 4))))
+
+
+def test_a_long_prompt_reads_each_expert_once_for_several_steps(monkeypatch):
+    from types import SimpleNamespace
+
+    from mtplx import generation, nax_detect
+
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "4096")  # the family's own width on tensor units
+    stream = expert_stream.ExpertStream.__new__(expert_stream.ExpertStream)
+    streamed = SimpleNamespace(model=SimpleNamespace(expert_stream=stream))
+    for tensor_units, slots, widths in ((True, 263, []), (False, 163, []), (True, 163, [8192, 4096])):
+        stream.slots = [slots] * 28
+        monkeypatch.setattr(nax_detect, "nax_available", lambda: tensor_units)
+        assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=30_000) == widths
+    assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=2048) == []
+    assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=3000) == [4096]
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "1024")  # an operator's word
+    assert generation.qwen4_wide_prefill_rungs(streamed, prompt_tokens=30_000) == []
+    # A short rest joins the last pass although the width was granted to this request.
+    with generation.prefill_chunk_size_override(8192):
+        spans = generation._build_prefill_chunk_spans(8378, 8192)
+        assert generation._whole_steps(spans, 8192) == [(0, 8192), (8192, 8378)]
+        assert generation._whole_steps(spans, 8192, streamed=True) == [(0, 8378)]
+    for rows in (1, 2048, 2560, 2561, 8192, 8193, 8705):
+        steps = stream.steps(rows)
+        assert [step.start for step in steps[1:]] == [step.stop for step in steps[:-1]]
+        assert steps[0].start == 0 and steps[-1].stop == rows and max(s.stop - s.start for s in steps) <= 2560
 
 
 def test_a_mac_too_small_is_refused_before_any_weight_is_read(tmp_path, monkeypatch):

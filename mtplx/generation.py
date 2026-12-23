@@ -1542,6 +1542,22 @@ def _wide_prefill_rungs(wide: int) -> list[int]:
     return rungs
 
 
+def _wide_prefill_width(rt: Any) -> int:
+    """The widest chunk this model wants for a long prompt, 0 for the profile's own.
+
+    ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK``, unless an operator pinned the chunk. A model
+    whose experts are read from the SSD (``mtplx.expert_stream``) names its own; its
+    family's layout widths are then no pin, only a number in the single knob is."""
+
+    stream = getattr(getattr(rt, "model", None), "expert_stream", None)
+    if stream is not None:
+        knob = (os.environ.get("MTPLX_PREFILL_CHUNK_SIZE") or "auto").strip().lower()
+        return stream.prompt_rows() if knob == "auto" else 0
+    if _prefill_chunk_env_is_pinned():
+        return 0
+    return _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
+
+
 def qwen4_wide_prefill_rungs(rt: Any, *, prompt_tokens: int) -> list[int]:
     """The wide prefill widths this prompt may run, widest first, before any
     memory is read; empty when the lane is off, the chunk knobs are pinned,
@@ -1555,8 +1571,8 @@ def qwen4_wide_prefill_rungs(rt: Any, *, prompt_tokens: int) -> list[int]:
     no admission priced.
     """
 
-    wide = _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
-    if wide <= 2048 or _prefill_chunk_env_is_pinned():
+    wide = _wide_prefill_width(rt)
+    if wide <= 2048:
         return []
     prompt_tokens = max(0, int(prompt_tokens))
     if prompt_tokens <= 2048:
@@ -1595,7 +1611,7 @@ def qwen4_wide_prefill_chunk_tokens(
     rungs = qwen4_wide_prefill_rungs(rt, prompt_tokens=prompt_tokens)
     if not rungs:
         return None
-    wide = _env_int("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", 0)
+    wide = _wide_prefill_width(rt)
     prompt_tokens = max(0, int(prompt_tokens))
     limit = _metal_memory_limit_bytes(rt)
     if limit <= 0:
@@ -9672,7 +9688,10 @@ def _prefill_restored_prompt_suffix(
             mandatory_edges=_suffix_edges,
         )
         if _inforward_hooks is not None and _is_nemochonk_runtime(rt):
-            spans = _whole_steps(spans, _prefill_chunk_size(), cached_tokens)
+            spans = _whole_steps(
+                spans, _prefill_chunk_size(), cached_tokens,
+                streamed=getattr(rt.model, "expert_stream", None) is not None,
+            )
             _inforward_edges = _checkpoints_inside(spans, len(body), _suffix_edges)
         else:
             spans = spans_within_gpu_timeout(spans, cached_tokens)
@@ -11390,10 +11409,13 @@ def _prefill_boundary_plan(
     return plain, interior
 
 
-def _whole_steps(spans: list[tuple[int, int]], chunk: int, restored: int = 0) -> list[tuple[int, int]]:
+def _whole_steps(
+    spans: list[tuple[int, int]], chunk: int, restored: int = 0, *, streamed: bool = False
+) -> list[tuple[int, int]]:
     """Nano's prompt steps: a rest under a quarter of a step joins the last one, because a forward
-    of its own would read nearly every expert again. A width somebody asked for is kept."""
-    if _explicit_prefill_chunk_cap() is None:
+    of its own would read nearly every expert again. A width somebody asked for is kept, except
+    where the experts come from the SSD: there the width is the model's own (``ExpertStream``)."""
+    if streamed or _explicit_prefill_chunk_cap() is None:
         spans = _merge_small_remainder(spans, chunk // 4)
     return spans_within_gpu_timeout(spans, restored)
 
@@ -16031,7 +16053,8 @@ def _prefill_committed_mtp_history_streaming(
             ),
         )
         mtp_streaming_spans = _whole_steps(
-            _build_prefill_chunk_spans(len(prompt_ids), _eff_chunk), _eff_chunk
+            _build_prefill_chunk_spans(len(prompt_ids), _eff_chunk), _eff_chunk,
+            streamed=getattr(rt.model, "expert_stream", None) is not None,
         )
         _inforward_edges = (
             _checkpoints_inside(mtp_streaming_spans, len(body), _cold_edges)
