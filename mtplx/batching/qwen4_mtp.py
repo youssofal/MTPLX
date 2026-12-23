@@ -432,7 +432,7 @@ class _Runner:
         self.shadow = os.getenv("MTPLX_CONTEXT_COPY_BATCHED", "").lower() == "shadow"
         if mx.default_device() != mx.gpu:
             self.disabled = "cpu"
-        elif not runtime.enabled() or not hasattr(runtime.native_module(), "batch_mtp_overlay"):
+        elif not runtime.enabled() or not hasattr(runtime.native_module(), "build_side_by_side"):
             self.disabled = "engine_unavailable"
         elif (
             lm_args is None

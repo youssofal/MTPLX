@@ -91,6 +91,10 @@ def test_the_first_groups_kernels_are_named_before_a_versions_first_start_is_rea
     assert named == []  # macOS has the kernels from an earlier start: this one is not made longer
     macos.new_to_mac = 600
     gr.name_first_steps(state)
+    assert len(named) == 1  # nothing to build in the first step: somebody has built them all
+    named.clear()
+    macos.busy = 100
+    gr.name_first_steps(state)
     first = {n: driver.mtp_planner.choose_depth(n, min(2, most_drafts(n)), min_depth=1, mode_key="sampled") for n in (1, 2, 3, 4)}
     assert named == [(64, rows, n, first[n]) for rows in (16_172, 300) for n in (1, 2, 3, 4)]
     assert fake_engine == []  # traced, not run

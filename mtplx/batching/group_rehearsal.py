@@ -171,26 +171,28 @@ def _lane(state: Any) -> tuple[Any, Any, int, int, SamplerConfig] | None:
     return driver, runner, int(getattr(adapter, "max_lanes", 1) or 1), window, sampler
 
 
-def _new_version(runner: Any) -> bool:
+def _first_start(runner: Any) -> bool:
     """Whether macOS had to build this version's kernels at this start. It keeps them for the next one."""
 
-    return runner.native.side_by_side_count()["new_to_mac"] >= NEW_KERNELS
+    return rehearsal.first_start or runner.native.side_by_side_count()["new_to_mac"] >= NEW_KERNELS
 
 
 def name_first_steps(state: Any) -> None:
     """On a version's first start, before it is ready: macOS builds the first groups' kernels from here on,
-    beside the running server. Traces eight steps and computes one short prompt."""
+    beside the running server. This traces eight steps and computes one short prompt."""
 
     lane = _lane(state)
-    if lane is None or not _new_version(lane[1]):
+    if lane is None or not _first_start(lane[1]):
         return
-    driver, _, lanes, window, sampler = lane
+    driver, runner, lanes, window, sampler = lane
     drafts, agent = int(getattr(state.args, "depth", None) or 3), _agent(driver)
     for chat, agents in FIRST:
         if agents <= lanes and chat <= window:
             depth = driver.mtp_planner.choose_depth(agents, min(drafts, most_drafts(agents)), min_depth=1, mode_key="sampled")
             with rehearsal.rehearsing(chat):
                 qwen4_mtp.name(*_group(driver, agent, agents, chat, sampler), depth)
+            if (chat, agents) == FIRST[0] and runner.native.side_by_side_done(0.05):
+                return  # macOS has these, so it has the others
 
 
 def _build_kernels(runner: Any, group: tuple, drafts: int, should_stop: Callable[[], bool]) -> bool:
@@ -222,7 +224,7 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
         agent = agent or _agent(driver)
         group = lambda: _group(driver, agent, agents, chat, sampler, all_words)  # noqa: E731
         with rehearsal.rehearsing(chat):
-            if _new_version(runner) and not _build_kernels(runner, group(), drafts, should_stop):
+            if _first_start(runner) and not _build_kernels(runner, group(), drafts, should_stop):
                 return False
             proved = _prove(*group(), drafts, should_stop)
         if proved is None:
