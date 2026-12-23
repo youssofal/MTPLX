@@ -329,6 +329,13 @@ def _reserve(cache, layers, end, *, template=None):
     return True
 
 
+def forget_carried(cache):
+    """An uncompiled round moves these rows: the next compiled one starts from the streams' own state."""
+    for entry in cache or ():
+        if (binding := getattr(entry, "_batch_mtp", None)) is not None:
+            binding.carried = None
+
+
 def _live_step(engine, program, inputs, extra_refs):
     # ReplaySite owns all checks, timing, and failure accounting. Its live
     # callback can submit and collect in one crossing at the same deadline.
@@ -636,8 +643,7 @@ class _Runner:
         carried = (
             binding.carried
             if (
-                driver.ar_batched_steps == binding.ar_step
-                and binding.carried_bucket == bucket_n
+                binding.carried_bucket == bucket_n
                 and binding.carried_real == n_real
                 and binding.carried_depth == int(depth)
             )
@@ -837,7 +843,6 @@ class _Runner:
         binding.carried_bucket = bucket_n
         binding.carried_real = n_real
         binding.carried_depth = int(depth)
-        binding.ar_step = driver.ar_batched_steps
         # Price sustained native rounds only. Recording, bit checks and
         # prompt substitutions otherwise poison the prior for later cohorts.
         if is_ar:
@@ -1156,7 +1161,6 @@ class _Cohort:
             if s.metadata.get("vision_tail_block_in_image")
         )
         self.cap = self.draft_cap = 0
-        self.ar_step = -1
         self.carried = None
         self.carried_bucket = 0
         self.carried_real = 0

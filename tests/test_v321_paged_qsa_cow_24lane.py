@@ -35,7 +35,7 @@ import pytest
 from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.admission import Qwen4BatchCapacity, Qwen4PagedCapacity
 from mtplx.batching.cow_prefix import CowPrefixStore, CowSlotView, PrefixIdentityKey
-from mtplx.batching.mtp_group_planner import cohort_size_bucket
+from mtplx.batching.mtp_group_planner import PLAIN_FROM_STREAMS, cohort_size_bucket
 from mtplx.batching.state import RequestPriority
 from mtplx.batching.v3_scheduler import (
     MAX_MICROBATCH_ROWS,
@@ -800,7 +800,9 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
         enable_cow_prefix=True,
     )
     assert adapter.config.enable_cow_prefix is True
-    cap = Qwen4BatchCapacity.from_plan(adapter.config, profile, 32_768, growth_guard=_guard)
+    cap = Qwen4BatchCapacity.from_plan(
+        adapter.config, profile, 32_768, growth_guard=_guard, ar_cutoff_batch=PLAIN_FROM_STREAMS
+    )
     assert isinstance(cap, Qwen4PagedCapacity), "enable_cow_prefix=True must construct Qwen4PagedCapacity, never None"
     assert cap.growth_guard is _guard
 
@@ -845,14 +847,15 @@ def test_qwen4_paged_capacity_deduplicates_shared_pages_enforces_guard_and_fits_
 
     paged_peak = cap.peak(slots_24)
     rect_peak = rect_cap.peak(slots_24)
-    # Honest paged peak: bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256)
-    # + the one of its 11 layers that exists twice while it grows (24)
+    # Honest paged peak: bucketed pool cap (qwen4_paged_pool_cap(128 shared + 96 private) = 256),
+    # its ten layers and the one of them that exists twice while it grows: eleven, as many as a
+    # stream with a draft head is priced for. A group this wide writes plainly, without one.
     # + 128 CowPrefixStore pages + 128 single active prefill-handoff buffer
     # + 24 * fixed_bytes (GDN/PLE recurrent state charged PER LANE!).
     from mtplx.batching.admission import qwen4_paged_pool_cap
 
     expected_pool_cap = qwen4_paged_pool_cap(128 + 24 * 4)
-    expected_paged_peak = (expected_pool_cap + 24 + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
+    expected_paged_peak = (expected_pool_cap + 128 + 128) * 256 * cap.bytes_per_row + 24 * cap.fixed_bytes
     assert paged_peak == expected_paged_peak
     assert paged_peak < rect_peak / 3, f"Expected >3x COW peak savings, got paged={paged_peak} rect={rect_peak}"
     assert paged_peak <= cap.budget_bytes, (
