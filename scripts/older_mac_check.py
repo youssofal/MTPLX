@@ -109,8 +109,8 @@ def numbers(row: dict) -> dict:
     return {k: v for k, v in row.items() if v is None or isinstance(v, (int, float)) or k in KEEP}
 
 
-def visit(args, arm: str, scratch: Path) -> list[dict]:
-    """One server: load, warm up, one answer per prompt."""
+def visit(args, arm: str, scratch: Path, save) -> None:
+    """One server: load, warm up, one answer per prompt. ``save`` takes each row as soon as it is there."""
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -121,7 +121,6 @@ def visit(args, arm: str, scratch: Path) -> list[dict]:
     command = [args.mtplx, "serve", "--host", "127.0.0.1", "--port", str(port), "--model", args.model, "--yes", "--ssd-session-cache", "off"]
     with console.open("w") as sink:
         server = subprocess.Popen(command, stdout=sink, stderr=subprocess.STDOUT, env=env, start_new_session=True)
-    rows = []
     try:
         deadline = time.time() + args.load_minutes * 60
         while True:
@@ -141,20 +140,19 @@ def visit(args, arm: str, scratch: Path) -> list[dict]:
             ask(port, {"max_tokens": 160, "messages": [{"role": "user", "content": warm}]})
         same = {"max_tokens": 120, "temperature": 0, "messages": [{"role": "user", "content": prompts()["short"]}]}
         answers = [ask(port, same) for _ in range(4)]
-        kernels = sorted(set(re.findall(KERNEL_LINES, console.read_text())))
+        first = {"repeats_agree": all(error is None for error, _ in answers) and len({mark for _, mark in answers}) == 1}
+        first["kernels"] = [re.sub(r"program \w+ ", "program ", line) for line in sorted(set(re.findall(KERNEL_LINES, console.read_text())))]
         for name, text in prompts().items():
             time.sleep(args.rest)
             error, _ = ask(port, {"max_tokens": args.tokens, "seed": 7, "messages": [{"role": "user", "content": text}]})
             time.sleep(1)
             lines = log.read_text().splitlines() if log.exists() else []
-            row = {"arm": arm, "prompt": name, "error": error, **(numbers(json.loads(lines[-1])) if lines and not error else {})}
-            rows.append(row)
+            row = {"arm": arm, "prompt": name, "error": error, **first, **(numbers(json.loads(lines[-1])) if lines and not error else {})}
+            save(row)
+            first = {}
             phases = row.get("round_phases_ms") or {}
             print(f"  {arm:3}  {name:9} {row.get('decode_tok_s') or 0:6.1f} tok/s   {phases.get('round') or 0:6.1f} ms a round   "
                   f"prompt {row.get('prefill_tok_s') or 0:5.0f} tok/s   {error or ''}", flush=True)
-        if rows:
-            rows[0]["repeats_agree"] = all(error is None for error, _ in answers) and len({mark for _, mark in answers}) == 1
-            rows[0]["kernels"] = [re.sub(r"program \w+ ", "program ", k) for k in kernels]
     finally:
         os.killpg(server.pid, signal.SIGTERM)
         try:
@@ -162,7 +160,6 @@ def visit(args, arm: str, scratch: Path) -> list[dict]:
         except subprocess.TimeoutExpired:
             os.killpg(server.pid, signal.SIGKILL)
             server.wait()
-    return rows
 
 
 def main() -> None:
@@ -180,10 +177,14 @@ def main() -> None:
     result = {"machine": machine(args.mtplx), "model": args.model.rstrip("/").split("/")[-1], "rows": []}
     print(json.dumps(result["machine"], indent=1))
     args.switch = "ultra" if "Ultra" in result["machine"]["chip"] else "1"
+
+    def save(row: dict) -> None:
+        result["rows"].append(row)
+        Path(args.out).write_text(json.dumps(result, indent=1))
+
     with tempfile.TemporaryDirectory(prefix="mtplx-check-") as scratch:
         for arm in args.order.split(","):
-            result["rows"] += visit(args, arm.strip(), Path(scratch))
-            Path(args.out).write_text(json.dumps(result, indent=1))
+            visit(args, arm.strip(), Path(scratch), save)
     print("\nprompt        new tok/s   old tok/s   gain")
     for name in prompts():
         mean = {arm: [r["decode_tok_s"] for r in result["rows"] if r["arm"] == arm and r["prompt"] == name and r.get("decode_tok_s")] for arm in ("new", "old")}
