@@ -785,8 +785,11 @@ def test_text_trunk_opens_a_rope_scope_only_when_armed(monkeypatch):
         events.append("close")
 
     class Trunk:
-        def _forward(self, *args):
+        forward_steps = qwen4_exp.Qwen4ExpTextModel.forward_steps
+
+        def _forward(self, *args):  # a generator, as every forward that can pause
             events.append(("forward", args))
+            yield from ()
             return "hidden"
 
     monkeypatch.setattr(qwen4_exp, "_rope_table_scope", rope_scope)
