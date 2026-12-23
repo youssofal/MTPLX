@@ -85,6 +85,19 @@ def test_a_short_saved_chat_makes_room_and_costs_only_its_own_rows() -> None:
     assert sum(layer.nbytes for layer in saved) == asked * 37 * capacity.layers // capacity.bytes_per_row
 
 
+def test_a_short_saved_chat_makes_room_though_a_long_one_left_before_it() -> None:
+    driver, slots = _streams([128_000, 5_000, 510, 510])
+    driver._sync_active_cohort((1, 2, 3, 4))
+    for ids in ((2, 3, 4), (3, 4)):
+        driver._retain_cohort(ids, park=True)
+    long, short = driver._slot_single_caches.pop(1), driver._slot_single_caches.pop(2)
+    pool = driver._active_cache[0]
+    taken = pool.free_pages + 1
+    assert pool._in_the_way(taken, ()) == [short[0]]
+    pool._make_room(taken)
+    assert isinstance(long[0], q4.HeldQSACache) and type(short[0]) is q4.QSACache and pool.free_pages >= taken
+
+
 def test_a_tail_that_needs_a_page_is_asked_for_too() -> None:
     driver, writers, saved = _long_chat_left()
     capacity = _capacity(driver, draft_base=driver.draft_base)
