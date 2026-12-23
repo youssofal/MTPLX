@@ -37170,10 +37170,9 @@ def _qwen4_model_and_lm_for_state(state: Any) -> tuple[Any | None, Any | None]:
 class _Qwen4ConcurrencyGate:
     """Zero-poll ``threading.Condition`` gate separating solo ``B=1`` from concurrent ``B>=2``.
 
-    * A lone request returns ``False`` at once and stays on the 100% untouched
-      single-stream fast path (``CompiledVerifyBank`` + ``ReplaySite``). When
-      another request has reached the server but not this gate, it waits at most
-      ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms) for it.
+    * A lone request waits at most ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms)
+      and, if no peer arrives, returns ``False`` so it stays on the 100%
+      untouched single-stream fast path (``CompiledVerifyBank`` + ``ReplaySite``).
     * When a 2nd..Nth request arrives (or joins mid-flight while a V3 batch is
       already active), ``notify_all()`` wakes waiting peers in <0.1 ms and routes
       the cohort into ``V3ServerSchedulerAdapter`` + ``Qwen4ConcurrentBatchCoordinator``.
@@ -37273,14 +37272,6 @@ class _Qwen4ConcurrencyGate:
                 self.active_v3 += 1
                 self._cond.notify_all()
                 return True
-            if (
-                getattr(state, "_http_active_generation_requests", None) is not None
-                and not _has_peer()
-            ):
-                # The server counts every request from its HTTP arrival, before
-                # its body is read: nobody is on the way, so a lone agent does
-                # not spend the cohort wait on every turn.
-                return False
             self.waiting += 1
             try:
                 if wait_s > 0.0:
