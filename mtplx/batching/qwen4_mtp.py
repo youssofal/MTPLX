@@ -463,7 +463,7 @@ class _Runner:
                 weights=_weights, pin_operands=True, settle_copies=True,
                 split=_resolve_round_split(),
                 transform_recording=transform,
-                family_warm_calls=0,
+                family_spans_rows=True,
             )
             # A one-row survivor lazily builds the draft head's hyper-connection
             # packs after the multi-row site's initial pin. Both tapes must see

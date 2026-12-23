@@ -19,17 +19,12 @@ def _plans(site: ReplaySite, monkeypatch) -> None:
     monkeypatch.setattr(site, "_resolve_engine", lambda: SimpleNamespace())
 
 
-def test_a_new_group_size_is_recorded_on_its_first_round(monkeypatch) -> None:
-    site = ReplaySite("t.group", family_warm_calls=0)
+def test_a_new_group_step_is_recorded_on_its_first_round(monkeypatch) -> None:
+    site = ReplaySite("t.group", family_spans_rows=True)
     _plans(site, monkeypatch)
-    family = (frozenset({"law"}), 1)
-    # The step has never run here: its first size pays the warm calls.
-    assert [site.plan(("B", 4), family=family) for _ in range(3)] == [False, False, True]
-    site._note_live_family(family)
-    # A stream ended or joined. Nothing is left to learn from an unrecorded round.
-    assert site.plan(("B", 3), family=family) is True
-    # Another step keeps its own warm calls.
-    assert site.plan(("B", 3, "plain"), family=(frozenset({"law"}), 0)) is False
+    # A stream joined or ended, or the depth changed. Nothing is learnt from an unrecorded round.
+    for rows, depth in ((4, 1), (3, 1), (3, 0)):
+        assert site.plan(("B", rows, depth), family=(frozenset({"law"}), depth)) is True
 
 
 def test_other_sites_keep_their_one_warm_call(monkeypatch) -> None:

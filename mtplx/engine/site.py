@@ -1943,10 +1943,15 @@ class ReplaySite:
         transform_recording: Callable[[ProgramIR], None] | None = None,
         program_limit: int | None = None,
         program_bytes: int | None = None,
-        family_warm_calls: int = _FAMILY_WARM_CALLS,
+        family_spans_rows: bool = False,
     ) -> None:
         self.name = str(name)
-        self._family_warm_calls = max(0, int(family_warm_calls))
+        # A family (``plan``) is one step at several bank capacities or, with
+        # ``family_spans_rows``, one group's step at several row counts. Streams
+        # join and end every few seconds, so such a site records every new step
+        # from its first call, and judges it steady by its copies alone
+        # (``_launched_canonical``).
+        self._family_spans_rows = bool(family_spans_rows)
         self._program_limit_override = (
             max(1, int(program_limit)) if program_limit is not None else None
         )
@@ -2359,10 +2364,11 @@ class ReplaySite:
 
         ``family`` is the caller's name for the geometries that are one step
         at different bank capacities (None: no family). Once one of them has
-        served a live program, a new one waits the site's ``family_warm_calls``
-        (``_FAMILY_WARM_CALLS``) instead of the warm calls, and its caller's ``quiet`` ends sooner
+        served a live program, a new one waits ``_FAMILY_WARM_CALLS`` calls
+        instead of the warm calls, and its caller's ``quiet`` ends sooner
         (``quiet_start``); the rest of its life (two recordings, the seal, the
-        first-use bit check) is the same.
+        first-use bit check) is the same. With ``family_spans_rows`` there are
+        no warm calls at all.
         """
 
         def decline(reason: str) -> bool:
@@ -2400,9 +2406,9 @@ class ReplaySite:
         if any(entry.state == "live" for entry in steady):
             self._note_live_family(family)
             return True
-        warm = self._warm_calls()
+        warm = 0 if self._family_spans_rows else self._warm_calls()
         if family is not None and family in self._live_families:
-            warm = min(warm, self._family_warm_calls)
+            warm = min(warm, _FAMILY_WARM_CALLS)
         if family is not None and known.calls >= warm and family not in self._warmed_families:
             # From its last warm call on: the caller works out ``quiet`` before
             # it asks, so the call after the warm calls already sees the
@@ -3696,8 +3702,7 @@ class ReplaySite:
         names = "\n".join(step.kernel_name or "" for step in ir.steps)
         return hashlib.blake2b(names.encode("utf-8"), digest_size=16).digest()
 
-    @staticmethod
-    def _launched_canonical(ir: ProgramIR) -> bytes:
+    def _launched_canonical(self, ir: ProgramIR) -> bytes:
         """Canonical kernel-sequence digest for cross-capacity kin matching.
 
         Preserves total launch count, exact order, and every library kernel name
@@ -3705,12 +3710,21 @@ class ReplaySite:
         ``custom_kernel_*`` names whose template suffixes or long-context variants
         vary across KV bank capacities (e.g. ``attend_partials`` vs
         ``attend_partials_c``, ``draft_attend`` vs ``draft_attend_long``).
+
+        Another row count splits the library's products into other launches
+        (``affine_qmv_wide`` by four and five rows), so across rows only the
+        copies are compared: a bank something still held is one more of them.
         """
 
-        names = "\n".join(
-            "custom_kernel" if (step.kernel_name or "").startswith("custom_kernel_") else (step.kernel_name or "")
-            for step in ir.steps
-        )
+        if self._family_spans_rows:
+            names = "\n".join(
+                f"{name} {count}" for name, count in ir.kernel_counts().items() if _COPY_KERNEL.match(name or "")
+            )
+        else:
+            names = "\n".join(
+                "custom_kernel" if (step.kernel_name or "").startswith("custom_kernel_") else (step.kernel_name or "")
+                for step in ir.steps
+            )
         return hashlib.blake2b(names.encode("utf-8"), digest_size=16).digest()
 
     def _steady_elsewhere(self, entry: _Entry, ir: ProgramIR) -> bool:
