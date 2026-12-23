@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -10,7 +11,8 @@ from test_v321_w2a3_native_ar_64lane import _build_live_cpu_driver_with_runner, 
 from test_w2_concurrency_scheduler import DeterministicV3Hooks
 
 from mtplx.batching import qwen4_mtp
-from mtplx.batching.v3_scheduler import V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig
+from mtplx.batching.admission import Qwen4BatchCapacity, qwen4_batch_rows
+from mtplx.batching.v3_scheduler import RequestPhase, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig
 from mtplx.models import qwen4_exp as q4
 from mtplx.sampling import SamplerConfig
 
@@ -73,3 +75,155 @@ def test_a_cancel_during_a_round_leaves_later_requests_their_sampling(monkeypatc
     [program_key] = runner.programs
     assert not any(greedy for greedy, *_ in program_key[0])
     assert [graph.keys for graph in built] == [program_key[0]]
+
+
+# The 35B's shape: ten attention layers in the trunk, one in the draft head.
+TRUNK = 10
+MODEL = dict(
+    model_type="qwen4_moe", num_hidden_layers=40, full_attention_interval=4, num_key_value_heads=2,
+    head_dim=256, indexer_n_heads=4, indexer_head_dim=128, mtp_num_hidden_layers=1,
+)
+ROW_BYTES = 37  # one row of one layer below
+
+
+def _own_bank(rows: int) -> q4.QSACache:
+    """One layer of a stream's own cache: as many rows as the real one, but narrow."""
+    cap = -(-max(rows, 1) // 256) * 256
+    bank = q4.QSACache(compress_ratio=4)
+    bank.kv.keys, bank.kv.values = (mx.ones((1, 1, cap, 8), dtype=mx.bfloat16) for _ in range(2))
+    bank.raw_keys, bank.pooled = (mx.ones((1, n, 2), dtype=mx.bfloat16) for n in (cap, cap // 4))
+    bank.kv.offset, bank.pooled_len = rows, rows // 4
+    mx.eval(q4.qwen4_cache_arrays(bank))
+    return bank
+
+
+def _streams(lengths):
+    """The real driver with one finished prompt per length, and the scheduler's slot for each."""
+    driver, *_ = _build_live_cpu_driver_with_runner()
+    slots = []
+    for sid, rows in enumerate(lengths, 1):
+        slot = SimpleNamespace(
+            slot_id=sid, prompt_ids=range(rows), prompt_len=rows, tokens_generated=0, total_context_tokens=rows,
+            max_tokens=500, verify_width=4, reserved_tokens=-(-(rows + 5) // 1024) * 1024, metadata={},
+        )
+        kept = driver._resolve_mtp_window_tokens(rows)
+        base = rows - kept - 1 if kept else 0
+        driver._live_slots[sid] = slot
+        driver._slot_single_caches[sid] = [_own_bank(rows) for _ in range(TRUNK)]
+        history = driver._slot_single_mtp_caches[sid] = [_own_bank(rows - 1 - base)]
+        driver._set_slot_mtp_position_base(sid, history, base)
+        slots.append(slot)
+    return driver, slots
+
+
+def _settled(driver) -> int:
+    """Bytes in use once everything the driver holds is computed and what it let go is freed."""
+    mx.eval([a for e in (driver._active_cache or []) + (driver._active_mtp_cache or []) for a in q4.qwen4_cache_arrays(e)])
+    mx.eval(mx.ones(1) + 1)  # the CPU stream lets go of its last inputs with its next task
+    mx.synchronize()
+    gc.collect()
+    return mx.get_active_memory()
+
+
+def _rows_at_peak(driver, change) -> float:
+    """Rows of one layer in use at the highest point of ``change``, everything the driver holds included."""
+    before = _settled(driver)
+    held = sum(e.nbytes for bank in (
+        driver._active_cache, driver._active_mtp_cache, *driver._slot_single_caches.values(),
+        *driver._slot_single_mtp_caches.values(),
+    ) if bank for e in bank)
+    mx.reset_peak_memory()
+    change()
+    _settled(driver)
+    return (mx.get_peak_memory() - before + held) / ROW_BYTES
+
+
+def _capacity(driver, **more) -> Qwen4BatchCapacity:
+    config = SimpleNamespace(
+        total_kv_budget_bytes=2**40, kv_bytes_per_token=0, fixed_slot_bytes=0, enable_cow_prefix=True, page_size_tokens=256,
+    )
+    return Qwen4BatchCapacity.from_plan(
+        config, MODEL, 1_048_576, growth_guard=lambda *_: True,
+        ar_cutoff_batch=driver.mtp_planner.ar_cutoff_batch, **more,
+    )
+
+
+def _in_rows(capacity, price: int) -> float:
+    return price * capacity.layers / capacity.bytes_per_row
+
+
+def _write_past_the_longest_draft_bucket(driver, slots) -> None:
+    """Every stream writes on until the draft bank has to grow, as the runner grows it."""
+    bank = driver._active_mtp_cache[0]
+    step = bank.keys.shape[2] - max(bank.offsets) + 1
+    for slot in slots:
+        slot.total_context_tokens += step
+        slot.reserved_tokens = max(slot.reserved_tokens, -(-(slot.total_context_tokens + 4) // 1024) * 1024)
+    for entry in driver._active_cache:
+        entry.offsets = [o + step for o in entry.offsets]
+        entry.ensure_tail_pages_writable(4)
+    bank.offsets = [o + step for o in bank.offsets]
+    indexer = SimpleNamespace(ratio=4, block_topk=512, _extend_pooled_batched=lambda *_: None)
+    rows = qwen4_batch_rows(bank.max_offset + 4, max(s.reserved_tokens for s in slots))
+    qwen4_mtp._reserve(driver._active_mtp_cache, [SimpleNamespace(self_attn=SimpleNamespace(indexer=indexer))], rows)
+
+
+def test_one_long_agent_beside_seven_short_ones_is_charged_its_draft_bank() -> None:
+    # The draft head gives each of the eight as many rows as the long one needs: 983,040 rows
+    # for 126,370 tokens. Priced like pages they looked eight times smaller.
+    driver, slots = _streams([122_800] + [510] * 7)
+    capacity = _capacity(driver)
+    joined = _rows_at_peak(driver, lambda: driver._sync_active_cohort(tuple(s.slot_id for s in slots)))
+    assert joined <= _in_rows(capacity, capacity.peak(slots))
+    grown = _rows_at_peak(driver, lambda: _write_past_the_longest_draft_bucket(driver, slots))
+    assert grown <= _in_rows(capacity, capacity.peak(slots)) <= 1.05 * grown
+
+
+# The founder's own four workers.
+WORKERS = (152_000, 70_000, 91_000, 111_000)
+
+
+def test_four_long_agents_are_charged_what_they_take_and_no_more() -> None:
+    driver, slots = _streams(WORKERS)
+    capacity = _capacity(driver, draft_base=driver.draft_base)
+    ids = tuple(s.slot_id for s in slots)
+    joined = _rows_at_peak(driver, lambda: driver._sync_active_cohort(ids))
+    assert joined <= _in_rows(capacity, capacity.peak(slots))
+    # A chat past 128K keeps 8,192 tokens of draft history, so the bank is as long as the 111K one's.
+    bank = driver._active_mtp_cache[0]
+    assert bank.keys.shape[:3:2] == (4, 114_688)
+    assert capacity._draft_rows(slots) == 4 * 114_688
+    grown = _rows_at_peak(driver, lambda: _write_past_the_longest_draft_bucket(driver, slots))
+    assert grown <= _in_rows(capacity, capacity.peak(slots)) <= 1.05 * grown
+    del bank
+    # Breaking the group up copies its rows once, one layer at a time.
+    apart = _rows_at_peak(driver, lambda: driver._retain_cohort(ids[-1:], park=True))
+    assert apart <= 1.05 * _in_rows(capacity, capacity.detach_peak(slots, slots)) <= 1.1 * apart
+
+
+def test_a_group_out_of_room_takes_turns_instead_of_losing_an_answer() -> None:
+    config = V3SchedulerConfig(
+        max_lanes=8, total_kv_budget_bytes=2**40, kv_bytes_per_token=25_718, fixed_slot_bytes=0,
+        enable_cow_prefix=True, enable_prefix_coalescing=False, prefill_chunk_tokens=32_768,
+    )
+    sched = V3ContinuousScheduler(config=config, hooks=DeterministicV3Hooks())
+    room = [2**40]
+    capacity = sched.qwen4_capacity = Qwen4BatchCapacity.from_plan(
+        config, MODEL, 1_048_576, growth_guard=lambda peak, _slot: peak <= room[0], ar_cutoff_batch=9,
+    )
+    slots = [
+        sched.submit(V3RequestSpec(request_id=str(i), prompt_ids=[i] * n, max_tokens=4_000, verify_width=4))
+        for i, n in enumerate(WORKERS)
+    ]
+    while not all(s.phase == RequestPhase.DECODE_READY for s in slots):
+        sched.step()
+    sched.sync_qwen4_driver_layout([s.slot_id for s in slots], is_paged=True)
+    # Another app takes the rest of the memory: enough is left to split the group, not to grow it.
+    room[0] = capacity.detach_peak(slots, slots)
+    assert room[0] < capacity.peak(slots)
+    for _ in range(3_000):
+        sched.step()
+        if sched._draining is not None:
+            break
+    assert sched._draining is not None
+    assert not any("memory_stop" in s.metadata for s in slots)

@@ -37797,6 +37797,22 @@ class _Qwen4BatchedExecutionDriver:
                 cap = max(cap, int(getattr(entry, "pool_cap", 0) or 0))
         return cap
 
+    def draft_base(self, slot: Any) -> int:
+        """Tokens at the start of ``slot``'s conversation that its draft head does not hold.
+
+        The scheduler prices groups with it from any thread, so it takes no lock.
+        """
+        sid = int(slot.slot_id)
+        if sid in self._slot_single_mtp_caches or (
+            self._active_mtp_cache is not None and sid in self._active_slot_ids
+        ):
+            return self._slot_mtp_position_bases.get(sid, 0)
+        if slot.tokens_generated:
+            # It writes without a draft history. A new one starts where it stands.
+            return int(slot.total_context_tokens)
+        window = self._resolve_mtp_window_tokens(slot.prompt_len)
+        return max(0, int(slot.prompt_len) - window - 1) if window else 0
+
     def _reclaimable_paged_pool_bytes(self) -> tuple[int, int]:
         """Return ``(total_reclaimable_bytes, max_single_layer_transient_bytes)``."""
         cache = self._active_cache
@@ -45196,6 +45212,7 @@ def _init_v3_scheduler_adapter(
                     "ar_cutoff_batch",
                     None,
                 ),
+                draft_base=resolved_hooks.qwen4_driver.draft_base,
             )
         return adapter
     except Exception as exc:
