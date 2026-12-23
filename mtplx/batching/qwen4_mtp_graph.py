@@ -11,6 +11,7 @@ from mlx_lm.models.cache import ArraysCache
 from ..attention_context import attention_phase
 from ..compile_state import compile_trace, compiled_step_body
 from ..engine.site import PagedPageOffsets, RowOffsets
+from ..fast_sampling import apply_grammar_bitmask_gpu
 from ..float32_operand import float32_operand
 from ..kernels import gdn_batched_commit as gdn_commit
 from ..kernels import qsa_pooled_row
@@ -1001,8 +1002,10 @@ class RoundGraph:
                 logits, wide = self.lm(ids, cache=target, return_hidden=True)
             finally:
                 self.lm.model._last_widened = None
-        scores = self._scores(logits, ids, draws)
-        final, _, _ = _gpu_batched_sample_tokens(scores[:, 0, :], self.samplers, draws[:, 2, 0])
+        scores = self._scores(logits, ids, draws)[:, 0, :]
+        for allowed in flat:  # behind everything else: the tokens each stream's grammar allows
+            scores = apply_grammar_bitmask_gpu(scores, allowed)
+        final, _, _ = _gpu_batched_sample_tokens(scores, self.samplers, draws[:, 2, 0])
         raw = mx.zeros((ids.shape[0],), dtype=mx.int32)
         _, packet, positions = _commit_packet(cursor, ids, raw, final, meta)
         nxt = mx.contiguous(wide[:, :1, :])

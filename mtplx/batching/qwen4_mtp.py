@@ -11,6 +11,7 @@ from collections import OrderedDict
 import mlx.core as mx
 
 from ..compile_state import compiled_dispatch_scope
+from ..constrained import allowed_next
 from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites, sites_qwen4
 from ..engine.contracts import StopReason
@@ -344,7 +345,7 @@ def _live_step(engine, program, inputs, extra_refs):
 
 
 def _draft_key(geometry):
-    keys, depth, _, draft_blocks, _, draft_cap, _, (_, draws) = geometry
+    keys, depth, _, draft_blocks, _, draft_cap, _, (_, draws, _) = geometry
     return keys, depth, draft_blocks, draft_cap, draws
 
 
@@ -699,8 +700,14 @@ class _Runner:
             bucket_n=bucket_n,
             pad_offset_stride=int(lead.ratio) if (is_ar and is_paged) else 0,
         )
-        draws = penalties.beside(draws, states, slots, int(self.lm.args.vocab_size))
+        vocab = int(self.lm.args.vocab_size)
+        draws = penalties.beside(draws, states, slots, vocab)
+        allowed = None
         if is_ar:
+            # A stream with a grammar writes plainly, so what it may write next is known by now.
+            allowed = allowed_next([st.extra.get("grammar") for st in states] + [None] * (bucket_n - n_real), vocab)
+            if allowed is not None:
+                paged_extra += (mx.array(allowed),)
             candidates = None
             mixed = False
             copying = False
@@ -738,7 +745,7 @@ class _Runner:
             cap_key,
             0 if is_ar else binding.draft_cap,
             copying,
-            (meta.shape[1], draws.shape[2]),
+            (meta.shape[1], draws.shape[2], allowed is not None),
         )
         if geometry in self.seen:
             return self._decline(slots, "graph_trace", depth=depth)

@@ -179,23 +179,16 @@ def test_a_finished_plain_stream_is_saved_whole() -> None:
     assert group.carried == [False, True, True, True]
 
 
-@pytest.mark.parametrize("reason", [None, "grammar"])
-def test_a_round_that_cannot_be_compiled_is_counted_and_said_once(reason, caplog) -> None:
+def test_a_plain_stream_with_min_p_is_compiled_and_nothing_is_said(caplog) -> None:
     group = _Group()
     for sid in (1, 2, 3):
         group.join(sid)
     group.join(PLAIN, plain=True, sampler=SamplerConfig(temperature=0.7, top_p=0.95, top_k=20, min_p=0.05))
-    group.streams[PLAIN][1].has_grammar = reason is not None
     with caplog.at_level(logging.WARNING, logger="mtplx.server.openai"):
         group.rounds(3)
-    receipt = group.receipt(PLAIN)
-    warned = [r for r in caplog.records if "eager Python" in r.message]
-    assert receipt["ar_rounds"] == 3
-    if reason is None:
-        assert group.python_passes == 0 and not warned and not group.driver.decline_counters
-    else:
-        assert group.python_passes == receipt["decline." + reason] == group.driver.decline_counters[reason] == 3
-        assert len(warned) == 1 and reason in warned[0].message
+    assert group.receipt(PLAIN)["ar_rounds"] == 3
+    assert group.python_passes == 0 and not group.driver.decline_counters
+    assert not [r for r in caplog.records if "eager Python" in r.message]
     assert group.carried == [False, True, True]
 
 

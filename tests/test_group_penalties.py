@@ -241,7 +241,148 @@ def test_an_agent_alone_with_a_bias_or_min_p_takes_the_shared_rounds() -> None:
         assert gate.enter_if_concurrent(state, adapter, {"client_controls": controls}) is joins
         assert gate.active_v3 == int(joins) and gate.waiting == 0
     # What only the lane of one agent can do still goes there, and one lane means one lane.
-    for only in ({"constraint_spec": object()}, {"background_request": True}, {"thinking_guard": object()}):
+    for only in ({"background_request": True}, {"thinking_guard": object()}):
         assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(state, adapter, {"client_controls": {"min_p": 0.05}, **only})
+    # A grammar joins agents that are writing. Alone it keeps its own lane, which can draft with it.
+    gate = server._Qwen4ConcurrencyGate()
+    assert not gate.enter_if_concurrent(state, adapter, {"constraint_spec": object()})
+    gate.active_v3 = 1
+    assert gate.enter_if_concurrent(state, adapter, {"constraint_spec": object()})
     alone = SimpleNamespace(max_lanes=1, scheduler=None)
     assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(state, alone, {"client_controls": {"min_p": 0.05}})
+
+
+@pytest.mark.parametrize("bias", [13.0, 14.0])
+def test_a_copied_run_stops_at_the_word_the_penalty_stops_it(bias) -> None:
+    """The prompt ends in one word said again and again, so whole rounds are copied from it. The frequency
+    penalty makes another word the best one in the middle of such a round."""
+    from tests.test_v321_w2a3_native_ar_64lane import _make_slot_and_state
+
+    group, prompt = _Group(), (*range(5, 17), *[7] * 24)
+    group.runner.copy_limit = 128
+    lm, driver, ids = group.lm, group.driver, mx.array([prompt])
+    trunk, head = lm.make_cache(), lm.make_mtp_cache()
+    lm(ids, cache=trunk)
+    wide = lm.model._last_widened
+    lm.mtp.fuse_and_run_history(wide[:, :-1], lm.model.embed_tokens(ids[:, 1:]), head)
+    driver._slot_single_caches[1], driver._slot_single_mtp_caches[1] = trunk, head
+    driver._set_slot_mtp_position_base(1, head, 0)
+    state, slot = _make_slot_and_state(
+        1, prompt_ids=prompt, pending_token=7, tokens_generated=1, pending_widened=mx.contiguous(wide[:, -1:]),
+        sampler=SamplerConfig(temperature=0.0, logit_bias=((7, bias),), frequency_penalty=0.9))
+    state.extra.update(committed_tokens=list(prompt), stop_token_ids=set())
+    driver._live_slots[1], group.streams[1], group.said[1] = slot, (state, slot), []
+    want = _word_by_word(group, 1, 20)
+    group.rounds(12)
+    said, receipt = group.said[1], group.receipt(1)
+    assert said == want[:len(said)] and said.count(7) in range(13, 15) and said[-1] != 7
+    assert receipt["copy_rounds"] == 2 and 3 <= receipt["copy_accepted"] < receipt["copy_drafted"]
+    assert group.python_passes == 0
+
+
+class _Pairs:
+    """A grammar that allows two words at a time and has nothing left to say after ``words`` of them."""
+
+    def __init__(self, words: int) -> None:
+        self.words, self.said = words, []
+
+    def legal(self) -> tuple[int, int]:
+        return 10 + len(self.said) % 7, 40 + len(self.said) % 7
+
+    def allowed(self, vocab: int) -> np.ndarray:
+        bits = np.zeros((vocab + 31) // 32, np.uint32)
+        for token in self.legal():
+            bits[token >> 5] |= np.uint32(1 << (token & 31))
+        return bits
+
+    def advance_many(self, tokens) -> None:
+        for token in tokens:
+            assert token in self.legal()
+            self.said.append(token)
+
+    stopped = completed = property(lambda self: len(self.said) >= self.words)
+
+
+def _with_grammar(others: int, *, engine: bool = True) -> tuple[_Group, _Pairs]:
+    group = _Group()
+    for sid in range(1, others + 1):
+        group.join(sid)
+    group.join(4, plain=True, sampler=PRESENCE)
+    state, slot = group.streams[4]
+    slot.has_grammar, state.extra["grammar"] = True, _Pairs(6)
+    if not engine:
+        group.runner.disabled = "engine_unavailable"
+    group.rounds(5)
+    assert not state.extra["grammar"].stopped and "constraint_completed" not in slot.metadata
+    ids = tuple(group.streams)
+    slots = tuple(group.streams[i][1] for i in ids)
+    last = group.driver.batched_decode_fn(tuple(group.streams[i][0] for i in ids), SimpleNamespace(slots=slots), ())[-1]
+    assert last.finished and last.stop_reason.name == "EOS" and slot.metadata["constraint_completed"] is True
+    return group, state.extra["grammar"]
+
+
+def test_a_stream_with_a_grammar_writes_compiled_beside_drafting_ones() -> None:
+    group, grammar = _with_grammar(3)
+    assert group.python_passes == 0 and not group.driver.decline_counters
+    assert group.driver._beside[2] == (4,) and group.driver.mtp_batched_steps == 6
+    # Alone, and through the uncompiled reference, it says the same.
+    assert grammar.said == _with_grammar(0)[1].said == _with_grammar(0, engine=False)[1].said
+    apart = _Group()
+    for sid in (1, 2, 3):
+        apart.join(sid)
+    apart.rounds(5)
+    assert {sid: group.said[sid] for sid in (1, 2, 3)} == apart.said
+
+
+def test_the_masks_of_a_real_grammar_are_the_ones_its_own_lane_uses(monkeypatch) -> None:
+    llguidance = pytest.importorskip("llguidance")
+    from mtplx import constrained
+
+    tokenizer = llguidance.LLTokenizer("byte")
+    vocab = tokenizer.vocab_size
+    monkeypatch.setattr(constrained, "_cached_ll_tokenizer", lambda *_: tokenizer)
+    grammar = constrained.GrammarConstraint(llguidance.LLMatcher.grammar_from_regex("[ab]+c"), None)
+    row = mx.arange(vocab, dtype=mx.float32)
+    for token in b"abbac":
+        bits = constrained.allowed_next([None, grammar], vocab)
+        assert (bits[0] == 0xFFFFFFFF).all()
+        legal = np.unpackbits(bits[1].view(np.uint8), bitorder="little")[:vocab].astype(bool)
+        assert legal.any() and not legal.all()
+        assert (np.isfinite(np.asarray(grammar.mask_logits_row(row))) == legal).all()
+        grammar.advance(token)
+    assert grammar.completed
+    assert constrained.allowed_next([None, None], vocab) is None
+
+
+def _served(**request) -> dict:
+    """One request through the server's own dispatch, alone, on a tiny model."""
+    from tests.test_qwen4_concurrency_v3 import _make_fake_qwen4_state, _tiny_qwen4_model
+
+    state = _make_fake_qwen4_state(_tiny_qwen4_model(with_mtp=True, with_ple=False, seed=409), max_lanes=4)
+    if "constraint_spec" in request:
+        state.v3_scheduler_dispatch_enabled = True  # as if others were writing
+    out = server._run_generation_dispatched(
+        state, [10, 20, 30, 40, 50, 60], batch_key="test", response_id="test", max_tokens=16, temperature=0.0,
+        top_p=1.0, top_k=0, seed=42, generation_mode="mtp", depth=3, stop_token_ids=set(), **request)
+    driver = state.v3_scheduler.scheduler.hooks.qwen4_driver
+    assert out["stats"]["scheduler_lane"] == "v3_continuous_batch" and driver.live_decoding_count == 0
+    return dict(out, driver=driver)
+
+
+def test_a_lone_request_with_a_bias_is_served_by_the_shared_rounds_and_obeyed() -> None:
+    free = _served(client_controls={"min_p": 0.001})
+    assert free["driver"].mtp_batched_steps > 0 and len(free["tokens"]) == 16
+    said = max(set(free["tokens"]), key=free["tokens"].count)
+    banned = _served(client_controls={"logit_bias": ((said, -100.0),)})
+    assert said not in banned["tokens"] and len(banned["tokens"]) == 16
+    fresh = _served(client_controls={"repetition_penalty": 50.0})["tokens"]
+    assert len(set(fresh)) == 16 and not set(fresh) & {10, 20, 30, 40, 50, 60}
+
+
+def test_a_request_with_a_grammar_is_served_whole() -> None:
+    grammar = _Pairs(6)
+    grammar.advance = lambda token: grammar.advance_many([token])
+    out = _served(constraint_spec=SimpleNamespace(source_type="test", build=lambda tokenizer, prompt_ids: grammar))
+    assert out["tokens"] == grammar.said and len(grammar.said) == 6
+    assert out["finish_reason"] == "stop" and out["stats"]["constraint_completed"] is True
+    assert out["driver"].mtp_batched_steps == 0

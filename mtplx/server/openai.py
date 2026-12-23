@@ -36168,7 +36168,6 @@ class _Qwen4ConcurrencyGate:
         if (
             bool(obs.get("warmup"))
             or bool(kwargs.get("background_request"))
-            or kwargs.get("constraint_spec") is not None
             or kwargs.get("first_token_logprobs_top_k") is not None
             or kwargs.get("thinking_guard") is not None
             or _request_has_active_thinking_budget(state, obs)
@@ -39844,9 +39843,9 @@ class _Qwen4BatchedExecutionDriver:
 
     @staticmethod
     def _is_gpu_batched_sampleable(slot: Any) -> bool:
-        """True when the compiled step can choose the slot's words: any sampler, penalties included, but no grammar."""
+        """True when the slot can draft: whatever its sampler, but what a grammar allows depends on the word before."""
 
-        return not getattr(slot, "has_grammar", False) and slot.metadata.get("grammar") is None
+        return not getattr(slot, "has_grammar", False)
 
     def _draw_slot_uniforms(
         self,
@@ -39899,10 +39898,15 @@ class _Qwen4BatchedExecutionDriver:
         last: Sequence[int | None],
     ) -> list[int]:
         import mlx.core as mx
+        from mtplx.constrained import allowed_next
+        from mtplx.fast_sampling import apply_grammar_bitmask_gpu
 
         vocab = int(logits_2d.shape[-1])
         ids = [[vocab if tok is None else int(tok)] for tok in last]  # past the vocabulary: no token
         scores = self._under_penalties(logits_2d[:, None, :], ids, slots, slot_states)[:, 0, :]
+        allowed = allowed_next([st.extra.get("grammar") for st in slot_states], vocab)
+        if allowed is not None:
+            scores = apply_grammar_bitmask_gpu(scores, mx.array(allowed))
         samplers = [slot.metadata.get("sampler") for slot in slots]
         u = self._draw_slot_uniforms(slots, slot_states, count=1)
         tok_mx, _, _ = _gpu_batched_sample_tokens(scores, samplers, u)
@@ -40104,8 +40108,6 @@ class _Qwen4BatchedExecutionDriver:
 
     def _native_ar_ineligible_reason_locked(self, st: Any, slot: Any) -> str | None:
         """Return the exact reason ``slot`` cannot run native compiled AR, or ``None``."""
-        if not self._is_gpu_batched_sampleable(slot):
-            return "grammar"
         remaining = int(slot.max_tokens) - int(slot.tokens_generated)
         if remaining < 1:
             return "no_remaining_budget"
@@ -41563,7 +41565,14 @@ class _Qwen4BatchedExecutionDriver:
         vision = slot_state.extra.get("vision")
         if vision is not None:
             vision.finish(slot)
+        grammar = (slot.metadata.get("generation_kwargs") or {}).get("constraint_spec")
+        if grammar is not None:
+            grammar = slot_state.extra["grammar"] = grammar.build(
+                self.state.runtime.tokenizer, prompt_ids=[int(t) for t in slot.prompt_ids]
+            )
         tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
+        if grammar is not None:
+            grammar.advance(tok0)
         slot_state.extra["pending_token"] = tok0
         slot_state.extra["pending_token_emitted"] = True
         slot_state.extra["committed_tokens"] = [int(t) for t in slot.prompt_ids]
@@ -43891,9 +43900,9 @@ class _Qwen4BatchedExecutionDriver:
 
         req_ids = tuple(int(st.slot_id) for st in slot_states)
 
-        # Isolate sampler/grammar-ineligible slots (e.g. presence/frequency penalty)
-        # BEFORE checking AR cutoffs or merging so one ineligible request NEVER demotes
-        # its eligible peers onto eager Python.
+        # Slots with nothing left to write (a pending stop word, no budget) end BEFORE
+        # checking AR cutoffs or merging, so that one never holds up its peers. No
+        # sampler, penalty or grammar takes a slot out of the group.
         ineligible_reasons: dict[int, str] = {}
         ar_eligible_idx: list[int] = []
         ar_ineligible_idx: list[int] = []
@@ -43954,7 +43963,7 @@ class _Qwen4BatchedExecutionDriver:
         )
         prefer_native_ar = (wants_ar_by_size and all_native_ar_eligible) or self._on_beside
 
-        # Partition mixed cohorts BEFORE merging so 1 trunk-only / penalty / vw<2
+        # Partition mixed cohorts BEFORE merging so 1 trunk-only / grammar / vw<2
         # slot cannot drop an entire MTP-eligible majority cohort to S=1 AR.
         if self._has_mtp() and len(slot_states) >= 2 and not prefer_native_ar:
             mtp_idx: list[int] = []
@@ -44250,9 +44259,26 @@ class _Qwen4BatchedExecutionDriver:
     ) -> list[Any]:
         del contexts
         with self._lock:
-            return self._decode_cohort_locked(
+            results = self._decode_cohort_locked(
                 slot_states, microbatch, allow_sampler_split=True
             )
+            return [
+                self._after_grammar(st, slot, result) if getattr(slot, "has_grammar", False) else result
+                for st, slot, result in zip(slot_states, microbatch.slots, results)
+            ]
+
+    @staticmethod
+    def _after_grammar(st: Any, slot: Any, result: Any) -> Any:
+        """Tell a stream's grammar what it wrote. An answer whose grammar has nothing left to say ends here."""
+        from mtplx.engine.contracts import StopReason
+
+        grammar = st.extra["grammar"]
+        grammar.advance_many(list(result.emitted_token_ids))
+        if grammar.stopped and not result.finished:
+            result = replace(result, finished=True, stop_reason=StopReason.EOS)
+        if result.finished:
+            slot.metadata["constraint_completed"] = grammar.completed
+        return result
 
     def free_slot_state_fn(self, slot_state: Any) -> None:
         import mlx.core as mx
@@ -55187,7 +55213,8 @@ def _run_v3_scheduler_generation_dispatched(
         if (effective_mode != "ar" and resolved_depth is not None and requested_depth > 0)
         else requested_depth
     )
-    verify_width = 1 if effective_mode == "ar" else max(1, int(effective_depth) + 1)
+    has_grammar = kwargs.get("constraint_spec") is not None  # writes plainly: a mask is known one word ahead
+    verify_width = 1 if effective_mode == "ar" or has_grammar else max(1, int(effective_depth) + 1)
     generation_seed, _seed_explicit = _resolve_seed(state, kwargs.get("seed"))
     cancel_event = kwargs.get("cancel_event")
     session_id = kwargs.get("session_id")
@@ -55224,7 +55251,7 @@ def _run_v3_scheduler_generation_dispatched(
         priority=_v3_request_priority_for_kwargs(kwargs),
         seed=int(generation_seed),
         sampled=float(sampler.temperature) > 0.0,
-        has_grammar=kwargs.get("constraint_spec") is not None,
+        has_grammar=has_grammar,
         has_image_history=kwargs.get("vision_splice") is not None,
         media_fingerprints=_v3_media_fingerprints_for_request(
             kwargs, request_observability, text_only_prefix=text_only_prefix
@@ -55431,6 +55458,8 @@ def _run_v3_scheduler_generation_dispatched(
         "v3_capacity_drain": bool(slot.metadata.get("v3_capacity_drain")),
         "v3_capacity_waits": int(slot.metadata.get("v3_capacity_waits", 0)),
     }
+    if "constraint_completed" in slot.metadata:
+        v3_slot_stats["constraint_completed"] = slot.metadata["constraint_completed"]
     if memory_stop := slot.metadata.get("memory_stop"):
         emitted_so_far = [int(t) for t in (getattr(slot, "emitted_tokens", None) or ())]
         stopped_tokens = max(
