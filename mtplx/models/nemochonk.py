@@ -4370,29 +4370,26 @@ class NemoChonkModel(nn.Module):
         boundaries = _BOUNDARY_ROWS.get()
         for idx, (layer, cache) in enumerate(zip(self.layers, caches)):
             following = self.layers[idx + 1] if idx + 1 < len(self.layers) else None
+            readout = following.attention_wide_residual if following else self.wide_residual_readout
+            norm = following.input_layernorm if following else self.norm
             experts = getattr(layer.mlp, "stream", None)
-            if experts is not None:
-                experts.waiting = []
             kept: dict[int, tuple] = {}
-            for n, (step, (streams, topk, attn_in)) in enumerate(zip(steps, states)):
-                with _capture_boundaries([row - step.start for row in boundaries if step.start < row < step.stop]):
-                    streams, topk, (attn_in, _) = layer._forward_core(
-                        streams,
-                        cache=cache,
-                        shared_topk_indices=topk if layer.spec.mixer_type == "dsa" else None,
-                        precomputed_attn_in=attn_in,
-                        next_readout=following.attention_wide_residual if following else self.wide_residual_readout,
-                        next_norm=following.input_layernorm if following else self.norm,
-                    )
-                states[n] = (streams, topk, attn_in)
-                if boundaries and isinstance(cache, NemoChonkGDPCache):
-                    kept.update((step.start + row, state) for row, state in cache.boundaries.items())
-                    if step.stop in boundaries:
-                        kept[step.stop] = tuple(cache.state)
+            with experts.shared_by_steps() if experts is not None else contextlib.nullcontext():
+                for n, (step, (streams, topk, attn_in)) in enumerate(zip(steps, states)):
+                    inside = [row - step.start for row in boundaries if step.start < row < step.stop]
+                    with _capture_boundaries(inside):
+                        streams, topk, (attn_in, _) = layer._forward_core(
+                            streams, cache=cache, precomputed_attn_in=attn_in,
+                            shared_topk_indices=topk if layer.spec.mixer_type == "dsa" else None,
+                            next_readout=readout, next_norm=norm,
+                        )
+                    states[n] = (streams, topk, attn_in)
+                    if boundaries and isinstance(cache, NemoChonkGDPCache):
+                        kept.update((step.start + row, state) for row, state in cache.boundaries.items())
+                        if step.stop in boundaries:
+                            kept[step.stop] = tuple(cache.state)
             if kept:
                 cache.boundaries = kept
-            if experts is not None:
-                experts.together()
             if taps is not None and idx in taps:
                 if tap_mode in ("block_readout", "readout_norm", "next_attn_hc"):
                     taps[idx] = mx.concatenate([state[2] for state in states], axis=1)

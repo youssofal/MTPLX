@@ -18,7 +18,7 @@ layer's attention and the experts already in memory. Experts the text keeps usin
 move into the layer's slots, the others pass through a small stage.
 
 A long prompt is read in steps, and each step would read its missing experts anew.
-So several steps go through the model side by side (``together``): each layer does
+So several steps go through the model side by side (``shared_by_steps``): each layer does
 its attention step by step, as the resident model does, and then its experts once
 for all of them.
 """
@@ -29,8 +29,9 @@ import json
 import re
 import struct
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, NamedTuple, Optional, Sequence
+from typing import Any, Iterator, NamedTuple, Optional, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -323,12 +324,22 @@ class LayerExperts:
         picks = self._wide([(z, *after)], ahead, settings)
         return _moe.moe_weighted_sum_rmsnorm(picks, ahead.weights, norm, eps=eps, output_signs=output_signs)
 
-    def together(self) -> None:
-        """Take the waiting steps through the experts, and give each its part of the result."""
+    @contextmanager
+    def shared_by_steps(self) -> Iterator[None]:
+        """The steps of a prompt that pass this layer inside it go through the experts at its end, as one."""
 
-        steps, self.waiting = self.waiting or [], None
-        if not steps:
-            return
+        self.waiting = []
+        try:
+            yield
+            steps = self.waiting
+        finally:
+            self.waiting = None
+        if steps:
+            self._together(steps)
+
+    def _together(self, steps: list[tuple]) -> None:
+        """Take steps through the experts, and give each its part of the result."""
+
         ids = mx.concatenate([step[1].ids for step in steps])
         order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
         mx.async_eval(ids, order)  # the reads need no more than this
