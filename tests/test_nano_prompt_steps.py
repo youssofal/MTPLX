@@ -269,7 +269,8 @@ def _steps(n: int) -> list[int]:
 
 
 def test_a_started_server_reads_wide_steps_and_a_short_rest_joins_the_last(monkeypatch) -> None:
-    """With the settings a real start leaves behind, not with a width set by hand."""
+    """With the settings a real start leaves behind on an M5, not with a width set by hand."""
+    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g17s")
     monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE")
     on_m5 = fs.fast_lane_env_stamp("nemochonk", capabilities=(fs.TENSOR_UNIT_GPU,))
     profiles.apply_profile_env("sustained", runtime_env_overrides=on_m5)
@@ -290,6 +291,7 @@ def test_a_started_server_reads_wide_steps_and_a_short_rest_joins_the_last(monke
 
 
 def test_macs_without_tensor_units_read_2048_and_join_too(monkeypatch) -> None:
+    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g16s")
     monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE")
     profiles.apply_profile_env("sustained", runtime_env_overrides=fs.fast_lane_env_stamp("nemochonk"))
     assert _steps(4241) == [2048, 2193] and _steps(6000) == [2048, 2048, 1904]
