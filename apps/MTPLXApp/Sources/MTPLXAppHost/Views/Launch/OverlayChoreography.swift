@@ -96,3 +96,38 @@ extension View {
         modifier(OverlayRowHover(motionEnabled: motionEnabled))
     }
 }
+
+// MARK: - Overlay surface and reveal
+//
+// What the three chrome-strip popovers share on screen: the raised fill,
+// the border that draws in, the drop shadow, and the fade and grow from
+// the toolbar corner. The look is the same as when each popover spelled it
+// out; what changed is what each animation frame costs.
+
+extension View {
+    /// The popover's fill, drawn-in border and drop shadow. The shadow is
+    /// cast by the fill alone, which never changes, so it is rendered
+    /// once. Cast by fill and border together it was rendered again on
+    /// every frame the border drew in.
+    func overlaySurface(cornerRadius: CGFloat, borderProgress: CGFloat) -> some View {
+        background(
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Brand.raisedSurface)
+                    .shadow(color: Brand.shade.opacity(0.55), radius: 18, x: 0, y: 10)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .trim(from: 0, to: borderProgress)
+                    .stroke(Brand.separatorStrong, lineWidth: 0.75)
+            }
+        )
+    }
+
+    /// The popover's fade and grow from `anchor`, applied to the popover
+    /// as one layer. Without the group every control, label and divider
+    /// inside was faded and scaled on its own, on every frame.
+    func overlayReveal(_ progress: CGFloat, anchor: UnitPoint) -> some View {
+        compositingGroup()
+            .opacity(progress)
+            .scaleEffect(progress > 0 ? 1 : 0.94, anchor: anchor)
+    }
+}

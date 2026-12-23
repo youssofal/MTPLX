@@ -214,8 +214,7 @@ struct ModelPickerOverlay: View, Equatable {
                 .frame(width: popoverWidth)
         }
         .frame(width: popoverWidth, alignment: .leading)
-        .opacity(borderProgress)
-        .scaleEffect(borderProgress > 0 ? 1 : 0.94, anchor: .topLeading)
+        .overlayReveal(borderProgress, anchor: .topLeading)
     }
 
     @ViewBuilder
@@ -291,16 +290,7 @@ struct ModelPickerOverlay: View, Equatable {
         // Without this, a flat-stripe fill would render rectangular
         // and clash with the popover's outer corners.
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Brand.raisedSurface)
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .trim(from: 0, to: borderProgress)
-                    .stroke(Brand.separatorStrong, lineWidth: 0.75)
-            }
-            .shadow(color: Brand.shade.opacity(0.55), radius: 18, x: 0, y: 10)
-        )
+        .overlaySurface(cornerRadius: cornerRadius, borderProgress: borderProgress)
     }
 
     @ViewBuilder

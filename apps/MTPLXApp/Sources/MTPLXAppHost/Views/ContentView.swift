@@ -474,6 +474,14 @@ struct DashboardSurface: View {
             case .settings: SettingsTab()
             }
         }
+        // The tab bar animates a tab change on the spring its underline
+        // glides with. The page is not the underline: it dissolves on the
+        // popovers' reveal curve and is fully there in 0.2 s.
+        .transaction(value: router.selection) { transaction in
+            if transaction.animation != nil {
+                transaction.animation = Motion.overlayEnter
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if expandChatPillVisible && !tabManagesOwnBottomClearance {
