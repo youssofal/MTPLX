@@ -904,6 +904,7 @@ def test_session_bank_cold_tier_writer_cleans_untracked_cache_before_cap_check(
         orphan_blob = cold.base_dir / "blobs" / "cc" / f'{"c" * 64}.bin'
         orphan_blob.parent.mkdir(parents=True)
         orphan_blob.write_bytes(b"z" * (64 * 1024))
+        cold._managed_disk_usage(force=True)  # the writer goes by the last walk
 
         runtime = FakeRuntime()
         bank = SessionBank(cold_tier=cold)
