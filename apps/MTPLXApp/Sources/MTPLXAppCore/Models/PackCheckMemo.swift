@@ -1,0 +1,187 @@
+import CryptoKit
+import Foundation
+
+// MARK: - PackCheckMemo
+//
+// The checks that decide whether a pack folder is complete, intact and
+// takes images read megabytes of JSON and every weight file's header. Their
+// answer depends only on the files in the folder, so it is remembered
+// against a fingerprint of those files: the name, size and modified time of
+// everything in the folder and one level below it (drafter and pair
+// folders), links followed. A file that is added, removed, grown, truncated
+// or rewritten changes the fingerprint and the check runs again in full.
+//
+// Clean answers are saved beside the settings file, stamped with the app
+// build, so the first look after a launch costs a directory listing per
+// pack instead of a full verification. A new build verifies everything once.
+
+public enum PackCheckMemo {
+    private struct Entry: Codable {
+        var fingerprint: String
+        var answers: [String: Bool]
+    }
+
+    private struct File: Codable {
+        var build: String
+        var entries: [String: Entry]
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+    nonisolated(unsafe) private static var storedLocation: URL?
+    nonisolated(unsafe) private static var changed = false
+
+    private static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+
+    /// Where clean answers are saved. Setting it loads what was saved by
+    /// this build; nil (tests, a scratch settings file) keeps them in memory.
+    public static var location: URL? {
+        get { lock.withLock { storedLocation } }
+        set {
+            let saved = newValue.flatMap { try? Data(contentsOf: $0) }
+                .flatMap { try? JSONDecoder().decode(File.self, from: $0) }
+            lock.withLock {
+                storedLocation = newValue
+                if let saved, saved.build == build {
+                    entries.merge(saved.entries) { current, _ in current }
+                }
+            }
+        }
+    }
+
+    /// The remembered answer to `question` about the folder, or `compute()`
+    /// when the folder's files changed since it was given. A folder that
+    /// cannot be listed is never remembered.
+    public static func answer(
+        _ question: String,
+        directory: String,
+        compute: () -> Bool
+    ) -> Bool {
+        guard let fingerprint = fingerprint(of: directory) else { return compute() }
+        let remembered: Bool? = lock.withLock {
+            guard let entry = entries[directory], entry.fingerprint == fingerprint else { return nil }
+            return entry.answers[question]
+        }
+        if let remembered { return remembered }
+        let answer = compute()
+        lock.withLock {
+            if entries[directory]?.fingerprint != fingerprint {
+                entries[directory] = Entry(fingerprint: fingerprint, answers: [:])
+            }
+            entries[directory]?.answers[question] = answer
+            changed = true
+        }
+        return answer
+    }
+
+    /// Write what changed since the last save. Call off the main thread.
+    public static func save() {
+        let pending: (URL, File)? = lock.withLock {
+            guard changed, let storedLocation else { return nil }
+            changed = false
+            return (storedLocation, File(build: build, entries: entries))
+        }
+        guard let (url, file) = pending, let data = try? JSONEncoder().encode(file) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// Forget everything (tests).
+    static func reset() {
+        lock.withLock {
+            entries = [:]
+            changed = false
+        }
+    }
+
+    /// Name, size and modified time of every entry in the folder and in
+    /// its immediate subfolders. Links are followed, so a pack made of
+    /// links into a blob store changes with the blobs.
+    static func fingerprint(of directory: String) -> String? {
+        var hasher = SHA256()
+        guard list(directory, into: &hasher, descend: true) else { return nil }
+        return hasher.finalize().prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func list(_ directory: String, into hasher: inout SHA256, descend: Bool) -> Bool {
+        guard let handle = opendir(directory) else { return false }
+        defer { closedir(handle) }
+        let descriptor = dirfd(handle)
+        var rows: [String] = []
+        var folders: [String] = []
+        while let entry = readdir(handle) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            var info = stat()
+            guard fstatat(descriptor, name, &info, 0) == 0 else {
+                rows.append("\(name)|gone")
+                continue
+            }
+            if info.st_mode & S_IFMT == S_IFDIR {
+                rows.append("\(name)|dir")
+                folders.append(name)
+            } else {
+                rows.append("\(name)|\(info.st_size)|\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)")
+            }
+        }
+        for row in rows.sorted() {
+            hasher.update(data: Data(row.utf8))
+            hasher.update(data: Data([0]))
+        }
+        guard descend else { return true }
+        for folder in folders.sorted() {
+            hasher.update(data: Data("/\(folder)/".utf8))
+            _ = list(directory + "/" + folder, into: &hasher, descend: false)
+        }
+        return true
+    }
+}
+
+// MARK: - SmallJSONMemo
+//
+// `config.json`, `tokenizer_config.json` and the pack markers are read by
+// the model list, the chrome and the controls many times a second. A parsed
+// copy is kept per file and reused while the file's size and modified time
+// are unchanged. Large files (weight indexes) are never kept.
+
+enum SmallJSONMemo {
+    private struct Entry {
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let object: [String: Any]?
+    }
+
+    private static let largestKeptBytes: Int64 = 512 * 1024
+    private static let mostFiles = 512
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+
+    static func object(at path: String, read: (String) -> [String: Any]?) -> [String: Any]? {
+        var info = stat()
+        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard info.st_size <= largestKeptBytes else { return read(path) }
+        let kept: Entry? = lock.withLock { entries[path] }
+        if let kept,
+           kept.size == info.st_size,
+           kept.modifiedSeconds == info.st_mtimespec.tv_sec,
+           kept.modifiedNanoseconds == info.st_mtimespec.tv_nsec
+        {
+            return kept.object
+        }
+        let object = read(path)
+        lock.withLock {
+            if entries.count >= mostFiles { entries.removeAll(keepingCapacity: true) }
+            entries[path] = Entry(
+                size: info.st_size,
+                modifiedSeconds: info.st_mtimespec.tv_sec,
+                modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+                object: object
+            )
+        }
+        return object
+    }
+}

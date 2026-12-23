@@ -247,7 +247,17 @@ public final class MTPLXBackendStore: ObservableObject {
     /// nil whenever the last probe was answered.
     @Published public private(set) var daemonUnresponsiveFor: TimeInterval?
     @Published public private(set) var capabilities: AppCapabilities?
-    @Published public private(set) var snapshot: DashboardSnapshot?
+    /// Stored on every snapshot, so its clock is always current. Announced
+    /// only when something besides the engine's timestamp and uptime
+    /// changed: those two differ in every snapshot, and an idle engine
+    /// would otherwise wake every view once a second for nothing.
+    public private(set) var snapshot: DashboardSnapshot? {
+        willSet {
+            if !DashboardSnapshot.sameOffTheClock(snapshot, newValue) {
+                objectWillChange.send()
+            }
+        }
+    }
     @LiveTelemetryField public private(set) var latest: MetricsLatest?
     /// Most recent valid completed user turn (non-warmup, non-cancelled, non-error).
     @Published public private(set) var lastCompleted: MetricsLatest?
@@ -343,6 +353,12 @@ public final class MTPLXBackendStore: ObservableObject {
     private var liveWritesAnnounce = true
     /// Progress frames applied without waking the store's observers.
     private(set) var silentProgressFrameCount = 0
+
+    /// The latest progress frame for a reader that redraws on snapshots,
+    /// not on frames. Reading `latest` itself asks for a wake-up on every
+    /// frame; a reader that is always mounted (the window shell) would
+    /// keep that demand open on every screen for as long as the engine runs.
+    public var latestAtRest: MetricsLatest? { _latest.atRest }
 
     fileprivate func noteLiveTelemetryRead() {
         // The store's own event handling reads these fields to merge into
@@ -551,7 +567,7 @@ public final class MTPLXBackendStore: ObservableObject {
     private let openCodeIntegration: OpenCodeIntegration
     private let piIntegration: PiIntegration
     private let hermesIntegration: HermesIntegration
-    private let modelDownloader: ModelDownloader
+    public let modelDownloader: ModelDownloader
     private let autoTuner: AutoTuner
     private let runtimeUpdateService: MTPLXRuntimeUpdateService
     /// True while a start waits on the runtime install, so a late status
@@ -1260,7 +1276,7 @@ public final class MTPLXBackendStore: ObservableObject {
             await supervisor.logs.append("restart skipped: \(message)", stream: .system)
             return
         }
-        if promptForModelDownloadIfNeeded(
+        if await promptForModelDownloadIfNeeded(
             configuration: next,
             target: target,
             launchAction: .restart
@@ -1708,7 +1724,7 @@ public final class MTPLXBackendStore: ObservableObject {
             await supervisor.logs.append("launch blocked: \(message)", stream: .system)
             return
         }
-        if promptForModelDownloadIfNeeded(
+        if await promptForModelDownloadIfNeeded(
             configuration: configuration,
             target: target,
             launchAction: .start
@@ -5327,22 +5343,54 @@ public final class MTPLXBackendStore: ObservableObject {
         )
     }
 
+    /// What Start needs to know about the selected model's files, found
+    /// off the main thread: the window keeps drawing while folders are read.
+    private enum SelectedModelFiles: Sendable {
+        /// Complete at the selected path, or nothing the app can download.
+        case ready
+        /// A complete copy in one of the model folders.
+        case installed(at: String)
+        case missing(MTPLXModelOption)
+    }
+
+    private nonisolated static func selectedModelFiles(
+        for configuration: MTPLXAppConfiguration
+    ) async -> SelectedModelFiles {
+        await Task.detached(priority: .userInitiated) {
+            // The usual Start: a complete pack at the selected path. That
+            // one folder is all it reads; the catalog of every installed
+            // pack is built only when it is not there.
+            let selectedPath = NSString(string: configuration.model).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: selectedPath),
+               MTPLXModelOption.hasCompleteInstall(at: selectedPath)
+            {
+                return .ready
+            }
+            let library = configuration.modelLibrary
+            let option = MTPLXModelOption.pickerCatalog(
+                customModels: configuration.customModels,
+                currentModel: configuration.model,
+                modelLibrary: library
+            ).first(where: { $0.matches(configuration.model) })
+                ?? MTPLXModelOption.customHuggingFaceModel(repoID: configuration.model)
+            guard let option else { return .ready }
+            if let installedPath = option.installedLocalPath(in: library) {
+                return .installed(at: installedPath)
+            }
+            return .missing(option)
+        }.value
+    }
+
     private func promptForModelDownloadIfNeeded(
         configuration: MTPLXAppConfiguration,
         target: LaunchTarget?,
         launchAction: PendingModelDownloadLaunchAction
-    ) -> Bool {
-        guard let option = downloadableModelOption(for: configuration.model) else {
+    ) async -> Bool {
+        let option: MTPLXModelOption
+        switch await Self.selectedModelFiles(for: configuration) {
+        case .ready:
             return false
-        }
-        let selectedPath = NSString(string: configuration.model).expandingTildeInPath
-        if FileManager.default.fileExists(atPath: selectedPath),
-           MTPLXModelOption.hasCompleteInstall(at: selectedPath)
-        {
-            return false
-        }
-        let library = configuration.modelLibrary
-        if let installedPath = option.installedLocalPath(in: library) {
+        case .installed(let installedPath):
             var next = configuration
             if next.model != installedPath {
                 next.model = installedPath
@@ -5350,7 +5398,10 @@ public final class MTPLXBackendStore: ObservableObject {
                 try? persistConfiguration(next)
             }
             return false
+        case .missing(let missing):
+            option = missing
         }
+        let library = configuration.modelLibrary
 
         let destination = modelDownloader.cachedModelPath(
             for: option.hfModelID,
@@ -7119,6 +7170,15 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
+    private func update<Value: Equatable>(
+        _ field: ReferenceWritableKeyPath<MTPLXBackendStore, Value>,
+        _ value: Value
+    ) {
+        if self[keyPath: field] != value {
+            self[keyPath: field] = value
+        }
+    }
+
     private func apply(snapshot incoming: DashboardSnapshot) {
         let wasApplyingMetricsEvent = applyingMetricsEvent
         applyingMetricsEvent = true
@@ -7164,29 +7224,31 @@ public final class MTPLXBackendStore: ObservableObject {
                 }
             }
         }
-        rolling = snapshot.rolling
-        inFlight = snapshot.inFlight
+        // A snapshot repeats most of what the last one said. Each field is
+        // written, and its observers woken, only when it changed.
+        update(\.rolling, snapshot.rolling)
+        update(\.inFlight, snapshot.inFlight)
         if !snapshot.inFlight.contains(where: Self.hasActivePrefill) {
-            prefillStatus = nil
+            update(\.prefillStatus, nil)
         }
-        sessions = snapshot.sessions
-        sessionBank = snapshot.sessionBank
-        mem = snapshot.mem
-        thermal = snapshot.thermal
-        memoryPressureLevel = snapshot.memoryPressureLevel ?? 0
-        memoryPressureSource = snapshot.memoryPressureSource
-        memoryPlan = snapshot.memoryPlan
-        memoryGuardRecentShed = Self.guardShedRecently(
+        update(\.sessions, snapshot.sessions)
+        update(\.sessionBank, snapshot.sessionBank)
+        update(\.mem, snapshot.mem)
+        update(\.thermal, snapshot.thermal)
+        update(\.memoryPressureLevel, snapshot.memoryPressureLevel ?? 0)
+        update(\.memoryPressureSource, snapshot.memoryPressureSource)
+        update(\.memoryPlan, snapshot.memoryPlan)
+        update(\.memoryGuardRecentShed, Self.guardShedRecently(
             snapshot.memoryGuardEvents,
             now: Date().timeIntervalSince1970
-        )
+        ))
         if daemonState == .running || supervisor.isRunning() {
             adoptDaemonSettings(snapshot.settings, persist: false)
         } else {
             settings = carryableLiveSettingsForCurrentModel() ?? snapshot.settings
             liveSettingsModel = settings == nil ? nil : configuration.model
         }
-        scheduler = snapshot.scheduler
+        update(\.scheduler, snapshot.scheduler)
         // A dashboard snapshot's `latest` is the daemon's most recent
         // completed request, while current request progress lives under
         // `in_flight[].last_progress`. During generation, accepting that
@@ -7882,6 +7944,9 @@ public struct LiveTelemetryField<Value> {
     public var projectedValue: AnyPublisher<Value, Never> {
         subject.eraseToAnyPublisher()
     }
+
+    /// The value, read without counting as someone watching the frames.
+    fileprivate var atRest: Value { subject.value }
 
     @available(*, unavailable, message: "a live telemetry field lives on MTPLXBackendStore")
     public var wrappedValue: Value {

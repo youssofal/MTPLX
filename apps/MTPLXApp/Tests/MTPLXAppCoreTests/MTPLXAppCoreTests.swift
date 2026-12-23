@@ -7599,6 +7599,22 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(lean.keepingRows(of: nil), lean)
     }
 
+    /// Two snapshots of an idle engine differ only in the engine's clock.
+    /// That alone must not count as a change, or every view is woken once
+    /// a second for nothing.
+    func testSnapshotsThatDifferOnlyInTheEnginesClockAreTheSameSnapshot() throws {
+        let first = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
+        var later = first
+        later.ts += 1
+        later.uptimeS += 1
+        XCTAssertNotEqual(first, later)
+        XCTAssertTrue(DashboardSnapshot.sameOffTheClock(first, later))
+        later.activeRequests += 1
+        XCTAssertFalse(DashboardSnapshot.sameOffTheClock(first, later))
+        XCTAssertFalse(DashboardSnapshot.sameOffTheClock(first, nil))
+        XCTAssertTrue(DashboardSnapshot.sameOffTheClock(nil, nil))
+    }
+
     func testWaitingCountRequiresMatchingLiveQwen4Slots() throws {
         var frame = try JSONDecoder().decode(DashboardSnapshot.self, from: Data(Self.snapshotJSON.utf8))
         frame.modelId = "mtplx-qwen4-35b-a3b-b4-plus-dn8"
