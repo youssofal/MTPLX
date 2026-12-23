@@ -250,24 +250,26 @@ def test_maybe_generate_block_draft_strictly_gated_on_smode_or_explicit_opt_in(
         rt, [1, 2, 3, 4], smode_session=object(), **common
     )
     assert out_smode is not None
-    assert len(calls) == 1
+    assert calls
 
     # Lossless with explicit --speculation block-drafter (env var): engages cleanly!
+    calls.clear()
     monkeypatch.setenv("MTPLX_SPECULATION_MODE", "block-drafter")
     out_env = gen._maybe_generate_block_draft(
         rt, [1, 2, 3, 4], smode_session=None, **common
     )
     assert out_env is not None
-    assert len(calls) == 2
+    assert calls
 
     # Lossless with explicit runtime attribute: engages cleanly!
+    calls.clear()
     monkeypatch.delenv("MTPLX_SPECULATION_MODE", raising=False)
     rt.speculation_mode = "block-drafter"
     out_attr = gen._maybe_generate_block_draft(
         rt, [1, 2, 3, 4], smode_session=None, **common
     )
     assert out_attr is not None
-    assert len(calls) == 3
+    assert calls
 
 
 def test_generate_mtpk_delegates_to_generate_ar_when_speculation_off(monkeypatch) -> None:

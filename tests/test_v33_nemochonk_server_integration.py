@@ -307,17 +307,15 @@ def test_daemon_parser_live_settings_and_mistral_think_split(
     # All public launchers share this decision. An explicit third draft still wins.
     from mtplx import nax_detect
 
-    with monkeypatch.context() as patch:
-        patch.setattr(nax_detect, "nax_available", lambda: True)
-        args = SimpleNamespace(model=str(snap), max_response_tokens=None)
-        _apply_backend_serve_defaults(args, inspection)
-        assert args.depth == 2
-        assert not nax_detect.lossless_default_dflash2_eligible("nemochonk", total_ram_bytes=128 << 30)
-        pinned = SimpleNamespace(model=str(snap), depth=3, _cli_flags={"depth"})
-        _apply_backend_serve_defaults(pinned, inspection)
-        assert pinned.depth == 3
-        patch.setattr(nax_detect, "nax_available", lambda: False)
-        assert nax_detect.lossless_default_dflash2_eligible("nemochonk", total_ram_bytes=128 << 30)
+    for tensor_units in (True, False):
+        with monkeypatch.context() as patch:
+            patch.setattr(nax_detect, "nax_available", lambda t=tensor_units: t)
+            args = SimpleNamespace(model=str(snap), max_response_tokens=None)
+            _apply_backend_serve_defaults(args, inspection)
+            assert args.depth == 2
+            pinned = SimpleNamespace(model=str(snap), depth=3, _cli_flags={"depth"})
+            _apply_backend_serve_defaults(pinned, inspection)
+            assert pinned.depth == 3
     assert args.reasoning_parser == "mistral_think"
     assert args.min_p == pytest.approx(de.NEMOCHONK_SAMPLER_DEFAULTS.min_p)
     assert args.top_k == 0
@@ -380,7 +378,9 @@ def test_daemon_parser_live_settings_and_mistral_think_split(
     [
         ("nemochonk", True, True, "auto", "mtp"),
         ("nemochonk", True, False, "auto", "mtp"),
-        ("nemochonk", False, True, "auto", "block-drafter"),
+        ("nemochonk", False, True, "auto", "mtp"),
+        ("nemochonk", False, False, "auto", "mtp"),
+        ("nemochonk", False, False, "block-drafter", "block-drafter"),
         ("nemochonk", True, True, "block-drafter", "block-drafter"),
         ("nemochonk", False, True, "mtp", "mtp"),
         ("nemochonk", True, True, "off", "off"),
@@ -541,10 +541,6 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
     )
 
     monkeypatch.setattr(
-        "mtplx.nax_detect.lossless_default_dflash2_eligible",
-        lambda family: family in {"qwen4_moe", "nemochonk"},
-    )
-    monkeypatch.setattr(
         "mtplx.block_draft.resolve_block_drafter_path",
         lambda *_a, **_kw: drafter_dir,
     )
@@ -552,7 +548,7 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
     # Nano stays on block-drafter for BOTH default min_p=0.005 and explicit min_p=0.02
     assert generation.block_drafter_request_lane_active(
         nano_rt,
-        speculation_mode="auto",
+        speculation_mode="block-drafter",
         sampler=SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005),
     ) is True
     assert generation.block_drafter_request_lane_active(
@@ -605,7 +601,7 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
     )
     assert out is None
     # Reached drafter path resolution (no_drafter), NOT client_controls bypass!
-    assert bypass_info.get("reason") == "block_draft_bypass_no_drafter"
+    assert bypass_info.get("reason") == "block_draft_no_drafter"
 
 
 # ---------------------------------------------------------------------------
@@ -1572,7 +1568,9 @@ def test_nemochonk_96gb_1m_preadmission_reaches_mtp_fallback(
 
     tok = TekkenV15Tokenizer.from_file(snap, use_cache=False)
     st = _fake_state()
-    st.args = args = s.parse_args(["--model", str(snap), "--warmup-tokens", "0"])
+    st.args = args = s.parse_args(
+        ["--model", str(snap), "--warmup-tokens", "0", "--speculation", "block-drafter"]
+    )
     st.profile = profiles.get_profile(args.profile)
     st.context_window = st.model_context_window_max = 1_048_576
     st.runtime = rt = rt_mod.MTPLXRuntime(
@@ -1694,7 +1692,7 @@ def test_nemochonk_96gb_1m_preadmission_reaches_mtp_fallback(
         assert dispatch_spy.call_count == 1
         assert dispatch_spy.call_args.kwargs["bypass_out"] == {
             "reason": "block_draft_memory_fallback_mtp",
-            "requested_speculation_mode": "auto",
+            "requested_speculation_mode": "block-drafter",
             "executed_speculation_mode": "mtp",
         }
         receipt = ob["prefill_admission_shed"]

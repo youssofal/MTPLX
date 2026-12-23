@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Literal
@@ -66,6 +67,7 @@ from .demotions import mark as _demotion_mark, note as _note_demotion, since as 
 from .deepseek_v4_adaptive_width import (
     validate_installed_deepseek_v4_adaptive_width_policy,
 )
+from .drafter_choice import DrafterChoice, choose_drafter, drafter_rule
 from .errors import is_allocation_failure
 from .progress_heartbeat import tick as _owner_progress_tick
 from .cache_state import (
@@ -15749,16 +15751,42 @@ def _default_lossless_block_drafter_family(rt: Any) -> bool:
     return _default_lossless_block_drafter_family_name(rt) is not None
 
 
+@lru_cache(maxsize=16)
+def _pack_drafter_family(model_path: str) -> str | None:
+    from .model_updates import _detect_optional_drafter_family
+
+    return _detect_optional_drafter_family(Path(model_path)) if model_path else None
+
+
+def _drafter_family(rt: Any) -> str | None:
+    """A loaded model's name in the drafter table, or None for a model it does not list."""
+    for name in (_default_lossless_block_drafter_family_name(rt), getattr(rt, "backend_id", None)):
+        if drafter_rule(name) is not None:
+            return name
+    # Qwen 3.8 27B shares its model type with other packs; only its folder says which it is.
+    pack = _pack_drafter_family(str(getattr(rt, "model_path", None) or ""))
+    return pack if pack == "qwen3_8" else None
+
+
+def _drafter_choice(
+    rt: Any, *, smode_active: bool, speculation: str = "auto", family: str | None = None
+) -> DrafterChoice:
+    """The table's answer for a loaded model (``drafter_choice.choose_drafter``)."""
+    family = family or _drafter_family(rt)
+    brings_block = False
+    if smode_active and drafter_rule(family) is None:
+        from .block_draft import resolve_block_drafter_path
+
+        brings_block = resolve_block_drafter_path(getattr(rt, "model_path", None)) is not None
+    return choose_drafter(
+        family, speculation=speculation, s_mode=smode_active, pack_brings_block=brings_block
+    )
+
+
 def _block_drafter_requested(rt: Any, spec: str, *, smode_active: bool) -> bool:
     if spec != "auto":
         return spec == "block-drafter"
-
-    from .nax_detect import auto_prefers_embedded_mtp, lossless_default_dflash2_eligible
-
-    family = _default_lossless_block_drafter_family_name(rt)
-    if smode_active:
-        return not auto_prefers_embedded_mtp(family)
-    return family is not None and lossless_default_dflash2_eligible(family)
+    return _drafter_choice(rt, smode_active=smode_active).uses_block
 
 
 def block_drafter_default_lane_active(
@@ -15884,6 +15912,14 @@ def resolve_block_drafter_request_lane(
             fallback_reason=counter_key,
         )
 
+    def missing(reason: str) -> BlockDrafterLaneDecision:
+        return BlockDrafterLaneDecision(
+            active=False,
+            requested_speculation_mode=resolved_spec,
+            executed_speculation_mode=fallback_mode,
+            fallback_reason=reason,
+        )
+
     if mode == "ar":
         return _bypass("ar_mode", include_auto_loaded=False)
     if not getattr(rt, "mtp_enabled", True):
@@ -15925,23 +15961,16 @@ def resolve_block_drafter_request_lane(
         )
     drafter_path = resolve_block_drafter_path(getattr(rt, "model_path", None))
     if drafter_path is None:
-        return _bypass(
-            "no_drafter",
-            include_auto_loaded=False,
-            include_smode=True,
-            key="block_draft_no_drafter" if smode_active else None,
-        )
+        return missing("block_draft_no_drafter")
+    if str(drafter_path) == getattr(rt, "block_drafter_refused", None):
+        return missing("block_draft_load_failed")
 
     # Optional DFlash2 with unbounded full-attention layers (e.g. Mistral 5
     # Nano) can exceed tight 96/128 GB engine budgets at long context where the
     # embedded MTP head still fits cleanly. Resolve the fallback once here so
     # prefill admission prices only resident drafter weights + MTP history and
     # generation keeps the explicit block_draft_memory_fallback_mtp reason.
-    if (
-        prompt_len is not None
-        and resolved_spec == "auto"
-        and getattr(rt, "mtp_enabled", False)
-    ):
+    if prompt_len is not None and getattr(rt, "mtp_enabled", False):
         _req_ctx = max(0, int(prompt_len)) + max(0, int(max_tokens))
         _bd_fallback_reason: str | None = None
         _bd_max_fit = (

@@ -58,56 +58,6 @@ def _clear_width_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1. All-Apple-Silicon Lossless DFlash2 eligibility & per-family RAM floors
-# ---------------------------------------------------------------------------
-
-
-def test_lossless_default_dflash2_min_ram_floors_and_non_nax_eligibility(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    assert nax_detect.LOSSLESS_DFLASH2_MIN_RAM_BYTES == 36 * GIB
-    assert nax_detect.lossless_default_dflash2_min_ram_bytes() == 36 * GIB
-    assert nax_detect.lossless_default_dflash2_min_ram_bytes("qwen4_moe") == 36 * GIB
-    assert nax_detect.lossless_default_dflash2_min_ram_bytes("qwen4_moe_text") == 36 * GIB
-    assert nax_detect.lossless_default_dflash2_min_ram_bytes("inkling2_loop") == 32 * GIB
-    assert nax_detect.lossless_default_dflash2_min_ram_bytes("inkling2") == 32 * GIB
-    assert nax_detect.lossless_default_dflash2_min_ram_bytes("inkling") == 32 * GIB
-    assert nax_detect.lossless_default_dflash2_min_ram_bytes("unknown") == 36 * GIB
-
-    # Rehearse M1-M4 (non-NAX) via the real fallback switch.
-    monkeypatch.setenv(nax_detect.FORCE_FALLBACK_ENV, "1")
-    monkeypatch.delenv("MTPLX_MEMORY_BUDGET", raising=False)
-    assert nax_detect.nax_available() is False
-
-    # Qwen 4 35B-A3B: eligible >= 36 GiB on M1-M4, ineligible at 32 GiB.
-    for fam in ("qwen4_moe", "qwen4_moe_text"):
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=36 * GIB) is True
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=48 * GIB) is True
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=32 * GIB) is False
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=24 * GIB) is False
-
-    # Inkling 2 Mini: eligible >= 32 GiB on M1-M4, ineligible at 24 GiB (stays on DSpark).
-    for fam in ("inkling2_loop", "inkling2", "inkling"):
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=32 * GIB) is True
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=36 * GIB) is True
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=24 * GIB) is False
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=16 * GIB) is False
-
-    # Fallback when family is None uses 36 GiB floor.
-    assert nax_detect.lossless_default_dflash2_eligible(None, total_ram_bytes=36 * GIB) is True
-    assert nax_detect.lossless_default_dflash2_eligible(None, total_ram_bytes=32 * GIB) is False
-
-    # Non-allowlisted families stay off in Lossless auto regardless of RAM.
-    for fam in ("qwen4_exp", "qwen3_8", "gemma4"):
-        assert nax_detect.lossless_default_dflash2_eligible(fam, total_ram_bytes=128 * GIB) is False
-
-    # MTPLX_MEMORY_BUDGET clamps host RAM identically on M1-M4 and M5+.
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
-    assert nax_detect.lossless_default_dflash2_eligible("qwen4_moe", total_ram_bytes=128 * GIB) is False
-    assert nax_detect.lossless_default_dflash2_eligible("inkling2_loop", total_ram_bytes=128 * GIB) is True
-
-
-# ---------------------------------------------------------------------------
 # 2. Chip-aware verify width policy in serve_loop & family_settings
 # ---------------------------------------------------------------------------
 
@@ -200,7 +150,7 @@ def _make_fake_widened_causal_harness(
                 drafts_per_block=block_size - 1,
                 vocab_size=vocab,
                 context_window=None,
-                layers=[SimpleNamespace(causal=True)],
+                layers=[SimpleNamespace(causal=True, window=None)],
                 tap_layers=(1,),
                 target_layer_ids=(1,),
                 hidden_size=8,

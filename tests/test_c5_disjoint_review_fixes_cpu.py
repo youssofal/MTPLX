@@ -923,7 +923,7 @@ def test_optional_drafter_hub_precheck_passes_bounded_timeout_and_falls_back(
             "revision": "main",
         },
     )
-    monkeypatch.setattr("mtplx.nax_detect.lossless_default_dflash2_eligible", lambda _fam: True)
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 128 << 30)
     monkeypatch.setattr(hf_loader, "use_system_trust_store", lambda: None)
     monkeypatch.setattr(hf_loader, "_query_repo_snapshot", _fake_query)
 

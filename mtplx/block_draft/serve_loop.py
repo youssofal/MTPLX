@@ -8871,23 +8871,19 @@ def generate_block_draft(
                 )
     adaptive_width_on = (explicit_draft_width is None) and adaptive_width_enabled()
     parsed_env_cands, _ = _parse_depth_candidates_env(int(spec.block_size))
-    from .. import nax_detect as _nax_detect
+    from ..drafter_choice import block_rows
+    from ..generation import _drafter_family
 
-    is_nemochonk_target = _is_nemochonk_model(_text_model_of(rt))
-    non_nax_default_m4 = bool(
-        explicit_draft_width is None
+    # One width when the table names one for this model and Mac and the environment names none.
+    table_rows = block_rows(_drafter_family(rt))
+    table_width = (
+        table_rows[0]
+        if len(table_rows) == 1
+        and int(spec.block_size) >= table_rows[0]
+        and explicit_draft_width is None
         and not adaptive_width_on
         and parsed_env_cands is None
-        and not _nax_detect.nax_available()
-        and int(spec.block_size) >= 4
-    )
-    nemochonk_default_m6 = bool(
-        explicit_draft_width is None
-        and not adaptive_width_on
-        and parsed_env_cands is None
-        and not non_nax_default_m4
-        and is_nemochonk_target
-        and int(spec.block_size) > 6
+        else None
     )
     tree_active = tree_mode_enabled(default=False)
     tree_budget_req: int | None = resolve_tree_budget() if tree_active else None
@@ -8909,16 +8905,12 @@ def generate_block_draft(
         [int(explicit_draft_width)]
         if explicit_draft_width is not None
         else (
-            [4]
-            if non_nax_default_m4
+            [table_width]
+            if table_width is not None
             else (
-                [6]
-                if nemochonk_default_m6
-                else (
-                    [int(c) for c in default_depth_candidates(int(spec.block_size))]
-                    if int(spec.block_size) >= 2
-                    else [int(spec.block_size)]
-                )
+                [int(c) for c in default_depth_candidates(int(spec.block_size))]
+                if int(spec.block_size) >= 2
+                else [int(spec.block_size)]
             )
         )
     )
@@ -8932,11 +8924,7 @@ def generate_block_draft(
                 return round(sum(int(k) * int(v) for k, v in counts.items()) / float(total_r), 2)
         if explicit_draft_width is not None:
             return int(explicit_draft_width)
-        if non_nax_default_m4:
-            return 4
-        if nemochonk_default_m6:
-            return 6
-        return int(spec.block_size)
+        return table_width or int(spec.block_size)
 
     def _dominant_block_width(counts: Mapping[int, int]) -> int | None:
         if not counts:
@@ -9559,10 +9547,7 @@ def generate_block_draft(
     )
     # Lossless greedy stays fixed M=block_size (Class A bit-identical to M=1 AR)
     # on M5+ NAX Macs unless MTPLX_BLOCK_DRAFT_WIDTH, MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH,
-    # or MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES overrides.
-    # On M1-M4 (non-NAX) Macs, M=4 stays strictly memory-BW bound while M=8
-    # crosses the SIMD ALU knee, so non-NAX defaults cleanly to static M=4 in
-    # both Lossless and S-Mode and for both greedy (T=0) and sampled (T>0).
+    # MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES or the drafter table names a width.
     # Dense (non-widened) S-Mode defaults to M=4 when depth candidates are unset
     # so 27B-class models avoid ~90 ms/rd fixed M=8 and engage small_batch_dense_verify_scope.
     env_depth_cands_on = parsed_env_cands is not None and int(spec.block_size) >= 4
@@ -9576,10 +9561,7 @@ def generate_block_draft(
         and int(spec.block_size) >= 6
         and _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
     )
-    default_pin_m4 = dense_smode_default_m4 or non_nax_default_m4
-    default_pin_width: int | None = (
-        4 if default_pin_m4 else (6 if nemochonk_default_m6 else None)
-    )
+    default_pin_width = table_width or (4 if dense_smode_default_m4 else None)
     dynamic_width_on = (
         explicit_draft_width is None
         and (
