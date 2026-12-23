@@ -765,23 +765,23 @@ _COPY_LANE_NEMOCHONK = dict(_COPY_LANE_27B)
 NEMOCHONK_SETTINGS: dict[str, ModelTunedSetting] = _block(
     ModelTunedSetting(
         key="prefill_chunk_tokens",
-        value=2048,
-        source=INHERITED,
+        value=4096,
+        source=MEASURED,
         receipt=(
-            "Mistral 5 Nano (nemochonk): starts from the shared 2,048 prefill "
-            "chunk width until dedicated release-weight chunk sweeps run"
+            "2026-12-23, Mistral 5 Nano Bare-Speed BF16, M5 Max 40-core, hot, 8,192 tokens cold: "
+            "6.4 s in steps of 2,048, 6.0 s of 4,096, 6.5 s of 8,192. More rows for each expert that "
+            "is read; past 4,096 choosing the attended rows costs more than that saves. A step ends "
+            "sooner while another chat writes, and where memory or the GPU's time limit ask for it"
         ),
         env=("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE_REPAGE"),
         engine_default=2048,
+        requires=TENSOR_UNIT_GPU,
     ),
     ModelTunedSetting(
         key="prefill_wide_chunk_tokens",
         value=None,
-        source=INHERITED,
-        receipt=(
-            "Mistral 5 Nano (nemochonk): no wide-chunk sweep recorded yet; "
-            "keeps 2,048 base chunk plan until measured on release weights"
-        ),
+        source=DERIVED,
+        receipt=_FOLLOWS_CHUNK,
     ),
     ModelTunedSetting(
         key="qsa_prefill_compile_rows",

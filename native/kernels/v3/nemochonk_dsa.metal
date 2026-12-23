@@ -23,6 +23,9 @@
 //   8. nemochonk_dsa_mqa_split_reduce     : Lock-free FP32 LSE split-KV merge.
 //   9. nemochonk_dsa_sparse_mqa_prefill   : Dual-path MMA (M5 Metal 4.0 MPP + M1-M4 SIMD)
 //                                           reading native 528 B/tok FP8 KV with zero expansion.
+//  10. nemochonk_dsa_shared_attend        : Prompts on tensor units while the history is short: every
+//                                           query meets every cached row, 32 queries to one read of a
+//                                           row, and a bit says whether that query picked it.
 //
 // Portability: compiles cleanly under -std=macos-metal2.3, metal3.1, and metal4.0
 // with -Wall -Werror, zero global atomics, <= 256 threads/TG, <= 18 KiB TG memory.
@@ -2143,6 +2146,154 @@ inline void dsa_sparse_mqa_prefill_impl(
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Impl 10: Prompts on tensor units while the history is short.
+//
+// Every query has its own list of 2,048 rows, so reading list by list fetches and decodes a row
+// again for each query. Up to a few lists' worth of history it is less work to let the matrix units
+// multiply every query with every row: 32 queries of a head share one read, and rows a query did
+// not pick get weight zero. Same rows, same softmax, FP32 sums in another order.
+// ---------------------------------------------------------------------------
+// One FP8 cache row as 512 bfloats, exactly. Rows past the end are zero. Grid: rows, 32 threads.
+inline void dsa_unpack_rows_impl(const device uchar* cache, device ushort* out, uint kv_len, uint row, uint lane) {
+  device ushort4* to = reinterpret_cast<device ushort4*>(out + ulong(row) * 512u + lane * 16u);
+  const device uchar* from = cache + ulong(row) * kKvFp8RowBytes;
+  // A half holds every E4M3 number at 1/256 of its value: same sign and mantissa, wider exponent.
+  const float scale = row < kv_len ? 256.f * (*reinterpret_cast<const device float4*>(from + 512u))[lane >> 3] : 0.f;
+  const uint4 words = row < kv_len ? *reinterpret_cast<const device uint4*>(from + lane * 16u) : uint4(0u);
+  #pragma unroll
+  for (uint i = 0; i < 4u; ++i) {
+    const ushort4 code = ushort4(as_type<uchar4>(words[i]));
+    const float4 value = float4(as_type<half4>(ushort4((code & 0x80) << 8 | (code & 0x7f) << 7))) * scale;
+    to[i] = ushort4(as_type<uint4>(value) >> 16);
+  }
+}
+
+// Bit r of query q: may q look at row r. Grid: queries, 64 threads.
+template <bool Listed, typename PtrPos>
+inline void dsa_allowed_rows_impl(
+    threadgroup atomic_uint* bits, const device int* picks, PtrPos positions, device uint* out,
+    uint listed, uint kv_len, uint words, uint query, uint lid) {
+  const int last = min(positions[query], int(kv_len) - 1);
+  if (!Listed) {
+    for (uint w = lid; w < words; w += 64u) {
+      const int in = last + 1 - int(w * 32u);
+      out[query * words + w] = in >= 32 ? ~0u : in > 0 ? (1u << uint(in)) - 1u : 0u;
+    }
+    return;
+  }
+  for (uint w = lid; w < words; w += 64u) atomic_store_explicit(&bits[w], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = lid; i < listed; i += 64u) {
+    const int row = picks[ulong(query) * listed + i];
+    if (row >= 0 && row <= last) atomic_fetch_or_explicit(&bits[uint(row) / 32u], 1u << (uint(row) % 32u), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint w = lid; w < words; w += 64u) out[query * words + w] = atomic_load_explicit(&bits[w], memory_order_relaxed);
+}
+
+#if MTPLX_HAS_METAL4_MPP
+struct DsaSharedTgStorage {
+  float score[32 * 128];
+  half share[32 * 128];
+  float keep[32];   // what a query's sum so far is worth after a new largest score, at the end 1 / total
+};
+
+// Grid: 32 queries x heads, 128 threads. Rows in rounds of 128: each SIMD group scores 32 of them and
+// adds up its 64 of the 256 output channels; for the softmax it takes eight queries.
+template <typename X>
+inline void dsa_shared_attend_impl(
+    threadgroup DsaSharedTgStorage& tg, const device X* q, const device bfloat* kv, const device uint* allowed,
+    device ushort* out, uint kv_len, uint words, float scale, uint2 tgid, uint sg, uint lane) {
+  constexpr bool BF = metal::is_same_v<X, bfloat>;
+  const uint first = tgid.x * 32u, head = tgid.y;
+  const uint query = sg * 8u + lane / 4u, part = lane % 4u;
+  typedef tensor<device X, dextents<int, 2>, tensor_inline> query_t;
+  typedef tensor<device bfloat, dextents<int, 2>, tensor_inline> cache_t;
+  typedef tensor<threadgroup half, extents<int, 128, 32>, tensor_inline> share_t;
+  query_t queries(const_cast<device X*>(q) + (ulong(first) * 16u + head) * 256u, dextents<int, 2>(256, 32), array<int, 2>{1, 4096});
+  cache_t rows(const_cast<device bfloat*>(kv), dextents<int, 2>(512, int((kv_len + 127u) / 128u * 128u)));
+  share_t shares(tg.share, extents<int, 128, 32>());
+  constexpr auto score_shape = mpp::tensor_ops::matmul2d_descriptor(32, 32, 256, false, true, false);
+  constexpr auto sum_shape = mpp::tensor_ops::matmul2d_descriptor(32, 64, 128, false, false, false);
+  mpp::tensor_ops::matmul2d<score_shape, execution_simdgroup> scorer;
+  mpp::tensor_ops::matmul2d<sum_shape, execution_simdgroup> adder;
+  typedef decltype(rows.template slice<256, 32>(0, 0)) key_t;
+  typedef decltype(rows.template slice<64, 128>(0, 0)) value_t;
+  auto y = adder.template get_destination_cooperative_tensor<share_t, value_t, float>();
+  #pragma clang loop unroll(full)
+  for (ushort i = 0; i < y.get_capacity(); ++i) y[i] = 0.f;
+  float top = -INFINITY, total = 0.f;
+
+  #pragma clang loop unroll(disable)
+  for (uint at = 0; at < kv_len; at += 128u) {
+    // A round none of these queries may look at: the rows after a prompt's own position.
+    uint seen = 0u;
+    #pragma unroll
+    for (uint w = 0; w < 4u; ++w) seen |= at / 32u + w < words ? allowed[(first + lane) * words + at / 32u + w] : 0u;
+    if (!simd_any(seen != 0u)) continue;
+    {
+      key_t keys = rows.template slice<256, 32>(0, int(at + sg * 32u));
+      auto s = scorer.template get_destination_cooperative_tensor<query_t, key_t, float>();
+      scorer.run(queries, keys, s);
+      #pragma clang loop unroll(full)
+      for (ushort i = 0; i < s.get_capacity(); ++i) {
+        if (!s.is_valid_element(i)) continue;
+        const auto to = s.get_multidimensional_index(i);
+        tg.score[uint(to[1]) * 128u + sg * 32u + uint(to[0])] = s[i] * scale;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Four threads a query, 32 rows each. The largest score and the total stay in their registers.
+    const uint word = at / 32u + part;
+    const uint may = word < words ? allowed[(first + query) * words + word] : 0u;
+    const threadgroup float4* score = reinterpret_cast<const threadgroup float4*>(tg.score + query * 128u + part * 32u);
+    threadgroup half4* share = reinterpret_cast<threadgroup half4*>(tg.share + query * 128u + part * 32u);
+    float4 a[8];
+    float4 peak4 = -INFINITY;
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+      a[i] = select(float4(-INFINITY), score[i], bool4((uint4(may) >> (i * 4u + uint4(0u, 1u, 2u, 3u))) & 1u));
+      peak4 = max(peak4, a[i]);
+    }
+    const float peak = quad_max(max(max(peak4.x, peak4.y), max(peak4.z, peak4.w)));
+    const float now = max(top, peak);
+    float4 step4 = 0.f;
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+      const float4 e = now == -INFINITY ? float4(0.f) : exp(a[i] - now);
+      share[i] = half4(e);
+      step4 += e;
+    }
+    const float keep = total == 0.f ? 0.f : exp(top - now);
+    total = fma(total, keep, quad_sum(step4.x + step4.y + step4.z + step4.w));
+    top = now;
+    if (part == 0u) tg.keep[query] = keep;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    value_t values = rows.template slice<64, 128>(int(256u + sg * 64u), int(at));
+    auto add = adder.template get_destination_cooperative_tensor<share_t, value_t, float>();
+    adder.run(shares, values, add);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < y.get_capacity(); ++i)
+      if (y.is_valid_element(i)) y[i] = fma(y[i], tg.keep[uint(y.get_multidimensional_index(i)[1])], add[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (part == 0u) tg.keep[query] = total > 0.f ? 1.f / total : 0.f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma clang loop unroll(full)
+  for (ushort i = 0; i < y.get_capacity(); ++i) {
+    if (!y.is_valid_element(i)) continue;
+    const auto to = y.get_multidimensional_index(i);
+    const float value = y[i] * tg.keep[uint(to[1])];
+    out[((ulong(first) + uint(to[1])) * 16u + head) * 256u + sg * 64u + uint(to[0])] =
+        BF ? f32_to_bf16_bits(value) : as_type<ushort>(half(value));
+  }
+}
+#endif
+
 }  // namespace nemochonk_dsa
 
 // --- MTPLX_STANDALONE_ENTRY_POINTS ---
@@ -2351,3 +2502,51 @@ kernel void nemochonk_dsa_sparse_mqa_prefill(
       tg, q_in, kv_fp8_cache, kv_f16_cache, topk_indices, q_positions, out,
       d, tgid_x, lid, sg, lane);
 }
+
+kernel void nemochonk_dsa_unpack_rows(
+    const device uchar* cache [[buffer(0)]],
+    device ushort* out [[buffer(1)]],
+    constant uint& kv_len [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nemochonk_dsa::dsa_unpack_rows_impl(cache, out, kv_len, row, lane);
+}
+
+kernel void nemochonk_dsa_allowed_rows(
+    const device int* picks [[buffer(0)]],
+    const device int* positions [[buffer(1)]],
+    device uint* out [[buffer(2)]],
+    constant uint3& size [[buffer(3)]],
+    uint query [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint bits[256];
+  if (size.x) {
+    nemochonk_dsa::dsa_allowed_rows_impl<true>(bits, picks, positions, out, size.x, size.y, size.z, query, lid);
+  } else {
+    nemochonk_dsa::dsa_allowed_rows_impl<false>(bits, picks, positions, out, size.x, size.y, size.z, query, lid);
+  }
+}
+
+#if MTPLX_HAS_METAL4_MPP
+template <typename X>
+kernel void nemochonk_dsa_shared_attend(
+    const device X* q [[buffer(0)]],
+    const device bfloat* kv [[buffer(1)]],
+    const device uint* allowed [[buffer(2)]],
+    device ushort* out [[buffer(3)]],
+    constant uint2& size [[buffer(4)]],
+    constant float& scale [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup nemochonk_dsa::DsaSharedTgStorage tg;
+  nemochonk_dsa::dsa_shared_attend_impl(tg, q, kv, allowed, out, size.x, size.y, scale, tgid, sg, lane);
+}
+#define NC_SHARED_ATTEND(name, X) \
+  template [[host_name(name)]] kernel void nemochonk_dsa_shared_attend<X>( \
+      const device X*, const device bfloat*, const device uint*, device ushort*, constant uint2&, \
+      constant float&, uint2, uint, uint);
+NC_SHARED_ATTEND("nemochonk_dsa_shared_attend_bf16", bfloat)
+NC_SHARED_ATTEND("nemochonk_dsa_shared_attend_fp16", half)
+#undef NC_SHARED_ATTEND
+#endif

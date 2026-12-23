@@ -265,7 +265,7 @@ class LayerExperts:
         """Every pick's output ``[rows, top_k, 768]``, one group of experts at a time.
 
         A group keeps each of its experts' whole pick list in the resident
-        kernel's order, so every 32-row tile is the tile the resident model runs.
+        kernel's order, so every tile is the tile the resident model runs.
         """
 
         bank, rows, top_k = self.stream.bank, *ahead.ids.shape
@@ -297,9 +297,7 @@ class LayerExperts:
             offsets = np.zeros(self.slots + 1, np.uint32)
             offsets[slots + 1] = sizes
             parts.append(self._group(
-                z[mx.array((picks // top_k).astype(np.uint32))],
-                mx.array(np.repeat(slots, sizes).astype(np.int32))[:, None],
-                mx.array(np.cumsum(offsets, dtype=np.uint32)), settings,
+                z, picks // top_k, np.cumsum(offsets, dtype=np.uint32), settings
             ))
             mx.async_eval(parts[-1])
             picked.append(picks)
@@ -308,13 +306,15 @@ class LayerExperts:
         back[np.concatenate(picked)] = np.arange(rows * top_k, dtype=np.uint32)
         return mx.concatenate(parts)[mx.array(back)].reshape(rows, top_k, -1)
 
-    def _group(self, z: mx.array, slots: mx.array, offsets: mx.array, settings: dict) -> mx.array:
-        rows = slots.shape[0]
-        csr = (mx.arange(rows, dtype=mx.uint32), offsets)
-        tiles = _moe.moe_build_panel_tiles(offsets, self.slots, rows)
-        same = {"force_panel": True, "csr": csr, "panel_tiles": tiles}
-        hidden = _moe.moe_mxfp4_up_act(z, self.w1, self.w1_scales, slots, **settings, **same)
-        return _moe.moe_mxfp4_down(hidden, self.w2, self.w2_scales, slots, **same)[:, 0]
+    def _group(self, z, rows: np.ndarray, offsets: np.ndarray, settings: dict) -> mx.array:
+        """Outputs of picks sorted by slot. ``rows``: the input row of each."""
+
+        count = len(rows)
+        plan = _moe.PromptPlan(
+            mx.array(np.pad(rows, (0, 16)).astype(np.uint32)), mx.arange(count, dtype=mx.uint32),
+            _moe.moe_prompt_tiles(mx.array(offsets), self.slots, count),
+        )
+        return _moe.moe_prompt_experts(z, self.w1, self.w1_scales, self.w2, self.w2_scales, plan, **settings)
 
 
 def slots_for_this_mac(config: dict, shards: list[Path]) -> Optional[int]:

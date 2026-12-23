@@ -9537,11 +9537,20 @@ def _prefill_restored_prompt_suffix(
         # 112,861 restored ones ran into the time limit on an M2 Max).
         _eval_cache_roots(restored.cache)
     one_read = [(0, len(suffix))]
+    # Nano records the edge inside the one forward instead.
+    fused_hooks = (
+        _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
+        if _suffix_edges and _is_nemochonk_runtime(rt)
+        else None
+    )
     if (
         0 < len(suffix) <= _small_suffix_fused_max()
-        and not _suffix_edges
+        and (not _suffix_edges or fused_hooks is not None)
         and spans_within_gpu_timeout(one_read, cached_tokens) == one_read
     ):
+        fused_edges = (
+            _checkpoints_inside(one_read, len(suffix) - 1, _suffix_edges) if fused_hooks else ()
+        )
         fused_array = mx.array([suffix])
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
         started = time.perf_counter()
@@ -9554,6 +9563,7 @@ def _prefill_restored_prompt_suffix(
                 rt, *_lookahead_plan([(0, len(suffix))])
             ),
             _trunk_prefill_phase(timed=True) as coverage,
+            _inforward_capture_scope(fused_hooks, fused_edges, 0, len(suffix)) as fused_rows,
         ):
             suffix_logits, suffix_hidden = _forward_ar_optional_hidden(
                 rt,
@@ -9564,12 +9574,24 @@ def _prefill_restored_prompt_suffix(
                 logits_keep=1 if final_logits_only else None,
                 input_embeddings=fused_embeddings,
             )
-        if suffix_hidden is None:
-            _eval(suffix_logits)
-        else:
-            _eval(suffix_logits, suffix_hidden)
+        fused_states = fused_hooks[1](restored.cache) if fused_rows else {}
+        _eval(
+            suffix_logits,
+            *(() if suffix_hidden is None else (suffix_hidden,)),
+            *_tree_mx_arrays(fused_states),
+        )
         chunk_elapsed = time.perf_counter() - started
         target_forward_time += chunk_elapsed
+        _bank_inforward_boundaries(
+            rt,
+            gdn_boundary_sink,
+            restored.cache,
+            fused_states,
+            fused_rows,
+            span_start=0,
+            position_base=cached_tokens,
+            hidden_chunk=suffix_hidden,
+        )
         # The same per-forward record the chunked loops keep (the n-gram
         # gather is a host stall inside this wall), so a warm turn's prefill
         # can be split into "the GPU was slow" and "the host was late".
@@ -9640,6 +9662,8 @@ def _prefill_restored_prompt_suffix(
             mandatory_edges=_suffix_edges,
         )
         spans = spans_within_gpu_timeout(spans, cached_tokens)
+        if _inforward_hooks is not None and _is_nemochonk_runtime(rt):
+            _inforward_edges = _checkpoints_inside(spans, len(body), _suffix_edges)
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
     # default), wired to the warm loop exactly as to the cold one: chunk k+1's
     # 32,768 sidecar rows are hashed and page-warmed on a worker thread while
@@ -11354,6 +11378,23 @@ def _prefill_boundary_plan(
     return plain, interior
 
 
+def _checkpoints_inside(
+    spans: list[tuple[int, int]], body_tokens: int, mandatory_edges: tuple[int, ...]
+) -> tuple[int, ...]:
+    """Where a read cut into 2,048-token forwards would leave checkpoints, less where one of ``spans`` ends.
+
+    Wider steps, and a last step that takes the final token along, then resume a saved chat at the
+    same positions as before.
+    """
+    ladder = _prefill_spans_with_tail_grid(
+        body_tokens,
+        tail_interval=_gdn_boundary_tail_interval(),
+        mandatory_edges=mandatory_edges,
+        chunk_size=min(_DEFAULT_PREFILL_CHUNK_ROWS, max(end - start for start, end in spans)),
+    )
+    return tuple(sorted({end for _start, end in ladder} - {end for _start, end in spans}))
+
+
 def _prefill_eval_recurrent_state_enabled() -> bool:
     """``MTPLX_PREFILL_EVAL_RECURRENT_STATE=0`` restores the old eval set."""
 
@@ -11394,14 +11435,14 @@ def _recurrent_state_leaves(cache: list[Any] | None) -> list[mx.array]:
 
 
 def _boundary_snapshot_from_capture(
-    cache: list[Any], states: list[Any]
+    cache: list[Any], states: list[Any], position: int
 ) -> CacheSnapshot | None:
     """A boundary snapshot laid out exactly like ``snapshot_untrimmable_cache``.
 
     ``states`` is one in-forward capture: a state list per recurrent entry,
     None for the entries that roll back by trimming.  None when the capture
     does not cover every recurrent entry, so a partial capture can never
-    become a boundary.
+    become a boundary. An entry that counts its tokens names ``position``.
     """
 
     from .cache_state import _clone_tree, _is_trimmable
@@ -11418,7 +11459,10 @@ def _boundary_snapshot_from_capture(
         if state is None:
             return None
         snapshot_states.append(list(state))
-        meta_states.append(_clone_tree(getattr(entry, "meta_state", None)))
+        meta_at = getattr(entry, "meta_state_at", None)
+        meta_states.append(
+            meta_at(position) if meta_at else _clone_tree(getattr(entry, "meta_state", None))
+        )
     return CacheSnapshot(states=tuple(snapshot_states), meta_states=tuple(meta_states))
 
 
@@ -11454,7 +11498,7 @@ def _record_inforward_gdn_boundary(
     leaf the ladder takes from the last row of a forward that ends there.
     """
 
-    snapshot = _boundary_snapshot_from_capture(cache, states)
+    snapshot = _boundary_snapshot_from_capture(cache, states, position)
     if snapshot is None:
         return False
     hidden_leaf = None
@@ -15933,17 +15977,15 @@ def _prefill_committed_mtp_history_streaming(
         if shape_boundaries
         else None
     )
-    # On Nano text prompts without in-forward/mandatory boundary cuts, avoid
-    # shattering 4K+ prompts into geometric tail fragments + a separate 1-token
-    # 512-expert final pass: stream fixed chunk-sized spans across all N prompt
-    # tokens (e.g. [2048, 2048, 145] for 4,241 tokens), emitting final logits on
-    # the last chunk with logits_keep=1 and feeding the exact N-1 shifted pairs
-    # into MTP history.
+    # Nano text prompts are read in whole steps over all N tokens: every forward
+    # reads nearly all 512 experts of a layer whatever its width, so a few rows in
+    # a step of their own cost a tenth of a full one. The final logits come with the
+    # last step, the exact N-1 shifted pairs feed the MTP history, and the positions
+    # a saved chat resumes from are recorded inside the steps.
     _nc_unified_prefill = bool(
         _is_nemochonk_runtime(rt)
         and vision_splice is None
-        and _inforward_hooks is None
-        and not _cold_edges
+        and (_inforward_hooks is not None or not _cold_edges)
     )
     if _nc_unified_prefill:
         _eff_chunk = max(
@@ -15954,11 +15996,14 @@ def _prefill_committed_mtp_history_streaming(
                 else _prefill_chunk_size(len(prompt_ids))
             ),
         )
-        mtp_streaming_spans = spans_within_gpu_timeout([
-            (s, min(len(prompt_ids), s + _eff_chunk))
-            for s in range(0, len(prompt_ids), _eff_chunk)
-        ])
-        _inforward_edges = ()
+        mtp_streaming_spans = spans_within_gpu_timeout(
+            _build_prefill_chunk_spans(len(prompt_ids), _eff_chunk)
+        )
+        _inforward_edges = (
+            _checkpoints_inside(mtp_streaming_spans, len(body), _cold_edges)
+            if _inforward_hooks is not None and body
+            else ()
+        )
         body_array = mx.array([prompt_ids])
     else:
         mtp_streaming_spans, _inforward_edges = _prefill_boundary_plan(

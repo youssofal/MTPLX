@@ -67,6 +67,10 @@ _V3_SHADER_DIR = (
 )
 _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
 
+# Up to four lists of history, multiplying every query with every row is less work on tensor
+# units than fetching each query's own 2,048 rows.
+_SHARED_MAX_ROWS = 8192
+
 _ROUTE_COUNTERS: dict[str, int] = {
     "dsa_layernorm": 0,
     "dsa_indexer_q_quant": 0,
@@ -79,6 +83,7 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "dsa_sparse_mqa_decode_splitk": 0,
     "dsa_sparse_mqa_prefill_mpp": 0,
     "dsa_sparse_mqa_prefill_simd": 0,
+    "dsa_shared_attend": 0,
 }
 
 
@@ -518,6 +523,52 @@ def _kernel_dsa_mqa_prefill(force_simd: bool):
               thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
               thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_unpack_rows():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_unpack_rows",
+        input_names=["cache", "size"],
+        output_names=["out"],
+        header=_load_dsa_header(True),
+        source="""
+          nemochonk_dsa::dsa_unpack_rows_impl(
+              cache, out, size[0], threadgroup_position_in_grid.x, thread_index_in_simdgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_allowed_rows():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_allowed_rows",
+        input_names=["picks", "positions", "size"],
+        output_names=["out"],
+        header=_load_dsa_header(True),
+        source=f"""
+          threadgroup atomic_uint bits[{_SHARED_MAX_ROWS // 32}];
+          nemochonk_dsa::dsa_allowed_rows_impl<LISTED>(
+              bits, picks, positions, out, size[2], size[0], size[1],
+              threadgroup_position_in_grid.x, thread_index_in_threadgroup);
+        """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_dsa_shared_attend():
+    return mx.fast.metal_kernel(
+        name="nc_dsa_shared_attend",
+        input_names=["q", "kv", "allowed", "size"],
+        output_names=["out"],
+        header=_load_dsa_header(False),
+        source="""
+          threadgroup nemochonk_dsa::DsaSharedTgStorage tg;
+          nemochonk_dsa::dsa_shared_attend_impl(
+              tg, q, kv, allowed, out, size[0], size[1], as_type<float>(uint(SCALE)),
+              threadgroup_position_in_grid.xy, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
     )
 
@@ -970,6 +1021,36 @@ def dsa_sparse_mqa_decode(
     return out_u16.view(dtype)
 
 
+def _shared_attend(
+    q: mx.array, kv_cache: mx.array, positions: mx.array, picks: Optional[mx.array], kv_len: int, scale: float
+) -> mx.array:
+    """The rows each query picked, read once for 32 queries (Impl 10 of the shader)."""
+    Q, missing = int(q.shape[0]), -int(q.shape[0]) % 32
+    rows = (kv_len + 127) // 128 * 128
+    words = rows // 32
+    size = mx.array([kv_len, words, 0 if picks is None else int(picks.shape[1])], dtype=mx.uint32)
+    kv = _kernel_dsa_unpack_rows()(
+        inputs=[kv_cache, size], grid=(rows * 32, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(rows, 512)], output_dtypes=[mx.uint16],
+    )[0]
+    allowed = _kernel_dsa_allowed_rows()(
+        inputs=[mx.zeros((8,), dtype=mx.int32) if picks is None else picks, positions, size],
+        template=[("LISTED", picks is not None)],
+        grid=(Q * 64, 1, 1), threadgroup=(64, 1, 1), output_shapes=[(Q, words)], output_dtypes=[mx.uint32],
+    )[0]
+    if missing:
+        q = mx.concatenate([q, mx.zeros((missing, *q.shape[1:]), dtype=q.dtype)])
+        allowed = mx.concatenate([allowed, mx.zeros((missing, words), dtype=mx.uint32)])
+    out = _kernel_dsa_shared_attend()(
+        inputs=[q, kv.view(mx.bfloat16), allowed, size],
+        template=[("SCALE", _float_to_u32(scale))],
+        grid=((Q + missing) // 32 * 128, 16, 1), threadgroup=(128, 1, 1),
+        output_shapes=[q.shape], output_dtypes=[mx.uint16],
+    )[0]
+    _ROUTE_COUNTERS["dsa_shared_attend"] += 1
+    return out[:Q].view(q.dtype)
+
+
 def dsa_sparse_mqa_prefill(
     q: mx.array,
     kv_cache: mx.array,
@@ -1003,6 +1084,11 @@ def dsa_sparse_mqa_prefill(
     if Q == 0 or eff_kv == 0 or (use_topk and topk == 0):
         return mx.zeros((Q, Hq, D), dtype=dtype)
     sm_scale = (1.0 / math.sqrt(float(D))) if softmax_scale is None else float(softmax_scale)
+    want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
+    q_positions = q_positions.reshape(Q).astype(mx.int32)
+    if want_mpp and kv_is_fp8 and eff_kv <= _SHARED_MAX_ROWS:
+        picks = topk_indices.astype(mx.int32) if use_topk else None
+        return _shared_attend(q, kv_cache, q_positions, picks, eff_kv, sm_scale)
 
     if kv_is_fp8:
         kv_fp8_buf = kv_cache
@@ -1020,7 +1106,6 @@ def dsa_sparse_mqa_prefill(
         if use_topk
         else mx.zeros((1,), dtype=mx.int32)
     )
-    want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
     force_simd = not want_mpp
     params = mx.array(
         [
@@ -1042,7 +1127,7 @@ def dsa_sparse_mqa_prefill(
             kv_fp8_buf,
             kv_f16_buf,
             topk_buf,
-            q_positions.reshape(Q) if q_positions.dtype == mx.int32 else q_positions.reshape(Q).astype(mx.int32),
+            q_positions,
             params,
         ],
         grid=(Q * 128, 1, 1),

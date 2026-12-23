@@ -10,8 +10,10 @@
 //                                          with contiguous conv_state & rollback history.
 //   3. nemochonk_gdp_householder_h3      : Fused single-decay + H=3 strictly ordered
 //                                          Householder updates S <- S + beta*(v - S*k)*k^T,
-//                                          post-update-3 scaled q read, per-token snapshot
-//                                          capture (verify T=1..8), and token-step prefill.
+//                                          post-update-3 scaled q read and per-token snapshot
+//                                          capture (verify T=1..8).
+//      nemochonk_gdp_token_keys,         : The same recurrence for prompts (T >= 32): one pass
+//      nemochonk_gdp_recurrence            over a state row per token instead of four.
 //   4. nemochonk_gdp_rollback_o1         : Single-launch O(1) rollback of both FP32 state S
 //                                          and contiguous conv_state across batched lanes.
 //   5. nemochonk_gdp_gated_norm          : Fused Mamba2 output SiLU gate THEN grouped RMSNorm.
@@ -147,6 +149,26 @@ inline void nc_store16(device uint16_t* ptr, uint64_t idx, float val, bool is_bf
   }
 }
 
+// Four neighbouring numbers in one read or write, with the bits of four single ones.
+inline ushort4 nc_raw4(const device uint16_t* ptr, uint i) {
+  return ushort4(*reinterpret_cast<const device packed_ushort4*>(ptr + i));
+}
+inline ushort4 nc_raw4(constant uint16_t* ptr, uint i) {
+  return ushort4(*reinterpret_cast<constant packed_ushort4*>(ptr + i));
+}
+inline float4 nc_decode4(ushort4 raw, bool is_bf16) {
+  return is_bf16 ? as_type<float4>(uint4(raw) << 16) : float4(as_type<half4>(raw));
+}
+inline void nc_write4(device uint16_t* ptr, uint i, ushort4 raw) {
+  *reinterpret_cast<device packed_ushort4*>(ptr + i) = packed_ushort4(raw);
+}
+inline ushort4 nc_encode4(float4 val, bool is_bf16) {
+  if (!is_bf16) return as_type<ushort4>(half4(val));
+  const uint4 bits = as_type<uint4>(val);
+  const uint4 rounded = (bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16;
+  return ushort4(select(rounded, (bits >> 16) | 0x40u, (bits & 0x7FFFFFFFu) > 0x7F800000u));
+}
+
 inline float nc_round_io(float val, bool is_bf16) {
   if (is_bf16) {
     return bf16_bits_to_f32(f32_to_bf16_bits(val));
@@ -216,9 +238,12 @@ inline void gdp_gates_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 2: Fused Causal Conv1d + SiLU + Q/K/V Split + Contiguous History/State
-// Grid: ceil(C_qkv / 128) x T x B, TG: 128 threads.
+// Impl 2: Fused Causal Conv1d (4 taps) + SiLU + Q/K/V Split + Contiguous History/State
+// A thread takes four channels through 16 tokens, so it reads their weights and each token once.
+// Grid: C_qkv / 4 x ceil(T / 16) x B, TG: 128 threads.
 // ---------------------------------------------------------------------------
+constant constexpr uint32_t kConvTokens = 16u;
+
 template <typename PtrIn, typename PtrSt, typename PtrW>
 inline void gdp_conv_silu_split_impl(
     PtrIn packed_in,
@@ -231,85 +256,48 @@ inline void gdp_conv_silu_split_impl(
     device uint16_t* conv_history,
     thread const GdpConvSplitDesc& desc,
     uint3 gid) {
-  const uint32_t q_dim = desc.Hk * desc.Dk;
-  const uint32_t k_dim = desc.Hk * desc.H * desc.Dk;
-  const uint32_t v_dim = desc.Hv * desc.H * desc.Dv;
-  const uint32_t C = q_dim + k_dim + v_dim;
-  const uint32_t c = gid.x;
-  const uint32_t t = gid.y;
-  const uint32_t b = gid.z;
-  if (c >= C || t >= desc.T || b >= desc.B || desc.conv_k == 0u) {
-    return;
+  const uint q_dim = desc.Hk * desc.Dk, k_dim = q_dim * desc.H, v_dim = desc.Hv * desc.H * desc.Dv;
+  const uint C = q_dim + k_dim + v_dim, c = gid.x * 4u, first = gid.y * kConvTokens, T = desc.T;
+  if (c >= C || first >= T || gid.z >= desc.B) return;
+  const bool bf16 = desc.io_is_bf16 != 0u, write_hist = (desc.flags & 1u) != 0u;
+  const uint in_base = gid.z * T * desc.in_stride_t + c, state_base = gid.z * 3u * C + c;
+  const uint hist_base = gid.z * (T + 3u) * C + c;
+  // Where these channels go: queries, keys or values.
+  device uint16_t* out = c < q_dim ? q_out : c < q_dim + k_dim ? k_out : v_out;
+  const uint width = c < q_dim ? q_dim : c < q_dim + k_dim ? k_dim : v_dim;
+  const uint out_base = gid.z * T * width + c - (c < q_dim ? 0u : c < q_dim + k_dim ? q_dim : q_dim + k_dim);
+
+  float4x4 rows;   // four taps of each channel, turned to four channels of each tap
+  #pragma unroll
+  for (uint i = 0; i < 4u; ++i) rows[i] = nc_decode4(nc_raw4(conv_weight, (c + i) * 4u), bf16);
+  const float4x4 w = transpose(rows);
+
+  // The raw input at position p of the step; the three before it come from the memory.
+  ushort4 tap[4];
+  #pragma unroll
+  for (uint i = 0; i < 3u; ++i)
+    tap[i + 1u] = first + i >= 3u ? nc_raw4(packed_in, in_base + (first + i - 3u) * desc.in_stride_t)
+                                  : nc_raw4(conv_state_in, state_base + (first + i) * C);
+  if (write_hist && first == 0u) {
+    #pragma unroll
+    for (uint i = 0; i < 3u; ++i) nc_write4(conv_history, hist_base + i * C, tap[i + 1u]);
   }
-
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool write_hist = (desc.flags & 1u) != 0u;
-  const uint32_t state_len = desc.conv_k - 1u;
-  const uint64_t state_batch_off = uint64_t(b) * uint64_t(state_len) * uint64_t(C);
-  const uint64_t in_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.in_stride_t);
-  const uint64_t w_base = uint64_t(c) * uint64_t(desc.conv_k);
-
-  // Copy initial conv_state prefix into conv_history once (t == 0) if capturing rollback history.
-  if (write_hist && t == 0u) {
-    const uint64_t hist_batch_off = uint64_t(b) * uint64_t(desc.T + state_len) * uint64_t(C);
-    for (uint32_t j = 0u; j < state_len; ++j) {
-      conv_history[hist_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)] =
-          conv_state_in[state_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)];
-    }
+  const uint end = min(first + kConvTokens, T);
+  #pragma clang loop unroll(disable)
+  for (uint t = first; t < end; ++t) {
+    tap[0] = tap[1];
+    tap[1] = tap[2];
+    tap[2] = tap[3];
+    tap[3] = nc_raw4(packed_in, in_base + t * desc.in_stride_t);
+    if (write_hist) nc_write4(conv_history, hist_base + (3u + t) * C, tap[3]);
+    float4 acc = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) acc = fma(nc_decode4(tap[j], bf16), w[j], acc);
+    nc_write4(out, out_base + t * width, nc_encode4(acc * (1.0f / (1.0f + exp(-acc))), bf16));
   }
-
-  // Record raw current input into conv_history and final contiguous conv_state_out.
-  const uint16_t raw_curr =
-      packed_in[in_batch_off + uint64_t(t) * uint64_t(desc.in_stride_t) + uint64_t(c)];
-  if (write_hist) {
-    const uint64_t hist_batch_off = uint64_t(b) * uint64_t(desc.T + state_len) * uint64_t(C);
-    conv_history[hist_batch_off + uint64_t(state_len + t) * uint64_t(C) + uint64_t(c)] = raw_curr;
-  }
-
-  // Write final contiguous conv_state_out when t == desc.T - 1 (covers T < state_len cleanly).
-  if (t + 1u == desc.T) {
-    for (uint32_t j = 0u; j < state_len; ++j) {
-      // Slot j of new state corresponds to position (T - state_len + j) relative to start of chunk.
-      const int32_t src_pos = int32_t(desc.T) - int32_t(state_len) + int32_t(j);
-      uint16_t val_bits = 0u;
-      if (src_pos < 0) {
-        const uint32_t old_slot = uint32_t(int32_t(state_len) + src_pos);
-        val_bits = conv_state_in[state_batch_off + uint64_t(old_slot) * uint64_t(C) + uint64_t(c)];
-      } else {
-        val_bits = packed_in[in_batch_off + uint64_t(src_pos) * uint64_t(desc.in_stride_t) +
-                             uint64_t(c)];
-      }
-      conv_state_out[state_batch_off + uint64_t(j) * uint64_t(C) + uint64_t(c)] = val_bits;
-    }
-  }
-
-  // Causal depthwise conv1d: tap j in [0..conv_k-1], tap (conv_k-1) is current token t.
-  float acc = 0.0f;
-  for (uint32_t j = 0u; j < desc.conv_k; ++j) {
-    const int32_t pos = int32_t(t) - int32_t(state_len) + int32_t(j);
-    float x_tap = 0.0f;
-    if (pos < 0) {
-      const uint32_t old_slot = uint32_t(int32_t(state_len) + pos);
-      x_tap = nc_load16(conv_state_in,
-                        state_batch_off + uint64_t(old_slot) * uint64_t(C) + uint64_t(c),
-                        is_bf16);
-    } else {
-      x_tap = nc_load16(packed_in,
-                        in_batch_off + uint64_t(pos) * uint64_t(desc.in_stride_t) + uint64_t(c),
-                        is_bf16);
-    }
-    const float w_tap = nc_load16(conv_weight, w_base + uint64_t(j), is_bf16);
-    acc = fma(x_tap, w_tap, acc);
-  }
-  const float y = nc_silu(acc);
-
-  const uint64_t bt = uint64_t(b) * uint64_t(desc.T) + uint64_t(t);
-  if (c < q_dim) {
-    nc_store16(q_out, bt * uint64_t(q_dim) + uint64_t(c), y, is_bf16);
-  } else if (c < q_dim + k_dim) {
-    nc_store16(k_out, bt * uint64_t(k_dim) + uint64_t(c - q_dim), y, is_bf16);
-  } else {
-    nc_store16(v_out, bt * uint64_t(v_dim) + uint64_t(c - q_dim - k_dim), y, is_bf16);
+  if (end == T) {
+    #pragma unroll
+    for (uint i = 0; i < 3u; ++i) nc_write4(conv_state_out, state_base + i * C, tap[i + 1u]);
   }
 }
 
@@ -499,109 +487,85 @@ inline void gdp_householder_h3_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 3b: Barrier-Free Vectorized GDP H=3 Prefill (T >= 32, Dk == 128, H <= 3)
-// Holds the full 128-element state row in coalesced float4 registers across 32
-// SIMD lanes with ZERO threadgroup memory and ZERO threadgroup barriers (maximizing
-// GPU occupancy; L1 caches the tiny 256 B K/Q vectors shared across all 4 SGs).
+// Impl 3b: The recurrence for prompts (T >= 32, 128 key channels, three updates a token).
+//
+// The three updates and the read of one token depend on the state S only through S k_0, S k_1,
+// S k_2 and S q. Knowing the products of the keys with each other, all four come from one pass
+// over a state row, and the row is written once. The products are the same for every row of a
+// head, so a first launch computes them. Same recurrence as Impl 3 in FP32, other rounding order.
 // ---------------------------------------------------------------------------
-template <typename PtrS, typename PtrQ, typename PtrK, typename PtrV,
-          typename PtrDec, typename PtrBet>
-inline void gdp_householder_h3_prefill_impl(
-    PtrS s_in,
-    PtrQ q_buf,
-    PtrK k_buf,
-    PtrV v_buf,
-    PtrDec decay_buf,
-    PtrBet beta_buf,
-    device float* y_out,
-    device float* s_out,
-    thread const GdpStepDesc& desc,
-    uint2 tgid,
-    uint sg,
-    uint lane) {
-  const uint32_t head_flat = tgid.x;
-  const uint32_t total_heads = desc.B * desc.Hv;
-  const uint32_t dv = tgid.y * 4u + sg;
-  if (head_flat >= total_heads || dv >= desc.Dv || desc.Hv == 0u || desc.Hk == 0u || desc.Dk != 128u ||
-      desc.H > 3u) {
-    return;
-  }
+struct GdpTokenKeys {
+  float4 unit;   // 1 / |k_0|, 1 / |k_1|, 1 / |k_2|, q scale / |q|
+  float4 cross;  // k_0 k_1, k_0 k_2, k_1 k_2, decay
+  float4 read;   // q k_0, q k_1, q k_2
+  float4 beta;   // beta_0, beta_1, beta_2
+};
 
-  const uint32_t b = head_flat / desc.Hv;
-  const uint32_t hv = head_flat - b * desc.Hv;
-  const uint32_t hk = (hv * desc.Hk) / desc.Hv;
+constant constexpr uint kRecurrenceRows = 4u;  // state rows in a SIMD group's registers
 
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool do_l2norm = (desc.flags & 1u) != 0u;
-  const bool do_qscale = (desc.flags & 2u) != 0u;
-  const float l2_eps = as_type<float>(desc.l2_eps_bits);
-  const float q_scale = do_qscale ? as_type<float>(desc.q_scale_bits) : 1.0f;
+// The lane's four of 128 channels.
+template <bool BF>
+inline float4 nc_load4(const device ushort* row, uint lane) {
+  const ushort4 raw = reinterpret_cast<const device ushort4*>(row)[lane];
+  return BF ? as_type<float4>(uint4(raw) << 16) : float4(as_type<half4>(raw));
+}
 
-  const uint64_t s_head_stride = uint64_t(desc.Hv) * uint64_t(desc.Dv) * 128u;
-  const uint64_t s_row_off =
-      uint64_t(b) * s_head_stride + (uint64_t(hv) * uint64_t(desc.Dv) + uint64_t(dv)) * 128u;
-  const uint64_t s_base = s_row_off + uint64_t(lane) * 4u;
-  float4 s4 = float4(s_in[s_base + 0u], s_in[s_base + 1u], s_in[s_base + 2u], s_in[s_base + 3u]);
+// Grid: B x T x heads SIMD groups.
+template <bool BF, typename PtrDecay, typename PtrBeta>
+inline void gdp_token_keys_impl(
+    const device ushort* q, const device ushort* k, PtrDecay decay, PtrBeta beta,
+    device GdpTokenKeys* out, float l2_eps, float q_scale, uint unit, uint lane) {
+  const device ushort* key = k + unit * 384u;
+  const float4 k0 = nc_load4<BF>(key, lane), k1 = nc_load4<BF>(key + 128u, lane), k2 = nc_load4<BF>(key + 256u, lane);
+  const float4 qv = nc_load4<BF>(q + unit * 128u, lane);
+  const float4 own = simd_sum(float4(dot(k0, k0), dot(k1, k1), dot(k2, k2), dot(qv, qv)));
+  const float3 cross = simd_sum(float3(dot(k0, k1), dot(k0, k2), dot(k1, k2)));
+  const float3 read = simd_sum(float3(dot(qv, k0), dot(qv, k1), dot(qv, k2)));
+  if (lane != 0u) return;
+  out[unit].unit = rsqrt(own + l2_eps) * float4(1.f, 1.f, 1.f, q_scale);
+  out[unit].cross = float4(cross, decay[unit]);
+  out[unit].read = float4(read, 0.f);
+  out[unit].beta = float4(beta[unit * 3u], beta[unit * 3u + 1u], beta[unit * 3u + 2u], 0.f);
+}
 
-  const uint64_t q_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hk) * 128u;
-  const uint64_t k_batch_off =
-      uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hk) * uint64_t(desc.H) * 128u;
-  const uint64_t v_batch_off =
-      uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.H) * uint64_t(desc.Dv);
-  const uint64_t dec_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv);
-  const uint64_t bet_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.H);
-  const uint64_t y_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.Dv);
-
-  const uint64_t lane_off4 = uint64_t(lane) * 4u;
-
-  for (uint32_t t = 0u; t < desc.T; ++t) {
-    const float dec = decay_buf[dec_batch_off + uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)];
-    s4 *= dec;
-
-    const uint64_t k_tok_head =
-        k_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * uint64_t(desc.H) * 128u;
-    const uint64_t v_tok_head =
-        v_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H) * uint64_t(desc.Dv);
-    const uint64_t bet_tok_head =
-        bet_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H);
-
-    for (uint32_t h = 0u; h < desc.H; ++h) {
-      const uint64_t k_off = k_tok_head + uint64_t(h) * 128u + lane_off4;
-      float4 k4 = float4(
-          nc_load16(k_buf, k_off + 0u, is_bf16),
-          nc_load16(k_buf, k_off + 1u, is_bf16),
-          nc_load16(k_buf, k_off + 2u, is_bf16),
-          nc_load16(k_buf, k_off + 3u, is_bf16));
-      if (do_l2norm) {
-        k4 *= rsqrt(simd_sum(dot(k4, k4)) + l2_eps);
-      }
-      const float v_hat = simd_sum(dot(s4, k4));
-      const float v_target =
-          nc_load16(v_buf, v_tok_head + uint64_t(h) * uint64_t(desc.Dv) + uint64_t(dv), is_bf16);
-      const float bet = beta_buf[bet_tok_head + uint64_t(h)];
-      const float delta = bet * (v_target - v_hat);
-      s4 = fma(delta, k4, s4);
-    }
-
-    const uint64_t q_off =
-        q_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * 128u + lane_off4;
-    float4 q4 = float4(
-        nc_load16(q_buf, q_off + 0u, is_bf16),
-        nc_load16(q_buf, q_off + 1u, is_bf16),
-        nc_load16(q_buf, q_off + 2u, is_bf16),
-        nc_load16(q_buf, q_off + 3u, is_bf16));
-    const float q_fac = do_l2norm ? (rsqrt(simd_sum(dot(q4, q4)) + l2_eps) * q_scale) : q_scale;
-    const float y_val = simd_sum(dot(s4, q4)) * q_fac;
-    if (lane == 0u) {
-      y_out[y_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.Dv) +
-            uint64_t(dv)] = y_val;
+// Grid: B x heads by ceil(Dv / (4 kRecurrenceRows)), 128 threads.
+template <bool BF, uint Dv>
+inline void gdp_recurrence_impl(
+    const device float* s_in, const device ushort* q, const device ushort* k, const device ushort* v,
+    const device GdpTokenKeys* keys, device float* y, device float* s_out,
+    uint heads, uint tokens, uint2 tgid, uint sg, uint lane) {
+  constexpr uint Rows = kRecurrenceRows;
+  const uint row = (tgid.y * 4u + sg) * Rows;
+  if (row >= Dv) return;
+  const uint first = (tgid.x / heads) * tokens * heads + tgid.x % heads;
+  const device float4* from = reinterpret_cast<const device float4*>(s_in) + (tgid.x * Dv + row) * 32u;
+  float4 s[Rows];
+  #pragma unroll
+  for (uint r = 0; r < Rows; ++r) s[r] = from[r * 32u + lane];
+  #pragma clang loop unroll(disable)
+  for (uint t = 0; t < tokens; ++t) {
+    const uint unit = first + t * heads;
+    const device ushort* key = k + unit * 384u;
+    const device ushort* value = v + unit * (3u * Dv) + row;
+    const float4 k0 = nc_load4<BF>(key, lane), k1 = nc_load4<BF>(key + 128u, lane), k2 = nc_load4<BF>(key + 256u, lane);
+    const float4 qv = nc_load4<BF>(q + unit * 128u, lane);
+    const float4 one = keys[unit].unit, cross = keys[unit].cross, read = keys[unit].read;
+    const float3 gain = one.xyz * keys[unit].beta.xyz;
+    const float a = cross.w;
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+      const float4 p = a * simd_sum(float4(dot(s[r], k0), dot(s[r], k1), dot(s[r], k2), dot(s[r], qv)));
+      const float v0 = nc_load16(value, r, BF), v1 = nc_load16(value, Dv + r, BF), v2 = nc_load16(value, 2u * Dv + r, BF);
+      const float w0 = gain.x * (v0 - one.x * p.x);
+      const float w1 = gain.y * (v1 - one.y * fma(w0, cross.x, p.y));
+      const float w2 = gain.z * (v2 - one.z * fma(w1, cross.z, fma(w0, cross.y, p.z)));
+      if (lane == 0u) y[unit * Dv + row + r] = one.w * fma(w2, read.z, fma(w1, read.y, fma(w0, read.x, p.w)));
+      s[r] = fma(w2, k2, fma(w1, k1, fma(w0, k0, a * s[r])));
     }
   }
-
-  s_out[s_base + 0u] = s4.x;
-  s_out[s_base + 1u] = s4.y;
-  s_out[s_base + 2u] = s4.z;
-  s_out[s_base + 3u] = s4.w;
+  device float4* to = reinterpret_cast<device float4*>(s_out) + (tgid.x * Dv + row) * 32u;
+  #pragma unroll
+  for (uint r = 0; r < Rows; ++r) to[r * 32u + lane] = s[r];
 }
 
 // ---------------------------------------------------------------------------
@@ -1192,7 +1156,7 @@ inline void wide_residual_read2_norm_impl(
 //   write[s]     = 2 * sigmoid(write_logit[s])
 //   retention[s] = 1 - max_forget * sigmoid(-retention_logit[s])
 //   out[n, s, d] = retention[s] * in[n, s, d] + write[s] * (update[n, d] + extra[n, d])
-// Grid: ceil(H / 64) x N x 1, TG: 64 threads (48 TGs/row at H=3072 -> saturates M5 Max at N=1!).
+// Grid: N rows, 64 threads: a thread takes every 64th four channels.
 // ---------------------------------------------------------------------------
 template <typename PtrX, typename PtrU, typename PtrE, typename PtrWL, typename PtrRL>
 inline void wide_residual_write_impl(
@@ -1203,41 +1167,35 @@ inline void wide_residual_write_impl(
     PtrRL retention_logit,
     device uint16_t* x_out,
     thread const WideResidualWriteDesc& desc,
-    uint2 gid) {
-  const uint32_t d = gid.x;
-  const uint32_t row = gid.y;
-  if (d >= desc.H || row >= desc.N || desc.S == 0u) {
-    return;
-  }
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool has_extra = (desc.flags & 1u) != 0u;
-  const bool round_w = (desc.flags & 2u) != 0u;
+    uint row,
+    uint lid) {
+  const uint S = min(desc.S, 4u), H = desc.H;
+  if (row >= desc.N) return;
+  const bool bf16 = desc.io_is_bf16 != 0u, has_extra = (desc.flags & 1u) != 0u, round_w = (desc.flags & 2u) != 0u;
   const float max_forget = as_type<float>(desc.max_forget_bits);
-
-  const uint64_t u_idx = uint64_t(row) * uint64_t(desc.H) + uint64_t(d);
-  float u_val = nc_load16(update, u_idx, is_bf16);
-  if (has_extra) {
-    u_val += nc_load16(extra_update, u_idx, is_bf16);
-  }
-  const uint64_t row_stream_base = uint64_t(row) * uint64_t(desc.S) * uint64_t(desc.H);
-  for (uint32_t s = 0u; s < desc.S; ++s) {
-    float w = 2.0f * nc_sigmoid(float(write_logit[s]));
-    float r = 1.0f - max_forget * nc_sigmoid(-float(retention_logit[s]));
+  float w[4], r[4];
+  #pragma unroll
+  for (uint s = 0u; s < 4u; ++s) {
+    if (s >= S) continue;
+    w[s] = 2.0f * nc_sigmoid(float(write_logit[s]));
+    r[s] = 1.0f - max_forget * nc_sigmoid(-float(retention_logit[s]));
     if (round_w) {
-      w = nc_round_io(w, is_bf16);
-      r = nc_round_io(r, is_bf16);
+      w[s] = nc_round_io(w[s], bf16);
+      r[s] = nc_round_io(r[s], bf16);
     }
-    const uint64_t idx = row_stream_base + uint64_t(s) * uint64_t(desc.H) + uint64_t(d);
-    const float xv = nc_load16(x_streams, idx, is_bf16);
-    nc_store16(x_out, idx, fma(w, u_val, r * xv), is_bf16);
+  }
+  for (uint d = lid * 4u; d < H; d += 256u) {
+    float4 u = nc_decode4(nc_raw4(update, row * H + d), bf16);
+    if (has_extra) u += nc_decode4(nc_raw4(extra_update, row * H + d), bf16);
+    #pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+      if (s >= S) continue;
+      const uint at = (row * desc.S + s) * H + d;
+      nc_write4(x_out, at, nc_encode4(fma(float4(w[s]), u, r[s] * nc_decode4(nc_raw4(x_streams, at), bf16)), bf16));
+    }
   }
 }
 
-// ---------------------------------------------------------------------------
-// Impl 7b: Fused Wide Residual Write + Next Sublayer Read + RMSNorm (1 Pass!)
-// Eliminates re-reading the 3 streams from DRAM between consecutive sublayers.
-// Grid: N x 1 x 1, TG: 256 threads.
-// ---------------------------------------------------------------------------
 template <typename PtrX, typename PtrU, typename PtrE,
           typename PtrWL, typename PtrRL, typename PtrNextL, typename PtrNW>
 inline void wide_residual_write_read_norm_impl(
@@ -1523,24 +1481,45 @@ kernel void nemochonk_gdp_householder_h3(
       y_out, s_out, state_snapshots, d, tgid, sg, lane);
 }
 
-kernel void nemochonk_gdp_householder_h3_prefill(
+template <bool BF>
+kernel void nemochonk_gdp_token_keys(
+    const device ushort* q [[buffer(0)]],
+    const device ushort* k [[buffer(1)]],
+    const device float* decay [[buffer(2)]],
+    const device float* beta [[buffer(3)]],
+    device nemochonk_gdp::GdpTokenKeys* keys [[buffer(4)]],
+    constant float2& eps_scale [[buffer(5)]],
+    uint unit [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nemochonk_gdp::gdp_token_keys_impl<BF>(q, k, decay, beta, keys, eps_scale.x, eps_scale.y, unit, lane);
+}
+
+template <bool BF>
+kernel void nemochonk_gdp_recurrence(
     const device float* s_in [[buffer(0)]],
-    const device uint16_t* q_buf [[buffer(1)]],
-    const device uint16_t* k_buf [[buffer(2)]],
-    const device uint16_t* v_buf [[buffer(3)]],
-    const device float* decay_buf [[buffer(4)]],
-    const device float* beta_buf [[buffer(5)]],
-    device float* y_out [[buffer(6)]],
-    device float* s_out [[buffer(7)]],
-    constant nemochonk_gdp::GdpStepDesc& desc [[buffer(8)]],
+    const device ushort* q [[buffer(1)]],
+    const device ushort* k [[buffer(2)]],
+    const device ushort* v [[buffer(3)]],
+    const device nemochonk_gdp::GdpTokenKeys* keys [[buffer(4)]],
+    device float* y [[buffer(5)]],
+    device float* s_out [[buffer(6)]],
+    constant uint2& heads_tokens [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  nemochonk_gdp::GdpStepDesc d = desc;
-  nemochonk_gdp::gdp_householder_h3_prefill_impl(
-      s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
-      y_out, s_out, d, tgid, sg, lane);
+  nemochonk_gdp::gdp_recurrence_impl<BF, 64u>(
+      s_in, q, k, v, keys, y, s_out, heads_tokens.x, heads_tokens.y, tgid, sg, lane);
 }
+#define NC_RECURRENCE(tail, BF) \
+  template [[host_name("nemochonk_gdp_token_keys_" tail)]] kernel void nemochonk_gdp_token_keys<BF>( \
+      const device ushort*, const device ushort*, const device float*, const device float*, \
+      device nemochonk_gdp::GdpTokenKeys*, constant float2&, uint, uint); \
+  template [[host_name("nemochonk_gdp_recurrence_" tail)]] kernel void nemochonk_gdp_recurrence<BF>( \
+      const device float*, const device ushort*, const device ushort*, const device ushort*, \
+      const device nemochonk_gdp::GdpTokenKeys*, device float*, device float*, constant uint2&, uint2, uint, uint);
+NC_RECURRENCE("bf16", true)
+NC_RECURRENCE("fp16", false)
+#undef NC_RECURRENCE
 
 kernel void nemochonk_gdp_rollback_o1(
     const device float* state_snapshots [[buffer(0)]],
@@ -1637,10 +1616,11 @@ kernel void nemochonk_wide_residual_write(
     const device float* retention_logit [[buffer(4)]],
     device uint16_t* x_out [[buffer(5)]],
     constant nemochonk_gdp::WideResidualWriteDesc& desc [[buffer(6)]],
-    uint2 gid [[thread_position_in_grid]]) {
+    uint row [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]) {
   nemochonk_gdp::WideResidualWriteDesc d = desc;
   nemochonk_gdp::wide_residual_write_impl(
-      x_streams, update, extra_update, write_logit, retention_logit, x_out, d, gid);
+      x_streams, update, extra_update, write_logit, retention_logit, x_out, d, row, lid);
 }
 
 kernel void nemochonk_wide_residual_write_read_norm(
