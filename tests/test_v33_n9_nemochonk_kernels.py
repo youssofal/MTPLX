@@ -480,6 +480,18 @@ def test_gdp_householder_h3_order_rollback_prefill_and_fused_step(dtype: mx.Dtyp
     assert res["conv_history"].shape == (1, 7, c_qkv_full)
     assert not bool(mx.any(mx.isnan(res["out"])))
 
+    # A wide copy round is one launch and equals the same rows taken four at a time.
+    wide = _rng_mx(rng, (1, nc_gdp.VERIFY_ROWS, c_tot_full), dtype, scale=0.4)
+    rest = (conv_w_full, a_log_full, dt_b_full, nw_full)
+    before = nc_gdp.route_counters()["gdp_verify"]
+    one = nc_gdp.gdp_fused_step(wide, conv_st_full, s0_full, *rest, capture_rollback=True)
+    assert nc_gdp.route_counters()["gdp_verify"] == before + 1
+    first = nc_gdp.gdp_fused_step(wide[:, :4], conv_st_full, s0_full, *rest)
+    second = nc_gdp.gdp_fused_step(wide[:, 4:], first["conv_state_out"], first["s_out"], *rest)
+    parts = mx.concatenate([first["out"], second["out"]], axis=1)
+    assert mx.array_equal(one["out"].view(mx.uint16), parts.view(mx.uint16)).item()
+    assert mx.array_equal(one["s_out"], second["s_out"]).item()
+
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_wide_residual_3stream_parity(dtype: mx.Dtype) -> None:
