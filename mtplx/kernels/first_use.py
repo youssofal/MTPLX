@@ -216,7 +216,7 @@ class ProofCache:
                 "mlx": mx.__version__, "mlx_lm": version("mlx-lm"), "os": platform.release(),
                 "device": info["device_name"], "architecture": info["architecture"],
                 "architecture_override": os.getenv("MLX_METAL_GPU_ARCH"),
-                "rehearsal": gpu_family_fallback_forced(), "files": files,
+                "rehearsal": gpu_family_fallback_forced(), "older_gpu_kernels": os.getenv("MTPLX_OLDER_GPU_KERNELS"), "files": files,
             }
             root = os.getenv("MTPLX_KERNEL_PROOF_DIR") or Path.home() / ".mtplx/cache/kernel-proofs"
             return cls(identity, root, pack_path=path)

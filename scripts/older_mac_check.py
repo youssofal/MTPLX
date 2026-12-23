@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""One command for the owner of an M1, M2, M3 or M4 Mac: how fast is MTPLX here, and what do the older-Mac kernels buy?
+"""One command for the owner of an M1 or M2 Mac: how fast is MTPLX here, and what do the older-Mac kernels buy?
 
     python3 older_mac_check.py --model Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed-FP16
 
 It starts your installed ``mtplx`` on a free port with its normal defaults, asks for a short answer, one after 8,000
 tokens of Python code and one after 32,000, first with the older-Mac kernels and then without them, twice each, and
-prints a table. About 15 minutes. Close other heavy apps and plug the Mac in. On an M1 or M2 Ultra it also tries a
-kernel that is off there until somebody has measured it, and asks the same question four times to see that it answers
-the same way each time.
+prints a table. About 15 minutes. Close other heavy apps and plug the Mac in. It needs MTPLX 3.2 or newer. On an M1 or
+M2 Ultra it also tries a kernel that is off there until somebody has measured it. It asks the same question four times
+to see that it answers the same way each time.
 
 The result is one JSON file with numbers only: chip, memory, versions, speeds, round times, kernel names. Prompts are
 built from Python's own source files; no prompt, answer, path or user name is written. Nothing is sent anywhere.
@@ -34,11 +34,12 @@ import time
 from pathlib import Path
 
 SWITCH = "MTPLX_OLDER_GPU_KERNELS"
-#: What the server says about its kernels while it loads.
-KERNEL_LINES = (r"hyper-connection verify read[^:\n]{0,40}|expert rows rotated once[^\n]{0,90}|launch cut \w+ (?:on|off)|Block drafter loaded"
-                r"|program \w+ live: \d+ launches|moe_grouped_verify[^\n]{0,120}|the fast expert step refused[^\n]{0,90}")
+#: What the server says about its kernels while it loads, with the reason when one is refused.
+KERNEL_LINES = (r"hyper-connection verify read[^\n]{0,160}|expert rows rotated once[^\n]{0,90}|launch cut \w+ (?:on|off[^\n]{0,160})"
+                r"|\[one-read-rows\][^\n]{0,160}|Block drafter loaded|program \w+ live: \d+ launches|moe_grouped_verify[^\n]{0,200}"
+                r"|the fast expert step refused[^\n]{0,160}")
 KEEP = {"decline_counters", "round_phases_ms", "native_rounds", "accepted_by_depth", "drafted_by_depth", "executed_speculation_mode",
-        "block_draft_width_counts", "verify_width_counts", "thermal_pressure"}
+        "block_draft_width_counts", "verify_width_counts", "thermal_pressure", "one_read_rows"}
 
 
 def output(*command: str) -> str:
@@ -59,6 +60,25 @@ def machine(mtplx: str) -> dict:
         "on_ac_power": "AC Power" in output("pmset", "-g", "batt"),
         "low_power_mode": "lowpowermode 1" in re.sub(r" +", " ", output("pmset", "-g")),
     }
+
+
+def not_here(facts: dict) -> str | None:
+    """Why both ways would be the same run on this Mac, or None."""
+
+    rehearsed = re.search(r"g1[34][a-z]$", os.environ.get("MLX_METAL_GPU_ARCH", ""))  # how we rehearse an M1 on a newer Mac
+    if not re.search(r"\bM[12]\b", facts["chip"]) and not rehearsed:
+        return f"This check is for M1 and M2 Macs. On {facts['chip'] or 'this Mac'} MTPLX does not use the kernels it compares, so there is nothing to time."
+    version = re.search(r"(\d+)\.(\d+)", facts["mtplx"])
+    if version and (int(version[1]), int(version[2])) < (3, 2):
+        return f"This check needs MTPLX 3.2 or newer, and you have {version[0]}. Please update first."
+    return None
+
+
+def kernels(console: str) -> list[str]:
+    """What the server said about its kernels, without the owner's home folder."""
+
+    said = set(re.findall(KERNEL_LINES, console.replace(str(Path.home()), "~")))
+    return [re.sub(r"program \w+ ", "program ", line) for line in sorted(said)]
 
 
 def code(tokens: int) -> str:
@@ -141,7 +161,7 @@ def visit(args, arm: str, scratch: Path, save) -> None:
         same = {"max_tokens": 120, "temperature": 0, "messages": [{"role": "user", "content": prompts()["short"]}]}
         answers = [ask(port, same) for _ in range(4)]
         first = {"repeats_agree": all(error is None for error, _ in answers) and len({mark for _, mark in answers}) == 1}
-        first["kernels"] = [re.sub(r"program \w+ ", "program ", line) for line in sorted(set(re.findall(KERNEL_LINES, console.read_text())))]
+        first["kernels"] = kernels(console.read_text())
         for name, text in prompts().items():
             time.sleep(args.rest)
             error, _ = ask(port, {"max_tokens": args.tokens, "seed": 7, "messages": [{"role": "user", "content": text}]})
@@ -163,7 +183,7 @@ def visit(args, arm: str, scratch: Path, save) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Speed check for older Apple Silicon Macs. Numbers only, nothing is sent.")
+    parser = argparse.ArgumentParser(description="Speed check for M1 and M2 Macs. Numbers only, nothing is sent.")
     parser.add_argument("--model", required=True, help="a model you use with mtplx: a Hugging Face name or a folder")
     parser.add_argument("--mtplx", default=shutil.which("mtplx"), help="the mtplx command (default: the one on your PATH)")
     parser.add_argument("--order", default="new,old,new,old", help="which kernels each visit uses")
@@ -176,6 +196,8 @@ def main() -> None:
         sys.exit("mtplx is not on your PATH; pass --mtplx /path/to/mtplx")
     result = {"machine": machine(args.mtplx), "model": args.model.rstrip("/").split("/")[-1], "rows": []}
     print(json.dumps(result["machine"], indent=1))
+    if why := not_here(result["machine"]):
+        sys.exit(why)
     args.switch = "ultra" if "Ultra" in result["machine"]["chip"] else "1"
 
     def save(row: dict) -> None:
