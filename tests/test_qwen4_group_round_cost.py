@@ -252,7 +252,10 @@ def test_a_stream_in_another_script_takes_its_group_back_to_every_word(monkeypat
     sampled, greedy, open_ended = (False, 1.0, 20, 0.95, 0.0), (True, 0.0, 0, 1.0, 0.0), (False, 1.0, 0, 1.0, 0.0)
     assert runner._drafts_short(streams, (sampled, greedy))
     assert not runner._drafts_short(streams, (sampled, open_ended))  # its law needs every word
-    streams[1].extra["committed_tokens"] += [500] * 8
+    for stream in streams:
+        stream.extra["committed_tokens"] += [500] * 12  # a fifth of the window: the rare names of ordinary code
+    assert runner._drafts_short(streams, (sampled, greedy))
+    streams[1].extra["committed_tokens"] += [500] * 40  # another script
     assert not runner._drafts_short(streams, (sampled, greedy))
     streams[1].extra["committed_tokens"] += [5] * 64
     assert runner._drafts_short(streams, (sampled, greedy))
