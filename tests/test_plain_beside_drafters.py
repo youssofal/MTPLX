@@ -189,14 +189,14 @@ def test_a_plain_stream_that_cannot_be_saved_costs_the_other_plain_one_nothing(m
     state, slot = group.streams.pop(PLAIN)
     slot.stop_reason = slot.error = None
     state.extra.update(slot_ref=slot, capture_final_state=True, commit_final_state=False)
-    copy, tries = qwen4_exp._pages_to_rows, iter([True])
+    leave, tries = qwen4_exp.extract_qwen4_slot_cache, iter([True])
 
-    def out_of_memory_once(*args):
+    def out_of_memory_once(*args, **kwargs):
         if next(tries, False):
             raise RuntimeError("[malloc] Unable to allocate")
-        return copy(*args)
+        return leave(*args, **kwargs)
 
-    monkeypatch.setattr(qwen4_exp, "_pages_to_rows", out_of_memory_once)
+    monkeypatch.setattr(qwen4_exp, "extract_qwen4_slot_cache", out_of_memory_once)
     group.driver.free_slot_state_fn(state)
     assert slot.metadata["session_save_skipped"]
     group.rounds(2)

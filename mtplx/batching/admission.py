@@ -489,7 +489,7 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         return live_rows, shared_pages, private_pages
 
     def detach_peak(self, slots: list[Any], merged: list[Any]) -> int:
-        """The pool leaves layer by layer as its rows become private."""
+        """A group that splits up copies nothing: its chats stay in the pools and take turns there."""
         is_paged, actually_shared = self._uses_paged_layout(merged)
         merged_is_paged = any(
             isinstance(getattr(s, "metadata", None), dict)
@@ -511,7 +511,7 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         )
         store_rows = shared_pages * pg
         fixed_lanes = max(len(slots), self._effective_batch_lanes(merged))
-        rows = -(-(held + private_pages * pg) // self.layers) + parked_private_rows + store_rows
+        rows = -(-held // self.layers) + parked_private_rows + store_rows
         return rows * self.bytes_per_row + fixed_lanes * self.fixed_bytes
 
     def peak(

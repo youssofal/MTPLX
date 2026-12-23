@@ -7083,6 +7083,9 @@ class GenerationFinalState:
     # ONLY on the terminal-stop path (zero full-history copy on ordinary turns).
     captured_content_token_ids: tuple[int, ...] | None = None
     captured_physical_offset: int | None = None
+    # Tokens at the end of the answer that ``final_trunk_cache`` has not read yet: an agent that
+    # hit its limit beside others leaves without another pass of the model.
+    unread_tail_tokens: int = 0
     terminal_stop_token_id: int | None = None
     pre_stop_state: PreStopBoundaryState | None = None
     vision_pad_count: int = 0
