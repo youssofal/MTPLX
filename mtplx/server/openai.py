@@ -11166,6 +11166,35 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
             "content_block_stop", {"type": "content_block_stop", "index": index}
         )
 
+    def sign_of_life() -> list[str]:
+        """An event that says nothing, on the block that is open now."""
+        nonlocal active_thinking_index, next_block_index, opened_any_block
+        events: list[str] = []
+        if active_text_index is not None:
+            index, delta = active_text_index, {"type": "text_delta", "text": ""}
+        elif active_thinking_index is None and opened_tool_block:
+            index, delta = next_block_index - 1, {"type": "input_json_delta", "partial_json": ""}
+        else:
+            if active_thinking_index is None:
+                active_thinking_index = next_block_index
+                next_block_index += 1
+                opened_any_block = True
+                events.append(
+                    start_content_block(
+                        active_thinking_index,
+                        {"type": "thinking", "thinking": "", "signature": "mtplx-reasoning"},
+                    )
+                )
+            index, delta = active_thinking_index, {"type": "thinking_delta", "thinking": ""}
+        events.append(
+            _anthropic_sse(
+                "content_block_delta",
+                {"type": "content_block_delta", "index": index, "delta": delta},
+            )
+        )
+        return events
+
+    quiet_since = time.perf_counter()
     try:
         async for data in _iter_sse_data(body_iterator):
             if data.startswith(":"):
@@ -11185,27 +11214,8 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                 # the model's own reasoning (which streams first on
                 # thinking-default models) continues seamlessly in the
                 # same block once prefill completes.
-                if active_thinking_index is None and active_text_index is None:
-                    active_thinking_index = next_block_index
-                    next_block_index += 1
-                    opened_any_block = True
-                    yield start_content_block(
-                        active_thinking_index,
-                        {
-                            "type": "thinking",
-                            "thinking": "",
-                            "signature": "mtplx-reasoning",
-                        },
-                    )
-                if active_thinking_index is not None:
-                    yield _anthropic_sse(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": active_thinking_index,
-                            "delta": {"type": "thinking_delta", "thinking": ""},
-                        },
-                    )
+                for event in sign_of_life():
+                    yield event
                 continue
             if data == "[DONE]":
                 break
@@ -11241,12 +11251,23 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                     },
                 )
                 return
+            if (
+                payload.get("mtplx_progress") is not None
+                and time.perf_counter() - quiet_since >= SSE_KEEPALIVE_DEFAULT_INTERVAL_S
+            ):
+                # A tool call is checked whole before it is sent. A long file
+                # written through one would be minutes of silence.
+                quiet_since = time.perf_counter()
+                for event in sign_of_life():
+                    yield event
             if payload.get("usage"):
                 usage = _anthropic_usage_from_openai_usage(payload.get("usage"))
             if payload.get("mtplx_stats") is not None:
                 mtplx_stats = payload.get("mtplx_stats")
             for choice in payload.get("choices") or []:
                 delta = choice.get("delta") or {}
+                if delta:
+                    quiet_since = time.perf_counter()
                 reasoning_text = str(delta.get("reasoning_content") or "")
                 if reasoning_text:
                     if active_text_index is not None:
