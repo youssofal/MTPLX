@@ -208,7 +208,7 @@ def _sample_memory(state: Any = None) -> dict[str, Any]:
                 with suppress(Exception):
                     v3_lock.release()
     else:
-        out["engine_path"] = "inkling_streams" if getattr(state, "inkling_streams", None) is not None else ("mtp_batch" if (getattr(state, "mtp_batch_service", None) is not None or getattr(state, "inkling_mtp_batch_service", None) is not None) else ("ar_batch" if getattr(state, "ar_batch_service", None) is not None else "solo"))
+        out["engine_path"] = state.inkling_streams.lane if getattr(state, "inkling_streams", None) is not None else ("mtp_batch" if (getattr(state, "mtp_batch_service", None) is not None or getattr(state, "inkling_mtp_batch_service", None) is not None) else ("ar_batch" if getattr(state, "ar_batch_service", None) is not None else "solo"))
     return out
 
 

@@ -14,7 +14,7 @@ random-number state, stop state, and logical KV ownership.
 
 | Value | Behavior |
 |---|---|
-| `serial` | The default. Requests normally run one at a time. Qwen4 can batch compatible requests automatically and Inkling 2 Mini can share rounds across streams. Mistral 5 Nano answers one request at a time. |
+| `serial` | The default. Requests normally run one at a time. Qwen4 can batch compatible requests automatically and Inkling 2 Mini can share rounds across streams. Mistral 5 Nano chats write in turns, one round each, and a new prompt is read in short stretches between them. |
 | `cooperative` | Interleave independently owned request work where the backend supports it |
 | `ar_batch` | Batch target-only autoregressive decode on a compatible backend |
 | `mtp_batch` | Batch native-MTP decode using a model-specific installed MTP lane |
@@ -111,9 +111,12 @@ completion, including any time in the queue.
 
 ## Mistral 5 Nano
 
-Mistral 5 Nano answers one request at a time. Several agents can use the same
-server, but a request that arrives while another one is answered waits for its
-turn.
+Several chats write in turns: each writes one round, then the next one does.
+A new prompt is read in short stretches with a round for the writing chats in
+between, so nobody waits for somebody else's whole answer. The total speed is
+that of one chat. The memory plan decides how many chats are open at once, and
+the server says the number when it starts. A request with `logit_bias` or
+`repetition_penalty` is still answered in one go while the others wait.
 
 ## Backend implementations
 
