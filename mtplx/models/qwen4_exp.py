@@ -8982,13 +8982,18 @@ def regroup_by_layer(change: Callable[..., list[Any]], *sources: list[Any]) -> l
     that stay are written in place, and requests that join, leave or split a group never hold
     more than one layer twice.
     """
-    layers = []
+    layers, pending = [], []
     for i in range(len(sources[0])):
         made = change(*([source[i]] for source in sources))
         for source in sources:
             source[i] = None
-        mx.eval([a for entry in made for a in qwen4_cache_arrays(entry)])
         layers.append(made)
+        pending += [a for entry in made for a in qwen4_cache_arrays(entry)]
+        # Recurrent layers hold a fixed few megabytes, so they go along with the next attention layer.
+        if not all(entry is None or isinstance(entry, ArraysCache) for entry in made):
+            mx.eval(pending)
+            pending = []
+    mx.eval(pending)
     return [list(cache) for cache in zip(*layers)]
 
 
