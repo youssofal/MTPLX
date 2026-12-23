@@ -72,7 +72,7 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "moe_down_paired": 0,
     "moe_down_live": 0,
     "moe_prompt_panel": 0,
-    "moe_prompt_rows": 0,
+    "moe_prompt_blocks": 0,
     "moe_gather_qmm_unsorted": 0,
     "moe_gather_qmm_sorted": 0,
     "moe_weighted_sum_rmsnorm": 0,
@@ -242,18 +242,17 @@ def _kernel_rows():
 
 
 @lru_cache(maxsize=2)
-def _kernel_down_columns(by_pick: bool = False):
+def _kernel_down_columns():
     return mx.fast.metal_kernel(
-        name="nc_moe_mxfp4_down_columns" + ("_sorted" if by_pick else ""),
-        input_names=["h_in", "w_cols", "s_cols", "experts"] + (["picks"] if by_pick else []),
+        name="nc_moe_mxfp4_down_columns",
+        input_names=["h_in", "w_cols", "s_cols", "experts"],
         output_names=["y_out"],
         header=_load_moe_header(True),
-        source=f"""
+        source="""
           threadgroup float part[8 * 256];
           threadgroup uint lists[8 * 128];
-          const uint pick = threadgroup_position_in_grid.y;
           nemochonk_moe::moe_mxfp4_down_columns_impl<BF>(
-              part, lists, h_in, w_cols, s_cols, experts, y_out, K, N, {"picks[pick]" if by_pick else "pick"},
+              part, lists, h_in, w_cols, s_cols, experts, y_out, K, N,
               threadgroup_position_in_grid.xy, thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
@@ -308,36 +307,23 @@ def _kernel_prompt_tiles():
     )
 
 
-@lru_cache(maxsize=1)
-def _kernel_prompt_rows():
-    return mx.fast.metal_kernel(
-        name="nc_moe_prompt_rows",
-        input_names=["x", "weights", "scales", "tiles"],
-        output_names=["out"],
-        header=_load_moe_header(True),
-        source="""
-          nemochonk_moe::moe_prompt_rows_impl<BF, CODED, K, N, ACT>(
-              x, weights, scales, tiles, out, as_type<float>(uint(CLAMP)), ROUND,
-              threadgroup_position_in_grid.xy, simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
-        """,
+@lru_cache(maxsize=2)
+def _kernel_prompt(tensor_units: bool):
+    name, setup, shape = (
+        ("panel", "threadgroup bfloat staged[4 * 1024]; threadgroup float scales[4 * 32];", "staged, scales")
+        if tensor_units
+        else ("blocks", "threadgroup float staged[2 * 1024], inputs[2 * 1024], scales[2 * 32];", "staged, inputs, scales")
     )
-
-
-@lru_cache(maxsize=1)
-def _kernel_prompt_panel():
     return mx.fast.metal_kernel(
-        name="nc_moe_prompt_panel",
+        name=f"nc_moe_prompt_{name}",
         input_names=["x", "weights", "exponents", "tiles", "picks"],
         output_names=["out"],
-        header=_load_moe_header(False),
-        source="""
-          threadgroup bfloat staged[4 * 1024];
-          threadgroup float scales[4 * 32];
-          nemochonk_moe::moe_prompt_panel_impl<K, N, CODED, COLUMNS, ACT, BY_PICK>(
-              staged, scales, x, weights, exponents, tiles, picks, out,
-              as_type<float>(uint(CLAMP)), ROUND, threadgroup_position_in_grid.xy,
-              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        header=_load_moe_header(not tensor_units),
+        source=f"""
+          {setup}
+          nemochonk_moe::moe_prompt_{name}_impl<K, N, {"" if tensor_units else "BF, "}CODED, COLUMNS, ACT, BY_PICK>(
+              {shape}, x, weights, exponents, tiles, picks, out, as_type<float>(uint(CLAMP)), ROUND,
+              threadgroup_position_in_grid.xy, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
     )
 
@@ -549,8 +535,8 @@ def moe_build_paired_worklist(
     return w_eid, w_cnt, w_rows, w_picks
 
 
-def moe_sort_picks(topk_ids: mx.array, num_experts: int) -> tuple[mx.array, mx.array, mx.array]:
-    """Picks ``[P]`` in expert order, the expert of each, and where every expert's begin ``[E + 1]``."""
+def moe_sort_picks(topk_ids: mx.array, num_experts: int) -> tuple[mx.array, mx.array]:
+    """Picks ``[P]`` in expert order, and where every expert's begin ``[E + 1]``."""
     flat = topk_ids.reshape(-1).astype(mx.uint32)
     P = int(flat.shape[0])
     sorted_picks = mx.argsort(flat).astype(mx.uint32)
@@ -567,7 +553,7 @@ def moe_sort_picks(topk_ids: mx.array, num_experts: int) -> tuple[mx.array, mx.a
         output_shapes=[(E + 1,)],
         output_dtypes=[mx.uint32],
     )[0]
-    return sorted_picks, sorted_experts, offsets
+    return sorted_picks, offsets
 
 
 def _layout(weight: mx.array) -> tuple[int, int, int, bool, bool]:
@@ -622,7 +608,6 @@ class PromptPlan(NamedTuple):
     """A wide pass sorted by expert, for :func:`moe_prompt_experts`."""
 
     rows: mx.array  # [P + 16] the input row of every pick, padded
-    experts: mx.array  # [P] its expert
     picks: mx.array  # [P] where its output goes
     tiles: mx.array  # [tiles, 3] expert, first sorted row, rows
 
@@ -630,9 +615,9 @@ class PromptPlan(NamedTuple):
 def moe_prompt_tiles(offsets: mx.array, num_experts: int, picks: int) -> mx.array:
     """Tiles from where each expert's rows begin (``[E + 1]``).
 
-    Up to 64 rows share one read of an expert on tensor units, up to 16 without them.
+    Up to 64 rows share one read of an expert on tensor units, up to 32 without them.
     """
-    height = 64 if nax_detect.nax_available() else 16
+    height = 64 if nax_detect.nax_available() else 32
     capacity = min(picks, num_experts + picks // height)
     _ROUTE_COUNTERS["moe_prompt_tiles"] += 1
     return _kernel_prompt_tiles()(
@@ -647,12 +632,12 @@ def moe_prompt_tiles(offsets: mx.array, num_experts: int, picks: int) -> mx.arra
 def moe_prompt_plan(topk_ids: mx.array, num_experts: int) -> PromptPlan:
     """Sort the picks ``[T, top_k]`` of a wide pass by expert, on the GPU."""
     T, top_k = (int(v) for v in topk_ids.shape)
-    picks, experts, offsets = moe_sort_picks(topk_ids, num_experts)
+    picks, offsets = moe_sort_picks(topk_ids, num_experts)
     rows = mx.concatenate([picks // top_k, mx.zeros((_TILE_STEP,), dtype=mx.uint32)])
-    return PromptPlan(rows, experts, picks, moe_prompt_tiles(offsets, num_experts, T * top_k))
+    return PromptPlan(rows, picks, moe_prompt_tiles(offsets, num_experts, T * top_k))
 
 
-def _run_panel(
+def _run_sorted(
     x: mx.array,
     weight: mx.array,
     scales: mx.array,
@@ -663,18 +648,22 @@ def _run_panel(
     clamp_scale: float = 16.0,
     round_clamped_io: bool = True,
 ) -> mx.array:
-    """One multiply of a wide pass on tensor units, from inputs in the plan's order.
+    """One multiply of a wide pass, from inputs in the plan's order.
 
     The outputs stay in that order, padded like the inputs, or go to their picks.
     """
+    tensor_units = nax_detect.nax_available()
     _, N, K, coded, columns = _layout(weight)
     rows = int(plan.picks.shape[0]) + (0 if by_pick else _TILE_STEP)
-    _ROUTE_COUNTERS["moe_prompt_panel"] += 1
-    return _kernel_prompt_panel()(
-        inputs=[x, weight, _as_scales_u8(scales), plan.tiles, plan.picks],
+    threads = 128 if tensor_units else 64
+    bf16 = bool(_io_is_bf16(x.dtype))
+    _ROUTE_COUNTERS["moe_prompt_panel" if tensor_units else "moe_prompt_blocks"] += 1
+    return _kernel_prompt(tensor_units)(
+        inputs=[x if tensor_units else x.view(mx.uint16), weight, _as_scales_u8(scales), plan.tiles, plan.picks],
         template=[
             ("K", K),
             ("N", N),
+            ("BF", bf16),
             ("CODED", coded),
             ("COLUMNS", columns),
             ("ACT", act),
@@ -682,53 +671,20 @@ def _run_panel(
             ("CLAMP", _float_to_u32(clamp_scale)),
             ("ROUND", round_clamped_io),
         ],
-        grid=((N + 127) // 128 * 128, int(plan.tiles.shape[0]), 1),
-        threadgroup=(128, 1, 1),
+        grid=((N + threads - 1) // threads * threads, int(plan.tiles.shape[0]), 1),
+        threadgroup=(threads, 1, 1),
         output_shapes=[(rows, N)],
         output_dtypes=[mx.uint16],
     )[0].view(x.dtype)
 
 
-def _run_prompt_rows(
-    x: mx.array,
-    weight: mx.array,
-    scales: mx.array,
-    plan: PromptPlan,
-    *,
-    act: bool,
-    clamp_scale: float = 16.0,
-    round_clamped_io: bool = True,
-) -> mx.array:
-    """One multiply of a wide pass on any Mac, inputs and outputs in the plan's order, padded."""
-    _, N, K, coded, _ = _layout(weight)
-    _ROUTE_COUNTERS["moe_prompt_rows"] += 1
-    return _kernel_prompt_rows()(
-        inputs=[x.astype(mx.float32), weight, _as_scales_u8(scales), plan.tiles],
-        template=[
-            ("BF", bool(_io_is_bf16(x.dtype))),
-            ("CODED", coded),
-            ("K", K),
-            ("N", N),
-            ("ACT", act),
-            ("CLAMP", _float_to_u32(clamp_scale)),
-            ("ROUND", round_clamped_io),
-        ],
-        grid=((N + 15) // 16 * 128, int(plan.tiles.shape[0]), 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(int(plan.rows.shape[0]), N)],
-        output_dtypes=[mx.uint16],
-    )[0].view(x.dtype)
-
-
-def _run_columns(
-    h: mx.array, weight: mx.array, scales: mx.array, experts: mx.array, picks: Optional[mx.array] = None
-) -> mx.array:
-    """mxDown one input at a time, reading only its live channels. ``picks``: where each output goes."""
+def _run_columns(h: mx.array, weight: mx.array, scales: mx.array, experts: mx.array) -> mx.array:
+    """mxDown one input at a time, reading only its live channels."""
     _, N, K, _, _ = _layout(weight)
     P = int(experts.shape[0])
     _ROUTE_COUNTERS["moe_down_live"] += 1
-    return _kernel_down_columns(picks is not None)(
-        inputs=[_as_u16_contiguous(h, h.dtype), weight, scales, experts] + ([picks] if picks is not None else []),
+    return _kernel_down_columns()(
+        inputs=[_as_u16_contiguous(h, h.dtype), weight, scales, experts],
         template=[("K", K), ("N", N), ("BF", bool(_io_is_bf16(h.dtype)))],
         grid=(N, P, 1),
         threadgroup=(256, 1, 1),
@@ -748,30 +704,12 @@ def moe_prompt_experts(
     clamp_scale: float = 16.0,
     round_clamped_io: bool = True,
 ) -> mx.array:
-    """Both multiplies of a wide pass, each expert read once for many rows: ``[P, 768]``.
-
-    Without tensor units every row keeps the bits it has when it is decoded alone.
-    """
+    """Both multiplies of a wide pass, each expert read once for many rows: ``[P, 768]``."""
     hidden = _run_sorted(
         mx.take(z, plan.rows, axis=0), _expert_words(w1_packed), w1_scales, plan,
         act=True, by_pick=False, clamp_scale=clamp_scale, round_clamped_io=round_clamped_io,
     )
     return _run_sorted(hidden, _expert_words(w2_packed), w2_scales, plan, act=False, by_pick=True)
-
-
-def _run_sorted(
-    x: mx.array, weight: mx.array, scales: mx.array, plan: PromptPlan, *, act: bool, by_pick: bool, **clamp
-) -> mx.array:
-    """One multiply of a wide pass on whatever this Mac does it best with."""
-    if nax_detect.nax_available():
-        return _run_panel(x, weight, scales, plan, act=act, by_pick=by_pick, **clamp)
-    if _layout(weight)[-1] and by_pick:
-        return _run_columns(x, weight, scales, plan.experts, plan.picks)
-    out = _run_prompt_rows(x, weight, scales, plan, act=act, **clamp)
-    if not by_pick:
-        return out
-    out = out[:-_TILE_STEP]
-    return mx.put_along_axis(mx.zeros_like(out), plan.picks[:, None], out, axis=0)
 
 
 def _run_wide(

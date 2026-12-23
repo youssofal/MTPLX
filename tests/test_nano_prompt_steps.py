@@ -9,7 +9,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mtplx import generation
+from mtplx import generation, nax_detect
+from mtplx.kernels import nemochonk_dsa as dsa
 from mtplx.kernels import nemochonk_gdp as gdp
 from mtplx.models import nemochonk as nano
 from tests.test_v33_n11_nemochonk_cell4_fixes import _make_random_nano, _tiny_nano_args
@@ -218,3 +219,43 @@ def test_a_saved_chat_reads_its_new_tokens_in_as_few_steps(model, monkeypatch, n
     assert len(cut_steps) > len(steps)
     assert kept == cut_kept and {len(prompt) - 5, len(prompt) - 1} <= set(kept)
     assert np.allclose(logits, cut_logits, atol=0.05)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("rows, queries", [(300, 300), (2100, 64), (2100, 45)])
+def test_queries_that_share_the_rows_attend_as_exactly_as_alone(monkeypatch, dtype: mx.Dtype, rows: int, queries: int) -> None:
+    """Lists with gaps, a query that picked one row and one that picked none, against 64-bit arithmetic."""
+    if not nax_detect.nax_hardware_available():
+        pytest.skip("needs tensor units")
+    rng = np.random.default_rng(rows + queries)
+    draw = lambda *shape: mx.array((rng.standard_normal(shape) * 1.3).astype(np.float32)).astype(dtype)
+    q, cache = draw(queries, 16, 256), dsa.dsa_kv_fp8_quant(draw(rows, 256), draw(rows, 256))
+    positions = np.arange(rows - queries, rows, dtype=np.int32)
+    picks = None
+    if rows > 2048:
+        picks = np.stack([rng.permutation(rows)[:512] for _ in range(queries)]).astype(np.int32)
+        picks[1, 1:], picks[2] = -1, -1
+        picks[1, 0] = 7
+    given = {"topk_indices": None if picks is None else mx.array(picks), "kv_len": rows}
+    dsa.reset_route_counters()
+    shared = dsa.dsa_sparse_mqa_attend(q, cache, mx.array(positions), **given)
+    assert dsa.route_counters()["dsa_shared_attend"] == 1
+    monkeypatch.setattr(dsa, "_SHARED_MAX_ROWS", 0)
+    alone = dsa.dsa_sparse_mqa_attend(q, cache, mx.array(positions), **given)
+    assert dsa.route_counters()["dsa_shared_attend"] == 1
+
+    raw = np.array(cache)
+    code, scale = raw[:, :512].astype(np.int32), np.ascontiguousarray(raw[:, 512:]).view(np.float32).astype(np.float64)
+    exponent, mantissa = code >> 3 & 15, code & 7
+    kv = np.where(exponent > 0, np.exp2(exponent - 7.0) * (1 + mantissa / 8), np.exp2(-6.0) * mantissa / 8)
+    kv = kv * np.where(code & 128, -1.0, 1.0) * np.repeat(scale, 128, axis=1)
+    want = np.zeros((queries, 16, 256))
+    for i in range(queries):
+        seen = np.arange(positions[i] + 1) if picks is None else picks[i][(picks[i] >= 0) & (picks[i] <= positions[i])]
+        if len(seen):
+            score = np.array(q[i].astype(mx.float32), dtype=np.float64) @ kv[seen, :256].T / 16
+            share = np.exp(score - score.max(1, keepdims=True))
+            want[i] = share / share.sum(1, keepdims=True) @ kv[seen, 256:]
+    off = lambda got: np.sqrt(((_values(got).astype(np.float64) - want) ** 2).mean() / (want**2).mean())
+    assert off(shared) < max(2e-4, 1.05 * off(alone))
+    assert picks is None or not np.any(_values(shared[2]))

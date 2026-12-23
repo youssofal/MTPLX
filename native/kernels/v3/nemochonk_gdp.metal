@@ -542,6 +542,30 @@ inline void gdp_token_keys_impl(
   out[unit].beta = float4(beta[unit * 3u], beta[unit * 3u + 1u], beta[unit * 3u + 2u], 0.f);
 }
 
+// What one token brings to `Rows` state rows, the lane's part of it.
+template <bool BF, uint Rows>
+struct NcToken {
+  float4 k0, k1, k2, qv, unit, cross, read, beta;
+  float3 value[Rows];
+
+  inline void load(const device ushort* key, const device ushort* query, const device ushort* values,
+                   const device GdpTokenKeys& keys, uint Dv, uint lane) {
+    k0 = nc_load4<BF>(key, lane);
+    k1 = nc_load4<BF>(key + 128u, lane);
+    k2 = nc_load4<BF>(key + 256u, lane);
+    qv = nc_load4<BF>(query, lane);
+    unit = keys.unit;
+    cross = keys.cross;
+    read = keys.read;
+    beta = keys.beta;
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r)
+      value[r] = float3(nc_load16(values, r, BF), nc_load16(values, Dv + r, BF), nc_load16(values, 2u * Dv + r, BF));
+  }
+};
+
+// Every token waits for the state of the one before, and its own numbers come from memory: they are
+// asked for one token ahead, so the wait for them passes while the token before is worked out.
 // Grid: B x heads by ceil(Dv / (4 kRecurrenceRows)), 128 threads.
 template <bool BF, uint Dv>
 inline void gdp_recurrence_impl(
@@ -556,25 +580,24 @@ inline void gdp_recurrence_impl(
   float4 s[Rows];
   #pragma unroll
   for (uint r = 0; r < Rows; ++r) s[r] = from[r * 32u + lane];
+  NcToken<BF, Rows> now, next;
+  next.load(k + first * 384u, q + first * 128u, v + first * (3u * Dv) + row, keys[first], Dv, lane);
   #pragma clang loop unroll(disable)
   for (uint t = 0; t < tokens; ++t) {
-    const uint unit = first + t * heads;
-    const device ushort* key = k + unit * 384u;
-    const device ushort* value = v + unit * (3u * Dv) + row;
-    const float4 k0 = nc_load4<BF>(key, lane), k1 = nc_load4<BF>(key + 128u, lane), k2 = nc_load4<BF>(key + 256u, lane);
-    const float4 qv = nc_load4<BF>(q + unit * 128u, lane);
-    const float4 one = keys[unit].unit, cross = keys[unit].cross, read = keys[unit].read;
-    const float3 gain = one.xyz * keys[unit].beta.xyz;
+    now = next;
+    const uint unit = first + t * heads, ahead = first + min(t + 1u, tokens - 1u) * heads;
+    next.load(k + ahead * 384u, q + ahead * 128u, v + ahead * (3u * Dv) + row, keys[ahead], Dv, lane);
+    const float4 one = now.unit, cross = now.cross, read = now.read;
+    const float3 gain = one.xyz * now.beta.xyz;
     const float a = cross.w;
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) {
-      const float4 p = a * simd_sum(float4(dot(s[r], k0), dot(s[r], k1), dot(s[r], k2), dot(s[r], qv)));
-      const float v0 = nc_load16(value, r, BF), v1 = nc_load16(value, Dv + r, BF), v2 = nc_load16(value, 2u * Dv + r, BF);
-      const float w0 = gain.x * (v0 - one.x * p.x);
-      const float w1 = gain.y * (v1 - one.y * fma(w0, cross.x, p.y));
-      const float w2 = gain.z * (v2 - one.z * fma(w1, cross.z, fma(w0, cross.y, p.z)));
+      const float4 p = a * simd_sum(float4(dot(s[r], now.k0), dot(s[r], now.k1), dot(s[r], now.k2), dot(s[r], now.qv)));
+      const float w0 = gain.x * (now.value[r].x - one.x * p.x);
+      const float w1 = gain.y * (now.value[r].y - one.y * fma(w0, cross.x, p.y));
+      const float w2 = gain.z * (now.value[r].z - one.z * fma(w1, cross.z, fma(w0, cross.y, p.z)));
       if (lane == 0u) y[unit * Dv + row + r] = one.w * fma(w2, read.z, fma(w1, read.y, fma(w0, read.x, p.w)));
-      s[r] = fma(w2, k2, fma(w1, k1, fma(w0, k0, a * s[r])));
+      s[r] = fma(w2, now.k2, fma(w1, now.k1, fma(w0, now.k0, a * s[r])));
     }
   }
   device float4* to = reinterpret_cast<device float4*>(s_out) + (tgid.x * Dv + row) * 32u;

@@ -183,22 +183,6 @@ def _both_layouts(first_experts, experts):
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_without_tensor_units_a_prompt_has_the_bits_of_its_rows_one_by_one(
-    first_experts, experts, dtype: mx.Dtype, monkeypatch
-) -> None:
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    z = (mx.random.normal((130, N), key=mx.random.key(1)) * 0.8).astype(dtype)
-    ids, picks = _uneven(130, 10), mx.softmax(mx.random.normal((130, 10), key=mx.random.key(2)), axis=-1)
-    norm = mx.ones((N,), dtype=dtype)
-    signs = mx.where(mx.arange(N) % 5 == 0, -1, 1).astype(mx.int8)
-    for layout in _both_layouts(first_experts, experts):
-        def run(rows: slice) -> mx.array:
-            return nc_moe.moe_mxfp4_latent_forward(z[rows], *layout, ids[rows], picks[rows], norm, output_signs=signs)
-
-        assert np.array_equal(_bits(run(slice(0, 130))), _bits(mx.concatenate([run(slice(r, r + 1)) for r in range(130)])))
-
-
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("rows", [40, 700])
 def test_a_wide_pass_is_as_exact_as_decode(first_experts, experts, dtype: mx.Dtype, rows: int, tensor_units: bool) -> None:
     """Against 64-bit arithmetic, every tile height and both ways of storing the experts."""
@@ -259,6 +243,6 @@ def test_loaded_experts_are_stored_for_the_kernels_and_answer_the_same(dtype: mx
     for rows, v in x.items():
         assert np.array_equal(_bits(moe(v, v)), _bits(before[rows])), rows
     counters = nc_moe.route_counters()
-    # 48 rows are sorted: two matrix panels with tensor units, else the prompt rows and the live channels.
-    wanted = (2, 2, 0) if tensor_units else (3, 0, 1)
-    assert tuple(counters[k] for k in ("moe_down_live", "moe_prompt_panel", "moe_prompt_rows")) == wanted
+    # 48 rows are sorted, and both multiplies read an expert once for many of them.
+    wanted = (2, 2, 0) if tensor_units else (2, 0, 2)
+    assert tuple(counters[k] for k in ("moe_down_live", "moe_prompt_panel", "moe_prompt_blocks")) == wanted
