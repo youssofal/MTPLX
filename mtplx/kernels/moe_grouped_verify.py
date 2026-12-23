@@ -121,6 +121,11 @@ _PACKING_ATTR = "_mtplx_moe_grouped_packing"
 _GEOM_ATTR = "_mtplx_moe_grouped_geom"
 _DTYPE_ATTR = "_mtplx_moe_grouped_dtype"
 _DOWN_MODE_ATTR = "_mtplx_moe_grouped_down_mode"
+#: Widths above ``PIECE`` that have been through their check, whatever it said.
+_CHECKED_ATTR = "_mtplx_moe_grouped_checked"
+#: Every width up to here is checked when the model loads. A wider one is the idle server's to check
+#: (``batching/group_rehearsal.py``): on 4-bit experts that takes seconds, and nobody waits for it.
+PIECE = 16
 _VIEW1_ATTR = "_mtplx_moe_grouped_view1"
 _STAGED_NAX_ROWS_ATTR = "_mtplx_moe_staged_nax_rows"
 _STAGED_NAX_OK_ATTR = "_mtplx_moe_staged_nax_ok"
@@ -9749,8 +9754,12 @@ def extend(
     rows: tuple[int, ...],
     down_mode: Optional[str] = None,
     proofs=None,
+    should_stop=None,
 ) -> dict[str, Any]:
-    """Prove additional widths on already-bound layers and append passing ones."""
+    """Prove additional widths on already-bound layers and append passing ones.
+
+    ``should_stop`` is asked before every layer. The report then says ``stopped``; the layers that are
+    through stay so, and the next call goes on with the rest."""
 
     layers_t = tuple(layers)
     asked = tuple(sorted({int(r) for r in rows}))
@@ -9778,7 +9787,11 @@ def extend(
         prev_snax_decl = dict(getattr(block, _STAGED_NAX_DECLINED_ATTR, None) or {})
         prev_wfr_rows = _existing_wide_fused_route_rows(block)
         prev_wfr_decl = dict(getattr(block, _WIDE_FUSED_ROUTE_DECLINED_ATTR, None) or {})
-        missing = tuple(r for r in asked if r not in existing)
+        missing = tuple(r for r in asked if not checked(block, r))
+        if missing and should_stop is not None and should_stop():
+            report["stopped"] = True
+            common_bound_rows = common_staged_nax_rows = None  # not every layer was looked at
+            break
         if not missing:
             common_bound_rows = (
                 set(existing) if common_bound_rows is None else (common_bound_rows & set(existing))
@@ -9793,6 +9806,7 @@ def extend(
         if hasattr(block, _STAGED_NAX_ROWS_ATTR):
             setattr(block, _STAGED_NAX_ROWS_ATTR, None)
         sub = install([layer], rows=missing, down_mode=eff_mode, proofs=proofs)
+        setattr(block, _CHECKED_ATTR, frozenset(getattr(block, _CHECKED_ATTR, None) or ()) | set(missing))
         added = tuple(getattr(block, _ATTR, None) or ())
         added_snax_rows = _existing_staged_nax_rows(block, added)
         added_snax_decl = dict(getattr(block, _STAGED_NAX_DECLINED_ATTR, None) or {})
@@ -9885,6 +9899,38 @@ def serves(block: Any, rows: Optional[int] = None, dtype: Any = None) -> bool:
     return launch_cuts.on_gpu()
 
 
+def checked(block: Any, rows: int) -> bool:
+    """Whether this width has been through its check here, passed or refused."""
+
+    return int(rows) in (getattr(block, _ATTR, None) or ()) or int(rows) in (getattr(block, _CHECKED_ATTR, None) or ())
+
+
+def serves_in_pieces(block: Any, rows: int, dtype: Any = None) -> bool:
+    """Whether a wide check can run ``PIECE`` rows at a time on the kernels proven at load."""
+
+    rest = int(rows) % PIECE
+    return PIECE < int(rows) <= MAX_ROWS and serves(block, PIECE, dtype) and (not rest or serves(block, rest, dtype))
+
+
+def in_pieces(
+    block: Any,
+    x: mx.array,
+    hyper: Optional[mx.array] = None,
+    inject: Optional[mx.array] = None,
+    *,
+    down_mode: str = "auto",
+) -> mx.array:
+    """A wide check on the kernels proven at load, ``PIECE`` rows at a time. No row depends on another, so
+    these are the bits the same rows get in a narrow check."""
+
+    flat = [a if a is None else a.reshape(1, -1, a.shape[-1]) for a in (x, hyper, inject)]
+    parts = [
+        forward(block, *(a if a is None else a[:, first : first + PIECE] for a in flat), down_mode=down_mode)
+        for first in range(0, int(flat[0].shape[1]), PIECE)
+    ]
+    return mx.concatenate(parts, axis=1).reshape(*(x if hyper is None else hyper).shape)
+
+
 def reset_state() -> None:
     _ENGAGED.clear()
     _REPORT.clear()
@@ -9968,6 +10014,7 @@ __all__ = [
     "SUPPORTED_DTYPES",
     "SUPPORTED_GROUPS",
     "can_fold_route",
+    "checked",
     "extend",
     "folded_route_glu_shared",
     "forward",
@@ -9983,6 +10030,7 @@ __all__ = [
     "grouped_routed_glu",
     "grouped_routed_glu_shared",
     "grouped_routed_glu_standalone_metal",
+    "in_pieces",
     "install",
     "one_expert_view",
     "packing_of",
@@ -9997,6 +10045,7 @@ __all__ = [
     "route_tail_grouped_standalone_metal",
     "routed_uses_fast",
     "serves",
+    "serves_in_pieces",
     "silu_table",
     "supported",
     "wide_direct_schedule_standalone_metal",

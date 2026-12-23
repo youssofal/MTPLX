@@ -16571,9 +16571,12 @@ class DecoderLayer(nn.Module):
             step = moe_wide.forward
         elif 1 <= rows <= 64 and moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
             step = moe_grouped_verify.forward
-            how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
+        elif streams > 1 and moe_grouped_verify.serves_in_pieces(self.mlp, rows, mixed.dtype):
+            step = moe_grouped_verify.in_pieces  # nobody has checked this size yet, and a group does not wait for it
         else:
             return None
+        if step is not moe_wide.forward:
+            how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
         if defer_combine:
             return hyper, (step(self.mlp, mixed, **how), inject)
         return step(self.mlp, mixed, hyper, inject, **how)
