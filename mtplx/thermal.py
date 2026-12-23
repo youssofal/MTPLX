@@ -3310,7 +3310,15 @@ class SmartFanController:
         return max(current_level, sum(temp_c >= threshold for threshold, _ in self._steps()))
 
     def _may_take_the_fans(self) -> bool:
-        """False without a fan helper, and while somebody else's setting holds the fans."""
+        """False without fans or a fan helper, and while somebody else's setting holds the fans."""
+        from mtplx import overdrive  # overdrive imports this module
+
+        fans = overdrive.detect_fan_count(allow_subprocess=False)
+        if fans == 0 or (
+            fans is None
+            and overdrive.detect_chassis_class(allow_subprocess=False) == overdrive.CHASSIS_MACBOOK_AIR
+        ):
+            return False  # a MacBook Air: nothing to raise, so nothing to install either
         if not _resolve_live_detection(detect_thermal_control()).get("selected"):
             self._last_error = "no fan helper installed"
             self._tell_once(

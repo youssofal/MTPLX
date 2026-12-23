@@ -1675,6 +1675,7 @@ def test_smart_fan_leaves_fans_alone_that_somebody_set_by_hand(monkeypatch):
     calls: list[str] = []
     said: list[str] = []
     controller, _mac = _smart(monkeypatch, calls, quiet_start_s=0, log=said.append)
+    monkeypatch.setattr("mtplx.overdrive.detect_fan_count", lambda **_kw: 2)
     monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", _MAY_TAKE_THE_FANS)
     monkeypatch.setattr(thermal.SmartFanController, "_NOT_OURS_RECHECK_S", 0.01)
     monkeypatch.setattr(thermal, "detect_thermal_control", lambda: _FAKE_THERMALFORGE_DETECTION)
@@ -1687,10 +1688,28 @@ def test_smart_fan_leaves_fans_alone_that_somebody_set_by_hand(monkeypatch):
     assert len(said) == 1 and "set by hand" in said[0]
 
 
+def test_smart_fan_says_nothing_on_a_mac_without_fans(monkeypatch):
+    from mtplx import overdrive
+
+    calls: list[str] = []
+    said: list[str] = []
+    controller, _mac = _smart(monkeypatch, calls, quiet_start_s=0, log=said.append)
+    monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", _MAY_TAKE_THE_FANS)
+    monkeypatch.setattr(thermal, "detect_thermal_control", lambda: {"available": False, "selected": None})
+    for fans, chassis in ((0, overdrive.CHASSIS_UNKNOWN), (None, overdrive.CHASSIS_MACBOOK_AIR)):
+        monkeypatch.setattr(overdrive, "detect_fan_count", lambda fans=fans, **_kw: fans)
+        monkeypatch.setattr(overdrive, "detect_chassis_class", lambda chassis=chassis, **_kw: chassis)
+        controller.begin_request("long")
+        _time.sleep(0.05)
+        controller.end_request("long", wait_for_restore=True)
+    assert calls == [] and said == [] and controller.status()["last_error"] is None
+
+
 def test_smart_fan_without_a_fan_helper_says_so_once_and_stays_out(monkeypatch):
     calls: list[str] = []
     said: list[str] = []
     controller, _mac = _smart(monkeypatch, calls, quiet_start_s=0, log=said.append)
+    monkeypatch.setattr("mtplx.overdrive.detect_fan_count", lambda **_kw: 2)
     monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", _MAY_TAKE_THE_FANS)
     monkeypatch.setattr(thermal.SmartFanController, "_NOT_OURS_RECHECK_S", 0.01)
     monkeypatch.setattr(thermal, "detect_thermal_control", lambda: {"available": False, "selected": None})
