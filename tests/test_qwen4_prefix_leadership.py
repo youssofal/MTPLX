@@ -443,6 +443,35 @@ def test_another_saved_prefix_serves_when_the_best_one_refuses(monkeypatch, capl
         assert "used another with 640 tokens" in caplog.text
 
 
+def test_state_saved_after_joining_a_lone_stream_still_serves_the_next_agent():
+    """The lone stream drafts without the draft head, so its saved state has no draft history.
+
+    The first agent to join starts one at the join. Its own saved state then holds the whole
+    prompt but a short draft history, and refused every other agent the shared prompt.
+    """
+    shared = [1 + (i % 7) for i in range(640)]
+    with _v3_env() as env:
+        def submit(key, tail):
+            slot = env.sched.submit(
+                env.make_spec(key, shared + tail, session_id=key, tools_active=True, shared_prefix_tokens=640)
+            )
+            env.sched.run_until_idle(max_steps=100)
+            return slot
+
+        submit("lone", [10] * 40)
+        (lone,) = env.bank._entries.values()
+        lone.mtp_history_snapshot = lone.mtp_snapshot_epoch = None
+
+        assert submit("first", [11] * 60).prefix_restored_tokens == 640
+        env.bank._entries.pop(lone.token_ids)
+        (first,) = env.bank._entries.values()
+        assert first.mtp_history_snapshot is not None
+
+        env.model.prefill_calls.clear()
+        assert submit("second", [12] * 30).prefix_restored_tokens == 640
+        assert env.model.prefill_calls == [30]
+
+
 def test_eviction_recovers_clean_leadership_without_dummy_cow_poisoning():
     prompt = [2 + (i % 6) for i in range(256)]
     with _v3_env(max_lanes=4) as env:
