@@ -8,10 +8,11 @@ Wraps ``native/kernels/v3/nemochonk_moe.metal`` through ``mx.fast.metal_kernel``
   - :func:`moe_build_paired_worklist` : Zero-sync, atomic-free expert deduplication across
     ``1..32`` decode/verify rows (packs up to 4 rows sharing an expert into 1 weight read!).
   - :func:`moe_build_panel_tiles` : Compact active-tile worklist eliminating empty CSR panel TGs.
-  - :func:`moe_mxfp4_up_act` : Fused ``mxUp`` + tanh-clamped ``ReLU^2`` + vectorized ``e2m1``
-    unpack + paired-expert dedup (decode/verify) & dual-path CSR panel (M5 NAX MPP / M1-M4 SIMD).
-  - :func:`moe_mxfp4_down` : Fused ``mxDown`` + vectorized ``e2m1`` unpack + paired-expert dedup
-    & dual-path CSR panel.
+  - :func:`moe_gpu_layout` : The experts' bits and bytes placed for these kernels, once at load.
+  - :func:`moe_mxfp4_up_act` : ``mxUp`` + tanh-clamped ``ReLU^2``. One read of an expert serves
+    up to four rows (1..32 rows, every Mac); a CSR panel beyond that with tensor units.
+  - :func:`moe_mxfp4_down` : ``mxDown``. Reads only the input channels the activation left
+    above zero, about 15% of them; the same panel at prompt widths.
   - :func:`moe_weighted_sum_rmsnorm` : Fused router-weighted aggregation + post-aggregation
     learned latent RMSNorm (exact Mistral Latent MoE order!).
   - :func:`moe_mxfp4_latent_forward` : Complete routed latent MoE block ``768 -> 4096 -> 768``.
@@ -24,11 +25,11 @@ from __future__ import annotations
 import struct
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import mlx.core as mx
 
-from mtplx import nax_detect
+from mtplx import moe_sorted_gather, nax_detect
 
 __all__ = [
     "clamped_relu2_metal",
@@ -36,6 +37,7 @@ __all__ = [
     "moe_build_csr_gpu",
     "moe_build_paired_worklist",
     "moe_build_panel_tiles",
+    "moe_gpu_layout",
     "moe_mxfp4_down",
     "moe_mxfp4_latent_forward",
     "moe_mxfp4_up_act",
@@ -66,8 +68,8 @@ _ROUTE_COUNTERS: dict[str, int] = {
     "moe_panel_tiles": 0,
     "moe_up_act_paired": 0,
     "moe_down_paired": 0,
+    "moe_down_live": 0,
     "moe_panel_mpp": 0,
-    "moe_panel_simd": 0,
     "moe_gather_qmm_unsorted": 0,
     "moe_gather_qmm_sorted": 0,
     "moe_weighted_sum_rmsnorm": 0,
@@ -221,84 +223,47 @@ def _kernel_paired_worklist():
 
 
 @lru_cache(maxsize=1)
-def _kernel_up_act_paired():
+def _kernel_rows():
     return mx.fast.metal_kernel(
-        name="nc_moe_mxfp4_up_act_paired",
-        input_names=[
-            "x_in",
-            "w_packed",
-            "w_scales",
-            "work_expert_id",
-            "work_count",
-            "work_rows",
-            "work_picks",
-            "params",
-        ],
-        output_names=["h_out"],
+        name="nc_moe_mxfp4_rows",
+        input_names=["x_in", "weights", "scales", "job_expert", "job_count", "job_rows", "job_picks"],
+        output_names=["out"],
         header=_load_moe_header(True),
-        ensure_row_contiguous=True,
         source="""
-          nemochonk_moe::MoePairedDesc desc;
-          desc.num_rows = params[0];
-          desc.num_experts = params[1];
-          desc.top_k = params[2];
-          desc.max_work_items = params[3];
-          desc.K = params[4];
-          desc.N = params[5];
-          desc.flags = params[6];
-          desc.clamp_scale_bits = params[7];
-          desc.inv_clamp_scale_bits = params[8];
-          desc.io_is_bf16 = params[9];
-          desc._pad0 = 0u;
-          desc._pad1 = 0u;
-          nemochonk_moe::moe_mxfp4_up_act_paired_impl<NC_NARROW, NC_BF16>(
-              x_in, w_packed, w_scales,
-              work_expert_id, work_count, work_rows, work_picks, h_out, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
+          nemochonk_moe::moe_mxfp4_rows_impl<BF, WIDE, CODED, K, N, ACT>(
+              x_in, weights, scales, job_expert, job_count, job_rows, job_picks, out,
+              as_type<float>(uint(CLAMP)), ROUND, threadgroup_position_in_grid.xy,
+              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
     )
 
 
 @lru_cache(maxsize=1)
-def _kernel_down_paired():
+def _kernel_down_columns():
     return mx.fast.metal_kernel(
-        name="nc_moe_mxfp4_down_paired",
-        input_names=[
-            "h_in",
-            "w_packed",
-            "w_scales",
-            "router_weights",
-            "work_expert_id",
-            "work_count",
-            "work_picks",
-            "params",
-        ],
+        name="nc_moe_mxfp4_down_columns",
+        input_names=["h_in", "w_cols", "s_cols", "experts"],
         output_names=["y_out"],
         header=_load_moe_header(True),
-        ensure_row_contiguous=True,
         source="""
-          nemochonk_moe::MoePairedDesc desc;
-          desc.num_rows = params[0];
-          desc.num_experts = params[1];
-          desc.top_k = params[2];
-          desc.max_work_items = params[3];
-          desc.K = params[4];
-          desc.N = params[5];
-          desc.flags = params[6];
-          desc.clamp_scale_bits = params[7];
-          desc.inv_clamp_scale_bits = params[8];
-          desc.io_is_bf16 = params[9];
-          desc._pad0 = 0u;
-          desc._pad1 = 0u;
-          nemochonk_moe::moe_mxfp4_down_paired_impl(
-              h_in, w_packed, w_scales, router_weights,
-              work_expert_id, work_count, work_picks, y_out, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
+          threadgroup float part[8 * 256];
+          threadgroup uint lists[8 * 128];
+          nemochonk_moe::moe_mxfp4_down_columns_impl<BF>(
+              part, lists, h_in, w_cols, s_cols, experts, y_out, K, N,
+              threadgroup_position_in_grid.xy, thread_index_in_threadgroup,
+              simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
         """,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kernel_gpu_layout():
+    return mx.fast.metal_kernel(
+        name="nc_moe_gpu_layout",
+        input_names=["rows"],
+        output_names=["out"],
+        header=_load_moe_header(True),
+        source="nemochonk_moe::moe_gpu_layout_impl<DOWN>(rows, out, K, N, thread_position_in_grid);",
     )
 
 
@@ -343,11 +308,10 @@ def _kernel_build_panel_tiles():
     )
 
 
-@lru_cache(maxsize=2)
-def _kernel_mxfp4_panel(force_simd: bool):
-    suffix = "simd" if force_simd else "mpp"
+@lru_cache(maxsize=1)
+def _kernel_mxfp4_panel():
     return mx.fast.metal_kernel(
-        name=f"nc_moe_mxfp4_panel_{suffix}",
+        name="nc_moe_mxfp4_panel_mpp",
         input_names=[
             "x_in",
             "w_packed_u32",
@@ -356,11 +320,10 @@ def _kernel_mxfp4_panel(force_simd: bool):
             "expert_offsets",
             "tile_expert_id",
             "tile_m_start",
-            "router_weights",
             "params",
         ],
         output_names=["out"],
-        header=_load_moe_header(force_simd),
+        header=_load_moe_header(False),
         source="""
           threadgroup nemochonk_moe::MoeMxfp4PanelTgStorage tg;
           nemochonk_moe::MoePanelDesc desc;
@@ -374,10 +337,9 @@ def _kernel_mxfp4_panel(force_simd: bool):
           desc.inv_clamp_scale_bits = params[7];
           desc.io_is_bf16 = params[8];
           desc.max_tiles = params[9];
-          nemochonk_moe::moe_mxfp4_panel_impl(
+          nemochonk_moe::moe_mxfp4_panel_impl<CODED, COLUMNS>(
               tg, x_in, w_packed_u32, w_scales,
-              sorted_picks, expert_offsets, tile_expert_id, tile_m_start,
-              router_weights, out, desc,
+              sorted_picks, expert_offsets, tile_expert_id, tile_m_start, out, desc,
               uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
               thread_index_in_threadgroup,
               simdgroup_index_in_threadgroup,
@@ -638,54 +600,75 @@ def moe_build_csr_gpu(
     return sorted_picks, offsets
 
 
+def _layout(weight: mx.array) -> tuple[int, int, int, bool, bool]:
+    """``(E, N, K, coded, columns)`` of packed experts, read off the shape.
+
+    ``[E, N, K / 8]`` is the pack's own order. ``[E, N, K / 32, 4]`` and ``[E, N / 256, K, 32]``
+    are what :func:`moe_gpu_layout` makes of W1 and W2 at load.
+    """
+    shape = tuple(int(v) for v in weight.shape)
+    if len(shape) == 3:
+        if shape[2] % 4:
+            raise ValueError(f"MXFP4 K={shape[2] * 8} must be a multiple of 32")
+        return shape[0], shape[1], shape[2] * 8, False, False
+    if shape[3] == 4:
+        return shape[0], shape[1], shape[2] * 32, True, False
+    return shape[0], shape[1] * 256, shape[2], True, True
+
+
+def moe_gpu_layout(rows: mx.array, *, down: bool) -> mx.array:
+    """Nano's experts as the kernels want them: weights (uint32) or shared exponents (uint8).
+
+    Same bytes, moved once at load. The bits inside each weight word are placed for a
+    cheaper decode, and W2 (``down``) is stored by input channel, one 128-byte line per
+    channel and 256 outputs, so a channel that is zero costs no read. Experts of another
+    size come back as they are, and every kernel here takes both.
+    """
+    E, N, last = (int(v) for v in rows.shape)
+    weights = rows.dtype == mx.uint32
+    K = last * (8 if weights else 32)
+    outer, inner = (K, N) if down else (N, K)
+    if outer % 1024 or inner % 256:
+        return rows
+    if not weights:
+        if not down:
+            return rows
+        return mx.contiguous(rows.reshape(E, N // 256, 256, last).swapaxes(2, 3))
+    shape = (E, N // 256, K, 32) if down else (E, N, K // 32, 4)
+    return _kernel_gpu_layout()(
+        inputs=[rows],
+        template=[("K", K), ("N", N), ("DOWN", down)],
+        grid=(4 * K, N // 256, E),
+        threadgroup=(32, 1, 1),
+        output_shapes=[shape],
+        output_dtypes=[mx.uint32],
+    )[0]
+
+
 def _run_mxfp4_panel(
     x_in: mx.array,
-    w_packed_u32: mx.array,
-    w_scales_u8: mx.array,
+    weight: mx.array,
+    scales: mx.array,
     topk_ids: mx.array,
     *,
     x_per_pick: bool,
     apply_act: bool,
     clamp_scale: float,
     round_clamped_io: bool,
-    router_weights: Optional[mx.array],
-    use_mpp: Optional[bool],
     csr: Optional[tuple[mx.array, mx.array]] = None,
     panel_tiles: Optional[tuple[mx.array, mx.array]] = None,
 ) -> mx.array:
     dtype = x_in.dtype
-    io_bf16 = _io_is_bf16(dtype)
     T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
-    E, N, words_k = (int(v) for v in w_packed_u32.shape)
-    K = words_k * 8
-    P = T * top_k
-    sorted_picks, expert_offsets = (
-        csr if csr is not None else moe_build_csr_gpu(topk_ids, E)
-    )
+    E, N, K, coded, columns = _layout(weight)
+    sorted_picks, expert_offsets = csr if csr is not None else moe_build_csr_gpu(topk_ids, E)
     tile_eid, tile_m = (
         panel_tiles
         if panel_tiles is not None
-        else moe_build_panel_tiles(expert_offsets, E, P)
+        else moe_build_panel_tiles(expert_offsets, E, T * top_k)
     )
     max_tiles = int(tile_eid.shape[0])
-    apply_rw = router_weights is not None
-    rw_buf = (
-        (
-            router_weights.reshape(P)
-            if router_weights.dtype == mx.float32
-            else router_weights.reshape(P).astype(mx.float32)
-        )
-        if apply_rw
-        else mx.zeros((1,), dtype=mx.float32)
-    )
-    flags = (
-        (1 if apply_act else 0)
-        | (2 if x_per_pick else 0)
-        | (4 if apply_rw else 0)
-        | (8 if round_clamped_io else 0)
-    )
-    want_mpp = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
-    force_simd = not want_mpp
+    flags = (1 if apply_act else 0) | (2 if x_per_pick else 0) | (8 if round_clamped_io else 0)
     params = mx.array(
         [
             T,
@@ -696,31 +679,84 @@ def _run_mxfp4_panel(
             flags,
             _float_to_u32(clamp_scale),
             _float_to_u32(1.0 / clamp_scale),
-            io_bf16,
+            _io_is_bf16(dtype),
             max_tiles,
         ],
         dtype=mx.uint32,
     )
-    n_tiles = (N + 63) // 64
-    out_u16 = _kernel_mxfp4_panel(force_simd)(
+    out_u16 = _kernel_mxfp4_panel()(
         inputs=[
             _as_u16_contiguous(x_in, dtype),
-            w_packed_u32,
-            _as_scales_u8(w_scales_u8),
+            weight,
+            _as_scales_u8(scales),
             sorted_picks,
             expert_offsets,
             tile_eid,
             tile_m,
-            rw_buf,
             params,
         ],
-        grid=(n_tiles * 128, max_tiles, 1),
+        template=[("CODED", coded), ("COLUMNS", columns)],
+        grid=((N + 63) // 64 * 128, max_tiles, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(T, top_k, N)],
         output_dtypes=[mx.uint16],
     )[0]
-    _ROUTE_COUNTERS["moe_panel_simd" if force_simd else "moe_panel_mpp"] += 1
+    _ROUTE_COUNTERS["moe_panel_mpp"] += 1
     return out_u16.view(dtype)
+
+
+def _run_rows(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    topk_ids: mx.array,
+    worklist: Optional[_Worklist],
+    *,
+    act: bool,
+    x_per_pick: bool,
+    clamp_scale: float = 16.0,
+    round_clamped_io: bool = True,
+) -> mx.array:
+    """One to 32 rows through row-layout experts, each expert read once for up to four of them."""
+    T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
+    _, N, K, coded, _ = _layout(weight)
+    experts, counts, rows, picks = (
+        worklist if worklist is not None else moe_build_paired_worklist(topk_ids)
+    )
+    return _kernel_rows()(
+        inputs=[
+            # Every output reads the few mxUp inputs again, so they are widened once.
+            x.astype(mx.float32) if act else _as_u16_contiguous(x, x.dtype),
+            weight,
+            _as_scales_u8(scales),
+            experts,
+            counts,
+            picks if x_per_pick else rows,
+            picks,
+        ],
+        template=[
+            ("BF", bool(_io_is_bf16(x.dtype))),
+            ("WIDE", act),
+            ("CODED", coded),
+            ("K", K),
+            ("N", N),
+            ("ACT", act),
+            ("CLAMP", _float_to_u32(clamp_scale)),
+            ("ROUND", round_clamped_io),
+        ],
+        grid=((N + 15) // 16 * 128, T * top_k, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(T, top_k, N)],
+        output_dtypes=[mx.uint16],
+    )[0].view(x.dtype)
+
+
+def _is_paired_width(T: int, top_k: int) -> bool:
+    return T <= _PAIRED_MAX_ROWS and T * top_k <= _PAIRED_MAX_PICKS
+
+
+def _in_steps(run: Callable[[slice], mx.array], rows: int, step: int) -> mx.array:
+    return mx.concatenate([run(slice(at, at + step)) for at in range(0, rows, step)])
 
 
 def moe_mxfp4_up_act(
@@ -732,82 +768,34 @@ def moe_mxfp4_up_act(
     clamp_scale: float = 16.0,
     apply_act: bool = True,
     round_clamped_io: bool = True,
-    use_mpp: Optional[bool] = None,
     force_panel: bool = False,
-    worklist: Optional[tuple[mx.array, mx.array, mx.array, mx.array]] = None,
+    worklist: Optional[_Worklist] = None,
     csr: Optional[tuple[mx.array, mx.array]] = None,
     panel_tiles: Optional[tuple[mx.array, mx.array]] = None,
 ) -> mx.array:
-    """MXFP4 ``mxUp`` (768 -> 4096) with fused tanh-clamped ``ReLU^2`` activation."""
-    dtype = x.dtype
-    io_bf16 = _io_is_bf16(dtype)
-    w_u32 = _as_mxfp4_u32(w1_packed)
-    sc_u8 = _as_scales_u8(w1_scales)
+    """MXFP4 ``mxUp`` (768 -> 4096) with fused tanh-clamped ``ReLU^2`` activation.
+
+    The panel needs tensor units. Without them ``force_panel`` still takes the row kernel.
+    """
     T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
-    E, N, words_k = (int(v) for v in w_u32.shape)
-    K = words_k * 8
-    if (K % 32) != 0:
-        raise ValueError(f"MXFP4 K={K} must be a multiple of 32")
-
-    if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
-        w_eid, w_cnt, w_rows, w_picks = (
-            worklist if worklist is not None else moe_build_paired_worklist(topk_ids)
+    weight = w1_packed if w1_packed.ndim == 4 else _as_mxfp4_u32(w1_packed)
+    x = x.reshape(T, -1)
+    act = {"clamp_scale": clamp_scale, "round_clamped_io": round_clamped_io}
+    narrow = _is_paired_width(T, top_k) and not force_panel
+    if not narrow and nax_detect.nax_available():
+        return _run_mxfp4_panel(
+            x, weight, w1_scales, topk_ids, x_per_pick=False, apply_act=apply_act,
+            csr=csr, panel_tiles=panel_tiles, **act,
         )
-        max_items = T * top_k
-        flags = (1 if apply_act else 0) | (2 if round_clamped_io else 0)
-        params = mx.array(
-            [
-                T,
-                E,
-                top_k,
-                max_items,
-                K,
-                N,
-                flags,
-                _float_to_u32(clamp_scale),
-                _float_to_u32(1.0 / clamp_scale),
-                io_bf16,
-            ],
-            dtype=mx.uint32,
+    _ROUTE_COUNTERS["moe_up_act_paired"] += 1
+    if narrow:
+        return _run_rows(
+            x, weight, w1_scales, topk_ids, worklist, act=apply_act, x_per_pick=False, **act
         )
-        n_tgs = (N + 15) // 16
-        narrow = (
-            T in (1, 3) and (N, K, top_k) == (4096, 768, 10)
-            and nax_detect.nax_available()
-        )
-        out_u16 = _kernel_up_act_paired()(
-            template=[("NC_NARROW", narrow), ("NC_BF16", bool(io_bf16))],
-            inputs=[
-                _as_u16_contiguous(x.reshape(T, K), dtype),
-                w_u32,
-                sc_u8,
-                w_eid,
-                w_cnt,
-                w_rows,
-                w_picks,
-                params,
-            ],
-            grid=(n_tgs * 128, max_items, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(T, top_k, N)],
-            output_dtypes=[mx.uint16],
-        )[0]
-        _ROUTE_COUNTERS["moe_up_act_paired"] += 1
-        return out_u16.view(dtype)
-
-    return _run_mxfp4_panel(
-        x.reshape(T, K),
-        w_u32,
-        sc_u8,
-        topk_ids,
-        x_per_pick=False,
-        apply_act=apply_act,
-        clamp_scale=clamp_scale,
-        round_clamped_io=round_clamped_io,
-        router_weights=None,
-        use_mpp=use_mpp,
-        csr=csr,
-        panel_tiles=panel_tiles,
+    return _in_steps(
+        lambda at: _run_rows(
+            x[at], weight, w1_scales, topk_ids[at], None, act=apply_act, x_per_pick=False, **act
+        ), T, _PAIRED_MAX_PICKS // top_k,
     )
 
 
@@ -817,77 +805,45 @@ def moe_mxfp4_down(
     w2_scales: mx.array,
     topk_ids: mx.array,
     *,
-    router_weights: Optional[mx.array] = None,
-    use_mpp: Optional[bool] = None,
     force_panel: bool = False,
-    worklist: Optional[tuple[mx.array, mx.array, mx.array, mx.array]] = None,
+    worklist: Optional[_Worklist] = None,
     csr: Optional[tuple[mx.array, mx.array]] = None,
     panel_tiles: Optional[tuple[mx.array, mx.array]] = None,
 ) -> mx.array:
-    """MXFP4 ``mxDown`` (4096 -> 768) with paired-expert dedup & dual-path NAX/SIMD panel."""
-    dtype = h_act.dtype
-    io_bf16 = _io_is_bf16(dtype)
-    w_u32 = _as_mxfp4_u32(w2_packed)
-    sc_u8 = _as_scales_u8(w2_scales)
-    T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
-    E, N, words_k = (int(v) for v in w_u32.shape)
-    K = words_k * 8
-    if (K % 32) != 0:
-        raise ValueError(f"MXFP4 K={K} must be a multiple of 32")
+    """MXFP4 ``mxDown`` (4096 -> 768).
 
-    if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
-        w_eid, w_cnt, _w_rows, w_picks = (
-            worklist if worklist is not None else moe_build_paired_worklist(topk_ids)
+    Experts in the column layout are read one live input channel at a time: the
+    activation leaves about 85% of the channels at zero, and those cost nothing.
+    Row-layout experts give the same bits and read every channel. The panel needs
+    tensor units. Without them ``force_panel`` still takes these two kernels.
+    """
+    T, top_k = int(topk_ids.shape[0]), int(topk_ids.shape[1])
+    weight = w2_packed if w2_packed.ndim == 4 else _as_mxfp4_u32(w2_packed)
+    _, N, K, _, columns = _layout(weight)
+    narrow = _is_paired_width(T, top_k) and not force_panel
+    if not narrow and nax_detect.nax_available():
+        return _run_mxfp4_panel(
+            h_act.reshape(T * top_k, K), weight, w2_scales, topk_ids, x_per_pick=True, apply_act=False,
+            clamp_scale=16.0, round_clamped_io=False, csr=csr, panel_tiles=panel_tiles,
         )
-        max_items = T * top_k
-        apply_rw = router_weights is not None
-        rw_buf = (
-            (
-                router_weights.reshape(max_items)
-                if router_weights.dtype == mx.float32
-                else router_weights.reshape(max_items).astype(mx.float32)
-            )
-            if apply_rw
-            else mx.zeros((1,), dtype=mx.float32)
-        )
-        flags = 4 if apply_rw else 0
-        params = mx.array(
-            [T, E, top_k, max_items, K, N, flags, 0, 0, io_bf16],
-            dtype=mx.uint32,
-        )
-        n_tgs = (N + 15) // 16
-        out_u16 = _kernel_down_paired()(
-            inputs=[
-                _as_u16_contiguous(h_act.reshape(max_items, K), dtype),
-                w_u32,
-                sc_u8,
-                rw_buf,
-                w_eid,
-                w_cnt,
-                w_picks,
-                params,
-            ],
-            grid=(n_tgs * 128, max_items, 1),
-            threadgroup=(128, 1, 1),
+    if columns:
+        h = h_act.reshape(T * top_k, K)
+        _ROUTE_COUNTERS["moe_down_live"] += 1
+        return _kernel_down_columns()(
+            inputs=[_as_u16_contiguous(h, h.dtype), weight, w2_scales, topk_ids.reshape(-1)],
+            template=[("K", K), ("N", N), ("BF", bool(_io_is_bf16(h.dtype)))],
+            grid=(N, T * top_k, 1),
+            threadgroup=(256, 1, 1),
             output_shapes=[(T, top_k, N)],
             output_dtypes=[mx.uint16],
-        )[0]
-        _ROUTE_COUNTERS["moe_down_paired"] += 1
-        return out_u16.view(dtype)
-
-    return _run_mxfp4_panel(
-        h_act.reshape(T * top_k, K),
-        w_u32,
-        sc_u8,
-        topk_ids,
-        x_per_pick=True,
-        apply_act=False,
-        clamp_scale=16.0,
-        round_clamped_io=False,
-        router_weights=router_weights,
-        use_mpp=use_mpp,
-        csr=csr,
-        panel_tiles=panel_tiles,
+        )[0].view(h.dtype)
+    h = h_act.reshape(T, top_k, K)
+    _ROUTE_COUNTERS["moe_down_paired"] += 1
+    if narrow:
+        return _run_rows(h, weight, w2_scales, topk_ids, worklist, act=False, x_per_pick=True)
+    return _in_steps(
+        lambda at: _run_rows(h[at], weight, w2_scales, topk_ids[at], None, act=False, x_per_pick=True),
+        T, _PAIRED_MAX_PICKS // top_k,
     )
 
 
@@ -979,7 +935,7 @@ def _moe_mxfp4_gather_qmm_forward(
         inv_order = mx.argsort(order)
         sorted_ids = flat_ids[order]
         row_map = (order // top_k).astype(mx.uint32)
-        h1 = mx.gather_qmm(
+        h1 = moe_sorted_gather.gather_qmm(
             z_2d[:, None, None, :],
             w1_u32,
             w1_sc,
@@ -995,7 +951,7 @@ def _moe_mxfp4_gather_qmm_forward(
         act = _clamped_relu2_dispatch(
             h1, clamp_scale=clamp_scale, round_clamped_io=round_clamped_io, on_gpu=on_gpu
         )
-        h2_sorted = mx.gather_qmm(
+        h2_sorted = moe_sorted_gather.gather_qmm(
             act,
             w2_u32,
             w2_sc,
@@ -1073,13 +1029,16 @@ def moe_mxfp4_latent_forward(
 ) -> mx.array:
     """Complete routed MXFP4 Latent MoE block (``768 -> 4096 -> 768`` + post-agg RMSNorm).
 
+    This is the one place where expert weights are looked up. ``topk_ids`` are rows of the
+    four weight arrays: expert numbers, or slot numbers when only some experts are in memory.
+
     On Apple Silicon GPU defaults to our fused custom Metal kernels:
     - Decode/verify (``T <= 32, T * top_k <= 320``): deduplicated paired-expert
       MXFP4 kernels (``moe_build_paired_worklist`` + fused ``moe_mxfp4_up_act`` +
       ``moe_mxfp4_down`` + ``moe_weighted_sum_rmsnorm``).
-    - Prefill / wide batch (``T > 32``): fused M5 NAX MPP / M1-M4 SIMD compact-tile
-      CSR panel kernels (fusing ``clamped_relu2`` in registers with zero
-      intermediate ``[T, K, 4096]`` DRAM spill).
+    - Prefill / wide batch (``T > 32``): with tensor units the compact-tile CSR panel
+      (fusing ``clamped_relu2`` in registers); without them the decode kernels,
+      32 rows at a time.
     On CPU (when Metal is unavailable or ``mx.default_device() == mx.cpu``) or
     when ``use_gather_qmm=True`` is requested explicitly, routes through
     ``mx.gather_qmm(..., mode="mxfp4")``.
@@ -1118,7 +1077,19 @@ def moe_mxfp4_latent_forward(
         )
         return out_2d.reshape(*lead_shape, D)
 
-    if not force_panel and T <= _PAIRED_MAX_ROWS and (T * top_k) <= _PAIRED_MAX_PICKS:
+    tensor_units = nax_detect.nax_available() if use_mpp is None else bool(use_mpp)
+    if not (force_panel or tensor_units or _is_paired_width(T, top_k)):
+        # Without tensor units the decode kernels are the fastest at prompt widths too. Taken
+        # 32 rows at a time, what passes between the two multiplies stays in cache.
+        return _in_steps(
+            lambda at: moe_mxfp4_latent_forward(
+                z_2d[at], w1_packed, w1_scales, w2_packed, w2_scales, ids_2d[at], wts_2d[at],
+                latent_norm_weight, output_signs=output_signs, clamp_scale=clamp_scale,
+                round_clamped_io=round_clamped_io, eps=eps, use_mpp=False,
+            ), T, min(_PAIRED_MAX_ROWS, _PAIRED_MAX_PICKS // top_k),
+        ).reshape(*lead_shape, D)
+
+    if not force_panel and _is_paired_width(T, top_k):
         if worklist is None:
             worklist = moe_build_paired_worklist(ids_2d)
         h_act = moe_mxfp4_up_act(
@@ -1148,7 +1119,6 @@ def moe_mxfp4_latent_forward(
             ids_2d,
             clamp_scale=clamp_scale,
             round_clamped_io=round_clamped_io,
-            use_mpp=use_mpp,
             force_panel=True,
             csr=csr,
             panel_tiles=panel_tiles,
@@ -1158,7 +1128,6 @@ def moe_mxfp4_latent_forward(
             w2_packed,
             w2_scales,
             ids_2d,
-            use_mpp=use_mpp,
             force_panel=True,
             csr=csr,
             panel_tiles=panel_tiles,
