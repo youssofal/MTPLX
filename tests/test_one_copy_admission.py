@@ -317,10 +317,10 @@ class TestTheAnswersRoom:
         return state, manager
 
     def _room(self, monkeypatch, state, manager, *, base_gib, prompt=100_000,
-              max_new_tokens=32_768, slack_rows=9_000):
+              max_new_tokens=32_768, slack_rows=9_000, decode_start_bytes=2 * GIB):
         machine = _Machine(manager.bank, base_gib=base_gib, cache_gib=0.0, host_gib=0.0)
         _install(monkeypatch, machine)
-        growth = {"slack_bytes": slack_rows * FN_ROW, "decode_start_bytes": 2 * GIB}
+        growth = {"slack_bytes": slack_rows * FN_ROW, "decode_start_bytes": decode_start_bytes}
         return srv._answer_room(
             state,
             prompt_ids=list(range(prompt)),
@@ -368,6 +368,15 @@ class TestTheAnswersRoom:
         assert error.status_code == 507
         assert error.detail["code"] == "insufficient_memory"
         assert "refused before prefill" in error.detail["message"]
+        # The length it names has room for a short answer, a longer one has not.
+        fits = error.detail["memory"]["prompt_tokens_that_fit"]
+        assert 0 < fits < 100_000
+        for prompt, refused in ((fits, None), (fits + 1_000, True)):
+            again = self._room(
+                monkeypatch, state, manager, base_gib=91.0, slack_rows=0, prompt=prompt,
+                decode_start_bytes=2 * GIB - (100_000 - prompt) * FN_ROW,
+            )
+            assert again.get("refused") is refused
 
     def test_the_window_bounds_the_answer(self, monkeypatch, one_copy_on):
         # 250K of history in a 262K window: the answer can add 12,144 rows,
