@@ -34046,6 +34046,11 @@ def _extract_request_speculation_override(
                     if executed != configured or "bypass" in str(k).lower():
                         decline_reason = str(k)
                         break
+    if configured == "block-drafter" and executed == "mtp" and decline_reason is None:
+        # Answers that share their rounds draft with the model's own heads. Any other lane that
+        # lands here has a fault worth finding.
+        shared = stats.get("scheduler_lane") == "v3_continuous_batch"
+        decline_reason = "block_draft_shared_rounds" if shared else "block_draft_unexplained"
     return executed, decline_reason
 
 
@@ -34567,7 +34572,7 @@ def _build_smode_runtime_payload(
     served = getattr(state, "served_drafter", None) if state is not None else None
     if spec_flag == "block-drafter" and served is not None and served.problem:
         spec_flag = "mtp"
-    if runtime is not None and spec_flag == "auto":
+    if runtime is not None and spec_flag == "auto" and not getattr(state, "block_drafter_active", False):
         choice = _drafter_choice_for_state(state, runtime)
         if not choice.uses_block:
             spec_flag = "mtp"

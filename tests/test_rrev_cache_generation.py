@@ -906,10 +906,10 @@ def test_p1_block_draft_bypass_records_reason_executed_mode_and_warns(
         ),
         ({"repetition_stop": True}, "block_draft_bypass_repetition_stop", "mtp"),
         # ThinkingGuard runs natively inside generate_block_draft (no thinking_guard bypass).
-        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_bypass_no_drafter", "mtp"),
+        ({"thinking_guard": SimpleNamespace(enabled=True)}, "block_draft_no_drafter", "mtp"),
         ({"loop_guard": True}, "block_draft_bypass_loop_guard", "mtp"),
         ({"mode": "ar"}, "block_draft_bypass_ar_mode", "ar"),
-        ({}, "block_draft_bypass_no_drafter", "mtp"),
+        ({}, "block_draft_no_drafter", "mtp"),
     ]
     for overrides, expected_reason, expected_exec in cases:
         bypass: dict[str, str] = {}
@@ -1368,6 +1368,7 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
     monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _mp: None)
     rt = SimpleNamespace(
         model=SimpleNamespace(),
+        config={"model_type": "qwen4_moe"},
         tokenizer=SimpleNamespace(decode=lambda toks: "ok", eos_token_id=None, pad_token_id=None),
         contract=SimpleNamespace(base_hidden_variant="post_norm"),
         mtp_enabled=True,
@@ -1421,7 +1422,7 @@ def test_r3_p1_block_draft_bypasses_penalties_and_detects_cached_drafter(
         )
         is None
     )
-    assert neutral_bypass["reason"] == "block_draft_bypass_no_drafter"
+    assert neutral_bypass["reason"] == "block_draft_no_drafter"
 
     # Item 3: automatic S-Mode detects drafters stored in _mtplx_block_drafter_cache.
     rt._mtplx_block_drafter_cache = {("empty",): None}

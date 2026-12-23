@@ -4029,7 +4029,6 @@ _BENIGN_FAMILY_VERIFY_DECLINES = frozenset(
     {
         "block_draft_bypass_ar_mode",
         "block_draft_no_drafter",
-        "block_draft_bypass_no_drafter",
         "block_draft_bypass_not_installed",
         "block_draft_bypass_hardware_ineligible",
         "block_draft_bypass_disabled",

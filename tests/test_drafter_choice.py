@@ -253,3 +253,25 @@ def test_a_request_without_its_drafter_says_so_in_both_modes(monkeypatch, tmp_pa
     for s_mode in (False, True):
         lane = generation.resolve_block_drafter_request_lane(runtime, smode_active=s_mode)
         assert (lane.active, lane.fallback_reason) == (False, "block_draft_no_drafter")
+
+
+def test_a_request_that_ran_on_the_heads_always_says_why() -> None:
+    from mtplx.server.openai import _extract_request_speculation_override as ran
+
+    def of(**stats):
+        return ran(stats, configured="block-drafter", mtp_enabled=True)
+
+    # Two agents at once share their rounds, and those draft with the model's own heads.
+    assert of(executed_speculation_mode="mtp", scheduler_lane="v3_continuous_batch") == (
+        "mtp",
+        "block_draft_shared_rounds",
+    )
+    # A recorded reason stays, a missing one is named as missing.
+    assert of(executed_speculation_mode="mtp", decline_counters={"block_draft_no_drafter": 1}) == (
+        "mtp",
+        "block_draft_no_drafter",
+    )
+    assert of(executed_speculation_mode="mtp") == ("mtp", "block_draft_unexplained")
+    # Nothing to explain: the block drafter ran, or the heads were the choice.
+    assert of(executed_speculation_mode="block-drafter") == ("block-drafter", None)
+    assert ran({"executed_speculation_mode": "mtp"}, configured="mtp", mtp_enabled=True) == ("mtp", None)

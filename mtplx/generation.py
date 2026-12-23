@@ -15777,7 +15777,11 @@ def _drafter_choice(
     if smode_active and drafter_rule(family) is None:
         from .block_draft import resolve_block_drafter_path
 
-        brings_block = resolve_block_drafter_path(getattr(rt, "model_path", None)) is not None
+        brings_block = (
+            getattr(rt, "block_drafter", None) is not None
+            or any((getattr(rt, "_mtplx_block_drafter_cache", None) or {}).values())
+            or resolve_block_drafter_path(getattr(rt, "model_path", None)) is not None
+        )
     return choose_drafter(
         family, speculation=speculation, s_mode=smode_active, pack_brings_block=brings_block
     )
@@ -18272,21 +18276,21 @@ def _stamp_inkling_speculation_output(
     )
     ink_bypass: str | None = None
     dflash2_status = getattr(rt, "dflash2_status", None)
+    if not isinstance(dflash2_status, Mapping):
+        dflash2_status = {}
+    # "trigger" is there when this launch wanted the block drafter and could not load it.
     ink_expect_block = resolved_spec == "block-drafter" or (
         resolved_spec == "auto"
-        and getattr(rt, "dflash2", None) is not None
         and (
-            resolved_compute != _V3ComputeMode.LOSSLESS
-            or (
-                isinstance(dflash2_status, Mapping)
-                and dflash2_status.get("enabled") is True
-            )
+            bool(dflash2_status.get("trigger"))
+            if getattr(rt, "dflash2", None) is None
+            else resolved_compute != _V3ComputeMode.LOSSLESS or dflash2_status.get("enabled") is True
         )
     )
     if ink_expect_block and not ink_used_block:
         ink_controls = client_controls(sampler)
         if getattr(rt, "dflash2", None) is None:
-            ink_bypass = "block_draft_bypass_no_drafter"
+            ink_bypass = "block_draft_no_drafter"
         elif constraint is not None:
             ink_bypass = "block_draft_bypass_structured_output"
         elif _has_sampler_penalties(sampler):
