@@ -9230,14 +9230,42 @@ def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:
     return merged
 
 
+def _join_arrays_cache(
+    bank: ArraysCache, new: Sequence[ArraysCache], agents: int, seats: int = 0
+) -> ArraysCache:
+    """Chats that join a bank of ``agents`` rows, which has ``seats`` rows afterwards, spare ones included.
+
+    A bank that already has room is written in place. Any other size is fresh memory, 2 MB a layer and
+    agent, and macOS clears it page by page while the GPU waits.
+    """
+    size, end = len(bank.state), agents + len(new)
+    out = ArraysCache(size=size)
+    for slot in range(size):
+        old, rows = bank[slot], [c[slot] for c in new]
+        proto = next((r for r in (old, *rows) if r is not None), None)
+        if proto is None:
+            continue
+        blank = mx.zeros_like(proto[:1])
+        rows = [blank if r is None else r for r in rows]
+        if old is not None and old.shape[0] >= max(end, seats) and all(r.dtype == old.dtype for r in rows):
+            old[agents:end] = rows[0] if len(rows) == 1 else mx.concatenate(rows, axis=0)
+            out[slot] = old
+            continue
+        mine = [blank] * agents if old is None else [old[:agents]]
+        out[slot] = mx.concatenate([*mine, *rows, *rows[:1] * (seats - end)], axis=0)
+    return out
+
+
 def _extract_arrays_cache_slot(cache: ArraysCache, slot_idx: int) -> ArraysCache:
     return _drop_arrays_cache_slots(cache, [slot_idx])
 
 
-def _drop_arrays_cache_slots(cache: ArraysCache, keep_indices: Sequence[int]) -> ArraysCache:
+def _drop_arrays_cache_slots(cache: ArraysCache, keep_indices: Sequence[int], seats: int = 0) -> ArraysCache:
+    """``seats`` gives the bank that stays the size its plain step wants: spare rows repeat the first one."""
     size = len(cache.state)
     out = ArraysCache(size=size)
-    idx_arr = mx.array([int(i) for i in keep_indices], dtype=mx.int32)
+    keep = [int(i) for i in keep_indices]
+    idx_arr = mx.array(keep + keep[:1] * (seats - len(keep)), dtype=mx.int32)
     for s in range(size):
         arr = cache[s]
         out[s] = None if arr is None else mx.take(arr, idx_arr, axis=0)
@@ -9335,9 +9363,11 @@ def drop_qwen4_batch_slots(
     keep_indices: Sequence[int],
     *,
     paged: Optional[bool] = None,
+    seats: int = 0,
     **limits: int,
 ) -> list[Any]:
-    """Drop finished slots from a batched Qwen4 cache, keeping ``keep_indices``."""
+    """Drop finished slots from a batched Qwen4 cache, keeping ``keep_indices``. The recurrent state keeps
+    at least ``seats`` rows, spare ones included."""
 
     keep = [int(i) for i in keep_indices]
     out: list[Any] = []
@@ -9356,7 +9386,7 @@ def drop_qwen4_batch_slots(
         elif isinstance(entry, BatchedQSACache):
             out.append(entry.drop_slots(keep, **limits))
         elif isinstance(entry, ArraysCache):
-            out.append(_drop_arrays_cache_slots(entry, keep))
+            out.append(_drop_arrays_cache_slots(entry, keep, seats))
         elif entry is None:
             out.append(None)
         else:
@@ -9368,10 +9398,13 @@ def append_qwen4_slot_caches(
     batched_cache: list[Any],
     new_slot_caches: Sequence[list[Any]],
     *,
+    agents: Optional[int] = None,
+    seats: int = 0,
     paged: Optional[bool] = None,
     **limits: int,
 ) -> list[Any]:
-    """Join newly prefilled ``B=1`` slot caches into an active batched Qwen4 cache."""
+    """Join newly prefilled ``B=1`` slot caches into an active batched Qwen4 cache. Behind the rows of its
+    ``agents`` the recurrent state may hold spare ones, and it keeps at least ``seats`` rows."""
 
     if not new_slot_caches:
         return batched_cache
@@ -9381,7 +9414,10 @@ def append_qwen4_slot_caches(
         if isinstance(entry, BatchedQSACache):
             out.append(entry.append_single_caches(new_entries, paged=paged, **limits))
         elif isinstance(entry, ArraysCache):
-            out.append(_merge_arrays_caches([entry, *new_entries]))
+            out.append(
+                _merge_arrays_caches([entry, *new_entries]) if agents is None
+                else _join_arrays_cache(entry, new_entries, agents, seats)
+            )
         elif entry is None:
             out.append(None)
         else:

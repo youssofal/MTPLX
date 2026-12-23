@@ -46,37 +46,25 @@ def full_batch_mask(n: int) -> int:
     return (1 << n_i) - 1
 
 
-def unpad_ar_target_cache(target, n_real=None):
-    """Trim any bucket-padded scratch rows on ``target`` back to ``n_real`` rows."""
-    if not target:
-        return False
-    padded = None
-    for entry in target:
-        info = getattr(entry, "_ar_padded_rows", None)
-        if info is not None:
-            padded = info
-            break
-    if padded is None:
-        return False
-    real = int(padded[0]) if n_real is None else int(n_real)
-    for entry in target:
-        if entry is None:
-            continue
-        if hasattr(entry, "_ar_padded_rows"):
-            entry._ar_padded_rows = None
-        if getattr(entry, "is_paged", False):
+def unpad_ar_target_cache(target, n_real):
+    """Trim the spare rows a plain step left behind the ``n_real`` agents. Returns whether there were any."""
+    trimmed = False
+    for entry in target or ():
+        if entry is None or getattr(entry, "is_paged", False):
             continue
         if hasattr(entry, "offsets"):
             for attr in ("keys", "values", "raw_keys", "pooled"):
                 arr = getattr(entry, attr, None)
-                if arr is not None and int(arr.shape[0]) > real:
-                    setattr(entry, attr, mx.contiguous(arr[:real]))
+                if arr is not None and int(arr.shape[0]) > n_real:
+                    setattr(entry, attr, mx.contiguous(arr[:n_real]))
+                    trimmed = True
         elif hasattr(entry, "cache"):
             leaves = entry.cache
             for idx, arr in enumerate(leaves):
-                if arr is not None and int(arr.shape[0]) > real:
-                    leaves[idx] = mx.contiguous(arr[:real])
-    return True
+                if arr is not None and int(arr.shape[0]) > n_real:
+                    leaves[idx] = mx.contiguous(arr[:n_real])
+                    trimmed = True
+    return trimmed
 
 
 def _ensure_ar_padded_target(target, layers, n_real, bucket_n, *, is_paged, eos_id=0):
@@ -86,13 +74,10 @@ def _ensure_ar_padded_target(target, layers, n_real, bucket_n, *, is_paged, eos_
     linear GDN/PLE arrays (and contiguous QSA banks when unpaged) pad axis 0.
     Subsequent rounds at the same ``bucket_n`` reuse the padded buffers in place.
     """
-    lead = None
+    if bucket_n <= n_real:
+        return
     for layer, entry in zip(layers, target):
         if entry is None:
-            continue
-        if not layer.is_linear and lead is None:
-            lead = entry
-        if bucket_n <= n_real:
             continue
         if layer.is_linear:
             leaves = entry.cache
@@ -124,8 +109,6 @@ def _ensure_ar_padded_target(target, layers, n_real, bucket_n, *, is_paged, eos_
                     setattr(entry, attr, mx.contiguous(mx.concatenate([arr, pad_arr], axis=0)))
                 else:
                     setattr(entry, attr, mx.contiguous(arr[:bucket_n]))
-    if lead is not None:
-        lead._ar_padded_rows = (n_real, bucket_n) if bucket_n > n_real else None
 
 
 def _paged_target_support(target, layers):
@@ -637,8 +620,6 @@ class _Runner:
         width = 1 + int(depth)
         bucket_n = ar_batch_bucket(n_real) if is_ar else n_real
         active_mask = full_batch_mask(n_real)
-        if not is_ar and getattr(lead, "_ar_padded_rows", None) is not None:
-            unpad_ar_target_cache(target, n_real)
         end = lead.max_offset + width
         d_end = 0 if is_ar else (head.max_offset + width)
         binding = getattr(lead, "_batch_mtp", None)
@@ -661,6 +642,8 @@ class _Runner:
             # leaves (GDN conv/ssm or PLE conv/ngram) or rectangular QSA banks.
             # Normalize in a helper frame so no loop-variable leaf ref survives
             # into _ssd_step() and bumps Py_REFCNT > 2 in batch_mtp_step.
+            if bucket_n == n_real:
+                unpad_ar_target_cache(target, n_real)
             _normalize_target_contiguous(self.lm.model.layers, target, is_paged=is_paged)
 
         paged_extra: tuple = ()
@@ -722,7 +705,7 @@ class _Runner:
             if end > binding.cap or (not is_ar and d_end > binding.draft_cap):
                 from .admission import qwen4_batch_rows
 
-                if is_ar and getattr(lead, "_ar_padded_rows", None) is not None:
+                if is_ar:
                     unpad_ar_target_cache(target, n_real)
                 reserved = max(getattr(s, "reserved_tokens", 0) for s in slots)
                 t_rows = qwen4_batch_rows(end, reserved)
