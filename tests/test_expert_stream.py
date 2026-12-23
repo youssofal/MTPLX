@@ -79,6 +79,15 @@ def test_streaming_leaves_room_for_a_long_chat():
     assert plan.model_fits and plan.context_window_fit >= 128_000
 
 
+@pytest.mark.parametrize("average", [128, 264, 399, 500])
+def test_layers_share_the_slots_by_how_widely_they_pick(average):
+    use = np.load(expert_stream._USE_FILE).astype(np.float32)
+    slots = expert_stream.share_slots(average)
+    assert len(slots) == 28 and sum(slots) == 28 * average and min(slots) >= 96 and max(slots) <= 512
+    found = lambda counts: sum(np.sort(row)[-n:].sum() for row, n in zip(use, counts))
+    assert found(slots) > found([average] * 28)
+
+
 def _pack(folder: Path, *, layers=(3, 6), experts=64, latent=32, hidden=64, seed=0) -> list[Path]:
     """A pack that holds only experts, each in one piece, behind a header of odd length."""
 
@@ -114,7 +123,7 @@ needs_engine = pytest.mark.skipif(not engine_runtime.available(), reason="the na
 @needs_engine
 def test_loaded_slots_hold_the_packs_bytes_and_busy_experts_stay(tmp_path):
     shards = _pack(tmp_path)
-    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), 24, uncached=False)
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [20, 24], uncached=False)
     whole = _resident(shards, 6, 64)
     rng = np.random.default_rng(1)
     for _ in range(30):
@@ -137,7 +146,7 @@ def test_streamed_experts_give_the_resident_bits(tmp_path, rows, dtype):
     """Decode turns, a short pass that overflows the slots, and wide passes in groups."""
 
     shards, top_k, slots = _pack(tmp_path), 4, 24
-    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), slots, uncached=True)
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [slots, 40], uncached=True)
     whole = _resident(shards, 3, 64)
     layer = stream.layer(3)
     mx.random.seed(rows)
@@ -158,7 +167,7 @@ def test_a_pass_never_overwrites_the_experts_of_one_still_to_run(tmp_path):
     """Passes built one after another and evaluated last to first."""
 
     shards, dtype = _pack(tmp_path), mx.bfloat16
-    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), 16, uncached=False)
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [16, 21], uncached=False)
     whole, layer, norm = _resident(shards, 3, 64), stream.layer(3), mx.ones((32,), dtype=dtype)
     want, got = [], []
     for rows in (3, 3, 1, 200, 3, 2, 33, 3, 3):
@@ -177,7 +186,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     """Two layers, each asking while other work runs, recorded once and replayed on new picks."""
 
     shards, dtype = _pack(tmp_path), mx.bfloat16
-    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), 16, uncached=False)
+    stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [16, 21], uncached=False)
     whole = [_resident(shards, layer, 64) for layer in (3, 6)]
     mx.random.seed(5)
     gates = [mx.random.normal((32, 64)) for _ in range(2)]
@@ -222,7 +231,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
 def test_a_pack_that_vanishes_is_an_error_not_a_wrong_answer(tmp_path):
     shards = _pack(tmp_path)
     table = expert_stream.read_table(shards)
-    stream = expert_stream.ExpertStream(table, 24, uncached=False)
+    stream = expert_stream.ExpertStream(table, [24, 24], uncached=False)
     with open(shards[0], "r+b") as handle:
         handle.truncate(int(table.offset_of[1, 5, 0]))
     stream.bank.load(1, [40], [1.0], [])

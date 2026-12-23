@@ -5209,7 +5209,7 @@ class Model(nn.Module):
                 ("w1", mlp.stream.w1, mlp.stream.w1_scales), ("w2", mlp.stream.w2, mlp.stream.w2_scales)
             ):
                 linear = getattr(mlp, proj)
-                linear.num_experts, linear.weight, linear.scales = stream.slots, weight, scales
+                linear.num_experts, linear.weight, linear.scales = mlp.stream.slots, weight, scales
                 named[f"model.layers.{block}.mlp.{proj}.weight"] = weight
                 named[f"model.layers.{block}.mlp.{proj}.scales"] = scales
         self.expert_stream = stream

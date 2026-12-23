@@ -677,8 +677,8 @@ def _nemochonk_geometry(config: dict | None) -> dict[str, int | bool] | None:
 
 # -- Mistral 5 Nano on Macs that cannot hold its experts ----------------------
 
-# Fewest experts a layer may keep in memory, of 512. With a quarter of them one
-# round already waits for about 85 reads.
+# Fewest experts a layer may keep in memory on average, of 512. With a quarter of
+# them one round already waits for about 80 reads.
 NANO_MIN_SLOTS = 128
 # Room for the conversation comes before slots: this many tokens per GiB of
 # engine budget (about 200K on a 64 GB Mac, 110K on a 36 GB Mac).
