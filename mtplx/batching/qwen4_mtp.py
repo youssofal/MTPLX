@@ -17,7 +17,7 @@ from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites, sites_qwen4
 from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
-from ..models.qwen4_exp import BatchedQSACache, PagedBatchedQSACache
+from ..models.qwen4_exp import BatchedQSACache, PagedBatchedQSACache, free_list_room, recurrent_bytes
 from . import penalties
 from .qwen4_mtp_graph import RoundGraph
 from .qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state, reuse_round_state
@@ -808,6 +808,10 @@ class _Runner:
         publish = states, slots, V3DecodeStepResult, _STOP, stages
         overlay = (*candidates, binding.sparse_rows, self.copy_limit) if mixed else ()
         completed = resume = None
+        # The step writes every agent's state into new arrays and frees the old ones for the next round.
+        if carried is None:
+            binding.state_bytes = recurrent_bytes(target)
+        free_list_room(binding.state_bytes)
         if self.aux:
             stages["ssd_gathers"] = 1
             if runtime.fast_step_enabled():
@@ -1173,6 +1177,7 @@ class _Cohort:
             if s.metadata.get("vision_tail_block_in_image")
         )
         self.cap = self.draft_cap = 0
+        self.state_bytes = 0
         self.carried = None
         self.carried_bucket = 0
         self.carried_real = 0

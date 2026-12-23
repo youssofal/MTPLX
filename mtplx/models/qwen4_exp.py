@@ -9225,20 +9225,33 @@ def qwen4_cache_arrays(entry: Any) -> list[mx.array]:
     return [a for a in arrays if a is not None]
 
 
+def free_list_room(nbytes: int) -> None:
+    """Have MLX keep the next ``nbytes`` that are freed, for whoever needs that size next.
+
+    A full free list hands freed memory back to macOS, however old what lies in the list, and the next
+    array of that size waits until new memory is cleared. The oldest free buffers go instead.
+    """
+
+    limit = mx.set_cache_limit(1 << 60)  # the only way to read it; no other thread may meet a low one
+    keep = max(limit - nbytes, nbytes)
+    if nbytes < limit and mx.get_cache_memory() > keep:
+        mx.set_cache_limit(keep)
+        mx.array([0])  # the list is cut when memory is taken
+    mx.set_cache_limit(limit)
+
+
+def recurrent_bytes(cache: Sequence[Any]) -> int:
+    """The state a group's step writes anew each round, 2 MB a layer and agent on the 35B."""
+
+    return sum(a.nbytes for entry in cache if isinstance(entry, ArraysCache) for a in entry.state if a is not None)
+
+
 def start_cache_copies(*caches: Optional[list[Any]]) -> None:
     """Send every pending copy of ``caches`` to the GPU in one go. The next round queues behind it; nobody waits here."""
 
     entries = [entry for cache in caches for entry in cache or ()]
-    # The recurrent banks these copies replace are freed all at once. MLX hands freed memory back to macOS
-    # while its free list is full, however old what lies in there, and the next change would wait for new
-    # memory. The oldest makes room instead.
-    freed = sum(a.nbytes for e in entries if isinstance(e, ArraysCache) for a in e.state if a is not None)
-    limit = mx.set_cache_limit(1 << 60)  # the only way to read it; no other thread may meet a low one
-    mx.set_cache_limit(max(0, limit - freed))
-    try:
-        mx.async_eval([a for entry in entries for a in qwen4_cache_arrays(entry)])
-    finally:
-        mx.set_cache_limit(limit)
+    free_list_room(recurrent_bytes(entries))  # the banks these copies replace are freed all at once
+    mx.async_eval([a for entry in entries for a in qwen4_cache_arrays(entry)])
 
 
 # New banks that may be in flight at once while the old ones are still there. A layer of long

@@ -592,3 +592,37 @@ def test_joins_and_leaves_of_a_wide_group_take_no_new_memory(driver) -> None:
         driver._live_slots[sid].verify_width = 4
     driver._sync_active_cohort(ids[:8])
     assert bank()[:, 0].tolist() == list(ids[:8])
+
+
+def test_a_full_free_list_keeps_the_memory_the_next_round_needs() -> None:
+    """Every round writes the group's state into new arrays and frees the old ones. MLX hands them back to
+    macOS while its free list is full, so each round would wait for new memory."""
+
+    mb = 1 << 20
+
+    def from_the_list(room: bool) -> list[int]:
+        mx.clear_cache()
+        old = [mx.zeros((n, mb), dtype=mx.uint8) for n in (3, 5, 6, 7, 9, 10)]  # sizes nobody asks for again
+        mx.eval(old)
+        del old
+        state, taken = [mx.zeros((4, mb), dtype=mx.uint8) for _ in range(4)], []
+        mx.eval(state)
+        for _ in range(4):
+            if room:
+                q4.free_list_room(16 * mb)
+            before = mx.get_cache_memory()
+            new = [a + 1 for a in state]
+            mx.eval(new)
+            taken.append((before - mx.get_cache_memory()) // mb)
+            state = new
+        return taken
+
+    limit = mx.set_cache_limit(40 * mb)
+    try:
+        assert from_the_list(room=False)[-1] < 16
+        assert from_the_list(room=True)[1:] == [16, 16, 16]
+        q4.free_list_room(400 * mb)  # more than the list may hold: it stays as it is
+        assert mx.get_cache_memory() >= 16 * mb and mx.set_cache_limit(40 * mb) == 40 * mb
+    finally:
+        mx.set_cache_limit(limit)
+        mx.clear_cache()
