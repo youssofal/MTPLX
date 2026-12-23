@@ -2038,6 +2038,9 @@ def load(
         if qwen4_qproduct_enabled():
             runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
+            refused = (runtime.qwen4_qproduct_report.get("group_tile") or {}).get("refused")
+            if refused:
+                logger.warning("[qwen4-qproduct] shared rounds keep the slower dense product at: %s", refused)
         # Decode steps on MLX's graph bind whole weight tensors, so MLX's
         # command-buffer size rule closes a buffer after nearly every launch;
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).
