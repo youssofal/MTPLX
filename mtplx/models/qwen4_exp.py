@@ -16167,14 +16167,14 @@ class DecoderLayer(nn.Module):
     def _grouped_experts(self, mixed, hyper, inject, defer_combine: bool, *, streams: int):
         """The expert block for a group of rows on its own kernels, or None where they do not serve.
 
-        One stream keeps the bit-exact step up to 16 rows. The matrix unit's rounding (inside our bound)
-        starts there for several streams, and above 16 rows for everyone.
+        The matrix unit's step (its rounding is inside our bound) is for rounds of several streams. One
+        stream keeps the kernels it had, prompt pieces included.
         """
         from mtplx.kernels import moe_grouped_verify, moe_wide
 
         rows = int(mixed.size // mixed.shape[-1])
         how = {}
-        if (streams > 1 or rows > 16) and moe_wide.serves(self.mlp, rows, mixed.dtype):
+        if streams > 1 and moe_wide.serves(self.mlp, rows, mixed.dtype):
             step = moe_wide.forward
         elif 1 <= rows <= 64 and moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
             step = moe_grouped_verify.forward
