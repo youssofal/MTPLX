@@ -330,11 +330,18 @@ extension Array where Element == ModelUpdateInfo {
     /// the engine's resolved library roots there).
     /// The check row of `model`, a pack folder or a repo id, matched the way
     /// `checkRow(installedPath:repoID:)` matches.
+    ///
+    /// A folder never asks the catalog for its repo: its row is found by
+    /// path alone, and the catalog walk compares every option's names. The
+    /// window shell asks this on every change of the backend store, many
+    /// times a second while a model writes.
     public func checkRow(forModel model: String) -> ModelUpdateInfo? {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isFolder = trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("file://")
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("file://") {
+            return checkRow(installedPath: ModelLibrary.canonicalURL(for: trimmed).path, repoID: trimmed)
+        }
         return checkRow(
-            installedPath: isFolder ? ModelLibrary.canonicalURL(for: trimmed).path : nil,
+            installedPath: nil,
             repoID: MTPLXModelOption.option(matching: model)?.hfModelID ?? model
         )
     }
