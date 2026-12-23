@@ -259,3 +259,17 @@ def test_queries_that_share_the_rows_attend_as_exactly_as_alone(monkeypatch, dty
     off = lambda got: np.sqrt(((_values(got).astype(np.float64) - want) ** 2).mean() / (want**2).mean())
     assert off(shared) < max(2e-4, 1.05 * off(alone))
     assert picks is None or not np.any(_values(shared[2]))
+
+
+def test_steps_are_wide_a_short_rest_joins_and_tight_memory_gets_a_narrower_one(monkeypatch) -> None:
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE")
+    steps = lambda n, chunk: [b - a for a, b in generation._whole_steps(generation._build_prefill_chunk_spans(n, chunk), chunk)]
+    assert steps(4241, 4096) == [4241] and steps(4241, 2048) == [2048, 2193]
+    assert steps(6000, 4096) == [4096, 1904] and steps(33000, 4096)[-1] == 4328
+    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "4096")
+    rt = SimpleNamespace(backend_id="nemochonk")
+    assert generation.prefill_forward_widths(rt, 30_000, None) == [4096, 2048]
+    assert generation.prefill_forward_widths(SimpleNamespace(backend_id="other"), 30_000, None) == [4096]
+    # Checkpoints stay where 2,048-token steps would leave them, whatever the step.
+    inside = generation._checkpoints_inside([(0, 4241)], 4240, (60,))
+    assert {60, 2048, 4240} <= set(inside)

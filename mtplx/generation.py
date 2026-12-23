@@ -3405,6 +3405,9 @@ def prefill_forward_widths(
         1, int(rows(prompt_tokens) if callable(rows) else _prefill_chunk_size(prompt_tokens))
     )
     first = max(1, int(requested)) if requested else default
+    if _is_nemochonk_runtime(rt):
+        # Its own wide step gives way to the shared one where memory is short.
+        default = min(default, _DEFAULT_PREFILL_CHUNK_ROWS)
     return [first, default] if default < first else [first]
 
 
@@ -9661,9 +9664,11 @@ def _prefill_restored_prompt_suffix(
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_suffix_edges,
         )
-        spans = spans_within_gpu_timeout(spans, cached_tokens)
         if _inforward_hooks is not None and _is_nemochonk_runtime(rt):
+            spans = _whole_steps(spans, _prefill_chunk_size(), cached_tokens)
             _inforward_edges = _checkpoints_inside(spans, len(body), _suffix_edges)
+        else:
+            spans = spans_within_gpu_timeout(spans, cached_tokens)
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
     # default), wired to the warm loop exactly as to the cold one: chunk k+1's
     # 32,768 sidecar rows are hashed and page-warmed on a worker thread while
@@ -11376,6 +11381,14 @@ def _prefill_boundary_plan(
         sorted(int(end) for _start, end in ladder if int(end) not in plain_ends)
     )
     return plain, interior
+
+
+def _whole_steps(spans: list[tuple[int, int]], chunk: int, restored: int = 0) -> list[tuple[int, int]]:
+    """Nano's prompt steps: a rest under a quarter of a step joins the last one, because a forward
+    of its own would read nearly every expert again. A width somebody asked for is kept."""
+    if _explicit_prefill_chunk_cap() is None:
+        spans = _merge_small_remainder(spans, chunk // 4)
+    return spans_within_gpu_timeout(spans, restored)
 
 
 def _checkpoints_inside(
@@ -15996,8 +16009,8 @@ def _prefill_committed_mtp_history_streaming(
                 else _prefill_chunk_size(len(prompt_ids))
             ),
         )
-        mtp_streaming_spans = spans_within_gpu_timeout(
-            _build_prefill_chunk_spans(len(prompt_ids), _eff_chunk)
+        mtp_streaming_spans = _whole_steps(
+            _build_prefill_chunk_spans(len(prompt_ids), _eff_chunk), _eff_chunk
         )
         _inforward_edges = (
             _checkpoints_inside(mtp_streaming_spans, len(body), _cold_edges)
