@@ -1183,8 +1183,13 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
     assert entry32 is not None and entry32.mtp_history_snapshot is not None
 
     def fake_prefill_suffix(rt_arg, restored_arg, suffix_arg, **kwargs):
-        assert kwargs["mtp_history_policy"] == "cycle"
-        assert restored_arg.mtp_history_cache is None
+        if kwargs["mtp_history_policy"] == "committed":
+            # An ordinary request may extend an entry through its own history only.
+            assert int(restored_arg.mtp_history_cache[0].offset) == 31
+            restored_arg.mtp_history_cache[0].offset += len(suffix_arg)
+        else:
+            assert kwargs["mtp_history_policy"] == "cycle"
+            assert restored_arg.mtp_history_cache is None
         restored_arg.cache[1].offset += len(suffix_arg)
         return mx.zeros((1, 32), dtype=mx.float32), mx.zeros((1, 1, 16), dtype=mx.float16), 0.01, 0.0
 
@@ -1275,9 +1280,11 @@ def test_p1_1_trunk_only_suffix_advance_clears_stale_committed_mtp_cache(
         policy_fingerprint="fp-1",
         store_prefix_snapshot=False,
     )
+    # It extends the 32-token entry, whose 31 history rows are its own, and never the
+    # 36-token entry that has none. Nothing is read again from the start.
     assert ps_ord.committed_mtp_cache is not None
     assert int(ps_ord.committed_mtp_cache[0].offset) == 35
-    assert cold_ran == [36]
+    assert cold_ran == []
 
     # Near-prefix path: 600-token entry with 599-row committed MTP history + boundary at 512 -> 512+4 = 516.
     bank_near = SessionBank(max_bytes=128 * 1024 * 1024, per_session_max_bytes=128 * 1024 * 1024)

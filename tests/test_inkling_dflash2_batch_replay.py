@@ -110,9 +110,12 @@ def test_shared_v2_requires_calibrated_layout_and_borrowed_bf16_head(
         (head, "group_size", 32), (head, "scales", scales.astype(mx.float16)),
         (rt.dflash2.drafter, "draft_unembed", head), (rt.dflash2.drafter, "hidden_norm", scales.astype(mx.float16)),
     ):
-        with monkeypatch.context() as patch:
-            patch.setattr(obj, key, value)
-            assert not eligible(rt, 2, use_metal=True)
+        # By hand: an MLX module keeps its arrays outside __dict__, where monkeypatch
+        # looks, so its undo would delete the attribute.
+        kept = getattr(obj, key)
+        setattr(obj, key, value)
+        assert not eligible(rt, 2, use_metal=True)
+        setattr(obj, key, kept)
     for key, value in (("head_bits", 6), ("quant_bits", 4), ("reason", "s_mode")):
         with monkeypatch.context() as patch:
             patch.setitem(rt.dflash2_status, key, value)
