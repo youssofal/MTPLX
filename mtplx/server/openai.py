@@ -22985,6 +22985,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     """
     if _STREAM_ROWS.would_drop(record):
         return False
+    warming = getattr(state, "background_warmup", None)
+    if warming is not None and not record.get("warmup"):
+        warming.follow(int(record.get("context_len") or 0), bool(record.get("qwen4_media_count")))
     record["mtplx_version"] = _mtplx_version
     if _RUNTIME_WHEEL_ID:
         record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
@@ -58975,10 +58978,10 @@ def _block_drafter_drafts(state: Any, runtime: Any) -> bool:
 #: with 10 to 30 thousand tokens, a chat creeps up from below.
 REHEARSAL_CONTEXTS = (0, 12_000, 24_000, 6_000, 3_000)
 #: ... and the lengths of a chat with a picture in it, which runs programs of its own.
-REHEARSAL_PICTURE_CONTEXTS = (0, 2_500, 5_000)
+REHEARSAL_PICTURE_CONTEXTS = (0, 3_000, 6_000, 12_000)
 
 
-def _rehearsal_contexts(state: Any) -> list[int]:
+def _rehearsal_contexts(state: Any, wanted: Sequence[int] = REHEARSAL_CONTEXTS) -> list[int]:
     """The chat lengths worth rehearsing on this server: they fit its window and its memory."""
 
     runtime = getattr(state, "runtime", None)
@@ -58995,7 +58998,7 @@ def _rehearsal_contexts(state: Any) -> list[int]:
     reading = read_system_memory()
     # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
     room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
-    return [c for c in REHEARSAL_CONTEXTS if c + 64 <= window and 3 * c * row <= room]
+    return [c for c in wanted if c + 64 <= window and 3 * c * row <= room]
 
 
 def _prewarm_qwen4_draft_for_state(
@@ -59341,6 +59344,23 @@ class _BackgroundWarmup:
         else:
             self._finish()
 
+    def follow(self, tokens: int, picture: bool) -> None:
+        """A chat has reached ``tokens``: prove the sizes it is in and grows into next."""
+
+        from mtplx.block_draft.serve_loop import bank_rows
+
+        if not any(step["kind"] == "rehearsal" for step in self.steps):
+            return
+        kind, here = "picture" if picture else "rehearsal", bank_rows(int(tokens))
+        known = {bank_rows(int(step["context"])) for step in self.steps if step["kind"] == kind}
+        # A chat inside the last eighth of a size opens on the next one: stay below that.
+        sizes = [rows for rows in (here, bank_rows(here)) if rows not in known]
+        for context in _rehearsal_contexts(self.state, [rows - rows // 8 for rows in sizes]):
+            self.steps.append({"kind": kind, "context": context, "state": "pending", "elapsed_s": 0.0, "yields": 0})
+            if self.state_label != "running":
+                self.state_label = "running"
+                self.submit(len(self.steps) - 1)
+
     def _rehearse(self, step: dict[str, Any]) -> bool:
         """Run one rehearsal on the model's thread. True when all it wanted is proved."""
 
@@ -59351,11 +59371,9 @@ class _BackgroundWarmup:
         prompt, splice = _rehearsal.invented_tokens(16), None
         if step["kind"] == "picture":
             spec = _server_vision_spec(self.state)
-            words = _rehearsal.invented_tokens(max(32, int(step["context"])))
+            picture = [spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id]
             prompt, splice = _materialize_vision_splice(
-                self.state,
-                [_rehearsal.small_picture()],
-                [*words[:8], spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id, *words[8:]],
+                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:]]
             )
         with _rehearsal.rehearsing(int(step["context"])) as rehearsal:
             generated = self._generate(prompt, max_tokens=16, vision_splice=splice)
@@ -59613,7 +59631,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
             # the server accepts requests — so /health readers never race a
             # dict insert; steps replace the value atomically as they run.
             try:
-                warming = _BackgroundWarmup(state, status, prompt_ids)
+                warming = state.background_warmup = _BackgroundWarmup(state, status, prompt_ids)
                 status["extended"] = {
                     "mode": "background",
                     "steps_planned": len(warming.steps),

@@ -4641,13 +4641,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     # The bank opens on the sizes it grows through. A round program is
                     # recorded for one size, so a chat then meets one new program each
                     # time it doubles, not one every 2,048 tokens.
-                    opens = self._next_power_of_two_bucket(
-                        ctx + max(block_size * 4, min(int(qsa_plan.reserve_tokens), promoted_reserve)),
-                        0,
-                        base_step=min_dense,
-                        context_window=getattr(self, "_context_window", None),
-                    )
-                    qsa_plan.reserve_tokens = opens - ctx
+                    qsa_plan.reserve_tokens = bank_rows(
+                        ctx,
+                        max(block_size * 4, min(int(qsa_plan.reserve_tokens), promoted_reserve)),
+                        step=min_dense,
+                        window=getattr(self, "_context_window", None),
+                    ) - ctx
             except Exception:
                 qsa_plan = None
         return promoted_reserve, qsa_plan
@@ -12074,6 +12073,16 @@ __all__ = [
 ]
 
 
+def bank_rows(
+    context: int, reserve: int = 1024, *, step: int = _QSA_CAPACITY_BUCKET, window: int | None = None
+) -> int:
+    """Rows of the attention bank a chat of ``context`` tokens opens on."""
+
+    return BlockDraftTargetAdapter._next_power_of_two_bucket(
+        int(context) + int(reserve), 0, base_step=step, context_window=window
+    )
+
+
 def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal) -> Walk:
     """Give a rehearsal its walk: the widths ``generate_block_draft`` takes for this model
     on this Mac, the widest first, as a fresh answer does."""
@@ -12094,14 +12103,19 @@ def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsa
     return rehearsal.walk
 
 
-def lay_out_rehearsal(rt: Any, rehearsal: Rehearsal) -> tuple[list[int], list[Any] | None, int]:
-    """The invented chat of a rehearsal: its tokens, its cache and how many tokens that holds."""
+def lay_out_rehearsal(
+    rt: Any, rehearsal: Rehearsal, opening: Sequence[int]
+) -> tuple[list[int], list[Any] | None, int]:
+    """The invented chat of a rehearsal that starts with ``opening`` (a picture's rows stay
+    in place there): its tokens, its cache and how many tokens that holds."""
 
-    prompt = invented_tokens(24)
+    prompt = [*opening, *invented_tokens(24)]
     if rehearsal.context <= len(prompt):
         return prompt, None, 0
     model = _text_model_of(rt)
     cache = _make_prefill_cache(rt, model, rehearsal.context)
-    mx.eval(model(mx.array([prompt]), cache=cache))
+    mx.eval(model(mx.array([invented_tokens(24)]), cache=cache))
     held = stretch(cache, rehearsal.context)
-    return (invented_tokens(held + 16), cache, held) if held else (prompt, None, 0)
+    if not held:
+        return prompt, None, 0
+    return [*opening, *invented_tokens(held + 16 - len(opening))], cache, held

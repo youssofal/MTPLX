@@ -19631,8 +19631,9 @@ def _maybe_generate_block_draft(
     _bd_nemochonk_declines_before = _snapshot_nemochonk_declines()
     _bd_host_dense_before = host_dense_distribution_fallback_count()
     if (_rehearsing := _rehearsal.active()) is not None:
-        if vision_splice is None:
-            prompt_ids, restored_cache, restored_length = lay_out_rehearsal(rt, _rehearsing)
+        prompt_ids, restored_cache, restored_length = lay_out_rehearsal(
+            rt, _rehearsing, prompt_ids if vision_splice is not None else ()
+        )
         # The walk ends the answer: no stop word, no guard and no length does.
         effective_stops, max_tokens = frozenset(), 1 << 20
         _bd_boundary_kwargs = {"walk": start_walk(rt, drafter_rt, _rehearsing)}
