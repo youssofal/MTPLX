@@ -58,6 +58,7 @@ from enum import Enum
 from pathlib import Path
 from queue import Empty
 from threading import Condition, Event, Lock, Thread, Timer
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
@@ -27265,14 +27266,14 @@ def _mtplx_scheduler_state(state: "ServerState") -> dict[str, Any]:
             streams_payload = {"on": True, "error": str(exc)}
         try:
             # The engine's own counters since load (rounds by route and width, rows, streams opened and finished).
-            counts = getattr(_inkling_stream_calls(), "route_counts", None)
+            counts = None if stream_hub.lane == "nano_turns" else getattr(_inkling_stream_calls(), "route_counts", None)
             if callable(counts):
                 streams_payload["engine_counts"] = dict(counts())
         except Exception:  # noqa: BLE001 - telemetry never fails /health
             pass
-        policy_label = "inkling_streams"
+        policy_label = stream_hub.lane
         if int(streams_payload.get("open") or 0) > 1:
-            active_lane = "inkling_streams"
+            active_lane = stream_hub.lane
             mtp_disabled_reason = None
     elif getattr(getattr(state, "runtime", None), "backend_id", None) == "inkling2_loop":
         streams_payload = {
@@ -56269,6 +56270,70 @@ def _inkling_stream_steps(
                 close()
 
 
+class _NanoChat:
+    """One Mistral 5 Nano chat of the hub. A turn is one round, or all of them up to the moment somebody waits."""
+
+    def __init__(self, hub: Any, job: Any, steps: Callable[[Callable[[], bool]], Any]) -> None:
+        from mtplx.batching.layer_slices import PausedRead
+
+        self._hub, self._job = hub, job
+        self._steps = PausedRead(steps(self._others_wait))
+        self._slots = _stream_module_slots_get()
+        self._round_began = 0.0
+        self.round_s = 0.0
+        self.done, self.out, self.error = False, None, None
+
+    def _others_wait(self) -> bool:
+        now = time.perf_counter()
+        self.round_s, self._round_began = now - self._round_began, now
+        return self._hub.others_wait(self._job)
+
+    def turn(self) -> None:
+        others = _stream_module_slots_get()
+        _stream_module_slots_set(self._slots)
+        self._round_began = time.perf_counter()
+        try:
+            self.done, self.out = self._steps.step()
+        except BaseException as exc:  # noqa: BLE001 - raised again in this chat's own body, never in another's turn
+            self.done, self.error = True, exc
+        finally:
+            self._slots = _stream_module_slots_get()
+            _stream_module_slots_set(others)
+
+
+def _nano_turn(chats: Sequence[_NanoChat]) -> Any:
+    """What the hub calls for a round: each chat writes its own, one after the other."""
+
+    for chat in chats:
+        chat.turn()
+    return SimpleNamespace(seconds=sum(chat.round_s for chat in chats))
+
+
+def _nano_turn_steps(
+    state: Any, prompt_ids: list[int], mtpk_kwargs: Mapping[str, Any], *, written: Callable[[], int]
+) -> Any:
+    """One Nano generation as a stream of the hub: its prompt here, then its rounds in turns with the others'."""
+
+    from mtplx.generation import generate_mtpk_in_turns, prefill_boundary_hook
+    from mtplx.server.inkling_streams import StreamFinish, StreamRound, current_job
+
+    hub, job = state.inkling_streams, current_job()
+    with prefill_boundary_hook(hub.between_chunks):
+        chat = _NanoChat(hub, job, lambda others_wait: generate_mtpk_in_turns(
+            state.runtime, prompt_ids, others_wait=others_wait, **mtpk_kwargs))
+        per_token = _nano_bytes_per_token(state)
+        job.reserve = lambda: (
+            0 if chat.done else max(0, int(mtpk_kwargs["max_tokens"]) - written()) * per_token
+        )
+        chat.turn()
+    while not chat.done:
+        yield StreamRound(chat)
+    if chat.error is not None:
+        raise chat.error
+    yield StreamFinish(chat)
+    return chat.out
+
+
 def _stream_has_company(state: Any, receipt: Mapping[str, Any] | None = None) -> bool:
     """Whether another stream is open beside the running stream body. An admission shortfall with company waits for
     a stream to leave (never a 507, never a shortened answer because of company); alone, the admission decides as it
@@ -56369,6 +56434,47 @@ def _stream_module_slots_set(saved: tuple[Any, Any]) -> None:
     _generation._LIVE_DECODE_SINK, _route_tape._ROUTE_TAPE_SINK = saved
 
 
+def _nano_bytes_per_token(state: Any) -> int:
+    """What one more token of a Nano chat holds in memory: its attention rows and the draft history."""
+
+    plan = getattr(state, "memory_plan", None)
+    return sum(int(getattr(plan, name, 0) or 0) for name in (
+        "kv_bytes_per_token_effective", "aux_bytes_per_token", "mtp_history_bytes_per_token"))
+
+
+def _install_nano_turns(state: Any, scheduler_config: Any) -> tuple[Any | None, str | None]:
+    """The hub that lets several Nano chats write in turns, or (None, why they go one after the other)."""
+
+    from mtplx.server.inkling_streams import StreamHub, stream_cap
+
+    plan = getattr(state, "memory_plan", None)
+    if scheduler_config.mode == SchedulerMode.HYPER or not getattr(state.runtime, "mtp_enabled", False):
+        return None, "one request at a time: hyper mode, or a pack without its draft heads"
+    if plan is None or not getattr(plan, "available", False):
+        return None, "one request at a time: the memory plan is unavailable"
+    explicit = getattr(state.args, "max_active_requests", None)
+    cap, receipt = stream_cap(
+        usable_bytes=int(plan.usable_bytes),
+        weights_bytes=int(plan.model_weights_bytes),
+        reserved_bytes=int(plan.runtime_transients_bytes or 0) + int(plan.bank_floor_bytes or 0),
+        stream_fixed_bytes=int(plan.fixed_cache_bytes or 0),
+        bytes_per_token=_nano_bytes_per_token(state),
+        explicit_cap=int(explicit) if explicit else None,
+    )
+    hub = StreamHub(
+        scheduler=state.model_scheduler,
+        run_round=_nano_turn,
+        cap=cap,
+        cap_receipt=receipt,
+        lock=state.lock,
+        batch_key="nano.turns",
+        module_slots=(_stream_module_slots_get, _stream_module_slots_set),
+    )
+    _startup_line(f"[5/6] Chats: up to {cap} write in turns ({receipt.get('reason')})"
+                  if cap > 1 else f"[5/6] Chats: one at a time ({receipt.get('reason')})")
+    return hub, None
+
+
 def _install_inkling_streams(state: Any, scheduler_config: Any) -> tuple[Any | None, str | None]:
     """The stream hub for this server, or (None, the reason in one sentence) when requests run one at a time.
 
@@ -56379,6 +56485,8 @@ def _install_inkling_streams(state: Any, scheduler_config: Any) -> tuple[Any | N
     ``--max-active-requests`` lowers the cap the memory plan gives; it never raises it."""
 
     runtime = getattr(state, "runtime", None)
+    if getattr(runtime, "backend_id", None) == "nemochonk":
+        return _install_nano_turns(state, scheduler_config)
     if getattr(runtime, "backend_id", None) != "inkling2_loop":
         return None, None
     from mtplx.server.inkling_streams import StreamHub, stream_cap, stream_route_disabled_reason
@@ -57449,7 +57557,7 @@ def _run_generation_dispatched(
         if owner is not None and hasattr(owner, "is_owner_thread") and owner.is_owner_thread():
             # An owner-thread caller cannot wait for the hub: it runs alone, here, as in 2.13.0.
             return _run_generation(state, prompt_ids, **kwargs)
-        request_observability_for_lane["scheduler_lane"] = "inkling_streams"
+        request_observability_for_lane["scheduler_lane"] = stream_hub.lane
 
         def stream_body() -> Any:
             return _kv_scoped_steps(
@@ -57821,6 +57929,8 @@ def _run_generation_steps(
     streams cause becomes a wait in the hub's queue. Off, nothing in it yields."""
     if False:  # noqa: SIM108 - makes this a generator in every mode; a body yields only on the stream route
         yield None
+    # A Nano chat writes its rounds itself, in turns: what the blocking route does around them stays.
+    turns = stream_mode and getattr(state.runtime, "backend_id", None) == "nemochonk"
     response_max, sampler, generation_limits = _generation_params(
         state,
         prompt_token_count=len(prompt_ids),
@@ -58101,7 +58211,7 @@ def _run_generation_steps(
                 repetition_stop=uncapped_repetition_stop,
                 loop_guard=_loop_guard_enabled(),
                 thinking_guard=thinking_guard_config,
-                stream_mode=stream_mode,
+                stream_mode=stream_mode and not turns,
                 block_drafter_max_fit_tokens=getattr(
                     state, "block_drafter_max_fit_tokens", None
                 ),
@@ -58309,6 +58419,11 @@ def _run_generation_steps(
                 if _v3_scheduler is not None and not stream_mode
                 else None
             )
+            if turns:
+                _hub = state.inkling_streams
+                _layer_slices = LayerSlices(
+                    _hub.read_stretch_s, _hub.layer_costs, turn=lambda _seconds: _hub.between_chunks()
+                )
 
             _settled_prefill_trimmed = False
             # The group's turns inside this prompt's read are not its reading time. Its own chunks are.
@@ -58336,7 +58451,7 @@ def _run_generation_steps(
                 elif phase_name == "completed" and _gave_turns:
                     _read_beside_group_s = _chunks_s
                 if (
-                    not stream_mode
+                    (turns or not stream_mode)
                     and not _settled_prefill_trimmed
                     and phase_name == "completed"
                 ):
@@ -58344,6 +58459,8 @@ def _run_generation_steps(
                     _maybe_trim_mlx_cache_at_settled_transition(
                         state, reason="prefill_settled", lock_already_held=True
                     )
+                if turns and phase_name == "chunk":
+                    state.inkling_streams.between_chunks()
                 if not stream_mode:
                     chunk_tokens = (
                         max(
@@ -58457,7 +58574,7 @@ def _run_generation_steps(
             )
             energy_start = _capture_request_telemetry_baseline(state, _rt_rid)
             _dispatch_start_snap: dict[str, Any] | None = None
-            if not stream_mode:
+            if turns or not stream_mode:
                 try:
                     from mtplx.engine import sites as _engine_sites
 
@@ -58474,7 +58591,7 @@ def _run_generation_steps(
                     live_decode_sink=_live_decode_sink,
                     route_tape_sink=_emit_route_tape,
                     solo_session_id=session_id,
-                ),
+                ) if not stream_mode else nullcontext(),  # the hub holds the lock, and lets it go
             ):
                 constraint = (
                     constraint_spec.build(
@@ -58648,7 +58765,11 @@ def _run_generation_steps(
                         _note_in_flight_speculation(state, _rt_rid, "block-drafter")
                     elif _backend_id != "gemma4_assistant":
                         _note_in_flight_speculation(state, _rt_rid, "mtp")
-                    if stream_mode:
+                    if turns:
+                        out = yield from _nano_turn_steps(
+                            state, prompt_ids, mtpk_kwargs, written=lambda: len(token_times)
+                        )
+                    elif stream_mode:
                         # One stream of the hub: the prompt read here (the decoding
                         # streams' rounds between its chunks), then one yield a round.
                         out = yield from _inkling_stream_steps(
@@ -58940,7 +59061,7 @@ def _run_generation_steps(
             if _stream_job is not None:
                 # How many streams shared this request's rounds and what they took (the request log, `mtplx trace`).
                 envelope["inkling_streams"] = _stream_job.receipt()
-                envelope["scheduler_lane"] = "inkling_streams"
+                envelope["scheduler_lane"] = state.inkling_streams.lane
         for key in (
             "paged_kv_capacity_tokens",
             "paged_kv_num_blocks",

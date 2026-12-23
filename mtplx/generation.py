@@ -21918,12 +21918,30 @@ def _with_smode_request_cleanup(fn):
     return wrapper
 
 
+def _in_one_go(rounds):
+    """``rounds`` is a generator that can stop between two rounds. This runs it to its end."""
+    import functools
+
+    @functools.wraps(rounds)
+    def run(*args, **kwargs):
+        steps = rounds(*args, **kwargs)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+
+    run.rounds = rounds
+    return run
+
+
 @_with_prefill_context_tokens
 @_with_smode_request_cleanup
 @_with_dense_mrope_request
 @_with_inkling_attention_receipt
 @_with_inkling_convolution_receipt
 @counted_request
+@_in_one_go
 def generate_mtpk(
     rt: MTPLXRuntime,
     prompt_ids: list[int],
@@ -21985,8 +22003,12 @@ def generate_mtpk(
     speculation_mode: str | None = None,
     live_handover: LiveStateHandover | None = None,
     block_drafter_lane_decision: BlockDrafterLaneDecision | None = None,
+    others_wait: Callable[[], bool] | None = None,
 ) -> GenerationOutput:
     """Generate with a fixed native-MTP depth.
+
+    ``others_wait`` belongs to :func:`generate_mtpk_in_turns`, the only caller
+    that stops between two rounds.
 
     ``store_prefix_snapshot`` is this request's store-on-prefill decision
     (``restore_or_prefill_prompt_state``): None follows the
@@ -25457,6 +25479,8 @@ def generate_mtpk(
         _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context)
         _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
+        if others_wait is not None and (step == 0 or others_wait()):
+            yield
         if _walk is not None:
             _walk_now = (_draft_native_rounds, _round_coverage.native_rounds)
             if _walk_width is not None:
@@ -33030,6 +33054,24 @@ def generate_mtpk(
         finish_reason=finish_reason,
         first_token_logprobs=first_logprobs,
     )
+
+
+def generate_mtpk_in_turns(
+    rt: MTPLXRuntime, prompt_ids: list[int], *, others_wait: Callable[[], bool], **kwargs: Any
+) -> Iterator[None]:
+    """``generate_mtpk`` for several chats on one GPU: a generator that returns its output.
+
+    It yields once the prompt is read, and between two rounds while ``others_wait()``
+    is true. Nothing is copied or run for a turn: the caches, the draws and the drafts
+    the GPU has already started stay in this frame. Its scopes live in context
+    variables, so each chat needs a context of its own.
+    """
+    with _prefill_context_tokens_scope(len(prompt_ids)), contextlib.ExitStack() as stack:
+        token = _ACTIVE_SMODE_STACK.set(stack)
+        try:
+            return (yield from generate_mtpk.rounds(rt, prompt_ids, others_wait=others_wait, **kwargs))
+        finally:
+            _ACTIVE_SMODE_STACK.reset(token)
 
 
 def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:

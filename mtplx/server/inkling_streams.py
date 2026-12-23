@@ -31,11 +31,15 @@ until a stream leaves. A request is never refused in the middle of its stream.
 The owner thread is handed back between two rounds whenever other owner work is queued (an image encode of another
 request, a postcommit), so nothing waits behind the hub for longer than one round.
 
+A backend whose rounds are not shared (Mistral 5 Nano) takes turns here: ``run_round`` gives each stream one round after
+the other. Its chats ask ``others_wait`` between two rounds and stay in their own loop while nobody does.
+
 This module imports neither MLX nor the server: the backend's calls are passed in, so it is tested with a fake one.
 """
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import os
 import threading
@@ -44,6 +48,8 @@ from collections import Counter, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
+
+from mtplx.batching.layer_slices import LayerCosts
 
 #: The most streams one shared round carries on any Mac (the hub never opens more at once).
 STREAM_CEILING = 16
@@ -55,6 +61,8 @@ STREAM_FLOOR_TOKENS = 16_384
 READ_SHARE = 0.5
 #: The longest the decoding streams wait for a round while a prompt is read, whatever the share says.
 PAUSE_MAX_S = 1.0
+#: A backend that can pause between the layers of a prompt chunk does so this often while others decode.
+READ_STRETCH_S = 0.2
 
 
 @dataclass(frozen=True)
@@ -187,6 +195,10 @@ class StreamHub:
         self.cap_receipt = dict(cap_receipt or {})
         self.lock = lock
         self.batch_key = batch_key
+        #: The name /health and the request log give this route.
+        self.lane = batch_key.replace(".", "_")
+        #: What a layer of a prompt costs here, learned as prompts are read (mtplx.batching.layer_slices).
+        self.layer_costs = LayerCosts(s_per_token=2.5e-5)
         self.clock = clock
         self._condition = threading.Condition()
         self._inbox: deque[StreamJob] = deque()
@@ -370,6 +382,17 @@ class StreamHub:
         with self._condition:
             return any(other is not job for other in self._running)
 
+    def others_wait(self, job: StreamJob | None) -> bool:
+        """Whether anybody else wants the owner thread now: an open stream, a request that can open, other work."""
+
+        return self.has_company(job) or self._can_open_more() or self._other_owner_work_queued()
+
+    def read_stretch_s(self) -> float:
+        """How long a prompt may be read before its forward pauses for the decoding streams; 0 with none."""
+
+        writing = any(job is not self._reader and isinstance(job.pending, StreamRound) for job in self._running)
+        return READ_STRETCH_S if writing else 0.0
+
     # ------------------------------------------------------------------ the owner thread
 
     def _schedule_pump(self) -> None:
@@ -396,10 +419,14 @@ class StreamHub:
         self._pumps += 1
         locked = False
         handback = False
+        guard = getattr(self.scheduler, "preemption_guard", None)
+        unguard = contextlib.ExitStack()
         try:
             if self.lock is not None:
                 self.lock.acquire()
                 locked = True
+                if callable(guard):
+                    unguard.enter_context(guard(self._let_urgent_work_in))
             while True:
                 self._take_inbox()
                 self._drop_cancelled_waiting()
@@ -434,6 +461,7 @@ class StreamHub:
             self._fail_everything(exc)
             raise
         finally:
+            unguard.close()
             if locked:
                 self.lock.release()
             schedule = False
@@ -446,6 +474,19 @@ class StreamHub:
                     self._pump_scheduled = False
             if schedule:
                 self._schedule_pump()
+
+    def _let_urgent_work_in(self) -> Callable[[], None]:
+        """A prompt read runs a request of higher priority between two chunks: it takes the lock and the slots."""
+
+        saved = self.module_slots[0]() if self.module_slots is not None else None
+        self.lock.release()
+
+        def resume() -> None:
+            self.lock.acquire()
+            if self.module_slots is not None:
+                self.module_slots[1](saved)
+
+        return resume
 
     def _other_owner_work_queued(self) -> bool:
         pending = getattr(self.scheduler, "foreground_pending", None)
@@ -676,7 +717,8 @@ class StreamHub:
                 raise
             return
         ended = self.clock()
-        seconds = ended - started
+        # A stream that was alone until now ran many rounds in this one call: it says what the last one took.
+        seconds = getattr(record, "seconds", None) or ended - started
         self._last_round_end = ended
         width = len(streams)
         if self._phase_started is not None:

@@ -50,6 +50,9 @@ from mlx.utils import tree_flatten
 from mlx_lm.models.base import BaseModelArgs
 
 from mtplx import moe_sorted_gather
+from mtplx.attention_context import current_attention_phase
+from mtplx.batching.layer_slices import current_slices
+from mtplx.compile_state import in_compiled_step_body
 from mtplx.kernels import nemochonk_draft_vocab, nemochonk_trunk
 from mtplx.quant_hadamard import (
     HadamardRotatedQuantizedLinear,
@@ -4320,6 +4323,15 @@ class NemoChonkModel(nn.Module):
         # Set when the pack does not fit in memory: mtplx.expert_stream.ExpertStream.
         self.expert_stream: Any = None
 
+    @property
+    def prompt_layers(self) -> tuple[float, ...]:
+        """What each layer of a prompt chunk probably costs beside the others."""
+
+        return tuple(
+            (1.5 if layer.spec.mixer_type == "dsa" else 1.0) + (1.0 if layer.spec.ffn_type == "moe" else 0.0)
+            for layer in self.layers
+        )
+
     def _read_steps_together(
         self, streams: mx.array, caches: list[Any], steps: list[slice],
         taps: Optional[MutableMapping[int, Any]], tap_mode: str,
@@ -4421,6 +4433,12 @@ class NemoChonkModel(nn.Module):
         next_attn_in: Optional[mx.array] = None
         next_shortcut_in: Optional[mx.array] = None
         h_final: Optional[mx.array] = None
+        slices = current_slices()
+        if slices is not None:
+            if current_attention_phase() == "prefill" and not in_compiled_step_body():
+                slices.begin(streams.shape[1], self.prompt_layers)
+            else:
+                slices = None
 
         for idx, (layer, layer_cache) in enumerate(zip(self.layers, layer_caches)):
             nxt_shortcut = None
@@ -4453,6 +4471,13 @@ class NemoChonkModel(nn.Module):
                     taps[idx] = fused_next
                 else:
                     taps[idx] = self._block_tap_readout(idx, streams, tap_mode)
+            if slices is not None and slices.ends_at(idx):
+                # Others write here, in the middle of this prompt (mtplx.batching.layer_slices).
+                carried = (streams, next_attn_in, next_shortcut_in, last_dsa_topk)
+                read = [leaf for c in layer_caches[slices.first : idx + 1] if c is not None for leaf in c.state_leaves]
+                mx.eval(*(array for array in carried if array is not None), *read)
+                for _ in slices.pause():
+                    slices.give_turn()
 
         if h_final is not None:
             return h_final
