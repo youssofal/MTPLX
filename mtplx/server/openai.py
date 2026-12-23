@@ -83,7 +83,7 @@ from mtplx.a3b_mtp_batch import (
 from mtplx.adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from mtplx.attention_context import attention_phase
 from mtplx.cache_state import snapshot_cache
-from mtplx.token_ids import as_token_tuple
+from mtplx.token_ids import as_token_list, as_token_tuple
 from mtplx.one_copy import (
     anchor_nbytes as one_copy_anchor_nbytes,
     one_copy_runtime,
@@ -9629,7 +9629,7 @@ def _session_frontier_ids(token_ids: Sequence[int], splice: Any) -> list[int] | 
     session switch is off.
     """
 
-    ids = list(map(int, token_ids))
+    ids = as_token_list(token_ids)
     if splice is None:
         return ids
     if not _vision_session_frontier_enabled():
@@ -17404,6 +17404,28 @@ def _compact_threshold_chars(env_name: str, legacy_default: int) -> int | None:
     return None
 
 
+def _tool_results_may_be_compacted() -> bool:
+    """Whether any content compactor can run (see _compact_threshold_chars).
+
+    In the default posture none can: no tool result changes, so the
+    transcript pass does not have to parse every old call and result to find
+    out, on every request of a long chat.
+    """
+    mode = _agent_rewrites_mode()
+    return mode == "on" or (
+        mode == "default"
+        and any(
+            _env_int_optional(name) is not None
+            for name in (
+                "MTPLX_TOOL_RESULT_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_TOOL_RESULT_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_READ_COMPACT_THRESHOLD_CHARS",
+                "MTPLX_ACTIVE_READ_INSPECTION_COMPACT_THRESHOLD_CHARS",
+            )
+        )
+    )
+
+
 def _repeated_timeout_compaction_enabled() -> bool:
     return _agent_steering_enabled()
 
@@ -18818,6 +18840,8 @@ def _canonicalize_agent_transcript(
         )
     if tools_active:
         source_messages = canonical
+        steering = _agent_steering_enabled()
+        may_compact = _tool_results_may_be_compacted()
         # OpenCode can feed back very large grep/read results. Old raw outputs
         # punish every follow-up, while huge current full-file reads punish
         # multi-tool exploration loops before a final answer exists. Keep
@@ -18830,7 +18854,7 @@ def _canonicalize_agent_transcript(
             _last_user_text(source_messages)
         )
         tool_calls_by_id: dict[str, tuple[str, str, str]] = {}
-        for message in source_messages:
+        for message in source_messages if may_compact else ():
             if str(message.role).lower() != "assistant" or not message.tool_calls:
                 continue
             for tool_call in message.tool_calls:
@@ -18864,7 +18888,9 @@ def _canonicalize_agent_transcript(
         # and use fixed budgets; only the active zone (>= latest assistant
         # step) may use the per-request classification and count-scaled
         # budgets, because it re-prefills anyway.
-        segment_inspection = _segment_inspection_flags(source_messages)
+        segment_inspection = (
+            _segment_inspection_flags(source_messages) if may_compact else []
+        )
         canonical = []
         for index, message in enumerate(source_messages):
             role = str(message.role).lower()
@@ -18876,7 +18902,7 @@ def _canonicalize_agent_transcript(
                 if _message_declares_aborted_assistant_turn(message):
                     stats.skipped_aborted_assistant_messages += 1
                     continue
-                if _agent_steering_enabled() and _looks_like_orphan_chitchat_assistant_turn(
+                if steering and _looks_like_orphan_chitchat_assistant_turn(
                     source_messages, index
                 ):
                     stats.skipped_orphan_chitchat_assistant_messages += 1
@@ -18889,15 +18915,12 @@ def _canonicalize_agent_transcript(
                         # (#282); the managed-client strip flag (OpenCode)
                         # keeps its tuned lane behavior in every mode.
                         (
-                            (
-                                _agent_steering_enabled()
-                                and segment_inspection[index]
-                            )
+                            (steering and segment_inspection[index])
                             or strip_tool_call_preamble_text
                         )
                         if historical
                         else (
-                            (_agent_steering_enabled() and inspection_request)
+                            (steering and inspection_request)
                             or strip_tool_call_preamble_text
                         )
                     )
@@ -18906,7 +18929,7 @@ def _canonicalize_agent_transcript(
                     stats.stripped_tool_preamble_chars += len(content)
                     message = _copy_chat_message(message, content="")
                     content = ""
-                if not message.tool_calls and _agent_steering_enabled():
+                if not message.tool_calls and steering:
                     # Content-heuristic assistant drops are legacy rewrites
                     # (#282): a client-authored message is never discarded on
                     # a text sniff unless MTPLX_AGENT_REWRITES=on.
@@ -18923,7 +18946,7 @@ def _canonicalize_agent_transcript(
                         stats.skipped_stalled_agent_preamble_messages += 1
                         stats.skipped_stalled_agent_preamble_chars += len(content)
                         continue
-            if role == "tool":
+            if role == "tool" and may_compact:
                 text = _content_to_text(message.content)
                 tool_call_id = str(
                     message.tool_call_id
@@ -19575,8 +19598,8 @@ def _splice_committed_token_ids(
     from mtplx.token_prefix import common_run_len
     from mtplx.vision.splice import is_image_key
 
-    prompt = list(map(int, prompt_ids))
-    stream = list(map(int, committed))
+    prompt = as_token_list(prompt_ids)
+    stream = as_token_list(committed)
     receipt: dict[str, Any] = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
         if include_stopped_reason:
@@ -19601,7 +19624,8 @@ def _splice_committed_token_ids(
             return None
         return text
 
-    out: list[int] = prompt[:common]
+    out = as_token_list(prompt)
+    del out[common:]
     p = common
     c = common
     spans = 0
@@ -20159,7 +20183,7 @@ def _maybe_canonicalize_committed_reasoning(
         session = sessions.peek(session_id)
     except Exception:
         return None
-    committed = tuple(getattr(session, "committed_token_ids", ()) or ()) if session is not None else ()
+    committed = as_token_tuple(getattr(session, "committed_token_ids", ()) or ())
     committed_source = "session"
     compare_ids: list[int] | None = None
     shared_others: list[tuple[int, ...]] = []
@@ -23247,6 +23271,11 @@ def _append_request_log_line(record: dict[str, Any], path: str | None) -> None:
 
 
 def _json_safe(value: Any) -> Any:
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or value is None:
+        # Nearly every value of a receipt, and it is walked three times
+        # before an answer's last frame.
+        return value
     if is_dataclass(value):
         return _json_safe(asdict(value))
     if isinstance(value, dict):
@@ -37119,9 +37148,10 @@ def _qwen4_model_and_lm_for_state(state: Any) -> tuple[Any | None, Any | None]:
 class _Qwen4ConcurrencyGate:
     """Zero-poll ``threading.Condition`` gate separating solo ``B=1`` from concurrent ``B>=2``.
 
-    * A lone request waits at most ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms)
-      and, if no peer arrives, returns ``False`` so it stays on the 100%
-      untouched single-stream fast path (``CompiledVerifyBank`` + ``ReplaySite``).
+    * A lone request returns ``False`` at once and stays on the 100% untouched
+      single-stream fast path (``CompiledVerifyBank`` + ``ReplaySite``). When
+      another request has reached the server but not this gate, it waits at most
+      ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms) for it.
     * When a 2nd..Nth request arrives (or joins mid-flight while a V3 batch is
       already active), ``notify_all()`` wakes waiting peers in <0.1 ms and routes
       the cohort into ``V3ServerSchedulerAdapter`` + ``Qwen4ConcurrentBatchCoordinator``.
@@ -37221,6 +37251,14 @@ class _Qwen4ConcurrencyGate:
                 self.active_v3 += 1
                 self._cond.notify_all()
                 return True
+            if (
+                getattr(state, "_http_active_generation_requests", None) is not None
+                and not _has_peer()
+            ):
+                # The server counts every request from its HTTP arrival, before
+                # its body is read: nobody is on the way, so a lone agent does
+                # not spend the cohort wait on every turn.
+                return False
             self.waiting += 1
             try:
                 if wait_s > 0.0:
@@ -71027,14 +71065,14 @@ def create_app(state: ServerState) -> FastAPI:
                                         generated.get(_CANONICAL_PROMPT_IDS_KEY)
                                         or prompt_ids
                                     )
-                                    stream_committed_stream = [
-                                        int(token)
-                                        for token in stream_canonical_prompt_ids
-                                    ] + [
-                                        int(token)
-                                        for token in (generated.get("tokens") or [])
-                                    ]
                                     if bool(commit_state.get("retokenize_inline")):
+                                        stream_committed_stream = [
+                                            int(token)
+                                            for token in (
+                                                *stream_canonical_prompt_ids,
+                                                *(generated.get("tokens") or []),
+                                            )
+                                        ]
                                         postcommit = _submit_foreground_model_work(
                                             state,
                                             lambda: _store_retokenized_history_snapshot(

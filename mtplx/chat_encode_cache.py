@@ -28,6 +28,7 @@ from array import array
 from collections import OrderedDict
 from typing import Any, Callable
 
+from mtplx.token_ids import TokenList
 from mtplx.token_prefix import common_prefix_len
 
 
@@ -319,7 +320,7 @@ class PieceMemo:
                 and sum(len(kept[1]) for kept in self._recent) > self.MAX_TOKENS
             ):
                 self._recent.pop(0)
-        return list(ids), starts
+        return TokenList(ids), starts
 
     def clear(self) -> int:
         with self._lock:

@@ -35,7 +35,7 @@ from .session_bank import (
     block_aligned_prefix_len,
 )
 from .runtime_options import block_prefix_restore_enabled
-from .token_ids import as_token_tuple, token_id_bytes
+from .token_ids import TokenTuple, as_token_tuple, token_id_bytes
 from .token_prefix import common_prefix_len
 
 
@@ -1976,7 +1976,9 @@ class EngineSession:
         # assistant turn. Aborted/cancelled/error finishes stay refused.
         if finish_reason not in {"stop", "length", "tool_calls"}:
             return EngineSessionCommit(False, f"unsafe_finish:{finish_reason}", self.prefix_len)
-        tokens = as_token_tuple(prompt_ids) + tuple(int(token) for token in generated_ids)
+        tokens = TokenTuple(
+            (*as_token_tuple(prompt_ids), *map(int, generated_ids))
+        )
         self.note_turn_prompt_len(len(prompt_ids), generated_end=len(tokens))
         self.committed_token_ids = tokens
         self.last_commit_s = time.time()

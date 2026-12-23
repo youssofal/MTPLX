@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from mtplx.engine_session import EngineSession, EngineSessionManager, token_hash_short
-from mtplx.token_ids import TokenTuple, as_token_tuple, token_id_bytes
+from mtplx.token_ids import TokenList, TokenTuple, as_token_list, as_token_tuple, token_id_bytes
 
 
 def test_token_tuple_fast_path():
@@ -55,3 +55,17 @@ def test_an_anonymous_chat_is_described_by_the_session_it_joins():
     assert sessions.resolve_session_id(prompt_ids=edited, diagnostic_out=diagnostic) == ("mine", "common_prefix_reuse")
     assert (diagnostic["best_session_id"], diagnostic["matched_prefix_len"]) == ("mine", 9_000)
     assert diagnostic["best_prefix_len"] == 10_000 and diagnostic["best_token_hash"] == token_hash_short(stream)
+
+
+def test_only_an_encoders_own_list_is_copied_unconverted():
+    np = pytest.importorskip("numpy")
+    marked = TokenList([1, 2, 3])
+    assert as_token_tuple(marked) == (1, 2, 3) and type(as_token_tuple(marked)) is TokenTuple
+    for held in (marked, as_token_tuple(marked), [1, 2, 3], np.array([1, 2, 3]), iter([1, 2, 3])):
+        copy = as_token_list(held)
+        assert type(copy) is TokenList and copy == [1, 2, 3] and copy is not held
+        assert all(type(t) is int for t in copy)
+    # The mark does not survive what may bring other values in.
+    for derived in (marked + [np.int64(4)], marked[:2], [*marked, np.int64(4)], list(marked)):
+        assert type(derived) is list
+        assert all(type(t) is int for t in as_token_tuple(derived))
