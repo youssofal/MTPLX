@@ -10655,7 +10655,7 @@ class SessionBank:
                 entry
                 for entry in live
                 if len(entry.token_ids) <= len(tokens)
-                and tokens[: len(entry.token_ids)] == entry.token_ids
+                and shared_prefix_len(tokens, entry.token_ids) == len(entry.token_ids)
             ),
             key=lambda entry: (entry.prefix_len, entry.last_access_s, entry.created_at_s),
             reverse=True,

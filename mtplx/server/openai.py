@@ -38481,32 +38481,24 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             return False
 
-    def _v3_slot_prompt_bank_keys(
-        self, slot: Any, *, slot_state: Any = None
-    ) -> Sequence[int]:
-        if slot is None:
-            return []
-        if slot_state is not None:
-            vision = slot_state.extra.get("vision")
-            if vision is not None and getattr(vision, "keys", None):
-                return [int(t) for t in vision.keys]
-        # One object for all questions about this prompt: the bank then compares it with each chat once.
+    @staticmethod
+    def _v3_slot_prompt_bank_keys(slot: Any) -> Sequence[int]:
+        """The prompt as the bank reads it, with pixels in place of image pads. The same object every time,
+        so that the bank compares it with each saved chat once."""
         raw = as_token_tuple(getattr(slot, "prompt_ids", ()) or ())
-        if not raw:
-            return []
         meta = getattr(slot, "metadata", None) or {}
-        gen_kw = meta.get("generation_kwargs") or {}
-        splice = gen_kw.get("vision_splice")
-        if splice is not None:
+        splice = (meta.get("generation_kwargs") or {}).get("vision_splice")
+        if splice is None or not raw:
+            return raw
+        if "_bank_key_ids" not in meta:
             try:
                 from mtplx.vision.splice import vision_bank_key_ids
 
                 keyed = vision_bank_key_ids(raw, splice)
-                if keyed is not None and len(keyed) == len(raw):
-                    return [int(t) for t in keyed]
             except Exception:
-                pass
-        return raw
+                keyed = None
+            meta["_bank_key_ids"] = raw if keyed is None or len(keyed) != len(raw) else as_token_tuple(keyed)
+        return meta["_bank_key_ids"]
 
     @staticmethod
     def _v3_near_prefix_restore_allowed() -> bool:
@@ -38553,7 +38545,7 @@ class _Qwen4BatchedExecutionDriver:
         """Resolve all validated RAM donor keys (pixel-keyed, exact/near, and exact retries) for ``slot``."""
         if bank is None or slot is None:
             return set()
-        keys = self._v3_slot_prompt_bank_keys(slot, slot_state=slot_state)
+        keys = self._v3_slot_prompt_bank_keys(slot)
         if not keys:
             return set()
         donor_keys: set[tuple[int, ...]] = set()
@@ -38563,17 +38555,15 @@ class _Qwen4BatchedExecutionDriver:
         near_allowed = self._v3_near_prefix_restore_allowed()
         plan = self._ram_restore_plan(bank, slot, keys, near_prefix=near_allowed)
         if plan is not None:
-            for k in plan.get("keys") or ():
-                donor_keys.add(tuple(int(t) for t in k))
+            donor_keys.update(map(as_token_tuple, plan.get("keys") or ()))
             source = plan.get("source")
             if source is not None and getattr(source, "token_ids", None):
-                donor_keys.add(tuple(int(t) for t in source.token_ids))
+                donor_keys.add(as_token_tuple(source.token_ids))
         else:
             src_keys_fn = getattr(bank, "restore_source_keys", None)
             if callable(src_keys_fn):
                 try:
-                    for k in src_keys_fn(keys) or ():
-                        donor_keys.add(tuple(int(t) for t in k))
+                    donor_keys.update(map(as_token_tuple, src_keys_fn(keys) or ()))
                 except Exception:
                     pass
         # Exact prompt-retry donor (committed session history carrying a prompt checkpoint).
@@ -38589,12 +38579,11 @@ class _Qwen4BatchedExecutionDriver:
                 n in (getattr(session, "turn_generated_ends", ()) or ())
                 or n in (getattr(session, "turn_prompt_lens", ()) or ())
             ):
-                accepted = getattr(session, "committed_token_ids", ()) or ()
-                if len(accepted) > n and tuple(int(t) for t in accepted[:n]) == tuple(keys):
-                    accepted_tuple = tuple(int(t) for t in accepted)
-                    retry = self._ram_restore_plan(bank, slot, accepted_tuple, near_prefix=False)
-                    if retry is None or tuple(getattr(retry.get("source"), "token_ids", ()) or ()) == accepted_tuple:
-                        donor_keys.add(accepted_tuple)
+                accepted = as_token_tuple(getattr(session, "committed_token_ids", ()) or ())
+                if len(accepted) > n and accepted[:n] == tuple(keys):
+                    retry = self._ram_restore_plan(bank, slot, accepted, near_prefix=False)
+                    if retry is None or tuple(getattr(retry.get("source"), "token_ids", ()) or ()) == accepted:
+                        donor_keys.add(accepted)
         # AR exact boundary retry donor.
         find_ar = getattr(bank, "exact_boundary_ram_candidate", None)
         if (
@@ -38624,7 +38613,7 @@ class _Qwen4BatchedExecutionDriver:
                 # Cache the lookup result so _restore_ar_exact_retry does not scan twice.
                 slot_state.extra["_prefetched_ar_exact_retry"] = cand
             if cand is not None and getattr(cand, "token_ids", None):
-                donor_keys.add(tuple(int(t) for t in cand.token_ids))
+                donor_keys.add(as_token_tuple(cand.token_ids))
         return donor_keys
 
     def _collect_outstanding_donor_keys(
@@ -43339,7 +43328,7 @@ class _Qwen4BatchedExecutionDriver:
                     and len(slot.prompt_ids) >= 1
                     and cow_cand_len < int(slot.prompt_len)
                 ):
-                    keys = vision.keys if vision is not None else as_token_tuple(slot.prompt_ids)
+                    keys = self._v3_slot_prompt_bank_keys(slot)
                     request = slot.metadata.get("request_observability") or {}
                     can_peek_session = (
                         bool(identity["session_id"])
