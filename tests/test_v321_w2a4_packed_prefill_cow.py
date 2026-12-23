@@ -2220,13 +2220,26 @@ def test_r1_p1_9_serial_continuation_preserves_packed_prefill_fallback_receipt()
     one = sched.submit(spec("one", "one", shared + (72,) * 16, out=3))
     two = sched.submit(spec("two", "two", shared + (66,) * 384, out=3))
 
-    def _counts(calls: int, miss: int):
-        return ({"gdn_wide": calls}, {"gdn_wide": miss}, {})
+    ran = {"calls": 0, "missed": 0}
 
-    with patch.object(
-        gen,
-        "_prefill_kernel_counts",
-        side_effect=[_counts(0, 0), _counts(1, 1), _counts(1, 1), _counts(2, 1)],
+    def _forward(name: str, missed: int):
+        real = getattr(drv.model, name)
+
+        def run(*a: Any, **kw: Any) -> Any:
+            ran["calls"] += 1
+            ran["missed"] += missed
+            return real(*a, **kw)
+
+        return patch.object(drv.model, name, run)
+
+    with (
+        _forward("forward_packed_prefill", missed=1),
+        _forward("read_steps", missed=0),
+        patch.object(
+            gen,
+            "_prefill_kernel_counts",
+            lambda: ({"gdn_wide": ran["calls"]}, {"gdn_wide": ran["missed"]}, {}),
+        ),
     ):
         sched.step()
         f1: dict[str, Any] = {}

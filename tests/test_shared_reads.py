@@ -15,7 +15,7 @@ import pytest
 
 from mtplx.batching import layer_slices
 from mtplx.batching.admission import Qwen4PagedCapacity
-from mtplx.batching.layer_slices import LayerSlices
+from mtplx.batching.layer_slices import LayerSlices, run_to_end, sliced_by
 from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import (
     Qwen4ConcurrentBatchCoordinator,
@@ -23,6 +23,7 @@ from mtplx.batching.v3_scheduler import (
     V3RequestSpec,
     V3SchedulerConfig,
 )
+from mtplx.kernels import gdn_recurrence_wide
 from mtplx.models.qwen4_exp import TextArgs, TextModel
 from mtplx.server import openai as server
 from mtplx.session_bank import SessionBank
@@ -361,3 +362,56 @@ def test_a_shared_forward_that_fails_spares_the_agent_that_was_not_in_it(machine
     m.finish(*inside, outside)
     assert [slot.phase for slot in inside] == [RequestPhase.FAILED] * 2
     assert outside.phase == RequestPhase.FINISHED and len(outside.emitted_tokens) == 4
+
+
+# --------------------------------------------------------------- Kernels are counted per prompt
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_paused_prompt_does_not_count_the_writers_kernels(machine, monkeypatch, shared):
+    monkeypatch.setattr(gdn_recurrence_wide, "_STATS", dict.fromkeys(gdn_recurrence_wide._STATS, 0))
+    m = machine()
+    m.writer()
+
+    def round_uses_a_kernel():
+        gdn_recurrence_wide._STATS["calls"] += 1
+        gdn_recurrence_wide._STATS["fallbacks"] += 1
+
+    m.on_round = round_uses_a_kernel
+    slots = [m.ask(f"a{i}", prompt(5 + i, 240)) for i in range(2 if shared else 1)]
+    m.run(lambda: all(slot.tokens_generated for slot in slots))
+    assert gdn_recurrence_wide._STATS["calls"] >= 2 and m.forwards[-1] == 240 * len(slots)
+    for slot in slots:
+        assert slot.metadata["qwen4_prefill"] == {"prefill_total_steps": 1, "prefill_native_steps": 0}
+        routes = slot.metadata["qwen4_prefill_routes"]
+        assert not routes["custom_kernel_chunks"] and not routes["custom_kernel_fallbacks"]
+        assert not any(routes["gdn_wide_recurrence"].values())
+
+
+def test_a_solo_prompt_counts_its_own_kernels_once_and_nobody_elses(monkeypatch):
+    from mtplx.generation import _PrefillCoverage
+
+    stats = dict.fromkeys(gdn_recurrence_wide._STATS, 0)
+    monkeypatch.setattr(gdn_recurrence_wide, "_STATS", stats)
+
+    def the_group_writes(_seconds):
+        stats["calls"] += 5
+        stats["fallbacks"] += 1
+
+    def forward():
+        slices = layer_slices.current_slices()
+        slices.begin(64, ["layer"] * 4)
+        for index in range(4):
+            stats["calls"] += 1
+            if slices.ends_at(index):
+                slices.close()
+                yield
+                slices.reopen()
+
+    coverage = _PrefillCoverage()
+    with sliced_by(LayerSlices(lambda: 1e-9, turn=the_group_writes)), coverage.forward():
+        run_to_end(forward())
+    assert stats["calls"] == 4 + 3 * 5
+    assert coverage.routes["gdn_wide_recurrence"]["calls"] == 4
+    assert coverage.routes["custom_kernel_chunks"] == {"gdn_recurrence_wide": 1}
+    assert (coverage.native_steps, coverage.total_steps) == (1, 1)

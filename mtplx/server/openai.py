@@ -42950,7 +42950,7 @@ class _Qwen4BatchedExecutionDriver:
         batch_coverage = _PrefillCoverage()
         slices = self._layer_slices(compute_items[0]["slot_state"].extra, compute_items[0]["context"])
         with attention_phase("prefill"):
-            with batch_coverage.forward(), sliced_by(slices):
+            with sliced_by(slices), batch_coverage.forward():
                 logits_by_span = yield from self.model.forward_packed_prefill(
                     token_ids_1d,
                     spans,
@@ -43245,8 +43245,8 @@ class _Qwen4BatchedExecutionDriver:
             with (
                 rows_scope,
                 (vision.scope() if vision is not None else nullcontext()),
-                coverage.forward(),
                 sliced_by(self._layer_slices(slot_state.extra, context)),
+                coverage.forward(),
             ):
                 # Only a chunk that somebody samples or banks from needs the vocabulary head.
                 logits = yield from self.model.read_steps(
