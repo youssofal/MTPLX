@@ -162,9 +162,8 @@ def test_interactive_cli_applies_family_contract_before_loading(tmp_path, monkey
                             verify_strategy="batched"), runtime_model=model, inspection={})
 
 
-@pytest.mark.parametrize("raw", ["Check the types.</think>\n\nanswer", "<think>Check the types.</think>\n\nanswer"])
-def test_terminal_followup_stores_reasoning_in_its_own_channel(monkeypatch, raw):
-    """The actual REPL must not feed generated thinking back as answer text."""
+def _terminal_chat(monkeypatch, prompts):
+    """The real terminal chat with a stand-in model, answering ``prompts`` and then /exit."""
     import sys
     from types import ModuleType, SimpleNamespace
     from mtplx.commands import public
@@ -182,8 +181,15 @@ def test_terminal_followup_stores_reasoning_in_its_own_channel(monkeypatch, raw)
     monkeypatch.setattr(public, "_enable_chat_line_editing", lambda: None)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-    prompts = iter(["first", "follow-up", "/exit"])
-    monkeypatch.setattr("builtins.input", lambda *_a: next(prompts))
+    lines = iter([*prompts, "/exit"])
+    monkeypatch.setattr("builtins.input", lambda *_a: next(lines))
+    return public
+
+
+@pytest.mark.parametrize("raw", ["Check the types.</think>\n\nanswer", "<think>Check the types.</think>\n\nanswer"])
+def test_terminal_followup_stores_reasoning_in_its_own_channel(monkeypatch, raw):
+    """The actual REPL must not feed generated thinking back as answer text."""
+    public = _terminal_chat(monkeypatch, ["first", "follow-up"])
     histories = []
 
     def generate(**kwargs):
@@ -199,3 +205,38 @@ def test_terminal_followup_stores_reasoning_in_its_own_channel(monkeypatch, raw)
         {"role": "user", "content": "first"},
         {"role": "assistant", "content": "answer", "reasoning_content": "Check the types."},
     ]]
+
+
+@pytest.mark.parametrize("fan_mode, uses_smart", [(None, True), ("smart", True), ("default", False)])
+def test_terminal_chat_has_one_fan_controller_that_never_prints(monkeypatch, capsys, fan_mode, uses_smart):
+    """A controller per answer took its predecessor's fans for a hand setting and wrote into the answer."""
+    public = _terminal_chat(monkeypatch, ["first", "second"])
+    monkeypatch.setattr(public, "_terminal_chat_attach_guard", lambda *_a, **_kw: None)
+    did = []
+
+    class Fans:
+        def __init__(self, *, log=None):
+            did.append(("new", log))
+
+        def begin_request(self, name):
+            did.append(("begin", name))
+
+        def end_request(self, name):
+            did.append(("end", name))
+
+        def restore_now(self):
+            did.append("restore")
+
+    monkeypatch.setattr("mtplx.thermal.SmartFanController", Fans)
+
+    def generate(**kwargs):
+        did.append(kwargs["prompt"])
+        return {"text": "ok", "streamed": True, "validations": [], "stats": {}}
+
+    monkeypatch.setattr(public, "_quickstart_generate", generate)
+    args = SimpleNamespace(profile="stable", load_mtp=False, reasoning="off", show_stats=False, fan_mode=fan_mode)
+    assert public._quickstart_run_terminal_chat(args, runtime_model="model", inspection={}) == 0
+    assert did == ([
+        ("new", None), ("begin", "0"), "first", ("end", "0"), ("begin", "1"), "second", ("end", "1"), "restore",
+    ] if uses_smart else ["first", "second"])
+    assert "fan" not in capsys.readouterr().out
