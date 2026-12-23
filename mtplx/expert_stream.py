@@ -29,9 +29,8 @@ import json
 import re
 import struct
 from collections import deque
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, NamedTuple, Optional, Sequence
+from typing import Any, NamedTuple, Optional, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -187,10 +186,6 @@ class ExpertStream:
         self.nobody = mx.full((_MAX_PICKS,), -1, mx.int32)
         # Outputs of the last pass that went through the stage: until the GPU has them, it reads there.
         self.on_stage: tuple[mx.array, ...] = ()
-        # Rows of the next prompt step after which the recurrent state is kept, and the states by
-        # row and block (filled by ``NemoChonkModel._read_steps_together``).
-        self.keep_at: tuple[int, ...] = ()
-        self.kept: dict[int, dict[int, Any]] = {}
         mx.eval(self.arrays, self.nobody)
         self.bank = native.ExpertBank(
             len(table.sublayers), table.experts, table.part_bytes, table.files,
@@ -225,29 +220,11 @@ class ExpertStream:
         return 0 if 0 < _gpu_generation() <= 14 else TOGETHER
 
     @staticmethod
-    def steps(rows: int, cuts: Sequence[int] = ()) -> list[slice]:
-        """The steps ``rows`` of a prompt are read in. One ends at every row of ``cuts``,
-        and a short rest joins the step before it, as everywhere."""
+    def steps(rows: int) -> list[slice]:
+        """The steps ``rows`` of a prompt are read in; a short rest joins the last, as everywhere."""
 
-        out = []
-        for begin, end in zip((0, *cuts), (*cuts, rows)):
-            starts = range(begin, max(begin + 1, end - STEP // 4), STEP)
-            out += [slice(start, stop) for start, stop in zip(starts, (*starts[1:], end))]
-        return out
-
-    @contextmanager
-    def keep_boundaries(self, rows: Sequence[int]) -> Iterator[None]:
-        self.keep_at, self.kept = tuple(sorted(rows)), {}
-        try:
-            yield
-        finally:
-            self.keep_at = ()
-
-    def take_boundaries(self, cache: Sequence[Any]) -> dict[int, list[Any]]:
-        """What the last prompt step kept: the states of every recurrent cache by row, None for the others."""
-
-        kept, self.kept = self.kept, {}
-        return {row: [states.get(block) for block in range(len(cache))] for row, states in kept.items()}
+        starts = list(range(0, max(1, rows - STEP // 4), STEP))
+        return [slice(start, end) for start, end in zip(starts, (*starts[1:], rows))]
 
     @staticmethod
     def prompt_working_bytes(rows: int, **_plan: Any) -> int:
@@ -394,7 +371,7 @@ class LayerExperts:
 
         ``fronts``: what each step computes ahead of its experts, their input first.
         A group keeps each of its experts' whole pick list in the resident
-        kernel's order, so every 32-row tile is the tile the resident model runs.
+        kernel's order, so every tile is the tile the resident model runs.
         """
 
         stream, bank, rows, top_k = self.stream, self.stream.bank, *ahead.ids.shape
@@ -457,9 +434,7 @@ class LayerExperts:
             offsets = np.zeros(arrays[0].shape[0] + 1, np.uint32)
             offsets[places + 1] = counts[names]
             parts.append(self._group(
-                z[mx.array((picks // top_k).astype(np.uint32))],
-                mx.array(np.repeat(places, counts[names]).astype(np.int32))[:, None],
-                mx.array(np.cumsum(offsets, dtype=np.uint32)), arrays, settings,
+                z, picks // top_k, np.cumsum(offsets, dtype=np.uint32), arrays, settings
             ))
             mx.async_eval(parts[-1])
             ran.append(picks)
@@ -487,14 +462,15 @@ class LayerExperts:
         back[np.concatenate(ran)] = np.arange(rows * top_k, dtype=np.uint32)
         return mx.concatenate(parts)[mx.array(back)].reshape(rows, top_k, -1)
 
-    def _group(self, z: mx.array, slots: mx.array, offsets: mx.array, arrays: tuple, settings: dict) -> mx.array:
-        rows = slots.shape[0]
-        csr = (mx.arange(rows, dtype=mx.uint32), offsets)
-        tiles = _moe.moe_build_panel_tiles(offsets, offsets.shape[0] - 1, rows)
-        same = {"force_panel": True, "csr": csr, "panel_tiles": tiles}
-        w1, w1_scales, w2, w2_scales = arrays
-        hidden = _moe.moe_mxfp4_up_act(z, w1, w1_scales, slots, **settings, **same)
-        return _moe.moe_mxfp4_down(hidden, w2, w2_scales, slots, **same)[:, 0]
+    def _group(self, z, rows: np.ndarray, offsets: np.ndarray, arrays: tuple, settings: dict) -> mx.array:
+        """Outputs of picks sorted by their expert's place in ``arrays``. ``rows``: the input row of each."""
+
+        count = len(rows)
+        plan = _moe.PromptPlan(
+            mx.array(np.pad(rows, (0, 16)).astype(np.uint32)), mx.arange(count, dtype=mx.uint32),
+            _moe.moe_prompt_tiles(mx.array(offsets), arrays[0].shape[0], count),
+        )
+        return _moe.moe_prompt_experts(z, *arrays, plan, **settings)
 
 
 def slots_for_this_mac(config: dict, shards: list[Path]) -> Optional[int]:

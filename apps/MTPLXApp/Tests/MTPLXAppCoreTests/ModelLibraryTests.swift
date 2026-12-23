@@ -239,6 +239,28 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(orchestrator.installedLocalPath(for: option), model.path)
     }
 
+    // The model folder holds a link to a build stored elsewhere, and settings
+    // save the folder the link points to. The switcher listed that folder a
+    // second time, as the running model, beside the pack's own unmarked row.
+    func testALinkedCatalogPackThatIsRunningHasOneRowUnderItsOwnName() throws {
+        let root = temporaryDirectory()
+        let build = try makeCompleteModel(under: root, directoryName: "Bare-v6-BF16", publicModelID: "mtplx-b4-dn8")
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: models.appendingPathComponent("Youssofal--Qwen3.6-27B-MTPLX-Optimized-Quality"),
+            withDestinationURL: build
+        )
+        let library = ModelLibrary(primaryDirectory: models.path)
+        let running = ModelLibrary.canonicalURL(for: build.path).path
+
+        let rows = MTPLXModelOption.pickerCatalog(customModels: [], currentModel: running, modelLibrary: library)
+            .filter { $0.matches(running, resolvedReference: $0.installedLocalPath(in: library) ?? "") }
+
+        XCTAssertEqual(rows.map(\.id), ["optimized-quality"])
+        XCTAssertEqual(rows.first?.displayName, "Qwen 3.6 27B Optimized Quality")
+    }
+
     // Two Forge builds of one source (a 4-bit and a 6-bit) both record that
     // source as forge_provenance.source_repo. Each is its own model: it is
     // listed under its folder name, in its own row, and selecting the row

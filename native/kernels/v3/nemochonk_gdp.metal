@@ -10,8 +10,10 @@
 //                                          with contiguous conv_state & rollback history.
 //   3. nemochonk_gdp_householder_h3      : Fused single-decay + H=3 strictly ordered
 //                                          Householder updates S <- S + beta*(v - S*k)*k^T,
-//                                          post-update-3 scaled q read, per-token snapshot
-//                                          capture (verify T=1..8), and token-step prefill.
+//                                          post-update-3 scaled q read and per-token snapshot
+//                                          capture (verify T=1..8).
+//      nemochonk_gdp_token_keys,         : The same recurrence for prompts (T >= 32): one pass
+//      nemochonk_gdp_recurrence            over a state row per token instead of four.
 //   4. nemochonk_gdp_rollback_o1         : Single-launch O(1) rollback of both FP32 state S
 //                                          and contiguous conv_state across batched lanes.
 //   5. nemochonk_gdp_gated_norm          : Fused Mamba2 output SiLU gate THEN grouped RMSNorm.
@@ -499,109 +501,108 @@ inline void gdp_householder_h3_impl(
 }
 
 // ---------------------------------------------------------------------------
-// Impl 3b: Barrier-Free Vectorized GDP H=3 Prefill (T >= 32, Dk == 128, H <= 3)
-// Holds the full 128-element state row in coalesced float4 registers across 32
-// SIMD lanes with ZERO threadgroup memory and ZERO threadgroup barriers (maximizing
-// GPU occupancy; L1 caches the tiny 256 B K/Q vectors shared across all 4 SGs).
+// Impl 3b: The recurrence for prompts (T >= 32, 128 key channels, three updates a token).
+//
+// The three updates and the read of one token depend on the state S only through S k_0, S k_1,
+// S k_2 and S q. Knowing the products of the keys with each other, all four come from one pass
+// over a state row, and the row is written once. The products are the same for every row of a
+// head, so a first launch computes them. Same recurrence as Impl 3 in FP32, other rounding order.
 // ---------------------------------------------------------------------------
-template <typename PtrS, typename PtrQ, typename PtrK, typename PtrV,
-          typename PtrDec, typename PtrBet>
-inline void gdp_householder_h3_prefill_impl(
-    PtrS s_in,
-    PtrQ q_buf,
-    PtrK k_buf,
-    PtrV v_buf,
-    PtrDec decay_buf,
-    PtrBet beta_buf,
-    device float* y_out,
-    device float* s_out,
-    thread const GdpStepDesc& desc,
-    uint2 tgid,
-    uint sg,
-    uint lane) {
-  const uint32_t head_flat = tgid.x;
-  const uint32_t total_heads = desc.B * desc.Hv;
-  const uint32_t dv = tgid.y * 4u + sg;
-  if (head_flat >= total_heads || dv >= desc.Dv || desc.Hv == 0u || desc.Hk == 0u || desc.Dk != 128u ||
-      desc.H > 3u) {
-    return;
+struct GdpTokenKeys {
+  float4 unit;   // 1 / |k_0|, 1 / |k_1|, 1 / |k_2|, q scale / |q|
+  float4 cross;  // k_0 k_1, k_0 k_2, k_1 k_2, decay
+  float4 read;   // q k_0, q k_1, q k_2
+  float4 beta;   // beta_0, beta_1, beta_2
+};
+
+constant constexpr uint kRecurrenceRows = 4u;  // state rows in a SIMD group's registers
+
+// The lane's four of 128 channels.
+template <bool BF>
+inline float4 nc_load4(const device ushort* row, uint lane) {
+  const ushort4 raw = reinterpret_cast<const device ushort4*>(row)[lane];
+  return BF ? as_type<float4>(uint4(raw) << 16) : float4(as_type<half4>(raw));
+}
+
+// Grid: B x T x heads SIMD groups.
+template <bool BF, typename PtrDecay, typename PtrBeta>
+inline void gdp_token_keys_impl(
+    const device ushort* q, const device ushort* k, PtrDecay decay, PtrBeta beta,
+    device GdpTokenKeys* out, float l2_eps, float q_scale, uint unit, uint lane) {
+  const device ushort* key = k + unit * 384u;
+  const float4 k0 = nc_load4<BF>(key, lane), k1 = nc_load4<BF>(key + 128u, lane), k2 = nc_load4<BF>(key + 256u, lane);
+  const float4 qv = nc_load4<BF>(q + unit * 128u, lane);
+  const float4 own = simd_sum(float4(dot(k0, k0), dot(k1, k1), dot(k2, k2), dot(qv, qv)));
+  const float3 cross = simd_sum(float3(dot(k0, k1), dot(k0, k2), dot(k1, k2)));
+  const float3 read = simd_sum(float3(dot(qv, k0), dot(qv, k1), dot(qv, k2)));
+  if (lane != 0u) return;
+  out[unit].unit = rsqrt(own + l2_eps) * float4(1.f, 1.f, 1.f, q_scale);
+  out[unit].cross = float4(cross, decay[unit]);
+  out[unit].read = float4(read, 0.f);
+  out[unit].beta = float4(beta[unit * 3u], beta[unit * 3u + 1u], beta[unit * 3u + 2u], 0.f);
+}
+
+// What one token brings to `Rows` state rows, the lane's part of it.
+template <bool BF, uint Rows>
+struct NcToken {
+  float4 k0, k1, k2, qv, unit, cross, read, beta;
+  float3 value[Rows];
+
+  inline void load(const device ushort* key, const device ushort* query, const device ushort* values,
+                   const device GdpTokenKeys& keys, uint Dv, uint lane) {
+    k0 = nc_load4<BF>(key, lane);
+    k1 = nc_load4<BF>(key + 128u, lane);
+    k2 = nc_load4<BF>(key + 256u, lane);
+    qv = nc_load4<BF>(query, lane);
+    unit = keys.unit;
+    cross = keys.cross;
+    read = keys.read;
+    beta = keys.beta;
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r)
+      value[r] = float3(nc_load16(values, r, BF), nc_load16(values, Dv + r, BF), nc_load16(values, 2u * Dv + r, BF));
   }
+};
 
-  const uint32_t b = head_flat / desc.Hv;
-  const uint32_t hv = head_flat - b * desc.Hv;
-  const uint32_t hk = (hv * desc.Hk) / desc.Hv;
-
-  const bool is_bf16 = (desc.io_is_bf16 != 0u);
-  const bool do_l2norm = (desc.flags & 1u) != 0u;
-  const bool do_qscale = (desc.flags & 2u) != 0u;
-  const float l2_eps = as_type<float>(desc.l2_eps_bits);
-  const float q_scale = do_qscale ? as_type<float>(desc.q_scale_bits) : 1.0f;
-
-  const uint64_t s_head_stride = uint64_t(desc.Hv) * uint64_t(desc.Dv) * 128u;
-  const uint64_t s_row_off =
-      uint64_t(b) * s_head_stride + (uint64_t(hv) * uint64_t(desc.Dv) + uint64_t(dv)) * 128u;
-  const uint64_t s_base = s_row_off + uint64_t(lane) * 4u;
-  float4 s4 = float4(s_in[s_base + 0u], s_in[s_base + 1u], s_in[s_base + 2u], s_in[s_base + 3u]);
-
-  const uint64_t q_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hk) * 128u;
-  const uint64_t k_batch_off =
-      uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hk) * uint64_t(desc.H) * 128u;
-  const uint64_t v_batch_off =
-      uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.H) * uint64_t(desc.Dv);
-  const uint64_t dec_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv);
-  const uint64_t bet_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.H);
-  const uint64_t y_batch_off = uint64_t(b) * uint64_t(desc.T) * uint64_t(desc.Hv) * uint64_t(desc.Dv);
-
-  const uint64_t lane_off4 = uint64_t(lane) * 4u;
-
-  for (uint32_t t = 0u; t < desc.T; ++t) {
-    const float dec = decay_buf[dec_batch_off + uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)];
-    s4 *= dec;
-
-    const uint64_t k_tok_head =
-        k_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * uint64_t(desc.H) * 128u;
-    const uint64_t v_tok_head =
-        v_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H) * uint64_t(desc.Dv);
-    const uint64_t bet_tok_head =
-        bet_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.H);
-
-    for (uint32_t h = 0u; h < desc.H; ++h) {
-      const uint64_t k_off = k_tok_head + uint64_t(h) * 128u + lane_off4;
-      float4 k4 = float4(
-          nc_load16(k_buf, k_off + 0u, is_bf16),
-          nc_load16(k_buf, k_off + 1u, is_bf16),
-          nc_load16(k_buf, k_off + 2u, is_bf16),
-          nc_load16(k_buf, k_off + 3u, is_bf16));
-      if (do_l2norm) {
-        k4 *= rsqrt(simd_sum(dot(k4, k4)) + l2_eps);
-      }
-      const float v_hat = simd_sum(dot(s4, k4));
-      const float v_target =
-          nc_load16(v_buf, v_tok_head + uint64_t(h) * uint64_t(desc.Dv) + uint64_t(dv), is_bf16);
-      const float bet = beta_buf[bet_tok_head + uint64_t(h)];
-      const float delta = bet * (v_target - v_hat);
-      s4 = fma(delta, k4, s4);
-    }
-
-    const uint64_t q_off =
-        q_batch_off + (uint64_t(t) * uint64_t(desc.Hk) + uint64_t(hk)) * 128u + lane_off4;
-    float4 q4 = float4(
-        nc_load16(q_buf, q_off + 0u, is_bf16),
-        nc_load16(q_buf, q_off + 1u, is_bf16),
-        nc_load16(q_buf, q_off + 2u, is_bf16),
-        nc_load16(q_buf, q_off + 3u, is_bf16));
-    const float q_fac = do_l2norm ? (rsqrt(simd_sum(dot(q4, q4)) + l2_eps) * q_scale) : q_scale;
-    const float y_val = simd_sum(dot(s4, q4)) * q_fac;
-    if (lane == 0u) {
-      y_out[y_batch_off + (uint64_t(t) * uint64_t(desc.Hv) + uint64_t(hv)) * uint64_t(desc.Dv) +
-            uint64_t(dv)] = y_val;
+// Every token waits for the state of the one before, and its own numbers come from memory: they are
+// asked for one token ahead, so the wait for them passes while the token before is worked out.
+// Grid: B x heads by ceil(Dv / (4 kRecurrenceRows)), 128 threads.
+template <bool BF, uint Dv>
+inline void gdp_recurrence_impl(
+    const device float* s_in, const device ushort* q, const device ushort* k, const device ushort* v,
+    const device GdpTokenKeys* keys, device float* y, device float* s_out,
+    uint heads, uint tokens, uint2 tgid, uint sg, uint lane) {
+  constexpr uint Rows = kRecurrenceRows;
+  const uint row = (tgid.y * 4u + sg) * Rows;
+  if (row >= Dv) return;
+  const uint first = (tgid.x / heads) * tokens * heads + tgid.x % heads;
+  const device float4* from = reinterpret_cast<const device float4*>(s_in) + (tgid.x * Dv + row) * 32u;
+  float4 s[Rows];
+  #pragma unroll
+  for (uint r = 0; r < Rows; ++r) s[r] = from[r * 32u + lane];
+  NcToken<BF, Rows> now, next;
+  next.load(k + first * 384u, q + first * 128u, v + first * (3u * Dv) + row, keys[first], Dv, lane);
+  #pragma clang loop unroll(disable)
+  for (uint t = 0; t < tokens; ++t) {
+    now = next;
+    const uint unit = first + t * heads, ahead = first + min(t + 1u, tokens - 1u) * heads;
+    next.load(k + ahead * 384u, q + ahead * 128u, v + ahead * (3u * Dv) + row, keys[ahead], Dv, lane);
+    const float4 one = now.unit, cross = now.cross, read = now.read;
+    const float3 gain = one.xyz * now.beta.xyz;
+    const float a = cross.w;
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+      const float4 p = a * simd_sum(float4(dot(s[r], now.k0), dot(s[r], now.k1), dot(s[r], now.k2), dot(s[r], now.qv)));
+      const float w0 = gain.x * (now.value[r].x - one.x * p.x);
+      const float w1 = gain.y * (now.value[r].y - one.y * fma(w0, cross.x, p.y));
+      const float w2 = gain.z * (now.value[r].z - one.z * fma(w1, cross.z, fma(w0, cross.y, p.z)));
+      if (lane == 0u) y[unit * Dv + row + r] = one.w * fma(w2, read.z, fma(w1, read.y, fma(w0, read.x, p.w)));
+      s[r] = fma(w2, now.k2, fma(w1, now.k1, fma(w0, now.k0, a * s[r])));
     }
   }
-
-  s_out[s_base + 0u] = s4.x;
-  s_out[s_base + 1u] = s4.y;
-  s_out[s_base + 2u] = s4.z;
-  s_out[s_base + 3u] = s4.w;
+  device float4* to = reinterpret_cast<device float4*>(s_out) + (tgid.x * Dv + row) * 32u;
+  #pragma unroll
+  for (uint r = 0; r < Rows; ++r) to[r * 32u + lane] = s[r];
 }
 
 // ---------------------------------------------------------------------------
@@ -1523,24 +1524,45 @@ kernel void nemochonk_gdp_householder_h3(
       y_out, s_out, state_snapshots, d, tgid, sg, lane);
 }
 
-kernel void nemochonk_gdp_householder_h3_prefill(
+template <bool BF>
+kernel void nemochonk_gdp_token_keys(
+    const device ushort* q [[buffer(0)]],
+    const device ushort* k [[buffer(1)]],
+    const device float* decay [[buffer(2)]],
+    const device float* beta [[buffer(3)]],
+    device nemochonk_gdp::GdpTokenKeys* keys [[buffer(4)]],
+    constant float2& eps_scale [[buffer(5)]],
+    uint unit [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nemochonk_gdp::gdp_token_keys_impl<BF>(q, k, decay, beta, keys, eps_scale.x, eps_scale.y, unit, lane);
+}
+
+template <bool BF>
+kernel void nemochonk_gdp_recurrence(
     const device float* s_in [[buffer(0)]],
-    const device uint16_t* q_buf [[buffer(1)]],
-    const device uint16_t* k_buf [[buffer(2)]],
-    const device uint16_t* v_buf [[buffer(3)]],
-    const device float* decay_buf [[buffer(4)]],
-    const device float* beta_buf [[buffer(5)]],
-    device float* y_out [[buffer(6)]],
-    device float* s_out [[buffer(7)]],
-    constant nemochonk_gdp::GdpStepDesc& desc [[buffer(8)]],
+    const device ushort* q [[buffer(1)]],
+    const device ushort* k [[buffer(2)]],
+    const device ushort* v [[buffer(3)]],
+    const device nemochonk_gdp::GdpTokenKeys* keys [[buffer(4)]],
+    device float* y [[buffer(5)]],
+    device float* s_out [[buffer(6)]],
+    constant uint2& heads_tokens [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  nemochonk_gdp::GdpStepDesc d = desc;
-  nemochonk_gdp::gdp_householder_h3_prefill_impl(
-      s_in, q_buf, k_buf, v_buf, decay_buf, beta_buf,
-      y_out, s_out, d, tgid, sg, lane);
+  nemochonk_gdp::gdp_recurrence_impl<BF, 64u>(
+      s_in, q, k, v, keys, y, s_out, heads_tokens.x, heads_tokens.y, tgid, sg, lane);
 }
+#define NC_RECURRENCE(tail, BF) \
+  template [[host_name("nemochonk_gdp_token_keys_" tail)]] kernel void nemochonk_gdp_token_keys<BF>( \
+      const device ushort*, const device ushort*, const device float*, const device float*, \
+      device nemochonk_gdp::GdpTokenKeys*, constant float2&, uint, uint); \
+  template [[host_name("nemochonk_gdp_recurrence_" tail)]] kernel void nemochonk_gdp_recurrence<BF>( \
+      const device float*, const device ushort*, const device ushort*, const device ushort*, \
+      const device nemochonk_gdp::GdpTokenKeys*, device float*, device float*, constant uint2&, uint2, uint, uint);
+NC_RECURRENCE("bf16", true)
+NC_RECURRENCE("fp16", false)
+#undef NC_RECURRENCE
 
 kernel void nemochonk_gdp_rollback_o1(
     const device float* state_snapshots [[buffer(0)]],

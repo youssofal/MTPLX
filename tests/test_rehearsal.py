@@ -1,0 +1,246 @@
+"""Rehearsals: what the idle server proves before anyone waits for it. No GPU, no model."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+
+import mtplx.rehearsal as rehearsal
+import mtplx.server.openai as server
+from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
+from test_background_warmup import FakeScheduler, make_state
+
+
+def _walk(widths, compiled_after=4, **kw):
+    """Run a walk against a stand-in engine that proves a step on its n-th call."""
+    walk, calls, order = rehearsal.Walk(widths, **kw), {}, []
+    while (width := walk.next()) is not None:
+        step = (None if walk.opening else walk._last, width)
+        calls[step] = calls.get(step, 0) + 1
+        order.append(step)
+        walk.saw(width, calls[step] >= compiled_after)
+    return walk, order
+
+
+def test_a_walk_proves_every_round_an_answer_can_take():
+    walk, order = _walk((8, 4))
+    assert walk.proved
+    assert set(order) == {(None, 8), (None, 4), (8, 8), (8, 4), (4, 8), (4, 4)}
+    # A fresh answer opens at the widest and stays there: that comes first.
+    assert order[:8] == [(None, 8)] * 4 + [(8, 8)] * 4
+    assert _walk((3,))[0].proved
+
+
+def test_a_walk_proves_copied_rounds_and_the_draft_after_each():
+    walk, order = _walk((3,), copied=range(2, 7))
+    assert walk.proved
+    assert set(order) == {(None, 3), (3, 3), *((3, w) for w in (2, 4, 5, 6)), *((w, 3) for w in (2, 4, 5, 6))}
+    assert order[:8] == [(None, 3)] * 4 + [(3, 3)] * 4
+
+
+def test_a_walk_gives_up_on_a_round_the_engine_refuses():
+    walk, order = _walk((8, 4), compiled_after=99)
+    assert not walk.proved and len(walk.unproved) == 6
+    assert len(order) <= 6 * rehearsal.PAIR_ROUNDS + 6
+
+
+def test_a_walk_ends_when_its_time_is_up():
+    walk = rehearsal.Walk((8, 4), until=0.0)
+    assert walk.next() is None and not walk.proved
+
+
+def test_only_the_thread_that_rehearses_sees_the_rehearsal():
+    assert rehearsal.active() is None
+    with rehearsal.rehearsing(4096) as mine:
+        assert rehearsal.active() is mine and mine.context == 4096
+    assert rehearsal.active() is None
+
+
+def test_invented_tokens_do_not_repeat_a_phrase():
+    ids = rehearsal.invented_tokens(4096)
+    grams = [tuple(ids[i:i + 4]) for i in range(len(ids) - 3)]
+    assert len(set(grams)) == len(grams)
+
+
+def test_a_stretched_cache_holds_the_whole_chat():
+    from mtplx.models.nemochonk import NemoChonkDSACache
+    from mtplx.models.qwen4_exp import QSACache
+
+    with mx.stream(mx.cpu):
+        entry = QSACache(4)
+        entry.kv.keys = entry.kv.values = mx.random.normal((1, 2, 256, 8))
+        entry.kv.offset, entry.raw_keys = 24, mx.random.normal((1, 256, 16))
+        entry.pooled, entry.pooled_len = mx.random.normal((1, 64, 16)), 6
+        first = mx.array(entry.kv.keys[:, :, :24])
+        recurrent = SimpleNamespace(cache=[None, None])
+        assert rehearsal.stretch([entry, recurrent], 5001) == 5000
+        nano = NemoChonkDSACache(head_dim=256, index_head_dim=128, dense_limit=2048)
+        nano.append_indexer_rows(mx.ones((1, 24, nano.idx_row_width), dtype=mx.uint8))
+        nano.append_kv_rows(mx.ones((1, 24, nano.kv_row_width), dtype=mx.uint8))
+        assert rehearsal.stretch([nano], 3000) == 3000
+        assert nano.offset == nano.idx_offset == 3000 and mx.all(nano.kv_cache[:, :3000] == 1).item()
+        assert entry.offset == 5000 and entry.pooled_len == 1250
+        assert entry.kv.keys.shape[2] == entry.raw_keys.shape[1] == 5000
+        assert mx.array_equal(entry.kv.keys[:, :, 24:48], first)
+        # A layer it does not know: nothing is touched.
+        assert rehearsal.stretch([SimpleNamespace(offset=3)], 5000) == 0
+
+
+@pytest.mark.parametrize("context, rows", [(6, 2048), (2000, 2048), (3000, 4096), (6000, 8192), (12_000, 16384), (24_000, 32768), (40_000, 49152)])
+def test_a_chat_opens_on_the_sizes_it_grows_through(context, rows, monkeypatch):
+    monkeypatch.setenv("MTPLX_QSA_GATHER", "1")
+    adapter = SimpleNamespace(
+        block_size=8, is_widened=True, smode_session=None, rt=SimpleNamespace(model=None), _context_window=1 << 20,
+        _next_power_of_two_bucket=BlockDraftTargetAdapter._next_power_of_two_bucket)
+    for answer in (200, 1 << 20):
+        if context + answer > rows and context + 1200 > rows:
+            continue
+        _, plan = BlockDraftTargetAdapter._build_qsa_capacity_plan(adapter, context, answer + 8)
+        assert plan.rows(context, 4) == rows
+    grown = BlockDraftTargetAdapter._next_power_of_two_bucket(rows + 8, rows, base_step=2048)
+    assert grown in (4096, 8192, 16384, 32768, 49152, 65536)
+
+
+def test_the_idle_server_rehearses_first_and_right_after_a_turn(monkeypatch):
+    ran = []
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048, 16384)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [512])
+
+    def generate(state, prompt_ids, **kwargs):
+        now = rehearsal.active()
+        ran.append(None if now is None else now.context)
+        if now is not None:
+            now.walk, now.held = SimpleNamespace(proved=True), now.context
+        return {"tok_s": 1.0, "stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    state = make_state(scheduler)
+    status = {}
+    warming = server._BackgroundWarmup(state, status, [1, 2, 3])
+    assert [s["kind"] for s in warming.steps] == ["rehearsal", "rehearsal", "ladder"]
+    warming.submit(0)
+    scheduler.drain()
+    assert ran[:2] == [0, 14_336] and None in ran
+    assert [s["state"] for s in status["background"]["steps"][:2]] == ["ok", "ok"]
+    # A second after a turn a rehearsal may run; the prompt ladder waits its minute and a half.
+    assert warming._idle_grace_s("rehearsal") <= 5.0 < warming._idle_grace_s("ladder")
+
+
+def test_a_rehearsal_that_met_a_request_goes_on_later(monkeypatch):
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048,)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    calls = []
+
+    def generate(state, prompt_ids, **kwargs):
+        calls.append(1)
+        if len(calls) < 12:  # more interruptions than the prompt ladder forgives
+            raise server._StreamCancelled()
+        rehearsal.active().walk = SimpleNamespace(proved=True)
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    status = {}
+    warming = server._BackgroundWarmup(make_state(scheduler), status, [1])
+    warming.submit(0)
+    scheduler.drain()
+    assert len(calls) == 12
+    assert status["background"]["state"] == "done"
+    assert status["background"]["steps"][0]["state"] == "ok" and status["background"]["steps"][0]["yields"] == 11
+
+
+def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
+    from mtplx.block_draft.serve_loop import bank_rows
+
+    contexts = []
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 16384, 32768)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        contexts.append(rehearsal.active().context)
+        rehearsal.active().walk, rehearsal.active().held = SimpleNamespace(proved=True), rehearsal.active().context
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    warming = server._BackgroundWarmup(make_state(scheduler), {}, [1])
+    warming.submit(0)
+    scheduler.drain()
+    assert len(contexts) == 3
+    warming.follow(12_000)  # inside a proved size, and so is the one after it
+    scheduler.drain()
+    assert len(contexts) == 3
+    warming.follow(30_000)
+    warming.follow(31_000)
+    scheduler.drain()
+    assert [bank_rows(c) for c in contexts[3:]] == [49152]
+
+
+def test_a_lane_adds_its_own_rehearsal(monkeypatch):
+    monkeypatch.setattr(rehearsal, "STEPS", [])
+    rehearsal.add("later", 20, lambda state, stop: True)
+    rehearsal.add("sooner", 10, lambda state, stop: not stop())
+    rehearsal.add("later", 20, lambda state, stop: True)
+    assert [s.name for s in rehearsal.STEPS] == ["sooner", "later"]
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: None)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    scheduler = FakeScheduler()
+    status = {}
+    server._BackgroundWarmup(make_state(scheduler), status, [1]).submit(0)
+    scheduler.drain()
+    assert [(s["name"], s["state"]) for s in status["background"]["steps"]] == [("sooner", "ok"), ("later", "ok")]
+
+
+def test_a_request_stops_a_rehearsal_from_the_moment_it_arrives():
+    state = make_state(FakeScheduler())
+    warming = server._BackgroundWarmup(state, {}, [1])
+    stop = server._ForegroundYield(state)
+    assert not stop.is_set() and not warming._foreground_busy()
+    state._http_active_generation_requests = 1  # its picture is still being read, no work queued yet
+    assert stop.is_set() and warming._foreground_busy()
+
+
+def test_a_rehearsal_prints_no_fallback_warning(caplog):
+    from mtplx import generation
+
+    say = lambda: generation._emit_request_fallback_warning(
+        {"warming": 2}, draft_native_pct=0.0, verify_native_pct=0.0, native_round_pct=0.0, lane="block_draft")
+    with rehearsal.rehearsing():
+        say()
+    assert not caplog.records
+    say()
+    assert len(caplog.records) == 1
+
+
+def test_a_rehearsal_that_could_not_lay_out_the_chat_says_so(monkeypatch):
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048, 16384)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        rehearsal.active().walk = SimpleNamespace(proved=True)
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    status = {}
+    server._BackgroundWarmup(make_state(scheduler), status, [1]).submit(0)
+    scheduler.drain()
+    short, long = status["background"]["steps"]
+    assert short["state"] == "ok" and long["state"] == "incomplete" and long["error"]
+
+
+def test_the_tokenizer_loads_beside_the_weights(monkeypatch, tmp_path):
+    import threading
+
+    from mtplx import runtime
+
+    where = []
+    monkeypatch.setattr(runtime, "_load_tokenizer_resilient",
+                        lambda path, config: where.append(threading.current_thread() is threading.main_thread()) or "tokenizer")
+    ours = runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "qwen4_moe"})
+    assert ours() == "tokenizer" and where == [False]
+    # A pack from elsewhere: a tokenizer that does not load is found before the weights are read.
+    assert runtime._tokenizer_beside_the_weights(tmp_path, {"model_type": "laguna"})() == "tokenizer" and where == [False, True]

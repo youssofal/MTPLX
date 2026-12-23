@@ -188,10 +188,11 @@ def test_every_pick_of_a_prompt_meets_its_own_expert(tmp_path, monkeypatch, slot
     stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [slots, 40], uncached=False)
     layer, mark, rng = stream.layer(3), np.array(_resident(shards, 3, 64)[0])[:, 0, 0], np.random.default_rng(slots)
 
-    def look(z, places, offsets, arrays, settings):
-        assert int(offsets[-1]) == len(places) and offsets.shape[0] == arrays[0].shape[0] + 1
+    def look(z, rows, offsets, arrays, settings):
+        assert offsets[-1] == len(rows) and len(offsets) == arrays[0].shape[0] + 1
+        places = mx.array(np.repeat(np.arange(len(offsets) - 1), np.diff(offsets)))
         slow = (mx.random.uniform(shape=(300, 300)) @ mx.random.uniform(shape=(300, 300))).sum() * 0
-        return mx.stack([arrays[0][places[:, 0], 0, 0] + slow.astype(mx.uint32), z[:, 0].astype(mx.uint32)], axis=1)
+        return mx.stack([arrays[0][places, 0, 0] + slow.astype(mx.uint32), z[mx.array(rows), 0].astype(mx.uint32)], axis=1)
 
     monkeypatch.setattr(layer, "_group", look)
     with mx.stream(mx.cpu):
@@ -354,25 +355,27 @@ def test_a_long_prompt_read_side_by_side_leaves_the_resident_models_bits(tmp_pat
     want = mx.concatenate([whole.model(tokens[:, step], cache=one) for step in expert_stream.ExpertStream.steps(200)], axis=1)
     got = split.model(tokens, cache=other)
     assert mx.array_equal(want.view(mx.uint16), got.view(mx.uint16))
-    # Checkpoints inside a pass are what forwards that end there leave behind.
+    # Checkpoints inside a pass are what the whole model's steps record: within a step and at its end.
+    more, left = mx.random.randint(0, 192, (1, 180)), {}
     hooks = generation._resolve_inforward_boundary_hooks(SimpleNamespace(model=split))
-    assert hooks and generation._resolve_inforward_boundary_hooks(SimpleNamespace(model=whole)) is None
-    more, left = mx.random.randint(0, 192, (1, 180)), []
-    for part in (slice(0, 70), slice(70, 176), slice(176, 180)):
-        for step in stream.steps(part.stop - part.start):
-            want = whole.model(more[:, part][:, step], cache=one)
-        left.append(generation.snapshot_untrimmable_cache(one))
-    with generation._inforward_capture_scope(hooks, (270, 376), 200, 380) as rows:
+    with generation._inforward_capture_scope(hooks, (270, 296, 376), 200, 380) as rows:
         got = split.model(more, cache=other)
     captured = hooks[1](other)
-    assert rows == (70, 176) and sorted(captured) == [70, 176]
-    assert mx.array_equal(want.view(mx.uint16), got[:, -4:].view(mx.uint16))
-    for ended, states in zip(left, (captured[row] for row in rows)):
-        kept = generation._boundary_snapshot_from_capture(other, states)
-        assert kept.meta_states == ended.meta_states
-        for mine, theirs in zip(kept.states, ended.states):
+    assert rows == (70, 96, 176) and sorted(captured) == list(rows)
+    for step in stream.steps(180):
+        inside = [row - step.start for row in rows if step.start < row < step.stop]
+        with whole.boundary_capture_scope(inside):
+            want = whole.model(more[:, step], cache=one)
+        left |= {step.start + row: states for row, states in whole.take_boundary_captures(one).items()}
+        if step.stop in rows:
+            left[step.stop] = generation.snapshot_untrimmable_cache(one).states
+    assert mx.array_equal(want.view(mx.uint16), got[:, -want.shape[1] :].view(mx.uint16))
+    for row in rows:
+        kept = generation._boundary_snapshot_from_capture(other, captured[row], 200 + row)
+        for entry, mine, theirs, meta in zip(other, kept.states, left[row], kept.meta_states):
             assert (mine is None) == (theirs is None)
             assert mine is None or all(mx.array_equal(a, b) for a, b in zip(mine, theirs))
+            assert mine is None or entry.can_restore_boundary(mine, meta, 200 + row)
     for _ in range(3):  # the conversation goes on from the same state
         more = mx.random.randint(0, 192, (1, 3))
         want, got = whole.model(more, cache=one), split.model(more, cache=other)
@@ -411,7 +414,6 @@ def test_a_long_prompt_reads_each_expert_once_for_several_steps(monkeypatch):
         steps = stream.steps(rows)
         assert [step.start for step in steps[1:]] == [step.stop for step in steps[:-1]]
         assert steps[0].start == 0 and steps[-1].stop == rows and max(s.stop - s.start for s in steps) <= 2560
-    assert [(s.start, s.stop) for s in stream.steps(3000, (1912, 2936))] == [(0, 1912), (1912, 2936), (2936, 3000)]
 
 
 def test_a_mac_too_small_is_refused_before_any_weight_is_read(tmp_path, monkeypatch):

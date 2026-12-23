@@ -33,6 +33,7 @@ Architecture contract (pinned to official 72-sublayer hybrid specification):
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import gc
 import importlib
 import logging
@@ -1523,6 +1524,23 @@ class WideResidualConnection(WideResidualReadout):
 # ---------------------------------------------------------------------------
 
 
+# A saved chat resumes at a position whose recurrent states were kept. Ending a prompt step there
+# costs a whole pass over the model for a few rows, so the wide step hands the states out instead:
+# rows of the current step at which every recurrent layer keeps its state on its cache.
+_BOUNDARY_ROWS: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextVar(
+    "nemochonk_boundary_rows", default=()
+)
+
+
+@contextlib.contextmanager
+def _capture_boundaries(rows: Sequence[int]) -> Iterator[None]:
+    token = _BOUNDARY_ROWS.set(tuple(sorted({int(row) for row in rows if int(row) > 0})))
+    try:
+        yield
+    finally:
+        _BOUNDARY_ROWS.reset(token)
+
+
 class NemoChonkGDPCache:
     """Recurrent + causal conv state for one GDP layer with O(1) rollback.
 
@@ -1560,6 +1578,8 @@ class NemoChonkGDPCache:
         self.rewound: Optional[tuple[mx.array, int, mx.array, mx.array]] = None
         self.conv_history: Optional[mx.array] = None
         self.last_step_tokens: int = 0
+        # ``{row: (state, conv_state)}`` inside the last prompt step (``boundary_capture_scope``).
+        self.boundaries: dict[int, tuple[mx.array, mx.array]] = {}
 
     def is_trimmable(self) -> bool:
         return self.ssm_snapshots is not None and self.conv_history is not None
@@ -1573,8 +1593,12 @@ class NemoChonkGDPCache:
         return (
             isinstance(state, (tuple, list)) and len(state) == 2
             and all(leaf is not None for leaf in state)
-            and isinstance(meta, (tuple, list)) and tuple(meta) == (self._META_VERSION, str(tokens))
+            and isinstance(meta, (tuple, list)) and tuple(meta) == self.meta_state_at(tokens)
         )
+
+    def meta_state_at(self, tokens: int) -> tuple[str, ...]:
+        """``meta_state`` of this layer after ``tokens`` tokens."""
+        return (self._META_VERSION, str(int(tokens)))
 
     @property
     def state_leaves(self) -> list[mx.array]:
@@ -1633,7 +1657,7 @@ class NemoChonkGDPCache:
 
     @property
     def meta_state(self) -> tuple[str, ...]:
-        return (self._META_VERSION, str(int(self.offset)))
+        return self.meta_state_at(self.offset)
 
     @meta_state.setter
     def meta_state(self, value: Any) -> None:
@@ -1847,7 +1871,6 @@ class NemoChonkDSACache:
         self.kv_group_size = int(kv_group_size)
         self.step = max(16, int(step))
         self.dense_limit = int(dense_limit)
-        self.verify_limit: Optional[int] = None
         self._offset: int = 0
         self.idx_offset: int = 0
         self._offset_arr: Optional[mx.array] = None
@@ -1942,13 +1965,6 @@ class NemoChonkDSACache:
                 pass
         self._offset_arr = None
         self._tensor_offset_mode = False
-        # Do not carry verify padding into a later turn's cache growth.
-        if self.verify_limit is not None:
-            rows = max(self.verify_limit, self._offset, self.idx_offset)
-            self.kv_cache = self.kv_cache[:, :rows, :]
-            if self.idx_k_cache is not None:
-                self.idx_k_cache = self.idx_k_cache[:, :rows, :]
-            self.verify_limit = None
 
     @property
     def state_leaves(self) -> list[mx.array]:
@@ -2016,7 +2032,6 @@ class NemoChonkDSACache:
         meta_state: Any = None,
     ) -> None:
         """Rebind KV/indexer leaves, clear tensor-offset scratch, and restore offsets."""
-        self.verify_limit = None
         self._offset_arr = None
         self._tensor_offset_mode = False
         self._has_idx_leaf = False
@@ -2514,6 +2529,9 @@ class NemoChonkGDPAttention(nn.Module):
                 fused_kwargs["packed_gates"] = packed_gates
             if T <= 6 and _signed_h32(self.wo):
                 fused_kwargs["output_signs"] = self.wo.hadamard_in_signs
+            rows = tuple(r for r in _BOUNDARY_ROWS.get() if r < T) if cache is not None and B == 1 else ()
+            if rows:
+                fused_kwargs["boundary_rows"] = rows
             fused = hooks.gdp_fused_step(
                 packed_proj,
                 prev_conv_state,
@@ -2529,6 +2547,7 @@ class NemoChonkGDPAttention(nn.Module):
                 cache.ssm_state = fused["s_out"]
                 cache.conv_state = fused["conv_state_out"]
                 cache.offset += T
+                cache.boundaries = fused["boundaries"] if rows else {}
                 if capture_rollback:
                     cache.ssm_snapshots = fused["state_snapshots"]
                     cache.conv_history = fused["conv_history"]
@@ -4315,14 +4334,6 @@ def resolve_nemochonk_dflash_tap_mode(explicit: str | None = None) -> str:
     return "block_readout"
 
 
-class _StateAt(list):
-    """A recurrent cache's leaves at a row inside a forward, and the cursor that goes with them."""
-
-    def __init__(self, cache: NemoChonkGDPCache) -> None:
-        super().__init__(cache.state)
-        self.meta_state = cache.meta_state
-
-
 class NemoChonkModel(nn.Module):
     """40-block wide-residual hybrid GDP/DSA/Latent-MoE decoder trunk."""
 
@@ -4348,25 +4359,31 @@ class NemoChonkModel(nn.Module):
         expert is read once, not once a step.
         """
 
-        stream = self.expert_stream
         states: list[tuple] = [(streams[:, step], None, None) for step in steps]
+        boundaries = _BOUNDARY_ROWS.get()
         for idx, (layer, cache) in enumerate(zip(self.layers, caches)):
             following = self.layers[idx + 1] if idx + 1 < len(self.layers) else None
             experts = getattr(layer.mlp, "stream", None)
             if experts is not None:
                 experts.waiting = []
-            for n, (streams, topk, attn_in) in enumerate(states):
-                streams, topk, (attn_in, _) = layer._forward_core(
-                    streams,
-                    cache=cache,
-                    shared_topk_indices=topk if layer.spec.mixer_type == "dsa" else None,
-                    precomputed_attn_in=attn_in,
-                    next_readout=following.attention_wide_residual if following else self.wide_residual_readout,
-                    next_norm=following.input_layernorm if following else self.norm,
-                )
+            kept: dict[int, tuple] = {}
+            for n, (step, (streams, topk, attn_in)) in enumerate(zip(steps, states)):
+                with _capture_boundaries([row - step.start for row in boundaries if step.start < row < step.stop]):
+                    streams, topk, (attn_in, _) = layer._forward_core(
+                        streams,
+                        cache=cache,
+                        shared_topk_indices=topk if layer.spec.mixer_type == "dsa" else None,
+                        precomputed_attn_in=attn_in,
+                        next_readout=following.attention_wide_residual if following else self.wide_residual_readout,
+                        next_norm=following.input_layernorm if following else self.norm,
+                    )
                 states[n] = (streams, topk, attn_in)
-                if steps[n].stop in stream.keep_at and isinstance(cache, NemoChonkGDPCache):
-                    stream.kept.setdefault(steps[n].stop, {})[idx] = _StateAt(cache)
+                if boundaries and isinstance(cache, NemoChonkGDPCache):
+                    kept.update((step.start + row, state) for row, state in cache.boundaries.items())
+                    if step.stop in boundaries:
+                        kept[step.stop] = tuple(cache.state)
+            if kept:
+                cache.boundaries = kept
             if experts is not None:
                 experts.together()
             if taps is not None and idx in taps:
@@ -4420,7 +4437,7 @@ class NemoChonkModel(nn.Module):
             list(cache) if cache is not None else [None] * len(self.layers)
         )
         if self.expert_stream is not None and cache is not None:
-            steps = self.expert_stream.steps(streams.shape[1], self.expert_stream.keep_at)
+            steps = self.expert_stream.steps(streams.shape[1])
             if len(steps) > 1:
                 return self._read_steps_together(streams, layer_caches, steps, taps, tap_mode)
         last_dsa_topk: Optional[mx.array] = None
@@ -4498,6 +4515,28 @@ class Model(nn.Module):
     @property
     def has_mtp(self) -> bool:
         return self.mtp is not None
+
+    @property
+    def boundary_capture_scope(self) -> Optional[Callable[..., Any]]:
+        """Records the recurrent states at row offsets of the next prompt step (native kernels only)."""
+        hooks = get_nemochonk_kernels()
+        native = hooks.gdp_fused_step is not None and _hooks_can_run_native(hooks)
+        return _capture_boundaries if native else None
+
+    def take_boundary_captures(self, cache: Sequence[Any]) -> dict[int, list[Any]]:
+        """``{row: [state leaves, or None for a layer that rewinds by trimming]}`` of the last step."""
+        recurrent = [entry for entry in cache if isinstance(entry, NemoChonkGDPCache)]
+        taken = [entry.boundaries for entry in recurrent]
+        for entry in recurrent:
+            entry.boundaries = {}
+        rows = sorted(set.intersection(*map(set, taken))) if taken else []
+        found = {}
+        for row in rows:
+            states = iter(taken)
+            found[row] = [
+                list(next(states)[row]) if isinstance(entry, NemoChonkGDPCache) else None for entry in cache
+            ]
+        return found
 
     def make_cache(self) -> list[NemoChonkGDPCache | NemoChonkDSACache]:
         caches: list[NemoChonkGDPCache | NemoChonkDSACache] = []
@@ -5323,17 +5362,6 @@ class Model(nn.Module):
                 p for p in self._mxfp8_module_paths if not p.startswith("mtp.")
             }
         return out
-
-    # Checkpoints inside a prompt step (``generation._resolve_inforward_boundary_hooks``). Only a
-    # model that reads experts from the SSD has them: ending a step at every checkpoint would
-    # read its experts again.
-    @property
-    def boundary_capture_scope(self) -> Any:
-        return getattr(self.model.expert_stream, "keep_boundaries", None)
-
-    @property
-    def take_boundary_captures(self) -> Any:
-        return getattr(self.model.expert_stream, "take_boundaries", None)
 
     def attach_expert_stream(self, stream: Any) -> dict[str, mx.array]:
         """Give every routed layer its slots; returns the arrays under their weight names."""
