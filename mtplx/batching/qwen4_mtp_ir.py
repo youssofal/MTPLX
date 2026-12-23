@@ -62,11 +62,12 @@ def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
         return False
     pos = old[-1][0]
     copy = ir.steps[pos]
-    # The library's two forms of a whole copy, by size: one element a thread, or four.
+    # The library's two forms of a whole copy, by size: one element a thread, or four and the count.
     pairs = "copy" + src.dtype * 2
-    each = {"v_" + pairs: 1, "vn_" + pairs: 4}.get(copy.kernel_name)
-    if (each is None or len(copy.bindings) != 2
-            or copy.inline != [(2, src.data_size.to_bytes(4, "little"))]
+    each, count = {
+        "v_" + pairs: (1, []), "vn_" + pairs: (4, [(2, src.data_size.to_bytes(4, "little"))]),
+    }.get(copy.kernel_name, (0, None))
+    if (not each or len(copy.bindings) != 2 or copy.inline != count
             or copy.dispatch[:2] != ("threads", (src.data_size // each, 1, 1))
             or copy.indirect_grid is not None or copy.mark):
         return False
@@ -78,15 +79,21 @@ def _drop_bank_copy(ir: ProgramIR, i: int, o: int) -> bool:
         return False
     # Require the exact copy-then-scatter pattern. Carry the ordering
     # edge onto the scatter, including in recorded-barrier mode.
+    # Until the copy its memory may have served some other array of the same step.
     new = _uses(ir, [b])[b]
+    earlier = sum(use[0] < pos for use in new)
+    new = new[earlier:]
     if (len(new) < 2 or new[0][0] != pos or new[1] != (pos + 1, 2, 0, "w")
             or not ir.steps[pos + 1].kernel_name.startswith("scatter" + src.dtype)
             or any(slot < 0 for _, slot, _, _ in new)):
         return False
     ir.steps[pos + 1].barrier_before = True
     del ir.steps[pos]
-    ir.buffers = [buf for buf in ir.buffers if buf.id != b]
-    for step in ir.steps:
+    if earlier:
+        buffers[b].role, buffers[b].index = "temp", -1
+    else:
+        ir.buffers = [buf for buf in ir.buffers if buf.id != b]
+    for step in ir.steps[pos:]:
         step.bindings = [(slot, a if buf == b else buf, off, rw) for slot, buf, off, rw in step.bindings]
     if last:
         ir.outputs[o] = replace(dst, buffer=a)

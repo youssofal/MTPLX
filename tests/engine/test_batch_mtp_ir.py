@@ -85,12 +85,20 @@ def test_three_drafts_write_one_bank_with_or_without_page_inputs():
     # A small bank is copied one element a thread.
     ir = recorded(3)
     for step in (ir.steps[2], ir.steps[5]):
-        step.kernel_name, step.dispatch = "v_copybfloat16bfloat16", ("threads", (64, 1, 1), (32, 1, 1))
+        step.kernel_name, step.dispatch, step.inline = "v_copybfloat16bfloat16", ("threads", (64, 1, 1), (32, 1, 1)), []
     ir.steps.append(_step(scatter, (2, 2, 0, "w")))
     ir.inputs, ir.outputs = [empty] * 4 + [bank] + [empty] * 6, [empty] * 4 + [replace(bank, buffer=2)] + [empty] * 6
     ir.buffer(0).index, ir.buffer(2).index = 4, 4
     reuse_round_state(ir)
     assert ir.check() == [] and ir.output_alias == {4: 4} and len(ir.steps) == 7
+
+    # The library gave a copy memory that held something else until then: that use keeps its buffer.
+    ir = recorded(3)
+    ir.steps[:0] = [_step("gather", (1, 2, 0, "w")), _step("gemv", (0, 2, 0, "r"))]
+    reuse_draft_banks(ir)
+    assert ir.check() == [] and ir.output_alias == {7: 3} and len(ir.steps) == 8
+    assert [(b.id, b.role, b.index) for b in ir.buffers] == [(0, "input", 3), (2, "temp", -1)]
+    assert [s.bindings[0][1] for s in ir.steps] == [2, 2] + [0] * 6
 
     # Somebody still reads the bank as the second row left it: that copy stays, the first one goes.
     ir = recorded(3)
