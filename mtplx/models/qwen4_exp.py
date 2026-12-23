@@ -6493,6 +6493,16 @@ def qsa_rows_target_value() -> int:
     return int(_QSA_ROWS_TARGET.get())
 
 
+def bank_rows(rows: int) -> int:
+    """Rows a stream's own bank is given: up to a sixteenth more than it holds.
+
+    A tool result then fits into the bank its agent left with, and banks come in few sizes, so
+    the memory of one that has just joined a group serves the next one that leaves it.
+    """
+    quantum = max(256, 1 << max(0, int(rows).bit_length() - 5))
+    return -(-int(rows) // quantum) * quantum
+
+
 class QSAKVCache(KVCache):
     """The stock KV cache of one QSA layer, sized once to the rows target.
 
@@ -8692,15 +8702,17 @@ class PagedBatchedQSACache(BatchedQSACache):
                     out.pooled_f32_t = None
                 out._cow_parked_tail_only = True
             else:
+                # The rows past the offset are room for the next turn. What they hold is never read.
+                room = min(bank_rows(off) // pg - len(used_pids), self._pool_cap)
+                used_pids = [*used_pids, *range(room)]
                 if self.k_pages is not None and self.v_pages is not None:
-                    out.kv.keys = _pages_to_rows(self.k_pages, used_pids)[None, :, :off, :]
-                    out.kv.values = _pages_to_rows(self.v_pages, used_pids)[None, :, :off, :]
+                    out.kv.keys = _pages_to_rows(self.k_pages, used_pids)[None]
+                    out.kv.values = _pages_to_rows(self.v_pages, used_pids)[None]
                     out.kv.offset = off
                 if self.raw_pages is not None:
-                    out.raw_keys = _pages_to_rows(self.raw_pages, used_pids)[None, :off, :]
+                    out.raw_keys = _pages_to_rows(self.raw_pages, used_pids)[None]
                 if nb > 0 and self.pooled_pages is not None:
-                    n_pg_blk = (nb + bpp - 1) // bpp
-                    out.pooled = _pages_to_rows(self.pooled_pages, pids[:n_pg_blk])[None, :nb, :]
+                    out.pooled = _pages_to_rows(self.pooled_pages, used_pids)[None]
                     out.pooled_len = nb
                     out.pooled_f32_t = None
         out.indexer_budget = self.indexer_budget
@@ -8970,13 +8982,18 @@ def regroup_by_layer(change: Callable[..., list[Any]], *sources: list[Any]) -> l
     that stay are written in place, and requests that join, leave or split a group never hold
     more than one layer twice.
     """
-    layers = []
+    layers, pending = [], []
     for i in range(len(sources[0])):
         made = change(*([source[i]] for source in sources))
         for source in sources:
             source[i] = None
-        mx.eval([a for entry in made for a in qwen4_cache_arrays(entry)])
         layers.append(made)
+        pending += [a for entry in made for a in qwen4_cache_arrays(entry)]
+        # Recurrent layers hold a fixed few megabytes, so they go along with the next attention layer.
+        if not all(entry is None or isinstance(entry, ArraysCache) for entry in made):
+            mx.eval(pending)
+            pending = []
+    mx.eval(pending)
     return [list(cache) for cache in zip(*layers)]
 
 

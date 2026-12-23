@@ -94,3 +94,32 @@ def test_a_long_context_is_a_few_copies_not_one_per_page(monkeypatch) -> None:
     monkeypatch.setattr(mx.array, "__setitem__", lambda a, at, new: (written.append(at), real(a, at, new))[1])
     q4.PagedBatchedQSACache.from_single_caches([_stream(16 * 40 + 3, 1), _stream(16 * 50, 2)], page_size=16)
     assert len(written) <= 4 * (2 + 1)  # four banks, whole pages and a tail
+
+
+def test_a_leaving_stream_keeps_room_for_its_tool_result():
+    """An agent that comes back with a few thousand tokens writes them into the bank it left with."""
+
+    with mx.stream(mx.cpu):
+        n, new = 9_000, 200
+        banks = []
+        for seed in (1, 2):
+            c = q4.QSACache(4)
+            c.kv.keys = mx.random.normal((1, 2, n, 8), key=mx.random.key(seed))
+            c.kv.values = c.kv.keys + 1
+            c.raw_keys, c.pooled = c.kv.keys[:, 0], c.kv.keys[:, 0, : n // 4]
+            c.kv.offset, c.pooled_len = n, n // 4
+            banks.append([c])
+        group = q4.merge_qwen4_caches(banks, paged=True)
+        left = q4.extract_qwen4_slot_cache(group, 0)[0]
+        rows = left.kv.keys.shape[2]
+        assert n + new <= rows == q4.bank_rows(n) <= n * 17 // 16
+        assert left.raw_keys.shape[1] == rows and left.pooled.shape[1] == rows // 4
+        assert mx.array_equal(left.kv.keys[:, :, :n], banks[0][0].kv.keys)
+        assert mx.array_equal(left.raw_keys[:, :n], banks[0][0].raw_keys)
+
+        tail = mx.ones((1, 2, new, 8))
+        with q4.qsa_rows_target(q4.bank_rows(n + new)):
+            left.write_raw(tail[:, 0])
+            keys, _ = left.kv.update_and_fetch(tail, tail)
+        assert left.kv.keys.shape[2] == rows, "the bank grew although the tool result fits"
+        assert mx.array_equal(keys, mx.concatenate([banks[0][0].kv.keys, tail], axis=2))

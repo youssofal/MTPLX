@@ -43212,9 +43212,9 @@ class _Qwen4BatchedExecutionDriver:
         # cache once instead of doubling its indexer past the reservation.
         rows_scope = nullcontext()
         if getattr(slot, "reserved_tokens", 0):
-            from mtplx.models.qwen4_exp import qsa_rows_target
+            from mtplx.models.qwen4_exp import bank_rows, qsa_rows_target
 
-            rows_scope = qsa_rows_target(((slot.prompt_len + 255) // 256) * 256)
+            rows_scope = qsa_rows_target(bank_rows(slot.prompt_len))
         done_prefill = end >= int(slot.prompt_len)
         # C5: a prefix leader at its shared boundary publishes what it has read so far.
         leader_hit_boundary = (

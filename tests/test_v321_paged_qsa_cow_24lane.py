@@ -1851,10 +1851,7 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
                 return False
             return peak <= run_scfg.total_kv_budget_bytes
 
-        # The budgets below are set for a group that holds all its layers twice while it changes.
-        cap = dc_replace(
-            Qwen4BatchCapacity.from_plan(run_scfg, cfg, 1_048_576, growth_guard=_fits), layers=1, draft_layers=0
-        )
+        cap = Qwen4BatchCapacity.from_plan(run_scfg, cfg, 1_048_576, growth_guard=_fits)
         assert isinstance(cap, Qwen4PagedCapacity)
         tiny = _TinyARModel()
         st = SimpleNamespace(
@@ -2035,7 +2032,7 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
             break
     assert u4.remaining_prefill_tokens == 0 and f4.remaining_prefill_tokens > 0
     with s4._lock:
-        s4._reserved_bytes = 8 * GIB
+        s4._reserved_bytes = 2 * GIB
         allow_live["ok"] = False
         deferred = s4._reserve_decode_locked(list(s4._decode_ready))
         assert [x.request_id for x in deferred] == ["0"]
