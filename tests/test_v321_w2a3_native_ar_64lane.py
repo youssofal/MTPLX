@@ -692,13 +692,14 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         ]
         return tuple(p[0] for p in pairs), tuple(p[1] for p in pairs)
 
-    # B = 1..4 keeps speculative MTP (min_depth=1 -> depth=3 initially) on both Q8 and Q4.
+    # B = 1..4 keeps speculative MTP on both Q8 and Q4.
     for b in (1, 2, 4):
         sts, sls = _mk_batch(b)
         assert drv_q8._choose_mtp_depth_locked(sts, sls, 3) >= 1
         assert drv_q4._choose_mtp_depth_locked(sts, sls, 3) >= 1
 
-    for streams, depth in ((4, 3), (5, 2), (6, 1), (8, 1), (9, 0), (64, 0)):
+    # The first choice follows the prices in mtp_group_planner: two streams draft three each, four draft two.
+    for streams, depth in ((2, 3), (4, 2), (5, 2), (6, 1), (8, 1), (9, 0), (64, 0)):
         sts, sls = _mk_batch(streams)
         assert drv_q8._choose_mtp_depth_locked(sts, sls, 3) == depth
         assert drv_q4._choose_mtp_depth_locked(sts, sls, 3) == depth

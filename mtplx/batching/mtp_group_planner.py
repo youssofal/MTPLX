@@ -33,6 +33,10 @@ SUPPORTED_DEPTHS: tuple[int, ...] = (0, 1, 2, 3)
 GROUP_CHECK_ROWS: int = 16
 #: Streams from which a group writes plainly: a draft each no longer fits those rows.
 PLAIN_FROM_STREAMS: int = GROUP_CHECK_ROWS // 2 + 1
+#: A depth no group has tried yet is judged by these: milliseconds of a check, of each row in it and of each draft
+#: a stream, and how often the first, second and third draft are kept (Qwen4-35B-A3B Bare-Speed, M5 Max, 23 December).
+CHECK_MS, ROW_MS, DRAFT_MS = 17.5, 1.1, 1.75
+KEPT: tuple[float, ...] = (0.84, 0.71, 0.62)
 PRIOR_TRIALS: int = 8
 MAX_POOLED_TRIALS: int = 128
 _MAX_TRACKED_COHORTS: int = 256
@@ -326,6 +330,16 @@ class DepthStats:
         }
 
 
+def expected_round(depth: int, streams: int, keep: float = 1.0) -> tuple[float, float]:
+    """Tokens a stream and milliseconds of a round with ``depth`` drafts each; ``keep`` scales how often one is kept."""
+
+    tokens = chance = 1.0
+    for rate in KEPT[:depth]:
+        chance *= min(1.0, keep * rate)
+        tokens += chance
+    return tokens, CHECK_MS + ROW_MS * streams * (1 + depth) + DRAFT_MS * depth
+
+
 def _min_completion_tokens(completion_tokens: int | Sequence[int]) -> int:
     if isinstance(completion_tokens, (int, float)):
         return int(completion_tokens)
@@ -443,7 +457,6 @@ class MtpGroupPlanner:
         cohort_key: Any | None = None,
         mode_key: str | None = None,
         min_depth: int = 0,
-        skip_lower_probe_accept: float | None = None,
         model_id: str | None = None,
         ar_cutoff_batch: int | None = None,
     ) -> int:
@@ -470,44 +483,41 @@ class MtpGroupPlanner:
                         table[k].trials < 1.0 for k in candidates if k >= 1
                     ):
                         return 0
-            # When requested (e.g. greedy B=2/4), skip cold-compile probes down to
-            # K=0 AR / shallow depths once K=cap already demonstrates strong acceptance.
-            if (
-                skip_lower_probe_accept is not None
-                and table[cap].trials >= 1.0
-                and table[cap].acceptance_rate >= float(skip_lower_probe_accept)
-            ):
-                tried = tuple(k for k in candidates if table[k].trials >= 1.0)
-                if tried:
-                    candidates = tried
-            # Probe untried depths highest-first (K = cap, ..., 1, 0) so cold
-            # cohorts immediately realize speculative speedup while gathering
-            # clean per-depth wall-time measurements.
-            for k in reversed(candidates):
-                if table[k].trials < 1.0:
-                    return k
-
-            total_trials = sum(table[k].trials for k in candidates)
-            log_total = math.log(max(total_trials, 1.0) + 1.0)
-            best_tps = max(table[k].tokens_per_second for k in candidates)
+            speed, trials = self._speeds(table, candidates, b)
+            log_total = math.log(max(sum(trials.values()), 1.0) + 1.0)
+            best_tps = max(speed.values())
             if best_tps <= 0.0:
                 return cap
 
             chosen = cap
             best_score = -1.0
             for k in reversed(candidates):
-                st = table[k]
-                tps = st.tokens_per_second
-                bonus = (
-                    self.explore_weight
-                    * best_tps
-                    * math.sqrt(log_total / max(st.trials, 1.0))
-                )
-                score = tps + bonus
+                score = speed[k] + self.explore_weight * best_tps * math.sqrt(log_total / max(trials[k], 1.0))
                 if score > best_score:
                     best_score = score
                     chosen = k
             return chosen
+
+    def _speeds(self, table: dict[int, DepthStats], candidates: Sequence[int], streams: int) -> tuple[dict, dict]:
+        """Tokens a second and trials of every depth.
+
+        One that has not run yet is not tried out, since a new depth is recorded while every stream waits.
+        It is worked out from the depth with the most rounds: the same drafts kept, the same pace of this Mac.
+        """
+
+        keep, pace = 1.0, 1.0
+        known = max(candidates, key=lambda k: table[k].trials if k else 0.0)
+        if known and (st := table[known]).trials >= 1.0:
+            got = st.slot_emitted / st.trials
+            keep = next((f / 10 for f in range(16, 0, -1) if expected_round(known, streams, f / 10)[0] <= got), 0.0)
+            pace = st.wall_ms / st.trials / expected_round(known, streams)[1]
+        speed, trials = {}, {}
+        for k in candidates:
+            speed[k], trials[k] = table[k].tokens_per_second, table[k].trials
+            if trials[k] < 1.0:
+                tokens, ms = expected_round(k, streams, keep)
+                speed[k], trials[k] = 1000.0 * tokens / (ms * pace), float(self.prior_trials)
+        return speed, trials
 
     def observe(
         self,

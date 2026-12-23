@@ -412,6 +412,8 @@ def _weights(lm):
 
 
 class _Runner:
+    short_head = None  # (projection, token ids) of the likely words, where the pack has them
+
     def __init__(self, lm):
         self.lm = lm
         self.seen = set()
@@ -419,7 +421,6 @@ class _Runner:
         self.sites = {}
         self.disabled = None
         self.aux = None
-        self.short_head = None
         mtp = getattr(lm, "mtp", None)
         self.has_mtp_head = mtp is not None and len(getattr(mtp, "layers", ())) == 1
         lm_args = getattr(lm, "args", None)

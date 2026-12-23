@@ -44480,7 +44480,6 @@ class _Qwen4BatchedExecutionDriver:
         all_greedy = all(self._is_pure_greedy(slot) for slot in slots)
         mode_key = "greedy" if all_greedy else "sampled"
         batch_size = len(slot_states)
-        skip_probe = 0.45 if (all_greedy and batch_size <= 4) else None
         # Drafts that fit the group's rows: three each up to four streams, one each up to
         # eight, then plain rounds. A plain round also costs every stream its draft history,
         # so below that nothing is written plainly to find out.
@@ -44497,7 +44496,6 @@ class _Qwen4BatchedExecutionDriver:
             min_depth=0 if allow_native_ar else 1,
             cohort_key=self._cohort_epoch,
             mode_key=mode_key,
-            skip_lower_probe_accept=skip_probe,
         )
 
     def _can_run_batched_mtp(

@@ -478,7 +478,7 @@ def test_max_eligible_mtp_depth_keeps_final_token_slot_in_batch() -> None:
     assert drv._max_eligible_mtp_depth((st_a, st_b), SimpleNamespace(slots=(slot_a_last, slot_b))) == 0
 
 
-def test_mtp_group_planner_mode_isolation_and_greedy_probe_skip() -> None:
+def test_mtp_group_planner_mode_isolation_and_untried_depths() -> None:
     planner = MtpGroupPlanner()
 
     # Sampled bucket prefers K=1.
@@ -489,16 +489,23 @@ def test_mtp_group_planner_mode_isolation_and_greedy_probe_skip() -> None:
         planner.observe(3, batch_size=2, drafted=6, accepted=1, wall_ms=25.0, completion_tokens=3, mode_key="sampled")
     assert planner.choose_depth(2, max_depth=3, mode_key="sampled") == 1
 
-    # Greedy bucket is completely isolated and starts at K=3.
-    assert planner.choose_depth(2, max_depth=3, mode_key="greedy", skip_lower_probe_accept=0.45) == 3
-    # High greedy acceptance (5/6 = 83%) stays at K=3 instead of cold-compiling K=2/1/0!
+    # The greedy bucket is completely isolated: two streams start at K=3, four at K=2 (its price, 23 December).
+    assert planner.choose_depth(2, max_depth=3, mode_key="greedy") == 3
+    assert planner.choose_depth(4, max_depth=3, mode_key="greedy") == 2
+    # High acceptance (5/6 = 83%) stays there; nothing shallower is recorded to find out, on a slow Mac either.
     planner.observe(3, batch_size=2, drafted=6, accepted=5, wall_ms=12.0, completion_tokens=3, mode_key="greedy")
-    assert planner.choose_depth(2, max_depth=3, mode_key="greedy", skip_lower_probe_accept=0.45) == 3
+    assert planner.choose_depth(2, max_depth=3, mode_key="greedy") == 3
+    hot = MtpGroupPlanner()
+    hot.observe(2, batch_size=4, drafted=8, accepted=6, wall_ms=90.0, completion_tokens=3)
+    assert hot.choose_depth(4, max_depth=3) == 2
 
-    # Low greedy acceptance (< 45%) still explores lower depths cleanly.
-    planner_low = MtpGroupPlanner()
-    planner_low.observe(3, batch_size=2, drafted=6, accepted=1, wall_ms=20.0, completion_tokens=3, mode_key="greedy")
-    assert planner_low.choose_depth(2, max_depth=3, mode_key="greedy", skip_lower_probe_accept=0.45) == 2
+    # Few kept drafts make shallow rounds the better guess, many make deep ones.
+    low, high = MtpGroupPlanner(), MtpGroupPlanner()
+    low.observe(3, batch_size=2, drafted=6, accepted=1, wall_ms=20.0, completion_tokens=3)
+    assert low.choose_depth(2, max_depth=3) == 1
+    for _ in range(8):
+        high.observe(2, batch_size=4, drafted=8, accepted=8, wall_ms=34.0, completion_tokens=3)
+    assert high.choose_depth(4, max_depth=3) == 3
 
 
 def test_batched_decode_fn_isolates_ineligible_slot_without_dropping_cohort() -> None:
