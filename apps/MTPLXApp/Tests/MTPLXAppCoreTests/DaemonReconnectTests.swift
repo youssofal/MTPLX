@@ -1733,7 +1733,7 @@ final class DaemonReconnectTests: XCTestCase {
         }
         XCTAssertEqual(store.daemonState, .degraded(expected))
         XCTAssertTrue(badge(store).label.hasPrefix("Degraded: Another server"), badge(store).label)
-        XCTAssertFalse(supervisor.isRunning(), "the app let go of the daemon it lost")
+        try await pollUntil("the app lets go of the daemon it lost") { !supervisor.isRunning() }
 
         await store.stopDaemon()
         XCTAssertTrue(stranger.isRunning, "Stop never signals the other server")
