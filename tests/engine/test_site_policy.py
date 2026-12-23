@@ -8,6 +8,7 @@ module is not needed: ``site_fakes.FakeEngine`` replays by calling the function.
 from __future__ import annotations
 
 import json
+import sys
 
 import mlx.core as mx
 import pytest
@@ -261,6 +262,35 @@ def test_a_call_the_executor_declines_goes_to_mlx_and_is_counted_with_its_reason
     driver.call("k", _inputs(7))
     assert driver.kinds[-3:] == ["native", "fallback", "native"]
     assert driver.site.report()["fallback"]["state_shared"] == 1
+
+
+def test_a_bank_somebody_still_holds_is_copied_and_the_step_runs_compiled(monkeypatch):
+    monkeypatch.setattr(site_module._runtime, "donatable", lambda array: True)
+    engine = FakeEngine(_fn, clobbered=(1,))
+    run = engine.try_run
+
+    def try_run(program, inputs, *, profile=False, extra_refs=1):
+        # As the module counts them: this list, the call's argument, the caller's places.
+        if sys.getrefcount(inputs[1]) > 2 + extra_refs:
+            return None, "state_shared"
+        return run(program, inputs, extra_refs=extra_refs)
+
+    engine.try_run = try_run
+    driver = _Driver(_site(engine))
+    for step in range(6):
+        driver.call("k", _inputs(step))
+    inputs = _inputs(6)
+    snapshot = inputs[1]  # a chat just put away
+    driver.call("k", inputs)  # a caller that keeps the bank it handed in: MLX serves
+    assert driver.kinds[-1] == "fallback" and "own_copies" not in driver.site.report()
+    begin = driver.site.begin
+    driver.site.begin = lambda *a, **k: begin(*a, **k, own_copies=True)
+    driver.call("k", inputs)
+    assert driver.kinds[-1] == "native"
+    assert engine.run_inputs[-1][1] is not snapshot
+    assert mx.array_equal(engine.run_inputs[-1][1], snapshot).item()
+    report = driver.site.report()
+    assert report["own_copies"] == 1 and report["fallback"]["state_shared"] == 1
 
 
 def test_a_failed_run_refuses_the_key_and_mlx_serves_the_call():

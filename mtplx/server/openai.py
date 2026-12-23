@@ -59148,6 +59148,26 @@ def _prewarm_qwen4_draft_for_state(
     )
 
 
+def _idle_generation(
+    state: Any, prompt_ids: list[int], *, max_tokens: int | None, chunk: int, seed: int = 0, vision_splice: Any = None
+) -> dict[str, Any]:
+    """An answer nobody asked for: it ends when a request arrives and is stored nowhere."""
+
+    return _run_generation(
+        state,
+        prompt_ids,
+        max_tokens=max_tokens,
+        temperature=state.args.temperature,
+        top_p=state.args.top_p,
+        top_k=state.args.top_k,
+        seed=int(seed),
+        request_observability={"warmup": True, "warmup_background": True},
+        cancel_event=_ForegroundYield(state),
+        prefill_chunk_tokens=chunk,
+        vision_splice=vision_splice,
+    )
+
+
 class _BackgroundWarmup:
     """Silent post-ready warming plan executed on the idle model lane.
 
@@ -59466,7 +59486,9 @@ class _BackgroundWarmup:
         # As long as a chat gets before it opens on the next size.
         rows = int(step["rows"])
         with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1100)) as rehearsal:
-            generated = self._generate(prompt, max_tokens=None, picture=splice)
+            generated = _idle_generation(
+                self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
+            )
         step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
         if rehearsal.context and not rehearsal.held:
             step["error"] = "this model's memory cannot be laid out for a longer chat"
@@ -59511,21 +59533,8 @@ class _BackgroundWarmup:
             if max_tokens is None
             else int(max_tokens)
         )
-        return self._generate(prompt_ids, max_tokens=ladder_max_tokens, seed=seed)
-
-    def _generate(self, prompt_ids: list[int], *, max_tokens: int | None, seed: int = 0, picture: Any = None) -> dict[str, Any]:
-        return _run_generation(
-            self.state,
-            prompt_ids,
-            max_tokens=max_tokens,
-            temperature=self.state.args.temperature,
-            top_p=self.state.args.top_p,
-            top_k=self.state.args.top_k,
-            seed=int(seed),
-            request_observability={"warmup": True, "warmup_background": True},
-            cancel_event=_ForegroundYield(self.state),
-            prefill_chunk_tokens=self._warmup_prefill_chunk_tokens(),
-            vision_splice=picture,
+        return _idle_generation(
+            self.state, prompt_ids, max_tokens=ladder_max_tokens, chunk=self._warmup_prefill_chunk_tokens(), seed=seed
         )
 
     def _finish(self, abandoned: bool = False) -> None:

@@ -408,6 +408,28 @@ def _bits(array: mx.array) -> mx.array:
     return array
 
 
+def _take_own_copies(entry: "_Entry", inputs: list, extra_refs: int) -> bool:
+    """Copy the banks a live step writes into that somebody else still holds.
+
+    A chat just put away or the snapshot of a prompt holds a chat's banks for a moment. The
+    library copies such a bank before it writes; so does this, and the step runs compiled.
+    False when nobody else holds one: the refusal had another cause.
+    """
+
+    donatable = _runtime.donatable
+    # Known holders: ``inputs``, the name here, the call's argument and the caller's places.
+    held = [
+        i for i in entry.clobbered
+        if sys.getrefcount(inputs[i]) > 2 + extra_refs or not donatable(inputs[i])
+    ]
+    if held:
+        copies = [private_copy(inputs[i]) for i in held]
+        mx.eval(*copies)
+        for i, own in zip(held, copies):
+            inputs[i] = own
+    return bool(held)
+
+
 def private_copy(array: mx.array) -> mx.array:
     """The same bytes in a buffer nothing else holds.
 
@@ -2035,6 +2057,8 @@ class ReplaySite:
             # Recording pairs that differed only by MLX's copies, settled on the shorter.
             "copies_settled": 0,
             "copies_settled_rechecked": 0,
+            # Compiled calls that first copied a bank somebody else still held.
+            "own_copies": 0,
             "timed": 0,
             "check_timed": 0,
             "record_s": 0.0,
@@ -2260,7 +2284,8 @@ class ReplaySite:
         ):
             report["check_timing_ms"] = timing
         for name in ("stability_checked", "stability_not_comparable", "steady_by_kin",
-                     "programs_rerecorded", "rechecks", "rests", "copies_settled", "copies_settled_rechecked"):
+                     "programs_rerecorded", "rechecks", "rests", "copies_settled", "copies_settled_rechecked",
+                     "own_copies"):
             value = delta(name)
             if value:
                 report[name] = value
@@ -2489,6 +2514,7 @@ class ReplaySite:
         live_run: Callable | None = None,
         root_nonbanks: bool = False,
         lead: bool = False,
+        own_copies: bool = False,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -2539,6 +2565,10 @@ class ReplaySite:
         ``lead`` lets a live program return before the GPU has run it: its
         outputs can be handed to the next replay, which follows it on the GPU
         (``runtime.Engine.lead``).
+
+        ``own_copies`` says the caller takes every bank back from the outputs: a live step
+        refused because somebody else holds a bank then copies it and runs compiled
+        (``_take_own_copies``), where MLX would copy it and run slowly.
 
         Raises ``runtime.ReplayLost`` when a live replay was committed, writes
         into its inputs and gave no outputs: those inputs are of unknown
@@ -2676,7 +2706,7 @@ class ReplaySite:
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
         return self._begin_native(
-            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run, lead
+            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run, lead, own_copies
         )
 
     @staticmethod
@@ -3210,7 +3240,7 @@ class ReplaySite:
     def _begin_native(
         self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float,
         entered: float, inputs_s: float, should_stop: Callable[[], bool] | None = None,
-        live_run: Callable | None = None, lead: bool = False,
+        live_run: Callable | None = None, lead: bool = False, own_copies: bool = False,
     ) -> Ticket:
         # The watched wait (agent A's executor, module 0.6.0; an older module
         # or a stand-in runs ``try_run``): a slow replay is waited for in
@@ -3219,19 +3249,26 @@ class ReplaySite:
         run = getattr(engine, "run_patient", None)
         runs, last = 1, None
         try:
-            if live_run is not None:
-                outputs, illegal, runs, last = live_run(engine, entry.program, inputs, extra_refs)
-            elif lead:
-                # Its times are known when the replay behind it has finished.
-                outputs, illegal = engine.lead(entry.program, inputs, extra_refs=extra_refs, owner=self)
-                last = {}
-            elif run is not None:
-                outputs, illegal = run(
-                    entry.program, inputs, extra_refs=extra_refs,
-                    slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
-                )
-            else:
-                outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
+            for attempt in (0, 1):
+                if live_run is not None:
+                    outputs, illegal, runs, last = live_run(engine, entry.program, inputs, extra_refs)
+                elif lead:
+                    # Its times are known when the replay behind it has finished.
+                    outputs, illegal = engine.lead(entry.program, inputs, extra_refs=extra_refs, owner=self)
+                    last = {}
+                elif run is not None:
+                    outputs, illegal = run(
+                        entry.program, inputs, extra_refs=extra_refs,
+                        slice_ms=2000, limit_ms=30_000, should_stop=should_stop,
+                    )
+                else:
+                    outputs, illegal = engine.try_run(entry.program, inputs, extra_refs=extra_refs)
+                if (
+                    illegal != "state_shared" or attempt or not own_copies
+                    or not _take_own_copies(entry, inputs, extra_refs)
+                ):
+                    break
+                self.counters["own_copies"] += 1
         except _runtime.ReplayLost as exc:
             # Committed, no outputs. The key is refused for the life of the process.
             self._refuse(entry, f"replay_lost_{exc.code}", repr(exc))

@@ -302,6 +302,12 @@ def native_module() -> Any:
     return _NATIVE
 
 
+def donatable(array: Any) -> bool:
+    """Whether MLX itself would write into this array's buffer: no other array holds it."""
+
+    return bool(native_module().is_donatable(array))
+
+
 def module_version() -> str:
     _load()
     return str(getattr(_NATIVE, "__version__", "")) if _NATIVE is not None else ""
