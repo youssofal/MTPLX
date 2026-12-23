@@ -16155,34 +16155,35 @@ class DecoderLayer(nn.Module):
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
-        if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
-            rows = int(mixed.size // mixed.shape[-1])
-            if 1 <= rows <= 64:
-                from mtplx.kernels import moe_grouped_verify
-
-                if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
-                    down_mode = getattr(
-                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-                    )
-                    if defer_combine:
-                        block_out = moe_grouped_verify.forward(
-                            self.mlp,
-                            mixed,
-                            down_mode=down_mode,
-                        )
-                        return hyper, (block_out, inject)
-                    return moe_grouped_verify.forward(
-                        self.mlp,
-                        mixed,
-                        hyper,
-                        inject,
-                        down_mode=down_mode,
-                    )
+        served = self._grouped_experts(mixed, hyper, inject, defer_combine, streams=mixed.shape[0])
+        if served is not None:
+            return served
         block_out = self.mlp(mixed)
         if defer_combine:
             return hyper, (block_out, inject)
         hidden = _hyper_residual_write(hyper, block_out, inject)
         return hidden
+
+    def _grouped_experts(self, mixed, hyper, inject, defer_combine: bool, *, streams: int):
+        """The expert block for a group of rows on its own kernels, or None where they do not serve.
+
+        One stream keeps the bit-exact step up to 16 rows. The matrix unit's rounding (inside our bound)
+        starts there for several streams, and above 16 rows for everyone.
+        """
+        from mtplx.kernels import moe_grouped_verify, moe_wide
+
+        rows = int(mixed.size // mixed.shape[-1])
+        how = {}
+        if (streams > 1 or rows > 16) and moe_wide.serves(self.mlp, rows, mixed.dtype):
+            step = moe_wide.forward
+        elif 1 <= rows <= 64 and moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
+            step = moe_grouped_verify.forward
+            how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
+        else:
+            return None
+        if defer_combine:
+            return hyper, (step(self.mlp, mixed, **how), inject)
+        return step(self.mlp, mixed, hyper, inject, **how)
 
     def replay_state(self, hidden, *, input_ids, ssm_mask, cache) -> None:
         """The statements of ``__call__`` that write ``cache``, and none after them.
@@ -16239,29 +16240,9 @@ class DecoderLayer(nn.Module):
         mixed, hyper, inject = self.mlp_hyper_connection(
             hyper, pending=(block_out, inject)
         )
-        if getattr(self.mlp, "_mtplx_moe_grouped_verify", None):
-            rows = int(mixed.size // mixed.shape[-1])
-            if 1 <= rows <= 64:
-                from mtplx.kernels import moe_grouped_verify
-
-                if moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
-                    down_mode = getattr(
-                        self.mlp, "_mtplx_moe_grouped_down_mode", "auto"
-                    )
-                    if defer_combine:
-                        block_out = moe_grouped_verify.forward(
-                            self.mlp,
-                            mixed,
-                            down_mode=down_mode,
-                        )
-                        return hyper, (block_out, inject)
-                    return moe_grouped_verify.forward(
-                        self.mlp,
-                        mixed,
-                        hyper,
-                        inject,
-                        down_mode=down_mode,
-                    )
+        served = self._grouped_experts(mixed, hyper, inject, defer_combine, streams=len(spans))
+        if served is not None:
+            return served
         block_out = self.mlp(mixed)
         if defer_combine:
             return hyper, (block_out, inject)

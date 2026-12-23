@@ -508,7 +508,7 @@ def extend_qwen4_moe_grouped_verify(
         "off",
     }:
         return None
-    from .kernels import moe_grouped_verify
+    from .kernels import moe_grouped_verify, moe_wide
 
     moe_layers_m = _qwen4_moe_layers(runtime_or_model)
     if not moe_layers_m:
@@ -519,6 +519,8 @@ def extend_qwen4_moe_grouped_verify(
                 int(r)
                 for r in rows
                 if moe_grouped_verify.MIN_ROWS <= int(r) <= moe_grouped_verify.MAX_ROWS
+                # One wide kernel serves all its widths: a new group size has nothing to prove.
+                and not all(moe_wide.serves(layer.mlp, int(r)) for layer in moe_layers_m)
             }
         )
     )
@@ -1967,6 +1969,12 @@ def load(
         ):
             lut4_proofs = ProofCache.for_pack(path)
         _install_qwen4_moe_grouped_verify(runtime, proofs=lut4_proofs)
+        from .kernels import moe_wide
+
+        runtime.qwen4_moe_wide_report = moe_wide.install(
+            _qwen4_moe_layers(runtime), lut4_proofs or ProofCache.for_pack(path)
+        )
+        logger.info("[qwen4-moe-wide] %s", runtime.qwen4_moe_wide_report)
         from .kernels.qwen4_qproduct import install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():
