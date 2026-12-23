@@ -23256,6 +23256,11 @@ def _append_request_log_line(record: dict[str, Any], path: str | None) -> None:
 
 
 def _json_safe(value: Any) -> Any:
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or value is None:
+        # Nearly every value of a receipt, and it is walked three times
+        # before an answer's last frame.
+        return value
     if is_dataclass(value):
         return _json_safe(asdict(value))
     if isinstance(value, dict):
