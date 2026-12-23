@@ -196,39 +196,49 @@ final class ModelPackIntegrityTests: XCTestCase {
         XCTAssertNotNil(broken())
     }
 
-    /// The first list after an install or an update is drawn from a look at
-    /// the folders: no pack is read for it and nothing it says is kept. The
-    /// checked list behind it, and Start, still get the real answer.
+    /// The first list after an install or an update is drawn from what the
+    /// last run found: no pack is read for it and nothing it says is kept.
+    /// The checked list behind it, and Start, still get the real answer.
     func testAGuessedListReadsNoPackAndIsNeverRemembered() throws {
         let repo = "Example/Test-Model"
-        let pack = temporaryDirectory().appendingPathComponent("Example--Guessed", isDirectory: true)
+        let models = temporaryDirectory()
+        let pack = models.appendingPathComponent("Example--Guessed", isDirectory: true)
         let (_, shard2) = try makeHealthyShardedPack(at: pack)
-        // A weight file cut short: the pack would not load.
+        let stranger = models.appendingPathComponent("Example--Never-Seen", isDirectory: true)
+        _ = try makeHealthyShardedPack(at: stranger)
+        // The last run's scan found the first pack complete. Since then a
+        // weight file was cut short: it would not load.
+        let index = temporaryDirectory().appendingPathComponent("model-folders-seen.json")
+        let seen: [String: Any] = [
+            "version": 1,
+            "folders": [models.path: [["path": pack.path, "reference": repo, "displayName": "Guessed"]]],
+        ]
+        try JSONSerialization.data(withJSONObject: seen).write(to: index)
+        ModelFolderIndex.location = index
+        defer { ModelFolderIndex.location = nil }
         let handle = try FileHandle(forWritingTo: shard2)
         try handle.truncate(atOffset: 8)
         try handle.close()
 
+        XCTAssertTrue(PackCheckMemo.canGuess)
         PackCheckMemo.$guessing.withValue(true) {
             XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: pack.path, expectedRepoID: repo))
             XCTAssertNil(MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo))
+            XCTAssertFalse(
+                MTPLXModelOption.hasCompleteInstall(at: stranger.path, expectedRepoID: repo),
+                "a folder the last run did not know is not guessed as installed"
+            )
         }
         XCTAssertNotNil(
             MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo),
             "the guess was not remembered: the first real look finds the damage"
         )
+        XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: stranger.path, expectedRepoID: repo))
         PackCheckMemo.$guessing.withValue(true) {
             XCTAssertNotNil(
                 MTPLXModelOption.brokenPackReport(at: pack.path, expectedRepoID: repo),
                 "once checked, the answer leads and no guess replaces it"
             )
-        }
-
-        // A transfer left unfinished is not even guessed as installed.
-        let half = temporaryDirectory().appendingPathComponent("Example--Half", isDirectory: true)
-        _ = try makeHealthyShardedPack(at: half)
-        try Data("{}".utf8).write(to: half.appendingPathComponent(".mtplx-transfer.json"))
-        PackCheckMemo.$guessing.withValue(true) {
-            XCTAssertFalse(MTPLXModelOption.hasCompleteInstall(at: half.path, expectedRepoID: repo))
         }
     }
 

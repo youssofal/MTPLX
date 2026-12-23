@@ -419,6 +419,19 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         installedLocalPath(in: .default)
     }
 
+    /// Whether any folder this model could be installed in exists, complete
+    /// or not. A first list calls such a row "Checking" until the check
+    /// has said whether the pack in it is whole.
+    public func hasFolder(in library: ModelLibrary) -> Bool {
+        guard Self.localModelScanEnabled else { return false }
+        let libraryCandidates = Self.canonicalFolderPath(hfModelID) == nil
+            ? library.candidatePaths(for: hfModelID)
+            : []
+        return (libraryCandidates + localCandidates).contains {
+            FileManager.default.fileExists(atPath: Self.expand($0))
+        }
+    }
+
     public func installedLocalPath(in library: ModelLibrary) -> String? {
         guard Self.localModelScanEnabled else { return nil }
         var seen: Set<String> = []
@@ -1026,18 +1039,11 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         PackCheckMemo.answer(
             "complete|\(expectedRepoID ?? "")",
             directory: directory,
-            guess: { looksInstalled(at: directory) }
+            // A first list: complete if the last scan found it complete.
+            guess: { ModelFolderIndex.remembersPack(at: directory) }
         ) {
             checkCompleteInstall(at: directory, expectedRepoID: expectedRepoID)
         }
-    }
-
-    /// The guess a first list is drawn from: a checkpoint's config is
-    /// there and no transfer was left unfinished. Three file lookups.
-    private static func looksInstalled(at directory: String) -> Bool {
-        let fm = FileManager.default
-        return !fm.fileExists(atPath: directory + "/.mtplx-transfer.json")
-            && (fm.fileExists(atPath: directory + "/config.json") || fm.fileExists(atPath: directory + "/params.json"))
     }
 
     private static func checkCompleteInstall(
