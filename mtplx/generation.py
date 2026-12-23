@@ -32884,10 +32884,12 @@ def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:
         from .chat_encode_cache import (
             GLOBAL_CHAT_ENCODE_CACHE,
             GLOBAL_CHAT_SEGMENT_MEMO,
+            clear_piece_memos,
         )
 
         cleared["chat_encode_entries"] = int(GLOBAL_CHAT_ENCODE_CACHE.clear())
         cleared["chat_segment_entries"] = int(GLOBAL_CHAT_SEGMENT_MEMO.clear())
+        cleared["chat_prompt_entries"] = int(clear_piece_memos())
     except Exception:
         pass
     try:

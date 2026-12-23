@@ -34,7 +34,7 @@ try:
 except ImportError:  # pragma: no cover - fallback when regex package absent
     _regex_mod = None
 
-from mtplx.chat_encode_cache import remembering
+from mtplx.chat_encode_cache import PieceMemo, remembering
 
 TEKKEN_V15_VERSION = "v15"
 TEKKEN_V15_PROFILE = "n4-v6"
@@ -263,6 +263,7 @@ class TekkenV15Tokenizer:
             "(" + "|".join(re.escape(s) for s in sorted_specials) + ")"
         )
         self._encode_text = remembering(self._encode_bpe)
+        self._prompts = PieceMemo(self.encode_plain)
 
     @property
     def sampling_defaults(self) -> dict[str, Any]:
@@ -387,8 +388,9 @@ class TekkenV15Tokenizer:
         effort = resolve_tekken_reasoning_effort(
             reasoning_effort, enable_thinking=enable_thinking
         )
-        ids: list[int] = [self.bos_token_id]
-        image_positions: list[int] = []
+        # Control ids and texts in order; the texts are tokenized at the end.
+        pieces: list[int | str] = [self.bos_token_id]
+        image_pieces: list[int] = []
         img_cursor = 0
         img_lists = list(image_placeholders or [])
 
@@ -398,16 +400,16 @@ class TekkenV15Tokenizer:
                 return
             if isinstance(content, str):
                 if content:
-                    ids.extend(self.encode_plain(content))
+                    pieces.append(content)
                 return
             if isinstance(content, Mapping):
-                ids.extend(self.encode_plain(json.dumps(dict(content), ensure_ascii=False)))
+                pieces.append(json.dumps(dict(content), ensure_ascii=False))
                 return
             if isinstance(content, list):
                 for part in content:
                     if isinstance(part, str):
                         if part:
-                            ids.extend(self.encode_plain(part))
+                            pieces.append(part)
                         continue
                     if not isinstance(part, Mapping):
                         continue
@@ -416,21 +418,21 @@ class TekkenV15Tokenizer:
                         if img_cursor < len(img_lists):
                             for tok in img_lists[img_cursor]:
                                 if int(tok) == TOK_IMG:
-                                    image_positions.append(len(ids))
-                                ids.append(int(tok))
+                                    image_pieces.append(len(pieces))
+                                pieces.append(int(tok))
                             img_cursor += 1
                         else:
-                            image_positions.append(len(ids))
-                            ids.append(TOK_IMG)
-                            ids.append(TOK_IMG_END)
+                            image_pieces.append(len(pieces))
+                            pieces.append(TOK_IMG)
+                            pieces.append(TOK_IMG_END)
                     elif ptype == "text":
                         txt = str(part.get("text") or "")
                         if txt:
-                            ids.extend(self.encode_plain(txt))
+                            pieces.append(txt)
                 return
             txt = _extract_text_content(content)
             if txt:
-                ids.extend(self.encode_plain(txt))
+                pieces.append(txt)
 
         # Partition leading system/developer prompts first.
         idx = 0
@@ -444,9 +446,9 @@ class TekkenV15Tokenizer:
                 system_chunks.append(txt)
             idx += 1
         if system_chunks:
-            ids.append(self.special_token_id("[SYSTEM_PROMPT]"))
-            ids.extend(self.encode_plain("\n\n".join(system_chunks)))
-            ids.append(self.special_token_id("[/SYSTEM_PROMPT]"))
+            pieces.append(self.special_token_id("[SYSTEM_PROMPT]"))
+            pieces.append("\n\n".join(system_chunks))
+            pieces.append(self.special_token_id("[/SYSTEM_PROMPT]"))
 
         # Prepare tools + model settings payload (emitted before the first user [INST]).
         normalized_tools = _normalize_tools_for_tekken(tools) if tools else []
@@ -468,21 +470,13 @@ class TekkenV15Tokenizer:
                 return
             prefix_meta_emitted = True
             if normalized_tools:
-                ids.append(self.special_token_id("[AVAILABLE_TOOLS]"))
-                ids.extend(
-                    self.encode_plain(
-                        json.dumps(normalized_tools, ensure_ascii=False)
-                    )
-                )
-                ids.append(self.special_token_id("[/AVAILABLE_TOOLS]"))
+                pieces.append(self.special_token_id("[AVAILABLE_TOOLS]"))
+                pieces.append(json.dumps(normalized_tools, ensure_ascii=False))
+                pieces.append(self.special_token_id("[/AVAILABLE_TOOLS]"))
             if ordered_settings:
-                ids.append(self.special_token_id("[MODEL_SETTINGS]"))
-                ids.extend(
-                    self.encode_plain(
-                        json.dumps(ordered_settings, ensure_ascii=False)
-                    )
-                )
-                ids.append(self.special_token_id("[/MODEL_SETTINGS]"))
+                pieces.append(self.special_token_id("[MODEL_SETTINGS]"))
+                pieces.append(json.dumps(ordered_settings, ensure_ascii=False))
+                pieces.append(self.special_token_id("[/MODEL_SETTINGS]"))
 
         remaining = list(messages[idx:])
         has_user_msg = any(str(m.get("role", "")).lower() == "user" for m in remaining)
@@ -494,23 +488,23 @@ class TekkenV15Tokenizer:
             if role in ("system", "developer"):
                 txt = _extract_text_content(msg.get("content"))
                 if txt:
-                    ids.append(self.special_token_id("[SYSTEM_PROMPT]"))
-                    ids.extend(self.encode_plain(txt))
-                    ids.append(self.special_token_id("[/SYSTEM_PROMPT]"))
+                    pieces.append(self.special_token_id("[SYSTEM_PROMPT]"))
+                    pieces.append(txt)
+                    pieces.append(self.special_token_id("[/SYSTEM_PROMPT]"))
             elif role == "user":
                 _emit_tools_and_settings()
-                ids.append(self.special_token_id("[INST]"))
+                pieces.append(self.special_token_id("[INST]"))
                 _encode_multimodal_content(msg.get("content"))
-                ids.append(self.special_token_id("[/INST]"))
+                pieces.append(self.special_token_id("[/INST]"))
             elif role == "assistant":
                 reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
                 content_txt = _extract_text_content(msg.get("content"))
                 if reasoning:
-                    ids.append(self.special_token_id("[THINK]"))
-                    ids.extend(self.encode_plain(reasoning))
-                    ids.append(self.special_token_id("[/THINK]"))
+                    pieces.append(self.special_token_id("[THINK]"))
+                    pieces.append(reasoning)
+                    pieces.append(self.special_token_id("[/THINK]"))
                 if content_txt:
-                    ids.extend(self.encode_plain(content_txt))
+                    pieces.append(content_txt)
                 tool_calls = msg.get("tool_calls")
                 if isinstance(tool_calls, Sequence) and not isinstance(tool_calls, (str, bytes)):
                     for tc in tool_calls:
@@ -524,24 +518,25 @@ class TekkenV15Tokenizer:
                         else:
                             args_str = str(raw_args if raw_args is not None else "{}")
                         # Publisher v15 omits [CALL_ID] from the token stream (metadata only).
-                        ids.append(self.special_token_id("[TOOL_CALLS]"))
-                        ids.extend(self.encode_plain(name))
-                        ids.append(self.special_token_id("[ARGS]"))
-                        ids.extend(self.encode_plain(args_str))
-                ids.append(self.eos_token_id)
+                        pieces.append(self.special_token_id("[TOOL_CALLS]"))
+                        pieces.append(name)
+                        pieces.append(self.special_token_id("[ARGS]"))
+                        pieces.append(args_str)
+                pieces.append(self.eos_token_id)
             elif role == "tool":
                 # Publisher v15 wraps multimodal tool content directly in [TOOL_RESULTS]...[/TOOL_RESULTS].
-                ids.append(self.special_token_id("[TOOL_RESULTS]"))
+                pieces.append(self.special_token_id("[TOOL_RESULTS]"))
                 _encode_multimodal_content(msg.get("content"))
-                ids.append(self.special_token_id("[/TOOL_RESULTS]"))
+                pieces.append(self.special_token_id("[/TOOL_RESULTS]"))
 
         # Tekken v15 prompts end directly at [/INST] or [/TOOL_RESULTS] for generation
         # (the model emits [THINK]...[/THINK] or direct text/tool calls on its own).
         _ = add_generation_prompt
+        ids, starts = self._prompts.encode(pieces)
         return TekkenV15EncodedChat(
             token_ids=ids,
             reasoning_effort=effort,
-            image_token_positions=tuple(image_positions),
+            image_token_positions=tuple(starts[at] for at in image_pieces),
         )
 
     def apply_chat_template(

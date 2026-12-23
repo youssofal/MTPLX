@@ -21553,8 +21553,14 @@ def _encode_messages(
         _extract_qwen4_model_type_from_obj(qwen4_model_type)
         or _extract_qwen4_model_type_from_obj(getattr(tokenizer, "qwen4_model_type", None))
     )
+    # The Qwen4 and Mistral encoders keep their last prompts themselves
+    # (PieceMemo): writing and hashing the whole request to look it up here
+    # costs more than they need for a prompt they have just seen.
+    encoder_remembers = (
+        resolved_qwen4_mt is not None or tekken_v15_tokenizer(tokenizer) is not None
+    )
     with _chat_encode_snapshot(tokenizer) as snapshot:
-        if not GLOBAL_CHAT_ENCODE_CACHE.enabled():
+        if encoder_remembers or not GLOBAL_CHAT_ENCODE_CACHE.enabled():
             return _encode_messages_uncached(
                 tokenizer,
                 messages,
@@ -21776,17 +21782,14 @@ def _encode_messages_uncached(
                         leading_sys += 1
                     else:
                         break
-                im_starts = [
-                    pos for pos, tid in enumerate(encoded_q4.token_ids) if tid == im_start_id
-                ]
-                boundary_idx = 1 + leading_sys
-                if boundary_idx < len(im_starts):
-                    template_observability["system_prefix_tokens"] = int(
-                        im_starts[boundary_idx]
-                    )
-            except Exception:
+                # The turn after them; the first turn starts the prompt.
+                boundary = -1
+                for _turn in range(2 + leading_sys):
+                    boundary = encoded_q4.token_ids.index(im_start_id, boundary + 1)
+                template_observability["system_prefix_tokens"] = boundary
+            except ValueError:
                 pass
-        return list(encoded_q4.token_ids)
+        return encoded_q4.token_ids
 
     tekken = tekken_v15_tokenizer(tokenizer)
     if tekken is not None:
