@@ -63724,6 +63724,10 @@ def create_app(state: ServerState) -> FastAPI:
                 "content": assistant_content or None,
                 "tool_calls": tool_calls,
             }
+            # A tool call can itself be recovered from the thinking block.
+            # Return only the text left after the parser removed its markup.
+            if extraction is not None and extraction.cleaned_thinking.strip():
+                message["reasoning_content"] = extraction.cleaned_thinking
         else:
             reasoning_text = ""
             if extraction is not None and extraction.status == "malformed_as_content":
