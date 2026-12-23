@@ -1761,20 +1761,23 @@ def _grow_prealloc_cache(
     dtype: mx.Dtype,
     step: int,
 ) -> mx.array:
-    """Grow a pre-allocated ``[B, capacity, W]`` cache buffer without step-wise concat."""
+    """``buf``, or its ``valid_len`` rows in a new ``[B, rows, W]`` buffer when ``needed`` rows ask for another size.
+
+    The size follows from ``needed`` alone, never from ``buf``: a saved chat comes back with exactly
+    its rows, and a chat that shares only its start with a longer one with all the rows of that one.
+    """
+    rows = int(step)
+    while rows < needed:
+        rows = rows * 2 if rows < 4096 else rows + 4096
     if (
         buf is not None
         and int(buf.shape[0]) == batch
-        and int(buf.shape[1]) >= needed
+        and needed <= int(buf.shape[1]) <= rows
         and int(buf.shape[2]) == row_width
         and buf.dtype == dtype
     ):
         return buf
-    cur_cap = int(buf.shape[1]) if buf is not None else 0
-    new_cap = max(int(step), cur_cap)
-    while new_cap < needed:
-        new_cap = new_cap * 2 if new_cap < 4096 else new_cap + 4096
-    fresh = mx.zeros((batch, new_cap, row_width), dtype=dtype)
+    fresh = mx.zeros((batch, rows, row_width), dtype=dtype)
     if buf is not None and valid_len > 0:
         fresh[:, :valid_len, :] = buf[:, :valid_len, :]
     return fresh
