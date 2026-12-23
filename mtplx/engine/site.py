@@ -2445,6 +2445,7 @@ class ReplaySite:
         kin: Any = None,
         live_run: Callable | None = None,
         root_nonbanks: bool = False,
+        lead: bool = False,
     ) -> Ticket:
         """Decide which path serves this call.
 
@@ -2492,6 +2493,10 @@ class ReplaySite:
         banks alive until a recording finishes. MLX cannot recycle the parent
         allocation of a previous capture as scratch for the new capture.
 
+        ``lead`` lets a live program return before the GPU has run it: its
+        outputs can be handed to the next replay, which follows it on the GPU
+        (``runtime.Engine.lead``).
+
         Raises ``runtime.ReplayLost`` when a live replay was committed, writes
         into its inputs and gave no outputs: those inputs are of unknown
         content, so no path can serve this call and the caller's request ends
@@ -2520,7 +2525,9 @@ class ReplaySite:
             # rejection, gathered rows) is not part of the function, and an
             # array has its real strides only once it is evaluated.
             before_inputs = time.perf_counter()
-            mx.eval(*inputs)
+            # What a replay still on the GPU hands to this one is not waited for.
+            leads = getattr(engine, "leads", None)
+            mx.eval(*([a for a in inputs if not any(id(a) in made for _, made in leads)] if leads else inputs))
             geometry = key
             key = (key, self._layout_key(engine, inputs))
             inputs_s = time.perf_counter() - before_inputs
@@ -2570,6 +2577,8 @@ class ReplaySite:
             entry.calls += 1
 
         state = entry.state
+        if leads and state != "live":
+            mx.eval(*inputs)  # a recording and its check read them from the host
         if known is not None:
             known.fenced_run = known.fenced_run + 1 if state == "fenced" else 0
         if state == "fenced":
@@ -2624,7 +2633,7 @@ class ReplaySite:
             self._count(MIXED)
             return Ticket(self, entry, "fallback", MIXED)
         return self._begin_native(
-            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run
+            engine, entry, inputs, extra_refs, started, entered, inputs_s, should_stop, live_run, lead
         )
 
     @staticmethod
@@ -3144,7 +3153,7 @@ class ReplaySite:
     def _begin_native(
         self, engine: Any, entry: _Entry, inputs: list, extra_refs: int, started: float,
         entered: float, inputs_s: float, should_stop: Callable[[], bool] | None = None,
-        live_run: Callable | None = None,
+        live_run: Callable | None = None, lead: bool = False,
     ) -> Ticket:
         # The watched wait (agent A's executor, module 0.6.0; an older module
         # or a stand-in runs ``try_run``): a slow replay is waited for in
@@ -3155,6 +3164,10 @@ class ReplaySite:
         try:
             if live_run is not None:
                 outputs, illegal, runs, last = live_run(engine, entry.program, inputs, extra_refs)
+            elif lead:
+                # Its times are known when the replay behind it has finished.
+                outputs, illegal = engine.lead(entry.program, inputs, extra_refs=extra_refs, owner=self)
+                last = {}
             elif run is not None:
                 outputs, illegal = run(
                     entry.program, inputs, extra_refs=extra_refs,
@@ -3193,6 +3206,8 @@ class ReplaySite:
                                    f"({detail() if detail is not None else 'no detail'}); MLX serves",
                           limit=3)
             return Ticket(self, entry, "fallback", illegal)
+        if not lead and getattr(engine, "leads", None):
+            engine.finish_leads()
         ticket = Ticket(self, entry, "native", "")
         ticket.outputs = list(outputs)
         try:
@@ -3216,6 +3231,16 @@ class ReplaySite:
         ticket._started = entered
         ticket._returned = now
         return ticket
+
+    def count_lead(self, stats: dict) -> None:
+        """The times of a lead of this site, known once the GPU has finished it."""
+
+        for name in ("encode_ns", "gpu_ns", "cpu_ns"):
+            self.counters[name] += int(stats[name])
+        wall = int(stats["wall_ns"]) + int(stats.get("wait_ns", 0))
+        gpu, encode = int(stats["gpu_ns"]), int(stats["encode_ns"])
+        self._samples.append((wall, gpu, encode, max(0, wall - gpu - encode), 0, 0, 0, 0, wall))
+        self.counters["timed"] += 1
 
     def _count_native(self, entry: _Entry, runs: int, last: dict | None) -> None:
         counters = self.counters

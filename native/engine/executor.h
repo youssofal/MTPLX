@@ -270,6 +270,7 @@ struct RunOptions {
   // has not been explicitly lowered/customized away from kDefaultWaitFloorNs.
   bool patient_default_floor = false;
   int split = 0;  // commit every N launches (0: one command buffer)
+  bool lead = false;  // set by Engine::lead
   // Diagnosis.  fill (0..255): working memory and fresh outputs start as this
   // byte, so bytes the program never writes are the same in two runs (or
   // tellingly different, with two fills).  after_step runs when a launch of a
@@ -363,6 +364,22 @@ class Engine {
       const RunOptions& options);
   std::string collect(std::vector<mx::array>* outputs, uint64_t timeout_ns);
   void give_up();
+
+  // A replay the next one follows on the GPU without the host in between.
+  // Returns once its launches are committed, with its outputs: arrays that
+  // are waited for like any MLX evaluates without waiting, by the host and by
+  // MLX's own work alike.  The next run starts behind it on the GPU and
+  // answers for both.  A run that cannot follow (the same program again, a
+  // working buffer that must grow) waits for it first.
+  std::string lead(
+      std::shared_ptr<Program> program,
+      const std::vector<const mx::array*>& inputs,
+      std::vector<mx::array>* outputs,
+      const RunOptions& options);
+  // Waits for every open lead but the last ``keep``: "" or the first failure.
+  std::string finish_leads(size_t keep = 0);
+  // The figures of the leads finished since the last call.
+  std::vector<RunStats> take_lead_stats();
   bool in_flight() const {
     return flight_.active;
   }
@@ -574,6 +591,19 @@ class Engine {
     bool active = false;
   };
 
+  // A committed replay whose outputs are already with the caller.  Its inputs
+  // and outputs are held here until the GPU has left them.
+  struct Lead {
+    std::shared_ptr<Program> program;
+    Flight flight;
+    std::vector<mx::array> held;
+  };
+  bool open_lead_event();
+  bool from_lead(const mx::array& array) const;
+  std::string finish_leads_locked(size_t count = SIZE_MAX);  // the oldest ``count``
+  void park_leads();
+  id<MTLFence> fence(size_t index);
+
   // The parts of a run.  bind_run: the legality check and the buffer table
   // ("" or a reason; "failed:prepare" needs release_run).  commit_run: every
   // launch encoded and committed.  flight_verdict: "" or the command
@@ -626,6 +656,11 @@ class Engine {
   uint64_t wait_floor_ns_ = kDefaultWaitFloorNs;
   std::atomic<uint64_t> spin_lead_ns_{0};
   Flight flight_;
+  std::vector<Lead> leads_;
+  std::vector<RunStats> lead_stats_;
+  size_t chain_fences_ = 0;  // passes in the open chain: the next run waits on the last one's fence
+  std::optional<mx::Event> lead_event_;  // made by MLX, signalled by our command buffers
+  uint64_t lead_seq_ = 0;
   bool stuck_ = false;
   id<MTLCommandBuffer> stuck_buffer_ = nil;
   std::vector<mx::array> parked_held_;
