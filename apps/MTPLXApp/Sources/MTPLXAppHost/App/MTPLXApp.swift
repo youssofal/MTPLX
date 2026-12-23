@@ -39,6 +39,10 @@ private final class MTPLXApplicationDelegate: NSObject, NSApplicationDelegate {
             return .terminateNow
         }
         coordinator.isCleaningUp = true
+        // The server may need some seconds to save its chats. Whoever quits is done with
+        // MTPLX and sees nothing of that: the windows and the Dock icon go at once.
+        sender.windows.forEach { $0.orderOut(nil) }
+        sender.setActivationPolicy(.accessory)
         Task { @MainActor in
             await coordinator.cleanup?()
             sender.reply(toApplicationShouldTerminate: true)
