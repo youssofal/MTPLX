@@ -440,11 +440,14 @@ def test_another_saved_prefix_serves_when_the_best_one_refuses(monkeypatch, capl
         assert "used another with 640 tokens" in caplog.text
 
 
-def test_state_saved_after_joining_a_lone_stream_still_serves_the_next_agent():
+@pytest.mark.parametrize("from_ssd", [False, True])
+def test_state_saved_after_joining_a_lone_stream_still_serves_the_next_agent(from_ssd, caplog):
     """The lone stream drafts without the draft head, so its saved state has no draft history.
 
     The first agent to join starts one at the join. Its own saved state then holds the whole
-    prompt but a short draft history, and refused every other agent the shared prompt.
+    prompt but a short draft history, and refused every other agent the shared prompt. A state
+    from the SSD knows its boundaries only once they are read: the two prompts agree for three
+    tokens past the shared part, which the history covers, but the copy lands before them.
     """
     shared = [1 + (i % 7) for i in range(640)]
     with _v3_env() as env:
@@ -463,10 +466,14 @@ def test_state_saved_after_joining_a_lone_stream_still_serves_the_next_agent():
         env.bank._entries.pop(lone.token_ids)
         (first,) = env.bank._entries.values()
         assert first.mtp_history_snapshot is not None
+        if from_ssd:
+            stored, first.gdn_boundaries = first.gdn_boundaries, []
+            first.gdn_boundary_loader = lambda: stored
 
         env.model.prefill_calls.clear()
-        assert submit("second", [12] * 30).prefix_restored_tokens == 640
-        assert env.model.prefill_calls == [30]
+        assert submit("second", [11] * 3 + [12] * 30).prefix_restored_tokens == 640
+        assert env.model.prefill_calls == [33]
+        assert "could not be installed" not in caplog.text
 
 
 def test_eviction_recovers_clean_leadership_without_dummy_cow_poisoning():

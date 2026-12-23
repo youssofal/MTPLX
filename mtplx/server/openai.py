@@ -39729,17 +39729,15 @@ class _Qwen4BatchedExecutionDriver:
             restore_near_fn = getattr(bank, "restore_entry_prefix_cache", None)
             if not near_allowed or source_entry is None or not callable(restore_near_fn):
                 return None
-            from mtplx.session_bank import (
-                SessionBankRestore,
-                _mtp_history_rewindable_to,
-                _recurrent_restore_point,
-            )
+            from mtplx.session_bank import SessionBankRestore, _mtp_history_rewindable_to
 
             # The draft history can start later than the text: a lone stream keeps none, so
             # the first agent to join it begins one there. It only feeds the drafter. The
-            # model's own state is whole, so take that alone.
+            # model's own state is whole, so take that alone. Ask at the boundary the copy
+            # will land on, which for a state from the SSD is only known once it is read.
+            boundary = source_entry.recurrent_boundary_at_or_below(int(target_pos))
             with_draft = slot_has_mtp and _mtp_history_rewindable_to(
-                source_entry, _recurrent_restore_point(source_entry, int(target_pos))
+                source_entry, int(boundary[0]) if boundary else int(target_pos)
             )
             near_kw: dict[str, Any] = {
                 "mode": "clone",
