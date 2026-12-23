@@ -8,8 +8,8 @@ and native sampling ``top_k=0, min_p=0.005``. Stock ``draft_program.py`` assumes
 standard ``KVCache`` + ``top_k > 0`` + ``_text._mtp_core()``, which left Nano
 MTP on 100% eager draft (``draft_native_pct = 0.00%``).
 
-This module compiles each 1-token MTP draft step via ``mx.compile`` over fixed
-power-of-two capacity buckets and replays it through a dedicated
+This module compiles each 1-token MTP draft step via ``mx.compile`` over the main
+model's cache sizes (``graphbank.sparse_rows``) and replays it through a dedicated
 ``ReplaySite("nemochonk.draft")`` on GPU (falling back cleanly to compiled MLX
 on CPU or during cold recording/verification calls).
 """
@@ -28,14 +28,13 @@ from .compile_state import compiled_step_body
 from .engine import runtime as _engine_runtime
 from .engine import sites as _engine_sites
 from .engine.site import ReplaySite, StateWindow, private_copy
+from .graphbank import sparse_rows
 from .models.nemochonk import NemoChonkDSACache
 
 SITE_NAME = "nemochonk.draft"
 _SITE_ATTR = "_mtplx_native_nemochonk_draft_site"
 _ACCEPT_ATTR = "_mtplx_native_nemochonk_accept_site"
 _COMPILED_ATTR = "_mtplx_nemochonk_draft_programs"
-_BASE_BUCKET = 1024
-_STEP_BUCKET = 4096
 _MAX_COMPILED = 16
 _FALSY = frozenset({"0", "off", "false", "no"})
 NATIVE_SAMPLER = (1.0, 1.0, 0.005, 0)  # temperature, top_p, min_p, top_k
@@ -234,13 +233,12 @@ def native_enabled() -> bool:
 
 
 def _next_bucket(needed: int, current_cap: int = 0) -> int:
-    req = max(int(needed), int(current_cap), _BASE_BUCKET)
-    if req <= _STEP_BUCKET:
-        cap = _BASE_BUCKET
-        while cap < req:
-            cap *= 2
-        return cap
-    return ((req + _STEP_BUCKET - 1) // _STEP_BUCKET) * _STEP_BUCKET
+    """Rows for the draft history: the main model's few sizes, so both change together.
+
+    Spare rows cost no time, and a chat that crosses into a new size records a program.
+    """
+
+    return sparse_rows(max(int(needed), int(current_cap)), reserve=0)
 
 
 def _write_i32_slot(
