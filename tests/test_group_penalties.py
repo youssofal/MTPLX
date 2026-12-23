@@ -379,10 +379,10 @@ def test_a_lone_request_with_a_bias_is_served_by_the_shared_rounds_and_obeyed() 
     assert len(set(fresh)) == 16 and not set(fresh) & {10, 20, 30, 40, 50, 60}
 
 
-def test_a_request_with_a_grammar_is_served_whole() -> None:
-    grammar = _Pairs(6)
-    grammar.advance = lambda token: grammar.advance_many([token])
+@pytest.mark.parametrize("words", [1, 6, 16])  # the first word is all of it; the last word it may write ends it
+def test_a_request_with_a_grammar_is_served_whole(words) -> None:
+    grammar = _Pairs(words)
     out = _served(constraint_spec=SimpleNamespace(source_type="test", build=lambda tokenizer, prompt_ids: grammar))
-    assert out["tokens"] == grammar.said and len(grammar.said) == 6
+    assert out["tokens"] == grammar.said and len(grammar.said) == words
     assert out["finish_reason"] == "stop" and out["stats"]["constraint_completed"] is True
     assert out["driver"].mtp_batched_steps == 0
