@@ -56209,6 +56209,42 @@ def _v3_memory_stop_http_exception(
     )
 
 
+_GROUP_REFUSAL_RETRY = {
+    "exceeds_total_budget": "never_at_this_limit",
+    "zero_admission_budget": "never_at_this_limit",
+    "live_memory_pressure": "after_other_apps_free_memory",
+}
+
+
+def _group_admission_refusal(refusal: Exception, prompt_tokens: int) -> HTTPException:
+    """The group scheduler's refusal, told like the single-stream admission's:
+    what does not fit, and whether waiting helps."""
+
+    detail: dict[str, Any] = {"error": "v3_scheduler_admission_refused", "message": str(refusal)}
+    reason = str(getattr(refusal, "reason", "") or "zero_admission_budget")
+    when = _GROUP_REFUSAL_RETRY.get(reason)
+    if when is not None:  # not a shutdown
+        told = getattr(refusal, "refusal", None)
+        numbers = getattr(refusal, "detail", None) or (told.to_dict() if told is not None else {})
+        need = int(numbers.get("required_bytes") or 0)
+        room = int(numbers.get("remaining_budget_bytes") or 0)
+        detail["code"] = "insufficient_memory"
+        detail["message"] = (
+            f"insufficient memory: this conversation ({prompt_tokens} tokens) needs "
+            f"{_gib_text(need)} beside the model, and there is room for {_gib_text(room)}. "
+            f"{_RETRY_SENTENCES[when]}"
+        )
+        detail["memory"] = {
+            "refusal_reason": reason,
+            "retry_when": when,
+            "retry_can_succeed": when != "never_at_this_limit",
+            "prompt_tokens": int(prompt_tokens),
+            "projected_bytes_after": need,
+            "limit_bytes": room,
+        }
+    return HTTPException(status_code=507, detail=detail)
+
+
 def _run_v3_scheduler_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -56320,13 +56356,7 @@ def _run_v3_scheduler_generation_dispatched(
     try:
         fut = adapter.submit_request(spec)
     except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
-        raise HTTPException(
-            status_code=507,
-            detail={
-                "error": "v3_scheduler_admission_refused",
-                "message": str(refusal_exc),
-            },
-        ) from refusal_exc
+        raise _group_admission_refusal(refusal_exc, len(prompt_ids)) from refusal_exc
 
     def _release_cancelled_v3_slot() -> None:
         """Schedule owner-thread drain of cancelled/failed slot KV/MTP state (zero cross-thread MLX)."""
@@ -56455,13 +56485,7 @@ def _run_v3_scheduler_generation_dispatched(
         _release_cancelled_v3_slot()
         raise
     except (ZeroBudgetRefusalError, V3AdmissionRefusalError) as refusal_exc:
-        raise HTTPException(
-            status_code=507,
-            detail={
-                "error": "v3_scheduler_admission_refused",
-                "message": str(refusal_exc),
-            },
-        ) from refusal_exc
+        raise _group_admission_refusal(refusal_exc, len(prompt_ids)) from refusal_exc
     except RuntimeError as rt_exc:
         if "cancelled" in str(rt_exc).lower():
             _release_cancelled_v3_slot()

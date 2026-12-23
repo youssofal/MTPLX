@@ -143,7 +143,7 @@ class ChatSegmentEncodeMemo:
     """
 
     DEFAULT_MAX_TOKENS = 1 << 22
-    MAX_ENTRIES = 4096
+    MAX_ENTRIES = 1 << 16
 
     def __init__(self, max_tokens: int | None = None) -> None:
         if max_tokens is None:
