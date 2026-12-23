@@ -31,16 +31,18 @@ class Walk:
     """Picks the widths of a rehearsal's rounds until each one an answer can take is proved.
 
     What a round's draft step launches depends on the round before it, so the walk covers
-    each width as an answer's first round and after each other width. ``widths`` starts
+    each width as an answer's first round and after each other width. ``drafted`` starts
     with the one a fresh answer takes first; the walk proves what that answer needs, then
-    the widths a returning chat opens with. ``until`` (``time.perf_counter``) ends it early.
+    the widths a returning chat opens with. ``copied`` widths check text copied from the
+    prompt: no draft step, but one follows. ``until`` (``time.perf_counter``) ends it early.
     """
 
-    def __init__(self, widths: Sequence[int], until: float | None = None) -> None:
+    def __init__(self, drafted: Sequence[int], copied: Sequence[int] = (), until: float | None = None) -> None:
         self.until = until
-        self.widths = tuple(dict.fromkeys(int(w) for w in widths))
-        first, *others = self.widths
-        pairs = [(None, first), *((a, b) for a in self.widths for b in self.widths), *((None, b) for b in others)]
+        drafted = tuple(dict.fromkeys(int(w) for w in drafted))
+        first, *others = drafted
+        pairs = [(None, first), *((a, b) for a in drafted for b in drafted), *((None, b) for b in others)]
+        pairs += [pair for w in copied if w not in drafted for pair in ((first, int(w)), (int(w), first))]
         self.left: dict[tuple[int | None, int], int] = dict.fromkeys(pairs, PAIR_ROUNDS)
         self.unproved: list[tuple[int | None, int]] = []
         self._last: int | None = None
@@ -54,7 +56,7 @@ class Walk:
     def next(self) -> int | None:
         """The width of the next round, or None when nothing is left to prove or time is up."""
 
-        if self.until is not None and time.perf_counter() > self.until:
+        if not self.left or (self.until is not None and time.perf_counter() > self.until):
             return None
         last = None if self.opening else self._last
         here = [b for a, b in self.left if a == last]
@@ -84,7 +86,12 @@ class Rehearsal:
 
     context: int = 0  # tokens of chat the memory is laid out for
     seconds: float | None = None  # rounds stop after this long, whatever is left to prove
-    walk: Walk | None = None  # set by the lane that takes the answer: it knows the widths
+    walk: Walk | None = None  # started by the lane that takes the answer: it knows the widths
+
+    def start(self, drafted: Sequence[int], copied: Sequence[int] = ()) -> Walk:
+        until = None if self.seconds is None else time.perf_counter() + self.seconds
+        self.walk = Walk(drafted, copied, until)
+        return self.walk
 
 
 _ACTIVE: ContextVar[Rehearsal | None] = ContextVar("mtplx_rehearsal", default=None)

@@ -25318,7 +25318,33 @@ def generate_mtpk(
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
     _pending_greedy_primary: tuple[Any, int] | None = None
+    _walk = _walk_width = _walk_mark = None
+    if (_rehearsing := _rehearsal.active()) is not None:
+        # An invented answer (mtplx/rehearsal.py): it proves the rounds people will need,
+        # drafted ones and copied ones, and nothing but the walk ends it.
+        _walk = _rehearsing.start(
+            [speculative_depth + 1],
+            range(2, compiled_verify_bank.max_verify_len + 1)
+            if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
+        )
+        stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
+        for _held in (cache, mtp_history_cache):
+            _rehearsal.stretch(_held or (), _rehearsing.context)
     while len(tokens) < max_tokens:
+        if _walk is not None:
+            _walk_now = (_draft_native_rounds, _round_coverage.native_rounds)
+            if _walk_width is not None:
+                _walk.saw(
+                    _walk_width,
+                    _walk_now[1] > _walk_mark[1]
+                    and (_walk_now[0] > _walk_mark[0] or _walk_width != speculative_depth + 1),
+                )
+            _walk_mark, _walk_width = _walk_now, _walk.next()
+            if _walk_width is None:
+                break
+            ccopy_suspend_until = 0
+            if _walk.opening:
+                flush_pending_mtp_advance(mtp_history_cache)
         if _lookup_slot is not None and _lookup_synced_len < len(tokens):
             _lookup_slot.append_committed(tokens[_lookup_synced_len:])
             _lookup_synced_len = len(tokens)
@@ -25731,7 +25757,11 @@ def generate_mtpk(
             # boundary — never from already-generated output (self-repetition).
             _cc_pos, _cc_ext = ccopy_index.find(_cc_hist, max_pos=len(prompt_ids))
             _cc_block: list[int] = []
-            if _cc_pos is not None and _cc_ext >= ccopy_min_ext:
+            if _walk is not None:
+                _cc_ext = 0
+                if _walk_width != speculative_depth + 1:
+                    _cc_block = _rehearsal.invented_tokens(_walk_width - 1)
+            elif _cc_pos is not None and _cc_ext >= ccopy_min_ext:
                 # Probation: full-size blocks only after the acceptance EMA
                 # proves this content pays (>=2 sampled rounds holding the
                 # 0.5 starting EMA or better). Misfired 16-24-token blocks

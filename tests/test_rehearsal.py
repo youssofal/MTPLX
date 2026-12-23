@@ -33,6 +33,13 @@ def test_a_walk_proves_every_round_an_answer_can_take():
     assert _walk((3,))[0].proved
 
 
+def test_a_walk_proves_copied_rounds_and_the_draft_after_each():
+    walk, order = _walk((3,), copied=range(2, 7))
+    assert walk.proved
+    assert set(order) == {(None, 3), (3, 3), *((3, w) for w in (2, 4, 5, 6)), *((w, 3) for w in (2, 4, 5, 6))}
+    assert order[:8] == [(None, 3)] * 4 + [(3, 3)] * 4
+
+
 def test_a_walk_gives_up_on_a_round_the_engine_refuses():
     walk, order = _walk((8, 4), compiled_after=99)
     assert not walk.proved and len(walk.unproved) == 6

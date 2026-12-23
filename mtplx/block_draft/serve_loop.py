@@ -12098,9 +12098,7 @@ def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsa
         rows = block_rows(_drafter_family(rt))
         one = len(rows) == 1 and block_size >= rows[0] and not adaptive_width_enabled()
         widths = rows if one else sorted(default_depth_candidates(block_size), reverse=True)
-    until = None if rehearsal.seconds is None else time.perf_counter() + rehearsal.seconds
-    rehearsal.walk = Walk(widths, until)
-    return rehearsal.walk
+    return rehearsal.start(widths)
 
 
 def lay_out_rehearsal(
