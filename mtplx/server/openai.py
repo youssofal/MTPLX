@@ -36748,6 +36748,12 @@ class _Qwen4BatchedExecutionDriver:
     _ssd_prefetch_timeout_s: float = 10.0
     ssd_prefetch_timeouts: int = 0
 
+    # The streams that write plainly while the others draft: (cache, draft bank, ids).
+    _beside: tuple[Any, Any, tuple[int, ...]] = (None, None, ())
+    _on_beside: bool = False
+    #: Tokens a stream may write plainly before its draft head reads them in one pass.
+    DRAFT_GAP_TOKENS = 64
+
     def __init__(self, state: Any, model: Any, lm: Any) -> None:
         from mtplx.batching.mtp_group_planner import MtpGroupPlanner, PLAIN_FROM_STREAMS
 
@@ -36765,6 +36771,8 @@ class _Qwen4BatchedExecutionDriver:
         self._slot_single_caches: dict[int, list[Any]] = {}
         self._slot_single_mtp_caches: dict[int, list[Any]] = {}
         self._slot_mtp_position_bases: dict[int, int] = {}
+        # What a stream wrote plainly and its draft head has not read: (hidden state, token) in order.
+        self._draft_gaps: dict[int, list[tuple[Any, int]]] = {}
         self._active_slot_ids: tuple[int, ...] = ()
         self._active_cache: list[Any] | None = None
         self._active_mtp_cache: list[Any] | None = None
@@ -37788,7 +37796,7 @@ class _Qwen4BatchedExecutionDriver:
 
     def active_paged_pool_cap(self) -> int:
         """Actual physical backing page count of the active PagedBatchedQSACache, or 0."""
-        cache = self._active_cache
+        cache = self._main_group()[0]
         if not cache:
             return 0
         cap = 0
@@ -37862,7 +37870,7 @@ class _Qwen4BatchedExecutionDriver:
         sid = int(getattr(slot, "slot_id", 0) or 0)
         active_ids = getattr(self, "_active_slot_ids", ()) or ()
         single_caches = getattr(self, "_slot_single_caches", None) or {}
-        if sid > 0 and (sid in active_ids or sid in single_caches):
+        if sid > 0 and (sid in active_ids or sid in single_caches or sid in self._beside[2]):
             return 0
         sched = self._scheduler_obj()
         capacity = getattr(sched, "qwen4_capacity", None) if sched is not None else None
@@ -37905,7 +37913,7 @@ class _Qwen4BatchedExecutionDriver:
 
         def _held_bytes() -> int:
             banks = (
-                self._active_cache, self._active_mtp_cache,
+                self._active_cache, self._active_mtp_cache, *self._beside[:2],
                 *self._slot_single_caches.values(), *self._slot_single_mtp_caches.values(),
             )
             return sum(int(getattr(entry, "nbytes", 0)) for bank in banks if bank for entry in bank)
@@ -39750,7 +39758,9 @@ class _Qwen4BatchedExecutionDriver:
             if self._slot_single_mtp_caches.pop(sid, None) is not None:
                 removed = True
             self._pending_retries.pop(sid, None)
-            self._slot_mtp_position_bases.pop(sid, None)
+            self._drop_draft_history_locked(sid)
+            if self._leave_beside_locked((sid,), park=False):
+                removed = True
             if self._active_cache is not None and sid in self._active_slot_ids:
                 removed = True
                 self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid))
@@ -40165,71 +40175,38 @@ class _Qwen4BatchedExecutionDriver:
         slot_states: tuple[Any, ...],
         slots: Sequence[Any],
     ) -> None:
-        """Refresh draft MTP caches for slots marked ``mtp_hidden_stale`` after native AR."""
-        stale_sids = {int(st.slot_id) for st in slot_states if bool(st.extra.get("mtp_hidden_stale"))}
-        if not stale_sids:
+        """Give every stream that wrote plainly a draft history that reaches its trunk again."""
+        stale = [(int(st.slot_id), st, slot) for st, slot in zip(slot_states, slots) if st.extra.get("mtp_hidden_stale")]
+        if not stale:
             return
         self._unpad_ar_active_cache_locked()
         active_ids = self._active_slot_ids
-        active_offsets = (
-            self._active_trunk_offsets(self._active_cache, len(active_ids))
-            if self._active_cache is not None and active_ids
-            else None
-        )
-        offset_by_sid: dict[int, int] = {}
-        if active_offsets is not None:
-            for idx, sid in enumerate(active_ids):
-                offset_by_sid[int(sid)] = int(active_offsets[idx])
-        dropped_active_mtp = False
-        if self._active_mtp_cache is not None and any(sid in active_ids for sid in stale_sids):
-            # Preserve any non-stale active peers' draft caches before dropping the batch draft bank.
-            non_stale_present = any(int(old_sid) not in stale_sids for old_sid in active_ids)
-            if non_stale_present:
-                from mtplx.models.qwen4_exp import extract_qwen4_slot_cache
-
-                detached = []
-                for idx, old_sid in enumerate(active_ids):
-                    old_i = int(old_sid)
-                    if old_i not in stale_sids and old_i not in self._slot_single_mtp_caches:
-                        extracted = extract_qwen4_slot_cache(self._active_mtp_cache, idx)
-                        self._tag_mtp_position_base(
-                            extracted, self._slot_mtp_position_bases.get(old_i, 0)
-                        )
-                        self._slot_single_mtp_caches[old_i] = extracted
-                        detached.extend(extracted)
-                if detached:
-                    self._materialize_cache_leaves(detached, None)
-            self._active_mtp_cache = None
-            dropped_active_mtp = True
-        for st, slot in zip(slot_states, slots):
-            if not st.extra.get("mtp_hidden_stale"):
-                continue
-            sid = int(st.slot_id)
+        ends: dict[int, int] = {}
+        for cache, _, ids in ((self._active_cache, None, active_ids), self._beside):
+            ends.update(zip(ids, self._active_trunk_offsets(cache, len(ids)) or ()))
+        if any(sid in active_ids for sid, _, _ in stale):
+            self._detach_draft_bank_locked(tuple(set(active_ids).difference(sid for sid, _, _ in stale)))
+        for sid, st, slot in stale:
             st.extra["mtp_hidden_stale"] = False
-            trunk_off = offset_by_sid.get(sid)
-            if trunk_off is None:
-                single = self._slot_single_caches.get(sid)
-                if single is not None:
-                    trunk_off = self._cache_offset(single)
-            if (
-                self._has_mtp(slot)
-                and st.extra.get("pending_widened") is not None
-                and trunk_off is not None
-                and int(trunk_off) > 0
-                and hasattr(self.model, "make_mtp_cache")
-            ):
+            end = ends[sid] if sid in ends else self._cache_offset(self._slot_single_caches.get(sid) or ())
+            if self._private_mtp_aligned_for_slot(sid, trunk_offset=self._draft_reach(sid, end)):
+                self._read_draft_gap_locked(sid)
+                continue
+            self._drop_draft_history_locked(sid)
+            if self._has_mtp(slot) and st.extra.get("pending_widened") is not None and end:
                 fresh_mtp = self.model.make_mtp_cache()
                 self._slot_single_mtp_caches[sid] = fresh_mtp
-                self._set_slot_mtp_position_base(sid, fresh_mtp, max(0, int(trunk_off) - 1))
-            else:
-                self._slot_single_mtp_caches.pop(sid, None)
-                self._slot_mtp_position_bases.pop(sid, None)
+                self._set_slot_mtp_position_base(sid, fresh_mtp, max(0, int(end) - 1))
         if (
-            (dropped_active_mtp or self._active_mtp_cache is None)
+            self._active_mtp_cache is None
             and self._active_cache is not None
             and active_ids == tuple(int(st.slot_id) for st in slot_states)
         ):
             self._sync_active_cohort(active_ids)
+
+    def _draft_reach(self, sid: int, trunk_offset: int | None) -> int | None:
+        """The trunk length a stream's draft history must fit, less the tokens noted as unread."""
+        return None if trunk_offset is None else int(trunk_offset) - len(self._draft_gaps.get(sid, ()))
 
     def _native_ar_ineligible_reason_locked(self, st: Any, slot: Any) -> str | None:
         """Return the exact reason ``slot`` cannot run native compiled AR, or ``None``."""
@@ -40351,21 +40328,72 @@ class _Qwen4BatchedExecutionDriver:
     ) -> list[Any] | None:
         from mtplx.batching.qwen4_mtp import decode
 
+        ids = tuple(int(st.slot_id) for st in slot_states)
+        # The step moves the trunk alone, so a draft history falls one token behind. In a group
+        # that drafts it waits with its stream. A group too wide to draft has no room for it.
+        keep = bool(
+            self._active_mtp_cache or self._slot_single_mtp_caches
+        ) and not self._cohort_prefers_ar_locked(ids)
+        fed = [(st.extra.get("pending_widened"), st.extra["pending_token"]) for st in slot_states] if keep else ()
         completed = decode(self, slot_states, microbatch.slots, 0)
-        if completed is not None:
-            # Native AR advanced the trunk without advancing the draft bank. Drop any
-            # pre-AR draft caches immediately so stale history can never be consumed or banked.
-            self._active_mtp_cache = None
-            single_mtp = getattr(self, "_slot_single_mtp_caches", None)
-            bases = getattr(self, "_slot_mtp_position_bases", None)
-            for st in slot_states:
-                st.extra["mtp_hidden_stale"] = True
-                sid = int(st.slot_id)
-                if isinstance(single_mtp, dict):
-                    single_mtp.pop(sid, None)
-                if isinstance(bases, dict):
-                    bases.pop(sid, None)
+        if completed is None:
+            return None
+        self._detach_draft_bank_locked(ids if keep else ())
+        for i, (sid, st, slot) in enumerate(zip(ids, slot_states, microbatch.slots)):
+            st.extra["mtp_hidden_stale"] = True
+            if (seed := st.extra.pop("seed_mtp_at", None)) is not None:
+                slot.metadata["v3_mtp_history_start"] = seed + 1
+            if (
+                keep
+                and sid in self._slot_single_mtp_caches
+                and fed[i][0] is not None
+                and self._has_mtp(slot)
+                and int(getattr(slot, "verify_width", 1) or 1) >= 2
+            ):
+                gap = self._draft_gaps.setdefault(sid, [])
+                gap.append(fed[i])
+                if len(gap) >= self.DRAFT_GAP_TOKENS:
+                    self._read_draft_gap_locked(sid)
+            else:
+                self._drop_draft_history_locked(sid)
         return completed
+
+    def _detach_draft_bank_locked(self, ids: Sequence[int]) -> None:
+        """Dissolve the group's draft bank. The histories of ``ids`` go on as private caches."""
+        from mtplx.models.qwen4_exp import extract_qwen4_slot_cache
+
+        bank, self._active_mtp_cache = self._active_mtp_cache, None
+        detached: list[Any] = []
+        for idx, sid in enumerate(self._active_slot_ids if bank is not None else ()):
+            if sid in ids and sid not in self._slot_single_mtp_caches:
+                row = extract_qwen4_slot_cache(bank, idx)
+                self._tag_mtp_position_base(row, self._slot_mtp_position_bases.get(sid, 0))
+                self._slot_single_mtp_caches[sid] = row
+                detached.extend(row)
+        if detached:
+            self._materialize_cache_leaves(detached, None)
+
+    def _drop_draft_history_locked(self, sid: int) -> None:
+        self._slot_single_mtp_caches.pop(sid, None)
+        self._slot_mtp_position_bases.pop(sid, None)
+        self._draft_gaps.pop(sid, None)
+
+    def _read_draft_gap_locked(self, sid: int) -> None:
+        """Let the draft head read, in one pass that nobody waits for, the tokens its stream wrote plainly."""
+        import mlx.core as mx
+        from mtplx.attention_context import attention_phase
+        from mtplx.models.qwen4_exp import qwen4_cache_arrays
+
+        gap, cache = self._draft_gaps.pop(sid, None), self._slot_single_mtp_caches.get(sid)
+        if not gap or cache is None:
+            return
+        ids = mx.array([[int(tok) for _, tok in gap]], dtype=mx.int32)
+        # The prompt reader's own pass: keys, values and index rows, no experts.
+        with attention_phase("prefill"):
+            self.lm.mtp.fuse_and_run_history(
+                mx.concatenate([w for w, _ in gap], axis=1), self.lm.model.embed_tokens(ids), cache
+            )
+        mx.async_eval([a for entry in cache for a in qwen4_cache_arrays(entry)])
 
     def _active_cache_is_paged(self) -> bool:
         return bool(
@@ -40502,6 +40530,37 @@ class _Qwen4BatchedExecutionDriver:
         self._active_slot_ids = ids
         return made
 
+    @contextmanager
+    def _beside_locked(self):
+        """Bind the driver to the group beside the drafting one: the streams that write plainly."""
+
+        def swap() -> None:
+            here = self._active_cache, self._active_mtp_cache, self._active_slot_ids
+            self._active_cache, self._active_mtp_cache, self._active_slot_ids = self._beside
+            self._beside, self._on_beside = here, not self._on_beside
+
+        epoch = self._cohort_epoch  # what the planner knows is about the drafting group
+        swap()
+        try:
+            yield
+        finally:
+            swap()
+            self._cohort_epoch = epoch
+
+    def _main_group(self) -> tuple[Any, Any, tuple[int, ...]]:
+        """The group a request thread asks about without the lock, also while a plain step has the driver."""
+        return self._beside if self._on_beside else (
+            self._active_cache, self._active_mtp_cache, self._active_slot_ids
+        )
+
+    def _leave_beside_locked(self, ids: Sequence[int], *, park: bool = True) -> bool:
+        """Take ``ids`` out of the group beside this one. ``park`` keeps their rows as private caches."""
+        if not self._beside[2] or set(ids).isdisjoint(self._beside[2]):
+            return False
+        with self._beside_locked():
+            self._retain_cohort(tuple(i for i in self._active_slot_ids if i not in ids), park=park)
+        return True
+
     @staticmethod
     def _active_trunk_offsets(
         cache: Sequence[Any] | None, expected_batch: int
@@ -40559,10 +40618,9 @@ class _Qwen4BatchedExecutionDriver:
         for idx, sid in enumerate(ids):
             if sid not in self._slot_single_mtp_caches:
                 continue
-            trunk_off = None if offsets is None else offsets[idx]
+            trunk_off = None if offsets is None else self._draft_reach(sid, offsets[idx])
             if not self._private_mtp_aligned_for_slot(sid, trunk_offset=trunk_off):
-                self._slot_single_mtp_caches.pop(sid, None)
-                self._slot_mtp_position_bases.pop(sid, None)
+                self._drop_draft_history_locked(sid)
 
     def _cohort_has_mtp(self, ids: Sequence[int]) -> bool:
         if not ids or not self._has_mtp() or any(
@@ -40580,11 +40638,11 @@ class _Qwen4BatchedExecutionDriver:
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.models.qwen4_exp import (
             append_qwen4_slot_caches,
-            extract_qwen4_slot_cache,
             merge_qwen4_caches,
             regroup_by_layer,
         )
 
+        self._leave_beside_locked(req_ids)
         if self._active_cache is not None and self._active_slot_ids == req_ids:
             if (
                 self._active_mtp_cache is None
@@ -40659,26 +40717,9 @@ class _Qwen4BatchedExecutionDriver:
                             self._active_mtp_cache, new_mtp, paged=False, **limits
                         )
                     else:
-                        # Preserve existing slots' private MTP caches so mixed AR ticks
-                        # can keep them synchronized (or invalidate if unaligned).
-                        detached = []
-                        for idx, old_sid in enumerate(old_ids):
-                            if self._slot_live_for_mtp(old_sid):
-                                extracted_mtp = extract_qwen4_slot_cache(
-                                    self._active_mtp_cache, idx
-                                )
-                                self._tag_mtp_position_base(
-                                    extracted_mtp,
-                                    self._slot_mtp_position_bases.get(old_sid, 0),
-                                )
-                                self._slot_single_mtp_caches[old_sid] = extracted_mtp
-                                detached.extend(extracted_mtp)
-                        self._materialize_cache_leaves(detached, None)
-                        for sid in joining:
-                            if not draft_fits[sid]:
-                                self._slot_single_mtp_caches.pop(sid, None)
-                                self._slot_mtp_position_bases.pop(sid, None)
-                        self._active_mtp_cache = None
+                        # The histories go on with their streams until everyone can draft.
+                        self._detach_draft_bank_locked([i for i in old_ids if self._slot_live_for_mtp(i)])
+                        self._prune_unaligned_private_mtp(req_ids)
                 elif self._cohort_has_mtp(req_ids):
                     mtp_caches = [self._slot_single_mtp_caches.pop(sid) for sid in req_ids]
                     self._active_mtp_cache = merge_qwen4_caches(
@@ -42768,14 +42809,12 @@ class _Qwen4BatchedExecutionDriver:
         return (shared_toks // pg) * pg
 
     def _retained_dense_cow_rows(self) -> list[int]:
-        return [
-            r
-            for r in (
-                self._dense_cow_rows_for_cache(c)
-                for c in tuple(self._slot_single_caches.values())
-            )
-            if r > 0
-        ]
+        rows = [self._dense_cow_rows_for_cache(c) for c in tuple(self._slot_single_caches.values())]
+        lead = next((e for e in self._beside[0] or () if getattr(e, "is_batched_qsa", False)), None)
+        if lead is not None:
+            pages = (lead._valid_slot_cow_pages(i) for i in range(lead.batch_size))
+            rows.extend(len(p) * int(p[0].page_size) for p in pages if p)
+        return [r for r in rows if r > 0]
 
     def retained_extra_dense_cow_rows(self) -> int:
         """Dense COW prefix rows retained beyond the single handoff funded by paged capacity."""
@@ -43500,8 +43539,8 @@ class _Qwen4BatchedExecutionDriver:
             return False
         slot_cache = self._slot_single_caches.get(sid)
         if slot_cache is None:
-            if self._active_cache is not None and sid in self._active_slot_ids:
-                # Active cache holds this slot; verify against stored MTP base/offset.
+            if (self._active_cache is not None and sid in self._active_slot_ids) or sid in self._beside[2]:
+                # A group's cache holds this slot; verify against stored MTP base/offset.
                 return self._cache_offset(slot_mtp) is not None
             return False
         return self._mtp_cache_aligned_with_trunk(
@@ -43664,6 +43703,8 @@ class _Qwen4BatchedExecutionDriver:
     ) -> bool:
         from mtplx.batching.mtp_group_planner import cohort_size_bucket
 
+        if self._on_beside:
+            return False  # Streams that cannot draft say nothing about how deep to draft.
         mode_key = "greedy" if all_greedy else "sampled"
         shape_key = (cohort_size_bucket(batch_size), mode_key, int(depth))
         if shape_key not in self._warmed_mtp_shapes:
@@ -43692,6 +43733,7 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.engine.contracts import StopReason
 
         sid = int(st.slot_id)
+        self._leave_beside_locked((sid,))
         single_cache = self._slot_single_caches.get(sid)
         if single_cache is None and self._active_cache is not None and sid in self._active_slot_ids:
             self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=True)
@@ -43739,8 +43781,7 @@ class _Qwen4BatchedExecutionDriver:
             slot_mtp = self._slot_single_mtp_caches.get(sid)
             if slot_mtp is not None:
                 if bool(st.extra.get("mtp_hidden_stale")):
-                    self._slot_single_mtp_caches.pop(sid, None)
-                    self._slot_mtp_position_bases.pop(sid, None)
+                    self._drop_draft_history_locked(sid)
                 elif self._has_mtp(slot) and prev_widened is not None:
                     tok_emb_1 = self.lm.model.embed_tokens(x)
                     self.lm.mtp.fuse_and_run_history(prev_widened, tok_emb_1, slot_mtp)
@@ -44099,7 +44140,7 @@ class _Qwen4BatchedExecutionDriver:
                 )
             )
         )
-        prefer_native_ar = wants_ar_by_size and all_native_ar_eligible
+        prefer_native_ar = (wants_ar_by_size and all_native_ar_eligible) or self._on_beside
 
         # Partition mixed cohorts BEFORE merging so 1 trunk-only / penalty / vw<2
         # slot cannot drop an entire MTP-eligible majority cohort to S=1 AR.
@@ -44137,13 +44178,17 @@ class _Qwen4BatchedExecutionDriver:
                 mtp_states = tuple(slot_states[i] for i in mtp_idx)
                 mtp_slots = tuple(microbatch.slots[i] for i in mtp_idx)
                 mtp_mb = _SimpleNS(slots=mtp_slots)
-                ar_results_by_idx = {
-                    i: self._decode_single_ar_slot_locked(
-                        slot_states[i], microbatch.slots[i]
-                    )
-                    for i in ar_idx
-                }
+                self._refresh_stale_mtp_slots_locked(mtp_states, mtp_slots)
                 self._sync_active_cohort(tuple(int(st.slot_id) for st in mtp_states))
+                # The others take the compiled plain step on rows of their own. The drafting
+                # rows, their history and what their last round left on the GPU stay put.
+                with self._beside_locked():
+                    ar_results = self._decode_cohort_locked(
+                        tuple(slot_states[i] for i in ar_idx),
+                        _SimpleNS(slots=tuple(microbatch.slots[i] for i in ar_idx)),
+                        allow_sampler_split=False,
+                    )
+                ar_results_by_idx = dict(zip(ar_idx, ar_results))
                 sub_max_k = self._max_eligible_mtp_depth(
                     mtp_states, mtp_mb, allow_stale_refresh=True
                 )
@@ -44186,6 +44231,8 @@ class _Qwen4BatchedExecutionDriver:
                 for orig_i, res_a in ar_results_by_idx.items():
                     merged_ar[orig_i] = res_a
                 return merged_ar
+            if not ar_idx:
+                self._refresh_stale_mtp_slots_locked(slot_states, microbatch.slots)
 
         self._sync_active_cohort(req_ids)
 
@@ -44259,6 +44306,9 @@ class _Qwen4BatchedExecutionDriver:
             )
             self._record_eager_ar_fallback_locked(microbatch.slots, fb_reason)
 
+        from mtplx.batching.qwen4_mtp import forget_carried
+
+        forget_carried(self._active_cache)
         x = mx.array([[t] for t in prev_tokens], dtype=mx.int32)  # [B, 1]
         prev_widened_list = [st.extra.get("pending_widened") for st in slot_states]
         if any(bool(st.extra.get("mtp_hidden_stale")) for st in slot_states):
@@ -44305,8 +44355,7 @@ class _Qwen4BatchedExecutionDriver:
                     if slot_mtp is None:
                         continue
                     if bool(st_b.extra.get("mtp_hidden_stale")):
-                        self._slot_single_mtp_caches.pop(sid_b, None)
-                        self._slot_mtp_position_bases.pop(sid_b, None)
+                        self._drop_draft_history_locked(sid_b)
                         continue
                     w_prev_1 = prev_widened_list[b_idx]
                     if self._has_mtp(microbatch.slots[b_idx]) and w_prev_1 is not None:
@@ -44429,6 +44478,9 @@ class _Qwen4BatchedExecutionDriver:
                 and not memory_stop
                 and (bank is not None if commit_ok else capture_final_state)
             )
+            self._leave_beside_locked((sid,), park=publish)
+            if publish:
+                self._read_draft_gap_locked(sid)  # saved with the whole history
             if self._active_cache is not None and sid in self._active_slot_ids:
                 # Settle the outgoing row with the survivors before forwarding
                 # its tail. A cancelled row never needs a private copy.
@@ -44635,7 +44687,7 @@ class _Qwen4BatchedExecutionDriver:
             self._live_slots.pop(sid, None)
             self._pending_retries.pop(sid, None)
             self._release_donor_hold_for_slot(sid)
-            self._slot_mtp_position_bases.pop(sid, None)
+            self._drop_draft_history_locked(sid)
             slot_state.extra.clear()
             if not self._live_slots and not self._active_slot_ids:
                 self.mtp_planner.release_cohort(self._cohort_epoch)
@@ -44733,7 +44785,7 @@ class _ServerV3SchedulerHooks:
 
     @property
     def merged_slot_ids(self) -> tuple[int, ...]:
-        return self.qwen4_driver._active_slot_ids if self.qwen4_driver is not None else ()
+        return self.qwen4_driver._main_group()[2] if self.qwen4_driver is not None else ()
 
     def resolve_decode_widths(self, cohort: Sequence[Any]) -> dict[int, int] | None:
         if self.qwen4_driver is not None:
