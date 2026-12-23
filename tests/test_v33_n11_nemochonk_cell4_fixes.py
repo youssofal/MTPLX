@@ -1489,7 +1489,9 @@ def test_mxfp4_gather_qmm_moe_parity_across_decode_verify_and_prefill() -> None:
 
 
 def test_lm_head_auto_tiled_routing_and_two_phase_shortlist_merge_exactness() -> None:
-    # 1. Verify lm_head_f32 auto-routes M == 1 -> decode and M >= 2 -> tiled, with explicit overrides.
+    from mtplx import nax_detect
+
+    # 1. A vocabulary auto-routes M == 1 -> decode and M >= 2 -> tiled, with explicit overrides.
     dispatched: list[str] = []
 
     def _stub_decode():
@@ -1504,8 +1506,9 @@ def test_lm_head_auto_tiled_routing_and_two_phase_shortlist_merge_exactness() ->
             return [mx.zeros(kw["output_shapes"][0], dtype=kw["output_dtypes"][0])]
         return _run
 
-    w = mx.zeros((128, 64), dtype=mx.bfloat16)
+    w = mx.zeros((8192, 64), dtype=mx.bfloat16)
     with (
+        patch.object(nax_detect, "nax_available", return_value=True),
         patch.object(nemochonk_lm_head, "_kernel_lm_head_decode", side_effect=_stub_decode),
         patch.object(nemochonk_lm_head, "_kernel_lm_head_tiled", side_effect=_stub_tiled),
     ):
