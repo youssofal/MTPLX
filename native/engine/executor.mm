@@ -2670,7 +2670,8 @@ bool Engine::commit_and_wait(id<MTLCommandBuffer> buffer, uint64_t bound_ns) {
 }
 
 uint64_t Engine::wait_bound(const Program& program) const {
-  return std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
+  const uint64_t bound = std::max(wait_floor_ns_, 50 * program.best_gpu_ns);
+  return program.gates.empty() ? bound : std::max(bound, kDiskWaitFloorNs);
 }
 
 void Engine::abandon(

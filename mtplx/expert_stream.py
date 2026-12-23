@@ -165,6 +165,8 @@ class LayerExperts:
 
     def __init__(self, stream: ExpertStream, index: int) -> None:
         self.stream, self.index = stream, index
+        # The last pass's outputs: until the GPU has them, it reads this layer's slots.
+        self.last: tuple[mx.array, ...] = ()
         self.w1, self.w1_scales, self.w2, self.w2_scales = stream.arrays[4 * index : 4 * index + 4]
 
     def begin(self, route: tuple) -> Ahead:
@@ -175,7 +177,8 @@ class LayerExperts:
         fused = len(route) == 3
         if rows * top_k <= min(_MAX_PICKS, self.stream.slots):
             worklist = route[2] if fused else _moe.moe_build_paired_worklist(ids)
-            return Ahead(ids, weights, worklist, self.stream.bank.ask(self.index, worklist[0]), None, fused)
+            asked = self.stream.bank.ask(self.index, worklist[0], *self.last)
+            return Ahead(ids, weights, worklist, asked, None, fused)
         order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
         mx.async_eval(ids, order)
         return Ahead(ids, weights, None, None, order, fused)
@@ -189,8 +192,12 @@ class LayerExperts:
         settings = {"clamp_scale": clamp_scale, "round_clamped_io": True}
         if ahead.asked is not None:
             slots = self.stream.bank.take(self.index, ahead.asked, z, *after)
-            return self._paired(z, ahead.ids, ahead.weights, (slots, *ahead.worklist[1:]), norm, eps, output_signs, settings)
+            out = self._paired(z, ahead.ids, ahead.weights, (slots, *ahead.worklist[1:]), norm, eps, output_signs, settings)
+            self.last = (out,)
+            return out
         mx.async_eval(z, *after)
+        mx.eval(self.last)
+        self.last = ()
         if ahead.ids.shape[0] <= 32:
             return self._split_rows(z, ahead, norm, eps, output_signs, settings)
         picks = self._wide(z, ahead, settings)
@@ -220,6 +227,7 @@ class LayerExperts:
                 z[start : start + step], ids, ahead.weights[start : start + step],
                 (mx.array(slot_of[wanted]), *rest), norm, eps, output_signs, settings,
             ))
+        mx.eval(out[-1])
         return mx.concatenate(out)
 
     def _wide(self, z: mx.array, ahead: Ahead, settings: dict) -> mx.array:
@@ -264,6 +272,7 @@ class LayerExperts:
             ))
             mx.async_eval(parts[-1])
             picked.append(picks)
+        mx.eval(parts[-1])
         back = np.empty(rows * top_k, np.uint32)
         back[np.concatenate(picked)] = np.arange(rows * top_k, dtype=np.uint32)
         return mx.concatenate(parts)[mx.array(back)].reshape(rows, top_k, -1)

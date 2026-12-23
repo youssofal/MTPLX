@@ -175,10 +175,16 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
 // The two graph operations around a layer's experts.
 //
 // `expert_ask` copies `ids` (int32 or uint32, -1 for unused places) into the
-// mailbox and raises the event; its result only carries the ordering.
+// mailbox and raises the event; its result only carries the ordering. The GPU
+// is through with everything in `after` by then: the answer may overwrite the
+// slots it read.
 // `expert_take` waits for the answer and returns the slot of every id. Anything
 // in `after` is encoded before the wait.
-mx::array expert_ask(const std::shared_ptr<ExpertBank>& bank, int layer, const mx::array& ids);
+mx::array expert_ask(
+    const std::shared_ptr<ExpertBank>& bank,
+    int layer,
+    const mx::array& ids,
+    const std::vector<mx::array>& after);
 mx::array expert_take(
     const std::shared_ptr<ExpertBank>& bank,
     int layer,

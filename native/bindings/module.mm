@@ -1470,32 +1470,31 @@ NB_MODULE(_engine, m) {
     return batch_mtp::gather(*table.table, ids, prev, mult, sizes, offsets, eos);
   });
   m.def("write_history_rows", &write_history_rows, "history"_a, "rows"_a, "offset"_a);
+  const auto arrays = [](nb::handle given) {
+    std::vector<mx::array> out;
+    for (nb::handle a : given) {
+      out.push_back(*as_array(a));
+    }
+    return out;
+  };
   nb::class_<PyExpertBank>(m, "ExpertBank")
       .def(
           "__init__",
-          [](PyExpertBank* self, int layers, int experts, std::vector<uint64_t> part_bytes,
+          [arrays](PyExpertBank* self, int layers, int experts, std::vector<uint64_t> part_bytes,
              std::vector<std::string> files, std::vector<int32_t> file_of,
              std::vector<int64_t> offset_of, nb::list slots, bool uncached, float keep) {
-            std::vector<mx::array> arrays;
-            for (nb::handle slot : slots) {
-              arrays.push_back(*as_array(slot));
-            }
             ExpertBank::Spec spec{layers, experts, std::move(part_bytes), std::move(files),
                                   std::move(file_of), std::move(offset_of), uncached, keep};
-            new (self) PyExpertBank{ExpertBank::open(std::move(spec), std::move(arrays))};
+            new (self) PyExpertBank{ExpertBank::open(std::move(spec), arrays(slots))};
           },
           "layers"_a, "experts"_a, "part_bytes"_a, "files"_a, "file_of"_a, "offset_of"_a, "slots"_a,
           "uncached"_a, "keep"_a)
       .def_prop_ro("mailbox", [](PyExpertBank& self) { return self.bank->mailbox(); })
-      .def("ask", [](PyExpertBank& self, int layer, nb::handle ids) {
-        return expert_ask(self.bank, layer, *as_array(ids));
+      .def("ask", [arrays](PyExpertBank& self, int layer, nb::handle ids, nb::args after) {
+        return expert_ask(self.bank, layer, *as_array(ids), arrays(after));
       })
-      .def("take", [](PyExpertBank& self, int layer, nb::handle asked, nb::args after) {
-        std::vector<mx::array> inputs;
-        for (nb::handle a : after) {
-          inputs.push_back(*as_array(a));
-        }
-        return expert_take(self.bank, layer, *as_array(asked), inputs);
+      .def("take", [arrays](PyExpertBank& self, int layer, nb::handle asked, nb::args after) {
+        return expert_take(self.bank, layer, *as_array(asked), arrays(after));
       })
       .def("load", [](PyExpertBank& self, int layer, std::vector<int32_t> wanted,
                       std::vector<float> weight, std::vector<int32_t> busy) {

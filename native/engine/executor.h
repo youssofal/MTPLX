@@ -442,6 +442,9 @@ class Engine {
   // ("engine_stuck") until that command buffer has left the GPU, because its
   // buffers are still being written.
   static constexpr uint64_t kDefaultWaitFloorNs = 2'000'000'000ull;
+  // A round that reads experts: after a change of subject that can be 2 GB,
+  // and the pack may lie on a slow external drive.
+  static constexpr uint64_t kDiskWaitFloorNs = 20'000'000'000ull;
   static constexpr uint64_t kPatientStepWaitFloorNs = 30'000'000'000ull;
   void set_wait_floor_ms(uint64_t ms) {
     wait_floor_ns_ = ms * 1'000'000ull;
