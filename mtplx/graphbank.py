@@ -2098,6 +2098,20 @@ def ensure_eager_window_capacity(cache: Any, window_tokens: int) -> int:
             grown += 1
     return grown
 
+
+#: Rows Nano's eight sparse layers allocate by once they pick positions instead
+#: of reading them all. Their kernels visit only the live rows, so spare rows
+#: cost memory and nothing else: 5,280 bytes each, 83 MiB a step, where doubling
+#: took another 0.5 GB in the middle of an answer at 100K. A new size also has
+#: its programs traced and recorded again, so in whole steps the turns of a
+#: session, and the warm-up before them, meet the same one.
+SPARSE_CAPACITY_STEP = 16384
+
+
+def _whole_steps(rows: int, step: int) -> int:
+    return -(-rows // step) * step
+
+
 def promote_kv_cache_offsets(
     cache: Any,
     *,
@@ -2167,6 +2181,8 @@ def promote_kv_cache_offsets(
                     if entry.idx_k_cache is not None:
                         entry.idx_offset = cur_off
                     target_cap = max(needed, limit * 2, entry.step)
+                    if target_cap > entry.dense_limit:
+                        target_cap = _whole_steps(needed, SPARSE_CAPACITY_STEP)
                     entry.ensure_capacity(target_cap)
                     entry.verify_limit = None
                     entry._offset_arr = mx.array(cur_off, dtype=mx.int32)
@@ -2187,6 +2203,8 @@ def promote_kv_cache_offsets(
                     and entry.capacity < needed < entry.dense_limit
                 ):
                     rows = min((needed // 64 + 1) * 64 - 1, entry.dense_limit)
+                elif needed > entry.dense_limit:
+                    needed = rows = _whole_steps(needed, SPARSE_CAPACITY_STEP)
                 entry.promote_tensor_offset(rows)
                 entry.verify_limit = needed if rows > needed else None
                 promoted += 1
