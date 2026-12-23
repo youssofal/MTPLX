@@ -231,13 +231,16 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     gates = [mx.random.normal((256, 64)) for _ in range(2)]
     norm = mx.ones((256,), dtype=dtype)
     mx.eval(gates, norm)
+    layers = [stream.layer(3), stream.layer(6)]
+    layers[0].next = layers[1]
+    layers[0].guess_next = lambda x: moe.moe_router_topk(x.astype(mx.float32) @ gates[1], top_k=4)
 
     def round_(z, streamed):
-        for index, sublayer in enumerate((3, 6)):
+        for index in range(2):
             route = moe.moe_router_topk(z.astype(mx.float32) @ gates[index], top_k=4)
             if streamed:
-                layer = stream.layer(sublayer)
-                ahead = layer.begin(route)
+                layer = layers[index]
+                ahead = layer.begin(route, z)
                 front = mx.depends(z, ahead.asked) + 1
                 routed = layer.finish(z, ahead, norm, eps=1e-5, clamp_scale=16.0, output_signs=None, after=(front,))
             else:
@@ -264,6 +267,7 @@ def test_a_recorded_round_replays_with_its_reads(tmp_path, rows):
     assert native >= 8, site.report()
     stats = stream.bank.stats()
     assert stats["misses"] > 0 and stream.bank.error() == ""
+    assert stats["read_ahead"] >= stats["read_ahead_right"] > 0  # the second layer's, named by its router early
 
 
 @needs_engine

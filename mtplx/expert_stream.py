@@ -191,11 +191,17 @@ class LayerExperts:
 
     def __init__(self, stream: ExpertStream, index: int) -> None:
         self.stream, self.index, self.slots = stream, index, stream.slots[index]
+        self.next: Optional["LayerExperts"] = None
+        # The router of the next routed layer, asked early for a guess (set by the model).
+        self.guess_next: Optional[Any] = None
         # The last pass's outputs: until the GPU has them, it reads this layer's slots.
         self.last: tuple[mx.array, ...] = ()
         self.w1, self.w1_scales, self.w2, self.w2_scales = stream.arrays[4 * index : 4 * index + 4]
 
-    def begin(self, route: tuple) -> Ahead:
+    def begin(self, route: tuple, router_input: Optional[mx.array] = None) -> Ahead:
+        """``router_input``: what ``route`` was made from. The next layer's router names
+        most of its own experts from it, so their reads start a layer early."""
+
         if self.index == 0 and (why := self.stream.bank.error()):
             raise RuntimeError(why)
         ids, weights = route[0], route[1]
@@ -203,7 +209,13 @@ class LayerExperts:
         fused = len(route) == 3
         if rows * top_k <= min(_MAX_PICKS, self.slots):
             worklist = route[2] if fused else _moe.moe_build_paired_worklist(ids)
-            asked = self.stream.bank.ask(self.index, worklist[0], ids.reshape(-1), *self.last)
+            picks, after = ids.reshape(-1), self.last
+            if router_input is None or self.next is None:
+                guess = mx.full(picks.shape, -1, mx.int32)
+            else:
+                guess = self.guess_next(router_input)[0].reshape(-1)
+                after += self.next.last  # the guess may overwrite that layer's slots
+            asked = self.stream.bank.ask(self.index, worklist[0], picks, guess, *after)
             return Ahead(ids, weights, worklist, asked, None, fused)
         order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
         mx.async_eval(ids, order)

@@ -86,9 +86,11 @@ constexpr auto kAskSource = R"(
     #include <metal_stdlib>
     using namespace metal;
     kernel void KERNEL(device const int* jobs [[buffer(0)]], device int* box [[buffer(1)]],
-                       device const int* picks [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+                       device const int* picks [[buffer(2)]], device const int* guess [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
       box[i] = jobs[i];
       box[320 + i] = picks[i];
+      box[1280 + i] = guess[i];
     }
 )";
 constexpr auto kTakeSource = R"(
@@ -132,17 +134,18 @@ class ExpertAsk final : public mx::UnaryPrimitive {
     mx::array::Flags flags{};
     flags.contiguous = flags.row_contiguous = flags.col_contiguous = true;
     out.copy_shared_buffer(
-        inputs[2], {1}, flags, (size_t)count, (int64_t)layer_ * ExpertBank::kBoxInts);
+        inputs[3], {1}, flags, (size_t)count, (int64_t)layer_ * ExpertBank::kBoxInts);
     auto& encoder = mx::metal::get_command_encoder(stream());
     encoder.set_compute_pipeline_state(mail_kernel(stream(), kExpertAskKernel, kAskSource));
     encoder.set_input_array(inputs[0], 0);
     encoder.set_output_array(out, 1);
-    for (size_t i = 3; i < inputs.size(); ++i) {
+    for (size_t i = 4; i < inputs.size(); ++i) {
       if (!inputs[i].is_available()) {
         encoder.set_input_array(inputs[i], 2);  // the picks replace it below: only the order counts
       }
     }
     encoder.set_input_array(inputs[1], 2);
+    encoder.set_input_array(inputs[2], 3);
     encoder.dispatch_threads(MTL::Size(count, 1, 1), MTL::Size(std::min(count, 32), 1, 1));
     encoder.end_encoding();
     bank_->encode_ask((__bridge id<MTLCommandBuffer>)encoder.get_command_buffer(), layer_, count);
@@ -193,14 +196,17 @@ mx::array expert_ask(
     int layer,
     const mx::array& jobs,
     const mx::array& picks,
+    const mx::array& guess,
     const std::vector<mx::array>& after) {
   if (jobs.size() < 1 || jobs.size() > ExpertBank::kMaxPicks || jobs.ndim() != 1 ||
-      jobs.itemsize() != 4 || picks.shape() != jobs.shape() || picks.itemsize() != 4) {
-    throw std::invalid_argument("Expected two rows of up to 320 expert ids, 32-bit integers");
+      jobs.itemsize() != 4 || picks.shape() != jobs.shape() || picks.itemsize() != 4 ||
+      guess.shape() != jobs.shape() || guess.itemsize() != 4) {
+    throw std::invalid_argument("Expected three rows of up to 320 expert ids, 32-bit integers");
   }
   auto stream = mx::default_stream(mx::default_device());
   std::vector<mx::array> inputs{
-      mx::contiguous(jobs, false, stream), mx::contiguous(picks, false, stream), bank->mailbox()};
+      mx::contiguous(jobs, false, stream), mx::contiguous(picks, false, stream),
+      mx::contiguous(guess, false, stream), bank->mailbox()};
   inputs.insert(inputs.end(), after.begin(), after.end());
   return mx::array(
       jobs.shape(), mx::int32, std::make_shared<ExpertAsk>(stream, bank, layer), std::move(inputs));
@@ -231,7 +237,7 @@ std::shared_ptr<ExpertBank> ExpertBank::open(Spec spec, std::vector<mx::array> s
 ExpertBank::ExpertBank(Spec spec, std::vector<mx::array> slots)
     : spec_(std::move(spec)),
       arrays_(std::move(slots)),
-      mailbox_(mx::full({spec_.layers, 4, kMaxPicks}, -1, mx::int32)) {
+      mailbox_(mx::full({spec_.layers, 5, kMaxPicks}, -1, mx::int32)) {
   const size_t parts = spec_.part_bytes.size();
   const size_t entries = (size_t)spec_.layers * (size_t)spec_.experts * parts;
   if (parts == 0 || spec_.layers < 1 || arrays_.size() != (size_t)spec_.layers * parts ||
@@ -274,6 +280,7 @@ ExpertBank::ExpertBank(Spec spec, std::vector<mx::array> slots)
     layer.expert_in.assign((size_t)layer.slots, -1);
     layer.score.assign((size_t)spec_.experts, 0.0);
     layer.held.assign((size_t)spec_.experts, 0);
+    layer.likely.assign((size_t)spec_.experts, 0);
   }
   for (const std::string& path : spec_.files) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -376,6 +383,7 @@ void ExpertBank::run() {
     }
     serve(ticket);
     ready_.signaledValue = ticket.value;
+    read_ahead(ticket);
     {
       std::lock_guard lock(queue_mutex_);
       queue_.pop_front();
@@ -395,9 +403,9 @@ void ExpertBank::next_turn(Layer& layer, int turns) {
   }
 }
 
-// The free slot, or the one whose expert has the lowest score. An expert this
-// turn needs is never chosen.
-int ExpertBank::evict(Layer& layer) {
+// The free slot, or the one whose expert has the lowest score. An expert that
+// `turn` needs, or was named for it ahead, is never chosen.
+int ExpertBank::evict(Layer& layer, uint32_t turn) {
   int best = -1;
   double lowest = 0.0;
   for (int s = 0; s < layer.slots; ++s) {
@@ -405,7 +413,7 @@ int ExpertBank::evict(Layer& layer) {
     if (expert < 0) {
       return s;
     }
-    if (layer.held[(size_t)expert] == layer.turn) {
+    if (layer.held[(size_t)expert] == turn || layer.likely[(size_t)expert] == turn) {
       continue;
     }
     const double score = layer.score[(size_t)expert];
@@ -441,8 +449,13 @@ void ExpertBank::serve(const Ticket& ticket) {
       misses_.push_back(Miss{expert, -1});
     }
   }
+  uint64_t right = 0;
+  for (int32_t expert : layer.early) {
+    right += layer.held[(size_t)expert] == layer.turn;
+  }
+  layer.early.clear();
   for (Miss& miss : misses_) {
-    miss.slot = evict(layer);
+    miss.slot = evict(layer, layer.turn);
     if (miss.slot < 0) {
       fail("one round needs more experts than the layer has slots");
       return;
@@ -467,10 +480,52 @@ void ExpertBank::serve(const Ticket& ticket) {
   stats_.turns += 1;
   stats_.picks += distinct;
   stats_.misses += misses_.size();
+  stats_.guessed_right += right;
   stats_.bytes += misses_.size() * part_at_.back();
   stats_.late += misses_.empty() ? 0 : 1;
   stats_.serve_ns += now_ns() - start;
   stats_.read_ns += reading;
+}
+
+// Reads the experts the next layer will most likely pick. They stay in place
+// until that layer has had its turn; only its picks count as use.
+void ExpertBank::read_ahead(const Ticket& ticket) {
+  if (ticket.layer + 1 >= spec_.layers) {
+    return;
+  }
+  std::lock_guard lock(state_mutex_);
+  Layer& layer = layers_[(size_t)ticket.layer + 1];
+  const int32_t* guess = box_ + (size_t)ticket.layer * kBoxInts + 4 * kMaxPicks;
+  const uint32_t turn = layer.turn + 1;
+  misses_.clear();
+  for (int i = 0; i < ticket.count; ++i) {
+    const int expert = guess[i];
+    if (expert < 0 || expert >= spec_.experts || layer.likely[(size_t)expert] == turn) {
+      continue;
+    }
+    layer.likely[(size_t)expert] = turn;
+    if (layer.slot_of[(size_t)expert] < 0) {
+      misses_.push_back(Miss{expert, -1});
+    }
+  }
+  layer.early.clear();
+  for (Miss& miss : misses_) {
+    miss.slot = evict(layer, turn);
+    if (miss.slot < 0) {
+      break;
+    }
+    layer.expert_in[(size_t)miss.slot] = miss.expert;
+    layer.slot_of[(size_t)miss.expert] = miss.slot;
+    layer.early.push_back(miss.expert);
+  }
+  if (layer.early.empty()) {
+    return;
+  }
+  misses_.resize(layer.early.size());
+  read(layer, ticket.layer + 1, misses_);
+  std::lock_guard stats_lock(stats_mutex_);
+  stats_.guessed += misses_.size();
+  stats_.bytes += misses_.size() * part_at_.back();
 }
 
 // The last place at or before `limit` where an expert's bytes may be cut in two.
@@ -594,7 +649,7 @@ std::vector<int32_t> ExpertBank::load(
     }
   }
   for (Miss& miss : misses) {
-    miss.slot = evict(layer);
+    miss.slot = evict(layer, layer.turn);
     if (miss.slot < 0) {
       throw std::runtime_error("One pass needs more experts than the layer has slots");
     }

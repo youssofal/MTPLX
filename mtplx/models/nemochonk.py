@@ -3603,9 +3603,8 @@ class NemoChonkBlock(nn.Module):
         # Streamed experts: route now, so the SSD reads run behind the attention.
         ahead = None
         if shortcut_in is not None and isinstance(self.mlp, NemoChonkLatentMoE) and self.mlp.stream is not None:
-            ahead = self.mlp.stream.begin(
-                self.mlp._route(shortcut_in.reshape(-1, shortcut_in.shape[-1]), paired=True)
-            )
+            router_in = shortcut_in.reshape(-1, shortcut_in.shape[-1])
+            ahead = self.mlp.stream.begin(self.mlp._route(router_in, paired=True), router_in)
             if ahead.asked is not None:
                 attn_in = mx.depends(attn_in, ahead.asked)
 
@@ -5243,6 +5242,9 @@ class Model(nn.Module):
                 linear.num_experts, linear.weight, linear.scales = mlp.stream.slots, weight, scales
                 named[f"model.layers.{block}.mlp.{proj}.weight"] = weight
                 named[f"model.layers.{block}.mlp.{proj}.scales"] = scales
+        blocks = [self.model.layers[self.args.sublayer_to_block[s]].mlp for s in stream.table.sublayers]
+        for moe, after in zip(blocks, blocks[1:]):
+            moe.stream.next, moe.stream.guess_next = after.stream, after._route
         self.expert_stream = stream
         # Pinned with the weights: recorded rounds bind it.
         self.expert_mailbox = named["expert_mailbox"] = stream.bank.mailbox

@@ -14,6 +14,8 @@
 //                   the `asked` event
 //   (the layer's attention and shared expert run here: this is the time the
 //   reads are hidden behind)
+//   next router     shown this layer's input, names the experts the next layer
+//                   will most likely pick; the service reads those early
 //   wait            for the `ready` event
 //   experts         read the slot numbers the service thread left in the mailbox
 //
@@ -53,6 +55,8 @@ struct ExpertStats {
   uint64_t late = 0;  // turns whose answer left after reading at least one expert
   uint64_t serve_ns = 0;  // from the router's signal to the answer
   uint64_t read_ns = 0;
+  uint64_t guessed = 0;  // experts read early for the next layer
+  uint64_t guessed_right = 0;  // of those, picked by it
   uint64_t bulk_misses = 0;  // experts read by load()
   uint64_t bulk_read_ns = 0;
 };
@@ -62,8 +66,9 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   // Most picks one turn can carry: 32 rows of 10.
   static constexpr int kMaxPicks = 320;
   // A layer's part of the mailbox: experts by job, experts by pick (written by
-  // the GPU), then the slots of both (written by the service).
-  static constexpr int kBoxInts = 4 * kMaxPicks;
+  // the GPU), the slots of both (written by the service), and the GPU's guess at
+  // the next layer's experts.
+  static constexpr int kBoxInts = 5 * kMaxPicks;
 
   struct Spec {
     int layers = 0;
@@ -85,7 +90,7 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   static std::shared_ptr<ExpertBank> open(Spec spec, std::vector<mx::array> slots);
   ~ExpertBank();
 
-  // int32 [layers, 4, kMaxPicks], see kBoxInts.
+  // int32 [layers, 5, kMaxPicks], see kBoxInts.
   const mx::array& mailbox() const {
     return mailbox_;
   }
@@ -133,6 +138,8 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
     std::vector<double> score;
     double unit = 1.0;
     std::vector<uint32_t> held;  // by expert: the turn that needs it in place
+    std::vector<uint32_t> likely;  // by expert: the turn it was named ahead for
+    std::vector<int32_t> early;  // read ahead for the coming turn
     uint32_t turn = 0;
     uint64_t last_ticket = 0;
   };
@@ -149,8 +156,9 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
   ExpertBank(Spec spec, std::vector<mx::array> slots);
   void run();
   void serve(const Ticket& ticket);
+  void read_ahead(const Ticket& ticket);
   void next_turn(Layer& layer, int turns);
-  int evict(Layer& layer);
+  int evict(Layer& layer, uint32_t turn);
   void read(const Layer& layer, int layer_index, const std::vector<Miss>& misses);
   uint64_t cut(uint64_t limit) const;
   void store(size_t part, const uint8_t* from, uint8_t* to, uint64_t bytes) const;
@@ -185,9 +193,10 @@ class ExpertBank : public std::enable_shared_from_this<ExpertBank> {
 // The two graph operations around a layer's experts.
 //
 // `expert_ask` copies the experts to load, `jobs` (each once, -1 for unused
-// places) and `picks` (by row and rank, as many places), into the mailbox and
-// raises the event; its result only carries the ordering. The GPU is through
-// with everything in `after` by then: the answer may overwrite the slots it read.
+// places), `picks` (by row and rank, as many places) and `guess` (the next
+// layer's likely picks, as many places) into the mailbox and raises the event;
+// its result only carries the ordering. The GPU is through with everything in
+// `after` by then: the answer may overwrite the slots it read.
 // `expert_take` waits for the answer and returns [2, places]: the slot of every
 // job and of every pick. Anything in `after` is encoded before the wait.
 mx::array expert_ask(
@@ -195,6 +204,7 @@ mx::array expert_ask(
     int layer,
     const mx::array& jobs,
     const mx::array& picks,
+    const mx::array& guess,
     const std::vector<mx::array>& after);
 mx::array expert_take(
     const std::shared_ptr<ExpertBank>& bank,

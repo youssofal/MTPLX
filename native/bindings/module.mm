@@ -1492,8 +1492,10 @@ NB_MODULE(_engine, m) {
           "layers"_a, "experts"_a, "part_bytes"_a, "files"_a, "file_of"_a, "offset_of"_a, "slots"_a,
           "outputs"_a, "channels"_a, "uncached"_a, "keep"_a)
       .def_prop_ro("mailbox", [](PyExpertBank& self) { return self.bank->mailbox(); })
-      .def("ask", [arrays](PyExpertBank& self, int layer, nb::handle jobs, nb::handle picks, nb::args after) {
-        return expert_ask(self.bank, layer, *as_array(jobs), *as_array(picks), arrays(after));
+      .def("ask", [arrays](PyExpertBank& self, int layer, nb::handle jobs, nb::handle picks,
+                           nb::handle guess, nb::args after) {
+        return expert_ask(
+            self.bank, layer, *as_array(jobs), *as_array(picks), *as_array(guess), arrays(after));
       })
       .def("take", [arrays](PyExpertBank& self, int layer, nb::handle asked, nb::args after) {
         return expert_take(self.bank, layer, *as_array(asked), arrays(after));
@@ -1516,6 +1518,8 @@ NB_MODULE(_engine, m) {
         d["picks"] = s.picks;
         d["misses"] = s.misses;
         d["late_turns"] = s.late;
+        d["read_ahead"] = s.guessed;
+        d["read_ahead_right"] = s.guessed_right;
         d["bytes_read"] = s.bytes;
         d["serve_s"] = s.serve_ns * 1e-9;
         d["read_s"] = s.read_ns * 1e-9;
