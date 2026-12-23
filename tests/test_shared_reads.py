@@ -74,10 +74,9 @@ class Machine:
             free_slot_state_fn=self.driver.free_slot_state_fn,
         )
         self.coordinator.prompt_layers = (1.0,) * 40  # so that a chunk is as wide as on the real model
+        self.coordinator.saved_prefix_tokens = self.driver.saved_prefix_tokens
         self.sched = V3ContinuousScheduler(
-            config=V3SchedulerConfig(
-                max_lanes=32, prefill_chunk_tokens=width, enable_cow_prefix=False, enable_prefix_coalescing=False
-            ),
+            config=V3SchedulerConfig(max_lanes=32, prefill_chunk_tokens=width, enable_cow_prefix=False),
             hooks=self.coordinator,
             clock=lambda: self.now,
             release_slot_fn=self.driver.release_slot,
@@ -138,11 +137,11 @@ class Machine:
             session_id=name, hidden_variant="post_norm", mtp_history_policy="cycle",
         )
 
-    def ask(self, name, ids, out=4, on_token=None):
+    def ask(self, name, ids, out=4, on_token=None, shared=None):
         self.sent[name] = []
         return self.sched.submit(
             V3RequestSpec(
-                request_id=name, prompt_ids=tuple(ids), max_tokens=out, verify_width=1,
+                request_id=name, prompt_ids=tuple(ids), max_tokens=out, verify_width=1, shared_prefix_tokens=shared,
                 metadata={
                     "session_id": name,
                     "token_callback": on_token or (lambda tokens: self.sent[name].append(self.now)),
@@ -228,6 +227,33 @@ def test_cached_agents_that_return_together_do_not_wait_for_each_other(machine):
     m.finish(*slots)
     assert not m.forwards[1:]
     assert max(max(gaps(m.sent[f"a{i}"])) for i in range(6)) <= 0.110
+
+
+def test_agents_with_the_same_saved_start_read_their_own_parts_together(machine):
+    m = machine(width=2048, restore_s=0.005)
+    rules = prompt(2, 300)
+    m.writer()
+    m.save("rules", rules)
+    slots = [m.ask(f"a{i}", rules + prompt(10 + i, 200), shared=300) for i in range(4)]
+    m.finish(*slots)
+    assert m.forwards[1:] == [4 * 200]
+    assert max(gaps(m.sent["writer"])) <= 0.110
+
+
+def test_a_few_new_tokens_do_not_wait_for_another_agents_long_read(machine):
+    m = machine(width=2048, restore_s=0.005)
+    rules, history = prompt(2, 300), prompt(4, 400)
+    m.writer()
+    m.save("rules", rules)
+    m.save("short", rules + history)
+    long = m.ask("long", rules + prompt(3, 1500), shared=300)
+    m.run(lambda: m.sched._reads_in_flight)
+    arrived = m.now
+    short = m.ask("short", rules + history + prompt(5, 30), shared=300)
+    m.finish(short, long)
+    assert short.known_uncached_tokens == 30
+    assert m.sent["short"][0] - arrived <= 0.250
+    assert m.sent["short"][0] < m.sent["long"][0]
 
 
 def test_a_row_of_restores_does_not_add_up_to_one_long_pause(machine):
