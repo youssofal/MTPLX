@@ -41556,20 +41556,56 @@ class _Qwen4BatchedExecutionDriver:
             return False
         return save
 
-    def _regroup(self, change: Callable[..., list[Any]], *rows: list[Any]) -> list[list[Any]]:
-        """Rebuild the group's cache layer by layer. A failure leaves no half-changed group behind."""
-        from mtplx.models.qwen4_exp import regroup_by_layer
+    def _join(self, joining: Sequence[int], *, drafting: bool, seats: int, **limits: int) -> None:
+        """Take ``joining`` into the group, one layer of contexts and then of draft histories at a time.
 
-        group, ids = self._active_cache, self._active_slot_ids
-        self._active_cache, self._active_slot_ids = None, ()
+        If a layer finds no memory nobody comes in: the layers before it let the new rows go, the group is what it
+        was, and ``_NoRoomToJoin`` says who has to end.
+        """
+        import mlx.core as mx
+        from mtplx.batching.v3_scheduler import _detach_exception_traceback
+        from mtplx.models.qwen4_exp import (
+            append_qwen4_slot_caches,
+            drop_qwen4_batch_slots,
+            qwen4_cache_arrays,
+            regroup_by_layer,
+        )
+
+        ids, paged, ahead = self._active_slot_ids, self._active_cache_is_paged(), self._pool_pages_ahead()
+        group, drafts, contexts = self._active_cache, self._active_mtp_cache, len(self._active_cache)
+        self._active_cache, self._active_mtp_cache, self._active_slot_ids = None, None, ()
+        rows = [self._slot_single_caches.pop(sid) for sid in joining]
+        if drafting:
+            # The layers move over, so that each one is gone as soon as its rows are in the pool.
+            for layers, more in zip((group, *rows), (drafts, *(self._slot_single_mtp_caches.pop(sid) for sid in joining))):
+                layers.extend(more)
+                more.clear()
+        made: list[list[Any]] = []
+
+        def change(layer: list[Any], *new: list[Any]) -> list[Any]:
+            pages_ahead = ahead[0] if len(made) < contexts else ahead[1]
+            made.append(append_qwen4_slot_caches(
+                layer, new, agents=len(ids), seats=seats, paged=True, pages_ahead=pages_ahead, **limits))
+            return made[-1]
+
+        failed = None
         try:
-            made = regroup_by_layer(change, group, *rows)
-        except Exception:
-            drafts, self._active_mtp_cache = self._active_mtp_cache, None
-            self._resting_drafts = self._rest(drafts)
-            raise
-        self._active_slot_ids = ids
-        return made
+            [group] = regroup_by_layer(change, group, *rows)
+        except Exception as exc:
+            failed = _detach_exception_traceback(exc)  # its frames hold the layers
+            rows.clear()
+            for at in range(len(made)):
+                # A chat that wrote alone gets rows of its own again.
+                [group[at]], made[at] = drop_qwen4_batch_slots(made[at], range(len(ids)), paged=paged, **limits), None
+                if not paged:
+                    mx.eval(qwen4_cache_arrays(group[at]))
+            for entry in group:
+                if getattr(entry, "is_paged", False):
+                    entry._take_over_held(entry)
+        self._active_cache, self._active_slot_ids = group[:contexts], ids
+        self._active_mtp_cache = group[contexts:] if drafting else drafts
+        if failed is not None:
+            raise _NoRoomToJoin(joining, failed) from failed
 
     @contextmanager
     def _beside_locked(self):
@@ -41699,8 +41735,6 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.batching.qwen4_mtp import ar_batch_bucket
         from mtplx.models.qwen4_exp import (
             HeldQSACache,
-            append_qwen4_slot_caches,
-            make_room_for,
             merge_qwen4_caches,
             regroup_by_layer,
             start_cache_copies,
@@ -41765,40 +41799,20 @@ class _Qwen4BatchedExecutionDriver:
                     sid: self._private_mtp_aligned_for_slot(sid, trunk_cache=self._slot_single_caches[sid])
                     for sid in joining
                 }
-                ahead, drafts_ahead = self._pool_pages_ahead()
                 prefers_ar = self._cohort_prefers_ar_locked(req_ids)
-                seats = ar_batch_bucket(len(req_ids)) if prefers_ar else 0
-                draft_on = (
+                drafting = (
                     not prefers_ar
                     and self._active_mtp_cache is not None
                     and self._has_mtp()
                     and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
                     and all(draft_fits.values())
                 )
-                try:
-                    make_room_for(self._active_cache, [self._slot_single_caches[sid] for sid in joining], ahead)
-                    if draft_on:
-                        make_room_for(
-                            self._active_mtp_cache, [self._slot_single_mtp_caches[sid] for sid in joining], drafts_ahead)
-                except Exception as exc:
-                    raise _NoRoomToJoin(joining, exc) from exc
-                [self._active_cache] = self._regroup(
-                    lambda group, *new: append_qwen4_slot_caches(
-                        group, new, agents=len(old_ids), seats=seats, paged=True, pages_ahead=ahead, **limits),
-                    *(self._slot_single_caches.pop(sid) for sid in joining),
-                )
+                self._join(joining, drafting=drafting, seats=ar_batch_bucket(len(req_ids)) if prefers_ar else 0, **limits)
                 self._sync_scheduler_layout_state(req_ids, is_paged=self._active_cache_is_paged())
                 if prefers_ar:
                     self._active_mtp_cache = None
                 elif self._active_mtp_cache is not None:
-                    if draft_on:
-                        head, self._active_mtp_cache = self._active_mtp_cache, None
-                        [self._active_mtp_cache] = regroup_by_layer(
-                            lambda group, *new: append_qwen4_slot_caches(
-                                group, new, paged=True, pages_ahead=drafts_ahead, **limits),
-                            head, *(self._slot_single_mtp_caches.pop(sid) for sid in joining),
-                        )
-                    else:
+                    if not drafting:
                         # The histories go on with their streams until everyone can draft.
                         self._detach_draft_bank_locked([i for i in old_ids if self._slot_live_for_mtp(i)])
                         self._prune_unaligned_private_mtp(req_ids)
@@ -41806,7 +41820,6 @@ class _Qwen4BatchedExecutionDriver:
                     self._active_mtp_cache = self._merged_draft_head(req_ids, limits)
                 else:
                     self._prune_unaligned_private_mtp(req_ids)
-                start_cache_copies(self._active_mtp_cache)
                 self._active_slot_ids = req_ids
                 return
 
