@@ -3575,23 +3575,46 @@ def _state_model_ref(state: Any) -> str:
     )
 
 
-def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
+def _kept_for_served_model(state: Any, name: str, resolve: Callable[[], Any]) -> Any:
+    """``resolve()``, kept on ``state`` for as long as it serves the same model.
+
+    One request asks for the model's family, contract and Qwen4 spelling some
+    sixty times, and the answers read the pack's files: sixteen parses of a
+    200 KB config.json, more work than everything else before the engine.
+    """
     descriptor = getattr(state, "backend_descriptor", None)
     if descriptor is None:
-        descriptor = descriptor_from_runtime(
-            getattr(state, "runtime", None),
-            getattr(state, "args", None),
+        return resolve()  # nothing is loaded
+    key = (
+        id(getattr(state, "runtime", None)),  # an id: this must not keep a model alive
+        descriptor,
+        _state_model_ref(state),
+        getattr(state, "model_context_window_max", None),
+    )
+    kept = getattr(state, name, None)
+    if not isinstance(kept, tuple) or kept[0] != key:
+        kept = (key, resolve())
+        setattr(state, name, kept)
+    return kept[1]
+
+
+def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
+    args = getattr(state, "args", None)
+
+    def contract() -> BackendDescriptor:
+        descriptor = getattr(state, "backend_descriptor", None)
+        if descriptor is None:
+            descriptor = descriptor_from_runtime(getattr(state, "runtime", None), args)
+        return descriptor_for_model(
+            descriptor,
+            model_ref=_state_model_ref(state),
+            inspection=_state_inspection_hints(state),
         )
-    model_ref = _state_model_ref(state)
+
     # The family's contract for the model, then the lane's own depth ceiling
     # on top of it (the 35B-A3B lane drafts deeper than its family's 3).
     return with_lane_depth_ceiling(
-        descriptor_for_model(
-            descriptor,
-            model_ref=model_ref,
-            inspection=_state_inspection_hints(state),
-        ),
-        getattr(state, "args", None),
+        _kept_for_served_model(state, "_served_contract", contract), args
     )
 
 
@@ -3618,10 +3641,14 @@ def _model_family_for_state(state: "ServerState") -> str:
     same way the parent CLI's _apply_backend_serve_defaults does.
     """
     try:
-        return model_family_from_inspection(
-            _state_inspection_hints(state),
-            model_ref=_state_model_ref(state),
-            descriptor=_backend_descriptor(state),
+        return _kept_for_served_model(
+            state,
+            "_served_family",
+            lambda: model_family_from_inspection(
+                _state_inspection_hints(state),
+                model_ref=_state_model_ref(state),
+                descriptor=_backend_descriptor(state),
+            ),
         )
     except Exception:
         return "unknown"
@@ -3758,6 +3785,12 @@ def _released_qwen4_model_type_for_state(state: Any) -> str | None:
     """
     if state is None:
         return None
+    return _kept_for_served_model(
+        state, "_served_qwen4_type", lambda: _find_released_qwen4_model_type(state)
+    )
+
+
+def _find_released_qwen4_model_type(state: Any) -> str | None:
     runtime = getattr(state, "runtime", None)
     candidates: list[Any] = []
     if runtime is not None:

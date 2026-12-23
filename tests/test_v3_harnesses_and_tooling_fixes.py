@@ -135,6 +135,39 @@ def _qwen4_own_jinja_state(tmp_path: Path) -> SimpleNamespace:
     )
 
 
+def test_the_served_pack_is_read_for_the_first_question_only(tmp_path: Path, monkeypatch):
+    """A request asks some sixty times what model it is served by. The pack's
+    config.json is parsed once, and again only when the server's model changes."""
+    from mtplx.backends.descriptors import descriptor_from_runtime
+
+    state = _qwen4_own_jinja_state(tmp_path)
+    state.backend_descriptor = descriptor_from_runtime(state.runtime, state.args)
+    parsed: list[str] = []
+    parse = openai._served_model_config
+    monkeypatch.setattr(openai, "_served_model_config", lambda args: parsed.append(args.model) or parse(args))
+
+    def facts() -> tuple[Any, ...]:
+        return (
+            openai._released_qwen4_model_type_for_state(state),
+            openai._model_family_for_state(state),
+            openai._backend_descriptor(state),
+        )
+
+    first = facts()
+    assert first[:2] == ("qwen4_moe", "qwen4_moe")
+    assert [facts() for _ in range(20)] == [first] * 20 and len(parsed) == 1
+    # The lane's depth ceiling belongs to the launch, not to the model: read every time.
+    state.args._lane_depth_ceiling = first[2].draft_semantics.maximum + 2
+    assert openai._backend_descriptor(state).draft_semantics.maximum == first[2].draft_semantics.maximum + 2
+    # Another model on the same state: nothing of the old one answers.
+    other = tmp_path / "Qwen3.8-27B"
+    other.mkdir()
+    state.runtime = SimpleNamespace(backend_id="qwen3_next", model_path=other, tokenizer=CaptureTokenizer())
+    state.args.model = str(other)
+    assert openai._released_qwen4_model_type_for_state(state) is None
+    assert openai._model_family_for_state(state) == "qwen3_8" and len(parsed) == 2
+
+
 def _qwen4_effort_pair(state: Any, effort: str | None) -> tuple[bool, str | None]:
     request = openai.ChatCompletionRequest(
         model="m",
