@@ -99,6 +99,32 @@ def test_flash_next_prefill_width_is_stamped_on_tensor_unit_gpus_only():
     assert fs.resolved_value("qwen3_8", "prefill_wide_chunk_tokens") is None
 
 
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        (),
+        (fs.TENSOR_UNIT_GPU,),
+        (fs.TENSOR_UNIT_GPU, fs.DUAL_DIE_HIGH_RAM_GPU),
+        (fs.TENSOR_UNIT_GPU, fs.DUAL_DIE_HIGH_RAM_GPU, fs.DUAL_DIE_ULTRA_512G_GPU),
+    ],
+    ids=["M1 to M4", "M5", "M5 Ultra", "M5 Ultra 512 GB"],
+)
+@pytest.mark.parametrize("family", sorted(fs.FAMILY_SETTINGS))
+def test_every_family_can_start_on_every_mac(family, capabilities):
+    """The start refuses a setting the profile does not know, so a family may never name one."""
+
+    from mtplx.engine.contracts import ComputeMode
+    from mtplx.profiles import apply_profile_env
+
+    stamps = [fs.fast_lane_env_stamp(family, capabilities=capabilities)]
+    for mode in (ComputeMode.SMODE_STANDARD, ComputeMode.SMODE_EXTREME):
+        stamps.append(fs.smode_env_stamp(family, compute_mode=mode, capabilities=capabilities, attention_quant="auto"))
+    for stamp in stamps:
+        started: dict[str, str] = {}
+        apply_profile_env("sustained", environ=started, runtime_env_overrides=stamp)
+        assert started.items() >= stamp.items()
+
+
 def test_one_number_edit_moves_the_chunk_and_its_compiled_width_together(monkeypatch):
     from dataclasses import replace
 
