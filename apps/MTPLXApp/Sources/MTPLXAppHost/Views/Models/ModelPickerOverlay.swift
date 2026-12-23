@@ -104,6 +104,12 @@ struct ModelPickerOverlay: View, Equatable {
     /// twice (opening the menu and the hardware settling land together).
     @State private var preparingSignature: ModelPickerCatalogSignature?
     @State private var detectedHardware: DetectedHardware?
+    /// The update check answers seconds after the first open. Its banner and
+    /// drafter lines sit above and between the rows, so an answer that lands
+    /// while the list is open waits for the next open: a row never moves
+    /// from under the pointer.
+    @State private var holdsUpdateAnswer = false
+    private var shownUpdates: [ModelUpdateInfo] { holdsUpdateAnswer ? [] : modelUpdates }
     /// `mtplx hardware inspect` has answered for this app run.
     @State private var engineHardwareResolved = false
     @State private var hardwareTask: Task<Void, Never>?
@@ -566,7 +572,7 @@ struct ModelPickerOverlay: View, Equatable {
     /// Packs in the writable folder with something to fetch: a repair (missing
     /// or structurally corrupt files) ahead of an update (a newer revision).
     private var actionablePackChecks: [ModelUpdateInfo] {
-        let actionable = modelUpdates.filter {
+        let actionable = shownUpdates.filter {
             ($0.isUpdateAvailable || isRepairNeeded($0)) && $0.canUpdateInPlace
         }
         return actionable.filter { isRepairNeeded($0) }
@@ -723,7 +729,7 @@ struct ModelPickerOverlay: View, Equatable {
 
     /// The engine's check row for a menu row, when the engine listed it.
     private func checkRow(for row: ModelPickerPreparedOption) -> ModelUpdateInfo? {
-        modelUpdates.checkRow(installedPath: row.installedPath, repoID: row.option.hfModelID)
+        shownUpdates.checkRow(installedPath: row.installedPath, repoID: row.option.hfModelID)
     }
 
     /// What the row's optional faster drafter asks of the user, nil for the
@@ -1435,6 +1441,7 @@ struct ModelPickerOverlay: View, Equatable {
         // The picker always opens on the normal list.
         managing = false
         dropTargetID = nil
+        holdsUpdateAnswer = modelUpdates.isEmpty
         // The last known list is drawn on the click. What changed since
         // (a drive, a download, the selection) lands when the check below
         // returns; only a list that was never prepared waits for it.
