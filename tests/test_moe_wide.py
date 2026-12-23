@@ -164,6 +164,24 @@ def test_route_makes_the_stock_choices_and_a_sorted_grouping(rows, dtype):
 
 @gpu
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("signed", [None, False, True])
+def test_the_router_for_any_group_gives_the_exact_routers_bits(signed, dtype):
+    """``signed`` None: no rotation beside it, as with 8-bit experts."""
+    packing = mg.GroupedMoePacking(routed_bits=4, routed_group=32, shared_bits=8, shared_group=64, router_bits=8, router_group=64, has_shared=True)
+    geom = mg.GroupedMoeGeometry(H, E, TOP_K, 512, 512, 4, True)
+    router, gate = (mx.quantize(normal((n, H), n, dtype, 0.05), group_size=64, bits=8) for n in (E, 1))
+    signs = mx.where(normal((H,), 5) > 0, 1, -1).astype(mx.int8) if signed else None
+    run = mg.route_logits if signed is None else lambda x, router, gate, **k: mg.route_logits_prerotate(x, router, gate, signs, **k)
+    x = normal((128, H), 6, dtype)
+    # Eight rows at a time, on the kernel that carries its row count.
+    exact = [mx.concatenate(part) for part in zip(*(run(x[i:i + 8], router, gate, packing=packing, geom=geom)[: 2 + (signed is not None)] for i in range(0, 128, 8)))]
+    for rows in (8, 9, 12, 13, 16, 17, 40, 64, 65, 127, 128):
+        for got, want in zip(run(x[:rows], router, gate, packing=packing, geom=geom, any_rows=True), exact):
+            assert launch_cuts.bits_equal(got, want[:rows]), rows
+
+
+@gpu
+@pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("streams", [0, 4])
 def test_combine_weighs_the_picks_and_writes_the_streams(streams, dtype):
     rows = 9
@@ -217,13 +235,36 @@ def test_a_recorded_round_launches_only_the_live_experts_and_gives_the_same_bits
     from mtplx.engine.runtime import engine
 
     block = tiny_block("lut4_lm", "lut4_lm", mx.bfloat16)
-    first, second = (moe_wide._sample(block, 2 * rows, 128, mx.bfloat16)[:, half] for half in (slice(0, rows), slice(rows, None)))
+    first, second = (mx.contiguous(moe_wide._sample(block, 2 * rows, 128, mx.bfloat16)[:, half]) for half in (slice(0, rows), slice(rows, None)))
     hyper, inject = normal((1, rows, 4 * 128), rows, mx.bfloat16), normal((1, rows, 4), rows + 1, mx.bfloat16)
     step = lambda x: [moe_wide.forward(block, x, hyper, inject)]
     mg._prime_routed_views(block)
     held = [*arrays_of(block), mg.silu_table(mx.bfloat16), mg.gate_table(mx.bfloat16), hyper, inject]
-    mx.eval(held)
+    (want,) = step(second)
+    mx.eval(held, first, second, want)
     engine().pin(held)
-    program, _ = engine().record_function(step, [mx.contiguous(first)], name=f"wide{rows}")
-    (replayed,) = engine().run(program, [mx.contiguous(second)])  # other rows, so other experts and another launch size
-    assert mx.array_equal(replayed, step(second)[0])
+    program, _ = engine().record_function(step, [first], name=f"wide{rows}")
+    (replayed,) = engine().run(program, [second])  # other rows, so other experts and another launch size
+    assert mx.array_equal(replayed, want)
+
+
+@gpu
+@pytest.mark.skipif(not os.environ.get("MTPLX_NATIVE_ENGINE_MODULE"), reason="set INKLING_TEST_ENGINE: the engine must load before any kernel is compiled")
+@pytest.mark.parametrize("routed", ["lut4_lm", "affine"])
+def test_a_new_group_size_has_no_kernel_left_to_build(routed):
+    """The check at load runs 8, 12 and 40 rows. Every other size launches the kernels those built."""
+    from mtplx.engine.runtime import engine
+
+    block = tiny_block(routed, routed, mx.bfloat16)
+    mg._prime_routed_views(block)
+    engine().pin([*arrays_of(block), mg.silu_table(mx.bfloat16), mg.gate_table(mx.bfloat16)])
+
+    def ours(rows):
+        x = mx.contiguous(moe_wide._sample(block, rows, 128, mx.bfloat16))
+        mx.eval(x)
+        program, _ = engine().record_function(lambda x: [moe_wide.forward(block, x)], [x], name=f"size{rows}")
+        return {step.kernel_name for step in program.ir.steps if step.kernel_name.startswith("custom_kernel_")}
+
+    built = ours(8) | ours(12) | ours(40)
+    assert len(built) >= 6
+    assert not {rows: new for rows in (9, 13, 16, 17, 33, 64, 65, 100, 128) if (new := ours(rows) - built)}
