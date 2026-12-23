@@ -809,7 +809,7 @@ def test_paged_cow_ensure_tail_writable_graph_cache_and_runner_acceptance() -> N
     assert isinstance(w0_init, mx.array) and w0_init.shape == (4,)
     assert p_batch._pool_cap == 64
     pt_init = p_batch.replay_page_table(bucket_pages=True)
-    assert pt_init.shape == (4, 16)
+    assert pt_init.shape == (4, 64)
     pinned_shape = p_batch.k_pages.shape
 
     # Compiled step helpers over _GraphCache vs _PagedGraphCache.
@@ -861,7 +861,7 @@ def test_paged_cow_ensure_tail_writable_graph_cache_and_runner_acceptance() -> N
         assert p_batch._pool_cap == 64
         assert p_batch.k_pages.shape == pinned_shape
         assert id(p_batch.k_pages) == pre_k_id
-        assert pt.shape == (4, 16)
+        assert pt.shape == pt_init.shape
 
         x_step = (mx.random.normal((4, w, args.hidden_size)) * 0.1).astype(mx.bfloat16)
         offsets_mx = mx.array(p_batch.offsets, dtype=mx.int32)

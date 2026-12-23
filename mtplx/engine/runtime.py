@@ -675,7 +675,7 @@ class Engine:
     def recording(self) -> bool:
         return bool(self._native.recording())
 
-    def layout_key(self, arrays: list) -> int:
+    def layout_key(self, arrays: list, pages: tuple[int, ...] = ()) -> int:
         """One number for what a recording depends on in its inputs.
 
         Type, shape and the strides that address elements (the stride of a
@@ -683,9 +683,11 @@ class Engine:
         the same kernels, so it belongs in a site's geometry key: a state leaf
         that arrives as a view of a longer buffer is another geometry than the
         same leaf arriving contiguous.  About a microsecond for 30 arrays.
+        The arrays at ``pages`` are banks reached by page number: how many pages
+        they hold is left out.
         """
 
-        return int(self._native.layout_key(arrays))
+        return int(self._native.layout_key(arrays, list(pages)))
 
     def settle(self, arrays: list, *, timeout_ms: float = 5.0) -> bool:
         """Wait until MLX has let go of arrays it just evaluated.

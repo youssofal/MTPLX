@@ -641,14 +641,15 @@ class _Runner:
                 else:
                     extra_list.extend((pt, wp[0], wp[1]))
             paged_extra = tuple(extra_list)
-            pool_cap = int(lead._pool_cap)
             max_pages = int(paged_extra[0].shape[1]) if paged_extra else 1
             dense_cap = min(
                 max_pages * int(lead.page_size),
                 int(lead.indexer_budget or 2048) + int(lead.page_size),
             )
             paged_spec = (int(lead.page_size), dense_cap)
-            cap_key = ("paged", int(lead.page_size), pool_cap, max_pages)
+            # Not how many pages the pool holds: a row is reached by its page
+            # number, and a pool that grows keeps its programs.
+            cap_key = ("paged", int(lead.page_size), max_pages)
             if not is_ar and d_end > binding.draft_cap:
                 from .admission import qwen4_batch_rows
 

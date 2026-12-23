@@ -1070,6 +1070,8 @@ ProgramSpec parse_spec(nb::tuple spec) {
     array.flags = (uint8_t)nb::cast<int>(t[6]);
     if (is_output) {
       array.alias_input = nb::cast<int>(t[7]);
+    } else if (nb::len(t) > 7) {
+      array.pages = nb::cast<bool>(t[7]);
     }
     return array;
   };
@@ -2478,9 +2480,11 @@ NB_MODULE(_engine, m) {
           "timeout_us"_a = 5000)
       .def(
           "layout_key",
-          [](PyEngine&, nb::list arrays) {
+          [](PyEngine&, nb::list arrays, const std::vector<size_t>& pages) {
             // One number for what a recording depends on in its inputs: each
             // one's type, shape and the strides that address elements.  FNV-1a.
+            // The inputs in `pages` are banks reached by page number: how many
+            // pages they hold is not part of it.
             uint64_t hash = 1469598103934665603ull;
             auto mix = [&hash](uint64_t value) {
               for (int k = 0; k < 8; ++k) {
@@ -2488,10 +2492,14 @@ NB_MODULE(_engine, m) {
                 hash *= 1099511628211ull;
               }
             };
+            size_t index = 0;
             for (nb::handle item : arrays) {
               const mx::array* array = as_array(item);
               mix((uint64_t)array->dtype().val());
-              const auto& shape = array->shape();
+              mx::Shape shape = array->shape();
+              if (std::find(pages.begin(), pages.end(), index++) != pages.end() && !shape.empty()) {
+                shape[0] = 0;
+              }
               mix(shape.size());
               if (array->status() == mx::array::Status::unscheduled) {
                 for (auto extent : shape) {
@@ -2508,7 +2516,8 @@ NB_MODULE(_engine, m) {
             }
             return hash;
           },
-          "arrays"_a)
+          "arrays"_a,
+          "pages"_a = std::vector<size_t>{})
       .def("last_run", [](PyEngine& self) { return stats_dict(self.engine->last()); })
       .def(
           "last_profile",

@@ -1736,7 +1736,7 @@ class _Entry:
         "calls", "state", "program", "ir", "signature", "refused", "detail",
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
         "owned_bytes", "rests", "rest_until", "kin", "family", "cut_dispatches",
-        "custom_launches", "forward_routes", "checks_left", "raw_launches",
+        "custom_launches", "forward_routes", "checks_left", "raw_launches", "pages",
     )
 
     def __init__(self, digest: str) -> None:
@@ -1748,6 +1748,7 @@ class _Entry:
         self.ir: ProgramIR | None = None
         self.signature = ""
         self.raw_launches: tuple[bytes, bytes] | None = None
+        self.pages: tuple[int, ...] = ()  # inputs that are page banks (``PagedPageOffsets``)
         self.refused = ""
         self.detail = ""
         self.native_runs = 0
@@ -2561,7 +2562,8 @@ class ReplaySite:
             before_inputs = time.perf_counter()
             mx.eval(*inputs)
             geometry = key
-            key = (key, self._layout_key(engine, inputs))
+            pages = tuple(sorted({int(w[0]) for w in windows or () if isinstance(w[2], PagedPageOffsets)}))
+            key = (key, self._layout_key(engine, inputs, pages))
             inputs_s = time.perf_counter() - before_inputs
         except Exception as exc:  # noqa: BLE001 - the MLX path raises it again, in its own words
             self._count("input_error")
@@ -2579,6 +2581,7 @@ class ReplaySite:
             counters["keys_created"] += 1
             entry = _Entry(key_digest(key))
             entry.kin = geometry if kin is None else kin
+            entry.pages = pages
             if known is not None and known.family is not None:
                 entry.family = known.family
             self._entries[key] = entry
@@ -2681,11 +2684,15 @@ class ReplaySite:
         return False
 
     @staticmethod
-    def _layout_key(engine: Any, inputs: list) -> Any:
+    def _layout_key(engine: Any, inputs: list, pages: tuple[int, ...] = ()) -> Any:
+        """The layout a recording depends on. A bank reached by page number
+        (``pages``) counts without its number of pages: a pool that grows
+        keeps its programs."""
+
         native = getattr(engine, "layout_key", None)
         if native is not None:
-            return (len(inputs), native(inputs))
-        return tuple((tuple(a.shape), str(a.dtype)) for a in inputs)
+            return (len(inputs), native(inputs, pages) if pages else native(inputs))
+        return tuple((tuple(a.shape)[int(i in pages):], str(a.dtype)) for i, a in enumerate(inputs))
 
     # ---------------------------------------------------------------- recording
 
@@ -3123,6 +3130,8 @@ class ReplaySite:
         by_id = {buf.id: buf for buf in ir.buffers}
         out: dict[int, int] = {}
         for index in entry.clobbered:
+            if index in ir.page_inputs:
+                continue  # any length will do
             arr = ir.inputs[index]
             buf = by_id.get(arr.buffer)
             if buf is not None:
@@ -3672,6 +3681,27 @@ class ReplaySite:
         first recording as it is: the dump is what that run is for.
         """
 
+        if ir is not None and entry.pages and replay_allowed():
+            if self._pages_in_place(ir, entry.pages):
+                ir.page_inputs = entry.pages
+                if entry.state == "candidate" and [ir.inputs[i].shape for i in entry.pages] != [
+                    entry.ir.inputs[i].shape for i in entry.pages
+                ]:
+                    # The pool grew between the two recordings: this one is
+                    # the first at its length.
+                    entry.state = "warming"
+            elif entry.state != "candidate":
+                # Something still held a bank, so this call copied it whole.
+                # The program must take the bank as it is, at any length.
+                self.counters["rechecks"] += 1
+                entry.rechecks += 1
+                if entry.rechecks > _RECHECKS:
+                    entry.rechecks = 0
+                    entry.rest_until = entry.calls + _REST_CALLS
+                    self.counters["rests"] += 1
+                self._say("pages", f"recording of {entry.digest} copied a page bank that something "
+                                   f"still held; the next call is recorded again", limit=4)
+                return
         if entry.state == "candidate" and replay_allowed():
             if ir is None:
                 self._refuse(entry, "build_error", "no program")
@@ -3694,6 +3724,17 @@ class ReplaySite:
             return
         if not replay_allowed() or self._steady_elsewhere(entry, ir):
             self._seal(engine, ticket._key, entry)
+
+    @staticmethod
+    def _pages_in_place(ir: ProgramIR, pages: tuple[int, ...]) -> bool:
+        """Every page bank is written where it is and comes back whole."""
+
+        whole = {
+            source
+            for out, source in ir.output_alias.items()
+            if (ir.outputs[out].shape, ir.outputs[out].offset) == (ir.inputs[source].shape, ir.inputs[source].offset)
+        }
+        return whole.issuperset(pages)
 
     @staticmethod
     def _launched(ir: ProgramIR) -> bytes:
