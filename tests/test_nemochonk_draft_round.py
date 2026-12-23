@@ -255,6 +255,51 @@ def test_a_chain_of_leads_runs_on_without_the_host_and_reuses_its_programs():
 
 
 @gpu
+def test_a_lead_waits_for_a_gpu_that_is_busy_for_seconds():
+    """Another program can hold the GPU for longer than the engine's plain limit of 2 s."""
+    import time
+
+    from mtplx.engine import runtime
+    from mtplx.engine.selftest import record
+
+    if not runtime.available():
+        pytest.skip(runtime.unavailable())
+    engine = runtime.engine()
+    spin = mx.fast.metal_kernel(
+        name="lead_patience_spin", input_names=["x", "count"], output_names=["y"],
+        source="""
+            uint i = thread_position_in_grid.x; float acc = x[i];
+            for (uint k = 0, n = uint(count[0]); k < n; ++k) acc = acc * 1.0000001f + 1e-7f * float(k & 7u);
+            y[i] = acc;""",
+    )
+
+    def busy(x, count):
+        return list(spin(inputs=[x, count], grid=(x.size, 1, 1), threadgroup=(64, 1, 1), output_shapes=[x.shape], output_dtypes=[mx.float32]))
+
+    def inputs(count):
+        made = [mx.random.normal((4096,), key=mx.random.key(3)), mx.array([count], dtype=mx.float32)]
+        mx.eval(*made)
+        return made
+
+    def seconds(count):
+        started = time.perf_counter()
+        mx.eval(*busy(*inputs(count)))
+        return time.perf_counter() - started
+
+    program, *_ = record(engine, busy, lambda _seed: inputs(64.0), name="patience")
+    count = 2e6
+    while seconds(count) < 0.1 and count < 1e9:
+        count *= 4
+    count = min(4e9, count * 2.6 / min(seconds(count), seconds(count)))
+    engine.run_patient(program, inputs(64.0))  # its best time is now far below a second, as a round's is
+    started = time.perf_counter()
+    _, reason = engine.lead(program, inputs(count))
+    assert reason == ""
+    engine.finish_leads()
+    assert time.perf_counter() - started > 2.0
+
+
+@gpu
 def test_acceptance_rewinds_the_recurrent_layers_to_the_rows_it_kept():
     from mtplx.generation import _nemochonk_accept_round
     from mtplx.kernels.nemochonk_gdp import gdp_rollback_o1

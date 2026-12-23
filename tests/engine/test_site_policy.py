@@ -337,6 +337,33 @@ def test_a_lost_replay_that_wrote_its_inputs_ends_the_call_and_refuses_the_key()
     assert driver.site.report()["fallback"]["refused:replay_lost_timeout"] == 1
 
 
+def test_a_lost_lead_is_counted_on_the_site_that_started_it():
+    """Two replays follow each other on the GPU, the second never ends: the error names no site."""
+    from types import SimpleNamespace
+
+    from mtplx.engine.runtime import Engine, ReplayLost
+
+    served, lost = (_Driver(_site(FakeEngine(_fn, clobbered=(1,)))) for _ in range(2))
+    for driver in (served, lost):
+        for step in range(6):
+            driver.call("k", _inputs(step))
+        assert driver.kinds[-1] == "native"
+    before = [driver.site.report()["native"] for driver in (served, lost)]
+    run = dict.fromkeys(("encode_ns", "gpu_ns", "cpu_ns", "wall_ns", "wait_ns"), 1000)
+    for runs in ([run], [run, {**run, "gpu_ns": 0}]):  # it never ended, or it ended in an error
+        engine = SimpleNamespace(
+            leads=[(served.site, {}), (lost.site, {})],
+            _native=SimpleNamespace(
+                finish_leads=lambda keep: "failed:timeout: a lead did not complete", lead_runs=lambda runs=runs: runs),
+        )
+        with pytest.raises(ReplayLost):
+            Engine.finish_leads(engine)
+        assert engine.leads == []
+    assert [driver.site.report()["native"] for driver in (served, lost)] == [before[0], before[1] - 2]
+    assert lost.site.report()["fallback"]["replay_lost"] == 2
+    assert "replay_lost" not in served.site.report()["fallback"]
+
+
 def test_a_lost_replay_that_wrote_nothing_is_a_refused_key_and_mlx_serves():
     from mtplx.engine.runtime import ReplayLost
 

@@ -3336,6 +3336,12 @@ class ReplaySite:
         self._samples.append((wall, gpu, encode, max(0, wall - gpu - encode), 0, 0, 0, 0, wall))
         self.counters["timed"] += 1
 
+    def lose_lead(self) -> None:
+        """A lead of this site gave nothing. It was counted as served when it started."""
+
+        self.counters["native"] -= 1
+        self._count("replay_lost")
+
     def _count_native(self, entry: _Entry, runs: int, last: dict | None) -> None:
         counters = self.counters
         counters["calls"] += runs - 1
