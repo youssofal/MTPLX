@@ -249,6 +249,14 @@ def prework_eligible(
         return False
 
 
+#: Prompt forwards ask this what ran (``generation._PREFILL_CUSTOM_KERNEL_COUNTERS``).
+_STATS = {"calls": 0}
+
+
+def stats() -> dict[str, int]:
+    return dict(_STATS)
+
+
 def gdn_prefill_prework(
     qkv,
     conv_state,
@@ -288,6 +296,7 @@ def gdn_prefill_prework(
     heads = conv_dim // hd
     qk_heads = (2 * kd) // hd
     dtype = qkv.dtype
+    _STATS["calls"] += 1
     q, k, v = _kernel()(
         inputs=[
             qkv[0],

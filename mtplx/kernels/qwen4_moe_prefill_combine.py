@@ -165,6 +165,14 @@ def moe_prefill_combine_reference(y_sorted, inv_order, scores, shared):
     return (y * scores[..., None]).sum(axis=-2) + shared
 
 
+#: Prompt forwards ask this what ran (``generation._PREFILL_CUSTOM_KERNEL_COUNTERS``).
+_STATS = {"calls": 0}
+
+
+def stats() -> dict[str, int]:
+    return dict(_STATS)
+
+
 def moe_prefill_combine(y_sorted, inv_order, scores, shared):
     """``[rows, hidden]`` combined MoE output (see the module docstring).
 
@@ -177,6 +185,7 @@ def moe_prefill_combine(y_sorted, inv_order, scores, shared):
 
     if not combine_eligible(y_sorted, inv_order, scores, shared):
         return moe_prefill_combine_reference(y_sorted, inv_order, scores, shared)
+    _STATS["calls"] += 1
     return _launch(y_sorted, inv_order, scores, shared)
 
 
