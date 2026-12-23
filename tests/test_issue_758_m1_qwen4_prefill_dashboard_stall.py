@@ -2038,7 +2038,7 @@ def test_the_idle_save_keeps_the_draft_history_a_chat_still_uses(
     drafter_dir = tmp_path / "block_drafter"
     drafter_dir.mkdir()
     (drafter_dir / "config.json").write_text('{"block_size": 8}', encoding="utf-8")
-    (drafter_dir / "model.safetensors").write_bytes(b"fake")
+    mx.save_safetensors(str(drafter_dir / "model.safetensors"), {"w": mx.zeros((1,))})
     rt = _make_bank_runtime(one_copy=False)
     rt.model_path = str(tmp_path)
     rt.make_mtp_cache = lambda: [_DummyKVCache(0)]
