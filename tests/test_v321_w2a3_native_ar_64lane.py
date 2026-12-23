@@ -185,7 +185,6 @@ def _make_slot_and_state(
         "pending_token_emitted": True,
         "committed_tokens": list(prompt_ids[:10]),
         "stop_token_ids": set(stop_ids or {0}),
-        "token_counts": {},
     }
     if pending_widened is not None:
         extra["pending_widened"] = pending_widened
@@ -1179,8 +1178,8 @@ def _prefill_mini_slot(
     return st, sl
 
 
-def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(caplog) -> None:
-    """R1 P0 #1: B=8 with 1 presence-penalty slot isolates 1 slot, runs 7 peers in compiled AR, logs & counts decline."""
+def test_r1_p0_1_a_grammar_isolates_one_slot_and_runs_7_peers_native_ar(caplog) -> None:
+    """R1 P0 #1: B=8 with 1 grammar slot isolates 1 slot, runs 7 peers in compiled AR, logs & counts decline."""
     import logging
 
     driver, lm, runner, stub_sites = _build_live_cpu_driver_with_runner(
@@ -1189,12 +1188,9 @@ def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(c
     states: list[Any] = []
     slots: list[Any] = []
     for sid in range(1, 9):
-        sampler = (
-            SamplerConfig(temperature=0.7, top_p=0.95, top_k=20, presence_penalty=0.2)
-            if sid == 8
-            else SamplerConfig(temperature=0.7, top_p=0.95, top_k=20)
-        )
+        sampler = SamplerConfig(temperature=0.7, top_p=0.95, top_k=20)
         st, sl = _prefill_mini_slot(driver, lm, sid, prompt_len=9, sampler=sampler, verify_width=4)
+        sl.has_grammar = sid == 8
         states.append(st)
         slots.append(sl)
 
@@ -1216,15 +1212,15 @@ def test_r1_p0_1_presence_penalty_isolates_one_slot_and_runs_7_peers_native_ar(c
         rcpt = slots[b].metadata.get("qwen4_mtp_receipt", {})
         assert rcpt.get("ar_rounds") == 2
         assert rcpt.get("ar_bucket_8") == 2
-        assert "decline.presence_penalty" not in rcpt
-    # Isolated penalty slot carries honest AR decline receipt (0 phantom drafts!) and site refusal.
+        assert "decline.grammar" not in rcpt
+    # Isolated grammar slot carries honest AR decline receipt (0 phantom drafts!) and site refusal.
     pen_rcpt = slots[7].metadata.get("qwen4_mtp_receipt", {})
-    assert pen_rcpt.get("decline.presence_penalty") == 2
+    assert pen_rcpt.get("decline.grammar") == 2
     assert pen_rcpt.get("ar_rounds") == 2
     assert request_stats(slots[7])["draft_total_rounds"] == 0
-    assert driver.decline_counters.get("presence_penalty") == 2
-    assert stub_sites["ar"].refused == ["presence_penalty", "presence_penalty"]
-    assert any("presence_penalty" in rec.message for rec in caplog.records)
+    assert driver.decline_counters.get("grammar") == 2
+    assert stub_sites["ar"].refused == ["grammar", "grammar"]
+    assert any("grammar" in rec.message for rec in caplog.records)
 
     # Subgroup depth-0 path: 6 MTP-eligible slots + 1 trunk-only vw=1 slot. When prefer_native_ar is
     # False (ar_cutoff=8) and the planner picks depth=0 for the 6-peer subgroup, both parts run the
@@ -1773,7 +1769,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     Proves:
       1. The six drafting streams already share one pool, so the 81,900-token request joins them
          for the price of its own pages, inside the budget, whatever the penalty slot does.
-      2. Even if an isolated penalty or runtime prefill-EOS slot splits 8 -> 7 before
+      2. Even if an isolated grammar or runtime prefill-EOS slot splits 8 -> 7 before
          first merge, the driver's shared-COW dense-conversion guard keeps the 7 peers
          in PagedBatchedQSACache instead of allocating an unfunded 7 x 81,920 rectangle.
       3. With presence_penalty=0.0, all 8 requests still admit within 11.35 GiB,
@@ -2048,7 +2044,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     assert cap_pen._uses_paged_layout(list(sched_pen._active.values()))[0] is True
     assert cap_pen.peak(list(sched_pen._active.values())) <= cap_pen.budget_bytes
 
-    # Every sampler/grammar isolation trigger is recognised, and none of them moves the others out of the pool.
+    # Only a grammar isolates, and it does not move the others out of the pool. Penalties run with the group.
     for bad_meta, bad_grammar in (
         ({"sampler": SamplerConfig(temperature=0.0, frequency_penalty=0.2)}, False),
         ({"sampler": SamplerConfig(temperature=0.0, repetition_penalty=1.1)}, False),
@@ -2069,7 +2065,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
             cow_view=None,
             metadata=bad_meta,
         )
-        assert qwen4_slot_native_ar_sampler_eligible(bad_slot) is False
+        assert qwen4_slot_native_ar_sampler_eligible(bad_slot) is not (bad_grammar or "grammar" in bad_meta)
         seven_elig = [
             sl for sl in sched_pen._active.values() if sl.request_id != "pen-9"
         ]
@@ -2085,11 +2081,11 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
             sched._wake_prefix_followers()
 
     # 2. Belt-and-suspenders in openai.py (_sync_active_cohort):
-    #    Even if 8 slots (6x768 + 1x81900 shared + 1x9 penalty=0.2, OR runtime prefill-EOS
+    #    Even if 8 slots (6x768 + 1x81900 shared + 1x9 grammar, OR runtime prefill-EOS
     #    on the 9-tok slot) reach _decode_cohort_locked unmerged, sampler isolation splits
     #    8 -> 7 (< cutoff 8) and the 7 sharing peers live in one pool, never in an unfunded
     #    7 x 81,920 trunk rectangle.
-    for split_mode in ("presence_penalty", "runtime_eos"):
+    for split_mode in ("grammar", "runtime_eos"):
         sched_bs, dr_bs, cap_bs = _build_env()
         # Submit first 7 (6x768 shared + 1x9) and prefill, THEN submit 81,900 shared (exact R2 order).
         for i in range(6):
@@ -2104,8 +2100,8 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
 
         # Inject the isolation trigger before first merge!
         slot_9 = sched_bs._active["bs-9"]
-        if split_mode == "presence_penalty":
-            slot_9.metadata["sampler"] = s_pen_02
+        if split_mode == "grammar":
+            slot_9.has_grammar = True
             # The join is priced as the pool the other seven share, and it fits.
             with sched_bs._lock:
                 _, join_paged, join_peak = sched_bs._qwen4_pre_merge_join_peak_locked(

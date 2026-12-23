@@ -147,24 +147,13 @@ def qwen4_slot_native_ar_sampler_eligible(slot: Any) -> bool:
 
     Mirrors ``_Qwen4BatchedExecutionDriver._is_gpu_batched_sampleable`` plus the
     remaining-token guard so admission and pre-merge join pricing never count a
-    grammar- or penalty-isolated slot toward ``ar_cutoff_batch``.
+    grammar-isolated slot toward ``ar_cutoff_batch``.
     """
     if bool(getattr(slot, "has_grammar", False)):
         return False
     meta = getattr(slot, "metadata", None)
-    if isinstance(meta, Mapping):
-        if meta.get("grammar") is not None:
-            return False
-        sampler = meta.get("sampler")
-        if sampler is not None:
-            if float(getattr(sampler, "presence_penalty", 0.0) or 0.0) != 0.0:
-                return False
-            if float(getattr(sampler, "frequency_penalty", 0.0) or 0.0) != 0.0:
-                return False
-            if float(getattr(sampler, "repetition_penalty", 1.0) or 1.0) != 1.0:
-                return False
-            if getattr(sampler, "logit_bias", ()) or ():
-                return False
+    if isinstance(meta, Mapping) and meta.get("grammar") is not None:
+        return False
     max_tok = getattr(slot, "max_tokens", None)
     if max_tok is not None:
         tok_gen = int(getattr(slot, "tokens_generated", 0) or 0)
@@ -395,8 +384,8 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
     ) -> tuple[list[Any], list[Any], list[Any]]:
         """Split ``slots`` into ``(merging_slots, eligible_slots, isolated_slots)``.
 
-        When a cohort mixes sampler-eligible and sampler-ineligible (e.g.
-        presence/frequency penalty or grammar) slots, the driver isolates the
+        When a cohort mixes sampler-eligible and sampler-ineligible (grammar)
+        slots, the driver isolates the
         ineligible slots onto private ``B=1`` caches before checking AR cutoffs
         or merging. When all slots are eligible or all are ineligible, no
         sampler split occurs and ``merging_slots`` is ``slots``.

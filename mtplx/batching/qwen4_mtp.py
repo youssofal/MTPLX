@@ -16,6 +16,7 @@ from ..engine import runtime, sites, sites_qwen4
 from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
 from ..models.qwen4_exp import BatchedQSACache, PagedBatchedQSACache
+from . import penalties
 from .qwen4_mtp_graph import RoundGraph
 from .qwen4_mtp_ir import reuse_draft_banks, reuse_recurrent_state
 from .v3_scheduler import V3DecodeStepResult
@@ -343,8 +344,8 @@ def _live_step(engine, program, inputs, extra_refs):
 
 
 def _draft_key(geometry):
-    keys, depth, _, draft_blocks, _, draft_cap, _, _ = geometry
-    return keys, depth, draft_blocks, draft_cap
+    keys, depth, _, draft_blocks, _, draft_cap, _, (_, draws) = geometry
+    return keys, depth, draft_blocks, draft_cap, draws
 
 
 def _blocks(entry, end):
@@ -698,6 +699,7 @@ class _Runner:
             bucket_n=bucket_n,
             pad_offset_stride=int(lead.ratio) if (is_ar and is_paged) else 0,
         )
+        draws = penalties.beside(draws, states, slots, int(self.lm.args.vocab_size))
         if is_ar:
             candidates = None
             mixed = False
@@ -727,6 +729,7 @@ class _Runner:
         )
         # Only verification reads the stop list. Different widths need
         # distinct live programs but share the same draft and trace wrapper.
+        # The draws are wider in a group with penalties (``penalties.beside``).
         geometry = (
             bucket_keys,
             depth,
@@ -735,7 +738,7 @@ class _Runner:
             cap_key,
             0 if is_ar else binding.draft_cap,
             copying,
-            meta.shape[1],
+            (meta.shape[1], draws.shape[2]),
         )
         if geometry in self.seen:
             return self._decline(slots, "graph_trace", depth=depth)

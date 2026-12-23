@@ -320,7 +320,6 @@ def _make_publish_bundle(batch_size: int) -> tuple[Any, ...]:
                     "pending_token_emitted": True,
                     "committed_tokens": [5, 6, 7, 8],
                     "stop_token_ids": {0},
-                    "token_counts": {},
                 },
             )
         )

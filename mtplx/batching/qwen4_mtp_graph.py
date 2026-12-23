@@ -16,6 +16,7 @@ from ..kernels import gdn_batched_commit as gdn_commit
 from ..kernels import qsa_pooled_row
 from ..kernels.launch_cuts import traced_body
 from ..models import qwen4_exp as q4
+from .penalties import penalise
 
 _PAGED_SCATTER_MAX_TG = 256
 _PAGED_FLAT_MAX_INDEX = 0x7FFFFFFF
@@ -982,6 +983,11 @@ class RoundGraph:
                 entry.bind_paged_inputs(pt, w0, w1)
         return target, before
 
+    def _scores(self, logits, ids, draws):
+        """What the target chooses by: its logits, under the penalties that came behind the draws."""
+        tables = draws[:, :, self.depth + 1:]
+        return penalise(logits, ids, tables) if tables.shape[2] else logits
+
     def ar(self, cursor, meta, draws, *rest, aux=None):
         """Native compiled AR step (W=1, depth=0): skips draft, history, and GDN rollback."""
         from ..server.openai import _gpu_batched_sample_tokens
@@ -995,7 +1001,8 @@ class RoundGraph:
                 logits, wide = self.lm(ids, cache=target, return_hidden=True)
             finally:
                 self.lm.model._last_widened = None
-        final, _, _ = _gpu_batched_sample_tokens(logits[:, 0, :], self.samplers, draws[:, 2, 0])
+        scores = self._scores(logits, ids, draws)
+        final, _, _ = _gpu_batched_sample_tokens(scores[:, 0, :], self.samplers, draws[:, 2, 0])
         raw = mx.zeros((ids.shape[0],), dtype=mx.int32)
         _, packet, positions = _commit_packet(cursor, ids, raw, final, meta)
         nxt = mx.contiguous(wide[:, :1, :])
@@ -1075,7 +1082,8 @@ class RoundGraph:
                 self.lm.model._last_widened = None
 
         raw, final = _gpu_batched_speculative_verify(
-            logits, ids[:, 1:], proposals, self.samplers, draws[:, 1, :-1], draws[:, 2, :],
+            self._scores(logits, ids, draws), ids[:, 1:], proposals, self.samplers,
+            draws[:, 1, :self.depth], draws[:, 2, :self.depth + 1],
         )
         keep, packet, positions = _commit_packet(cursor, ids, raw, final, meta)
         rows = draft.arange(ids.shape[0])

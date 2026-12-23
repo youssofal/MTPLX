@@ -821,15 +821,15 @@ def test_gpu_zero_cpu_numpy_copy_and_penalty_fallback(monkeypatch) -> None:
     monkeypatch.setattr(np, "asarray", orig_asarray)
     assert int(d0.shape[0]) == B and int(n_acc.shape[0]) == B and int(fin.shape[0]) == B
 
-    # 2. Additive penalties (presence_penalty/frequency_penalty) fall back safely to GPU AR decode.
+    # 2. A request with penalties drafts like any other.
     model = _tiny_qwen4_model(with_mtp=True, with_ple=False, seed=409)
     state = _make_fake_qwen4_state(model, max_lanes=4, v3_dispatch_enabled=True)
     hooks = state.v3_scheduler.scheduler.hooks
     out = openai_mod._run_generation_dispatched(
         state,
         [10, 20, 30, 40, 50, 60],
-        batch_key="pen-fallback",
-        response_id="pen-fallback",
+        batch_key="penalties",
+        response_id="penalties",
         max_tokens=6,
         temperature=0.8,
         top_p=0.95,
@@ -842,8 +842,7 @@ def test_gpu_zero_cpu_numpy_copy_and_penalty_fallback(monkeypatch) -> None:
         stop_token_ids=set(),
     )
     assert len(out["tokens"]) == 6
-    assert hooks.qwen4_driver.mtp_batched_steps == 0
-    assert hooks.qwen4_driver.ar_batched_steps > 0
+    assert hooks.qwen4_driver.mtp_batched_steps > 0
     assert hooks.qwen4_driver.live_decoding_count == 0
 
 
