@@ -60,8 +60,8 @@ def test_it_is_checked_once_for_each_kind_of_layer_and_never_again_for_a_width(m
     assert moe_wide._first_rows(layers[2].mlp) == 16
 
 
-@pytest.mark.parametrize("streams, rows, wide", [(1, 16, False), (1, 17, True), (2, 8, True), (16, 16, True)])
-def test_one_stream_keeps_the_exact_step_up_to_sixteen_rows(monkeypatch, streams, rows, wide):
+@pytest.mark.parametrize("streams, rows, wide", [(1, 16, False), (1, 17, False), (2, 8, True), (16, 16, True)])
+def test_only_rounds_of_several_streams_take_the_wide_step(monkeypatch, streams, rows, wide):
     from mtplx.models.qwen4_exp import DecoderLayer
 
     monkeypatch.setattr(moe_wide, "serves", lambda block, rows, dtype=None: True)
