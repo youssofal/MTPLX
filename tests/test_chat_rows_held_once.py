@@ -190,6 +190,33 @@ def test_the_lease_of_a_prompt_being_answered_is_not_read_by_others():
     assert _address(answering) not in {_address(entry) for entry in older}
 
 
+def test_a_chat_that_left_its_rows_in_a_groups_pages_is_never_copied_out_for_this():
+    class InPages(QSACache):
+        """A chat's layer in the page pool of the group it left: reading it copies the rows out."""
+
+        def lend_to(self, other):
+            raise AssertionError("nobody asked for a loan")
+
+        @property
+        def state(self):
+            raise AssertionError("the rows were copied out of the group's pages")
+
+    agents = Agents()
+    states = agents.turns(3)
+    paged = next(entry for entry in agents.held() if entry.live_ref_only)
+    for layers, rows in ((paged.cache_ref, paged.prefix_len), (paged.mtp_history_cache_ref, paged.prefix_len - 1)):
+        layers[0] = InPages(RATIO)
+        layers[0].kv.offset, layers[0].pooled_len = rows, rows // RATIO
+    prompt = states[-1] + [7] * 21
+    agents.put(prompt, lease=False)  # the next prompt is saved: the older answer reads its rows from there
+    assert type(paged.cache_ref[0]) is type(paged.mtp_history_cache_ref[0]) is QSACache
+    got = agents.restore(states[1] + [9])
+    assert got.entry is paged and _spells(got.cache, got.mtp_history_cache, states[1])
+    newest = agents.put(prompt + [8] * 13, lease=True, prompt_len=len(prompt))
+    newest.cache_ref[0] = InPages(RATIO)  # and it lends its own to nobody
+    agents.bank._hold_rows_once(newest)
+
+
 def test_the_rows_stay_charged_when_the_newest_state_leaves():
     agents = Agents()
     agents.turns(3)

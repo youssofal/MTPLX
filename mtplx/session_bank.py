@@ -2871,13 +2871,24 @@ def _attention_layers(cache: Sequence[Any] | None) -> tuple[int, ...]:
     )
 
 
+def _in_a_groups_pages(layer: Any) -> bool:
+    """Whether a layer's rows still live in the page pool of the group its chat
+    left. Asking such a layer for its state copies them out."""
+
+    return hasattr(type(layer), "lend_to")
+
+
 def _attention_states(entry: SessionBankEntry) -> tuple[list[Any], list[Any]]:
-    """The states of an entry's attention layers and of its draft history."""
+    """What an entry's attention layers and draft history hold: their states,
+    or for a layer in a group's pages the layer itself."""
+
+    def held(layers: Iterable[Any]) -> list[Any]:
+        return [layer if _in_a_groups_pages(layer) else layer.state for layer in layers]
 
     if entry.live_ref_only:
-        trunk = [entry.cache_ref[index].state for index in entry.attention_layers]
+        trunk = held(entry.cache_ref[index] for index in entry.attention_layers)
         if entry.mtp_history_cache_ref is not None:
-            return trunk, [layer.state for layer in entry.mtp_history_cache_ref]
+            return trunk, held(entry.mtp_history_cache_ref)
     else:
         trunk = [entry.cache_snapshot.states[index] for index in entry.attention_layers]
     draft = entry.mtp_history_snapshot
@@ -2887,11 +2898,22 @@ def _attention_states(entry: SessionBankEntry) -> tuple[list[Any], list[Any]]:
 def _first_rows(longer: Any, shorter: Any, long_rows: int, short_rows: int) -> Any | None:
     """``shorter`` as views of the first rows of ``longer``, or None.
 
-    Both are the state of the same attention layer. The first leaf must hold
-    one row per token from the start of the chat, so a sliding window never
+    Both are held by the same attention layer. The first leaf must hold one
+    row per token from the start of the chat, so a sliding window never
     qualifies, and nothing but the row count may differ.
     """
 
+    if _in_a_groups_pages(shorter):
+        if len(longer) != 4 or int(longer[0].shape[2]) != long_rows or shorter.offset != short_rows:
+            return None
+        keys, values, raw, pooled = longer
+        blocks = int(shorter.pooled_len)
+        return (
+            keys[:, :, :short_rows],
+            values[:, :, :short_rows],
+            raw[:, :short_rows],
+            pooled[:, :blocks] if blocks else None,
+        )
     if type(longer) is not type(shorter) or not isinstance(shorter, (tuple, list)):
         return None
     if not shorter or len(longer) != len(shorter):
@@ -2923,12 +2945,20 @@ def _first_rows(longer: Any, shorter: Any, long_rows: int, short_rows: int) -> A
     return type(shorter)(views)
 
 
-def _point_layers_at(layers: Sequence[Any], states: Sequence[Any]) -> None:
+def _point_layers_at(
+    layers: list[Any], indexes: Iterable[int], states: Sequence[Any]
+) -> None:
     """Give live cache layers other buffers with the same rows."""
 
-    for layer, state in zip(layers, states):
+    for index, state in zip(indexes, states):
+        layer = layers[index]
         positions = getattr(layer, "position_ids", None)
         table_end = getattr(layer, "_vision_table_end", 0)
+        if _in_a_groups_pages(layer):
+            # An ordinary layer takes its place, and its pages go back.
+            from .models.qwen4_exp import QSACache
+
+            layer = layers[index] = QSACache(layer.ratio)
         layer.state = state
         if positions is not None:
             # A picture's positions are not part of the state.
@@ -10064,7 +10094,9 @@ class SessionBank:
             (
                 entry
                 for entry in chat
-                if entry.at_rest and entry.token_ids[:width] == newest.token_ids
+                if entry.at_rest
+                and entry.token_ids[:width] == newest.token_ids
+                and not any(map(_in_a_groups_pages, entry.cache_ref or ()))
             ),
             None,
         )
@@ -10115,15 +10147,13 @@ class SessionBank:
     ) -> None:
         shared_nbytes = _tree_nbytes(rows) + _tree_nbytes(draft)
         if draft and entry.live_ref_only and entry.mtp_history_cache_ref is not None:
-            _point_layers_at(entry.mtp_history_cache_ref, draft)
+            _point_layers_at(entry.mtp_history_cache_ref, range(len(draft)), draft)
         elif draft:
             entry.mtp_history_snapshot = replace(
                 entry.mtp_history_snapshot, states=tuple(draft)
             )
         if entry.live_ref_only:
-            _point_layers_at(
-                [entry.cache_ref[index] for index in entry.attention_layers], rows
-            )
+            _point_layers_at(entry.cache_ref, entry.attention_layers, rows)
             entry.lease_pinned_nbytes = _live_cache_nbytes(
                 entry.cache_ref
             ) + _live_cache_nbytes(entry.mtp_history_cache_ref)
