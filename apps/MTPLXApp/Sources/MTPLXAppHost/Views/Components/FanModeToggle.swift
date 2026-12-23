@@ -134,3 +134,24 @@ enum CoolingTierCommit {
         if let failure { throw failure }
     }
 }
+
+/// The one way out of "Max is saved but the fans are not held": install the
+/// fan helper again. Drawn under the sentence that says so.
+struct FanControlSetupButton: View {
+    /// The helper is being installed: the press has been taken.
+    let running: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if running {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(tr("Set up fan control"))
+            }
+        }
+        .controlSize(.small)
+        .disabled(running)
+    }
+}

@@ -297,9 +297,15 @@ public final class MTPLXBackendStore: ObservableObject {
     /// Current fan mode reported by the daemon. `nil`
     /// when no fan_mode endpoint has been called yet this session.
     @Published public private(set) var currentFanMode: String? = nil
-    /// Set when the last fan mode choice was saved but the running engine
-    /// could not apply it live. Nil once a choice is applied live.
+    /// Set while Max is the saved choice and the running engine does not
+    /// hold the fans: the fan helper is missing or lost its permission, so
+    /// the model runs and macOS runs the fans. Nil once Max is held, another
+    /// tier is chosen, or the engine stops.
     @Published public private(set) var fanModeApplyNotice: String? = nil
+    /// True while `setUpFanControl` installs the fan helper.
+    @Published public private(set) var settingUpFanControl = false
+    /// Installs the fan helper. Injected by tests, which never touch fans.
+    var fanControlSetup: (@Sendable () async -> FanControlSetupResult)?
     /// Last `/v1/mtplx/thermal/status` response - includes detection
     /// (whether thermalforge is installed) and the underlying fan
     /// summary. UI uses `detection.available` to decide whether to
@@ -1675,6 +1681,7 @@ public final class MTPLXBackendStore: ObservableObject {
         clientHandoffNotice = nil
         portFallbackNotice = nil
         outsideServerNotice = nil
+        fanModeApplyNotice = nil
         if let fallback = activePortFallback {
             // Issue #503: a fallback lives for one launch. The user pressed
             // Play again, so the configured port gets another try (the
@@ -5907,6 +5914,7 @@ public final class MTPLXBackendStore: ObservableObject {
                 next.pinFansAtMaxOnStart = MTPLXCommandBuilder.fanModePinsMaxFans(modeToPersist)
                 guard isCurrent?() ?? true else { return }
                 try saveSettings(next)
+                if pinsMaxFans { noteWhetherMaxFansAreHeld() }
             }
         } catch {
             guard isCurrent?() ?? true else { return }
@@ -6682,6 +6690,7 @@ public final class MTPLXBackendStore: ObservableObject {
         guard requiresStartupFanRamp(configuration) else { return }
         guard isCurrent() else { return }
         startupPhase = .rampingFans
+        defer { if isCurrent() { noteWhetherMaxFansAreHeld() } }
         try await setFanMode(
             MTPLXFanMode.max.rawValue,
             isCurrent: isCurrent,
@@ -6691,6 +6700,56 @@ public final class MTPLXBackendStore: ObservableObject {
         await refreshThermalStatus(isCurrent: isCurrent)
         guard isCurrent() else { return }
         startupPhase = .ready
+    }
+
+    /// Max was asked of a running engine. When the fans are not held, the
+    /// readout says Default, which is what they are on, and one sentence
+    /// says why. Never Max on screen while macOS runs the fans.
+    private func noteWhetherMaxFansAreHeld() {
+        if let currentFanMode, MTPLXFanMode.normalized(currentFanMode) == .max {
+            fanModeApplyNotice = nil
+            return
+        }
+        // No mode reported would read as the saved one, which is Max.
+        if currentFanMode == nil { currentFanMode = MTPLXFanMode.default.rawValue }
+        fanModeApplyNotice = tr(
+            "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans."
+        )
+    }
+
+    /// Install the fan helper (macOS asks for the password once), then
+    /// put the running engine on the saved Max.
+    public func setUpFanControl() async {
+        guard !settingUpFanControl else { return }
+        guard fanControlSetup != nil || Self.fanHardwareAllowed else { return }
+        settingUpFanControl = true
+        defer { settingUpFanControl = false }
+        let environment = commandBuilder.environment
+        let executablePath = configuration.executablePath
+        let setup = fanControlSetup ?? {
+            await Task.detached(priority: .userInitiated) {
+                do {
+                    let executable = try MTPLXCommandBuilder.resolveInstalledExecutable(
+                        explicitPath: executablePath,
+                        environment: environment
+                    )
+                    return FanControlInstaller(processEnvironment: environment)
+                        .ensureReady(executable: executable, subprocess: SubprocessInterruptBox()) { _ in }
+                } catch {
+                    let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    return FanControlSetupResult(ok: false, exitCode: nil, message: message)
+                }
+            }.value
+        }
+        let result = await setup()
+        guard result.ok else {
+            fanModeApplyNotice = result.message
+            return
+        }
+        fanModeApplyNotice = nil
+        guard canApplyFanModeLive, requiresStartupFanRamp(configuration) else { return }
+        try? await setFanMode(MTPLXFanMode.max.rawValue, isCurrent: nil, persistSelection: false)
+        noteWhetherMaxFansAreHeld()
     }
 
     private func launchHermesTerminalHandoff(

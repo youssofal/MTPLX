@@ -127,7 +127,7 @@ final class OverdriveModeTests: XCTestCase {
             XCTAssertEqual(command.unsetEnvironmentKeys, [MTPLXOverdriveMode.environmentKey], entry.name)
             let fanIdx = try XCTUnwrap(command.arguments.firstIndex(of: "--fan-mode"), entry.name)
             XCTAssertEqual(command.arguments[fanIdx + 1], "max", entry.name)
-            XCTAssertTrue(command.arguments.contains("--require-max-fans"), entry.name)
+            XCTAssertFalse(command.arguments.contains("--require-max-fans"), entry.name)
         }
     }
 
@@ -295,7 +295,7 @@ final class OverdriveModeTests: XCTestCase {
 
     /// Even if an in-memory configuration holds a legacy Overdrive mode,
     /// the app never emits `--overdrive`, unsets `MTPLX_OVERDRIVE_MODE`,
-    /// and promotes fans to `--fan-mode max --require-max-fans`.
+    /// and promotes fans to `--fan-mode max`, which it asks for and never requires.
     func testAppNeverLaunchesOverdriveAndAlwaysUnsetsInheritedEnv() throws {
         var configuration = MTPLXAppConfiguration(
             executablePath: "/usr/bin/env",
@@ -307,7 +307,7 @@ final class OverdriveModeTests: XCTestCase {
             XCTAssertFalse(command.arguments.contains("--overdrive"), "\(mode): \(command.arguments)")
             let fanIdx = try XCTUnwrap(command.arguments.firstIndex(of: "--fan-mode"), "\(mode)")
             XCTAssertEqual(command.arguments[fanIdx + 1], "max", "\(mode)")
-            XCTAssertTrue(command.arguments.contains("--require-max-fans"), "\(mode)")
+            XCTAssertFalse(command.arguments.contains("--require-max-fans"), "\(mode)")
             XCTAssertEqual(command.unsetEnvironmentKeys, [MTPLXOverdriveMode.environmentKey], "\(mode)")
             XCTAssertNil(
                 command.childEnvironment(inheriting: ["MTPLX_OVERDRIVE_MODE": "max"])["MTPLX_OVERDRIVE_MODE"],
@@ -334,7 +334,7 @@ final class OverdriveModeTests: XCTestCase {
             XCTAssertEqual(legacy.unsetEnvironmentKeys, [MTPLXOverdriveMode.environmentKey], "\(target)")
             let fanIdx = try XCTUnwrap(legacy.arguments.firstIndex(of: "--fan-mode"), "\(target)")
             XCTAssertEqual(legacy.arguments[fanIdx + 1], "max", "\(target)")
-            XCTAssertTrue(legacy.arguments.contains("--require-max-fans"), "\(target)")
+            XCTAssertFalse(legacy.arguments.contains("--require-max-fans"), "\(target)")
         }
     }
 
