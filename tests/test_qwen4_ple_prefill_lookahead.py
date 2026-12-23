@@ -566,7 +566,7 @@ def test_lookahead_module_never_imports_mlx():
 
 
 def test_generation_wraps_the_chunk_loop_and_the_scope_owns_the_worker():
-    assert "_ple_prefill_lookahead_scope(rt, body, mtp_streaming_spans)" in (
+    assert "_ple_prefill_lookahead_scope(rt, _span_tokens, mtp_streaming_spans)" in (
         GENERATION_TEXT
     )
     helper = GENERATION_TEXT.split("def _ple_prefill_lookahead_scope", 1)[
@@ -991,7 +991,7 @@ def test_the_wired_loop_opens_the_scope_instead_of_the_tripwire():
         and n.name == "_prefill_committed_mtp_history_streaming"
     )
     body = ast.unparse(node)
-    assert "_ple_prefill_lookahead_scope(rt, body, mtp_streaming_spans)" in body
+    assert "_ple_prefill_lookahead_scope(rt, _span_tokens, mtp_streaming_spans)" in body
     assert "_reject_unwired_ple_lookahead" not in body
 
 

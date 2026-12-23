@@ -15987,10 +15987,10 @@ def _prefill_committed_mtp_history_streaming(
                 else _prefill_chunk_size(len(prompt_ids))
             ),
         )
-        mtp_streaming_spans = [
+        mtp_streaming_spans = spans_within_gpu_timeout([
             (s, min(len(prompt_ids), s + _eff_chunk))
             for s in range(0, len(prompt_ids), _eff_chunk)
-        ]
+        ])
         _inforward_edges = ()
         body_array = mx.array([prompt_ids])
     else:
