@@ -19634,8 +19634,7 @@ def _maybe_generate_block_draft(
         prompt_ids, restored_cache, restored_length = lay_out_rehearsal(
             rt, _rehearsing, prompt_ids if vision_splice is not None else ()
         )
-        # The walk ends the answer: no stop word, no guard and no length does.
-        effective_stops, max_tokens = frozenset(), 1 << 20
+        effective_stops = frozenset()  # the walk ends the answer, no stop word and no guard does
         _bd_boundary_kwargs = {"walk": start_walk(rt, drafter_rt, _rehearsing)}
     try:
         bd = generate_block_draft(

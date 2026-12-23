@@ -58973,32 +58973,49 @@ def _block_drafter_drafts(state: Any, runtime: Any) -> bool:
     )
 
 
-#: Chat lengths the idle server rehearses, in the order people meet them: a fresh chat,
-#: then one inside each size the block drafter's bank grows through. A coding client opens
-#: with 10 to 30 thousand tokens, a chat creeps up from below.
-REHEARSAL_CONTEXTS = (0, 12_000, 24_000, 6_000, 3_000)
-#: ... and the lengths of a chat with a picture in it, which runs programs of its own.
-REHEARSAL_PICTURE_CONTEXTS = (0, 3_000, 6_000, 12_000)
+def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]] | None:
+    """How the lane that drafts a lone answer here sizes its memory: the rows a chat of so
+    many tokens gets, and the sizes to rehearse. None: this lane has no rehearsal.
 
-
-def _rehearsal_contexts(state: Any, wanted: Sequence[int] = REHEARSAL_CONTEXTS) -> list[int]:
-    """The chat lengths worth rehearsing on this server: they fit its window and its memory."""
+    The sizes come in the order people meet them: a fresh chat, the 10 to 30 thousand
+    tokens a coding client opens with, then what a chat creeps up through.
+    """
 
     runtime = getattr(state, "runtime", None)
     try:
-        if not _block_drafter_drafts(state, runtime):
-            return []
-    except Exception:
-        return []
+        if _block_drafter_drafts(state, runtime):
+            from mtplx.block_draft.serve_loop import bank_rows
+
+            return bank_rows, (2048, 16384, 32768, 8192, 4096)
+        if (
+            getattr(runtime, "backend_id", None) == "nemochonk"
+            and getattr(runtime, "mtp_enabled", False)
+            and _effective_generation_mode(state, None) != "ar"
+        ):
+            from mtplx.graphbank import sparse_rows
+
+            return sparse_rows, (2048, 16384, 32768)
+    except Exception as exc:  # an odd runtime starts without rehearsals, never not at all
+        LOGGER.warning("No rehearsal on this server: %s", exc)
+    return None
+
+
+def _rehearsal_steps(state: Any, sizes: Sequence[int], *, picture: bool = False) -> list[dict[str, Any]]:
+    """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
+
     from mtplx.memory_plan import dense_kv_bytes_per_token_from_config
     from mtplx.system_memory import read_system_memory
 
     window = int(getattr(state, "context_window", 0) or 0)
-    row = int(dense_kv_bytes_per_token_from_config(getattr(runtime, "config", None)) or 65536)
+    row = int(dense_kv_bytes_per_token_from_config(getattr(state.runtime, "config", None)) or 65536)
     reading = read_system_memory()
     # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
     room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
-    return [c for c in wanted if c + 64 <= window and 3 * c * row <= room]
+    return [
+        {"kind": "picture" if picture else "rehearsal", "rows": int(rows), "state": "pending", "elapsed_s": 0.0, "yields": 0}
+        for rows in sizes
+        if (window <= 0 or rows <= window) and 3 * rows * row <= room
+    ]
 
 
 def _prewarm_qwen4_draft_for_state(
@@ -59087,16 +59104,13 @@ class _BackgroundWarmup:
         self.prompt_ids = [int(token) for token in prompt_ids] or [0]
         # The packed verify pipelines are warmed before ready (_run_startup_warmup):
         # a compile here could not yield to the first request.
-        contexts = _rehearsal_contexts(state)
-        self.steps: list[dict[str, Any]] = [
-            {"kind": "rehearsal", "context": ctx, "state": "pending", "elapsed_s": 0.0, "yields": 0}
-            for ctx in contexts
-        ]
-        if contexts and _server_vision_spec(state) is not None:
-            self.steps += [
-                {"kind": "picture", "context": ctx, "state": "pending", "elapsed_s": 0.0, "yields": 0}
-                for ctx in REHEARSAL_PICTURE_CONTEXTS if ctx <= max(contexts)
-            ]
+        self.steps: list[dict[str, Any]] = []
+        self._rows_of: Callable[[int], int] | None = None
+        if (rehearsed := _rehearsal_sizes(state)) is not None:
+            self._rows_of, sizes = rehearsed
+            self.steps += _rehearsal_steps(state, sizes)
+            if _server_vision_spec(state) is not None:
+                self.steps += _rehearsal_steps(state, sizes, picture=True)
         self.steps += [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
@@ -59347,19 +59361,16 @@ class _BackgroundWarmup:
     def follow(self, tokens: int, picture: bool) -> None:
         """A chat has reached ``tokens``: prove the sizes it is in and grows into next."""
 
-        from mtplx.block_draft.serve_loop import bank_rows
-
-        if not any(step["kind"] == "rehearsal" for step in self.steps):
+        if self._rows_of is None:
             return
-        kind, here = "picture" if picture else "rehearsal", bank_rows(int(tokens))
-        known = {bank_rows(int(step["context"])) for step in self.steps if step["kind"] == kind}
-        # A chat inside the last eighth of a size opens on the next one: stay below that.
-        sizes = [rows for rows in (here, bank_rows(here)) if rows not in known]
-        for context in _rehearsal_contexts(self.state, [rows - rows // 8 for rows in sizes]):
-            self.steps.append({"kind": kind, "context": context, "state": "pending", "elapsed_s": 0.0, "yields": 0})
-            if self.state_label != "running":
-                self.state_label = "running"
-                self.submit(len(self.steps) - 1)
+        here = self._rows_of(int(tokens))
+        known = {step["rows"] for step in self.steps if step["kind"] == ("picture" if picture else "rehearsal")}
+        sizes = [rows for rows in (here, self._rows_of(here)) if rows not in known]
+        ahead = _rehearsal_steps(self.state, sizes, picture=picture) if sizes else []
+        self.steps += ahead
+        if ahead and self.state_label in ("done", "abandoned_busy"):
+            self.state_label = "running"
+            self.submit(len(self.steps) - len(ahead))
 
     def _rehearse(self, step: dict[str, Any]) -> bool:
         """Run one rehearsal on the model's thread. True when all it wanted is proved."""
@@ -59375,8 +59386,10 @@ class _BackgroundWarmup:
             prompt, splice = _materialize_vision_splice(
                 self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:]]
             )
-        with _rehearsal.rehearsing(int(step["context"])) as rehearsal:
-            generated = self._generate(prompt, max_tokens=16, vision_splice=splice)
+        # As long as a chat gets before it opens on the next size.
+        rows = int(step["rows"])
+        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1100)) as rehearsal:
+            generated = self._generate(prompt, max_tokens=None, vision_splice=splice)
         step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
         return rehearsal.walk is not None and rehearsal.walk.proved
 
@@ -59420,7 +59433,7 @@ class _BackgroundWarmup:
         )
         return self._generate(prompt_ids, max_tokens=ladder_max_tokens, seed=seed)
 
-    def _generate(self, prompt_ids: list[int], *, max_tokens: int, seed: int = 0, **more: Any) -> dict[str, Any]:
+    def _generate(self, prompt_ids: list[int], *, max_tokens: int | None, seed: int = 0, **more: Any) -> dict[str, Any]:
         return _run_generation(
             self.state,
             prompt_ids,
@@ -59462,6 +59475,11 @@ class _BackgroundWarmup:
                                 key: step.get(key)
                                 for key in (
                                     "kind",
+                                    "name",
+                                    "rows",
+                                    "rounds",
+                                    "yields",
+                                    "error",
                                     "context",
                                     "state",
                                     "sealed",
@@ -59566,7 +59584,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     warmup_heartbeat = _startup_heartbeat("warmup still running", interval_s=5.0)
     try:
         prompt_ids = _encode_prompt(state.runtime.tokenizer, "MTPLX warmup.")
-        rehearse = bool(_rehearsal_contexts(state))
+        rehearse = _rehearsal_sizes(state) is not None
 
         def warm() -> dict[str, Any]:
             # The same second of work either way: with the block drafter it goes into the
@@ -59575,7 +59593,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 return _run_generation(
                     state,
                     prompt_ids,
-                    max_tokens=warmup_tokens,
+                    max_tokens=None if rehearse else warmup_tokens,
                     temperature=state.args.temperature,
                     top_p=state.args.top_p,
                     top_k=state.args.top_k,

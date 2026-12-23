@@ -65,6 +65,7 @@ def test_invented_tokens_do_not_repeat_a_phrase():
 
 
 def test_a_stretched_cache_holds_the_whole_chat():
+    from mtplx.models.nemochonk import NemoChonkDSACache
     from mtplx.models.qwen4_exp import QSACache
 
     with mx.stream(mx.cpu):
@@ -75,6 +76,11 @@ def test_a_stretched_cache_holds_the_whole_chat():
         first = mx.array(entry.kv.keys[:, :, :24])
         recurrent = SimpleNamespace(cache=[None, None])
         assert rehearsal.stretch([entry, recurrent], 5001) == 5000
+        nano = NemoChonkDSACache(head_dim=256, index_head_dim=128, dense_limit=2048)
+        nano.append_indexer_rows(mx.ones((1, 24, nano.idx_row_width), dtype=mx.uint8))
+        nano.append_kv_rows(mx.ones((1, 24, nano.kv_row_width), dtype=mx.uint8))
+        assert rehearsal.stretch([nano], 3000) == 3000
+        assert nano.offset == nano.idx_offset == 3000 and mx.all(nano.kv_cache[:, :3000] == 1).item()
         assert entry.offset == 5000 and entry.pooled_len == 1250
         assert entry.kv.keys.shape[2] == entry.raw_keys.shape[1] == 5000
         assert mx.array_equal(entry.kv.keys[:, :, 24:48], first)
@@ -99,7 +105,7 @@ def test_a_chat_opens_on_the_sizes_it_grows_through(context, rows, monkeypatch):
 
 def test_the_idle_server_rehearses_first_and_right_after_a_turn(monkeypatch):
     ran = []
-    monkeypatch.setattr(server, "_rehearsal_contexts", lambda state: [0, 12_000])
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048, 16384)))
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [512])
 
     def generate(state, prompt_ids, **kwargs):
@@ -117,14 +123,14 @@ def test_the_idle_server_rehearses_first_and_right_after_a_turn(monkeypatch):
     assert [s["kind"] for s in warming.steps] == ["rehearsal", "rehearsal", "ladder"]
     warming.submit(0)
     scheduler.drain()
-    assert ran[:2] == [0, 12_000] and None in ran
+    assert ran[:2] == [0, 14_336] and None in ran
     assert [s["state"] for s in status["background"]["steps"][:2]] == ["ok", "ok"]
     # A second after a turn a rehearsal may run; the prompt ladder waits its minute and a half.
     assert warming._idle_grace_s("rehearsal") <= 1.0 < warming._idle_grace_s("ladder")
 
 
 def test_a_rehearsal_that_met_a_request_goes_on_later(monkeypatch):
-    monkeypatch.setattr(server, "_rehearsal_contexts", lambda state: [0])
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048,)))
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
     calls = []
 
@@ -146,13 +152,40 @@ def test_a_rehearsal_that_met_a_request_goes_on_later(monkeypatch):
     assert status["background"]["steps"][0]["state"] == "ok" and status["background"]["steps"][0]["yields"] == 11
 
 
+def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
+    from mtplx.block_draft.serve_loop import bank_rows
+
+    contexts = []
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 16384, 32768)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        contexts.append(rehearsal.active().context)
+        rehearsal.active().walk = SimpleNamespace(proved=True)
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    warming = server._BackgroundWarmup(make_state(scheduler), {}, [1])
+    warming.submit(0)
+    scheduler.drain()
+    assert len(contexts) == 3
+    warming.follow(12_000, picture=False)  # inside a proved size, and so is the one after it
+    scheduler.drain()
+    assert len(contexts) == 3
+    warming.follow(30_000, picture=False)
+    warming.follow(31_000, picture=False)
+    scheduler.drain()
+    assert [bank_rows(c) for c in contexts[3:]] == [49152]
+
+
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):
     monkeypatch.setattr(rehearsal, "STEPS", [])
     rehearsal.add("later", 20, lambda state, stop: True)
     rehearsal.add("sooner", 10, lambda state, stop: not stop())
     rehearsal.add("later", 20, lambda state, stop: True)
     assert [s.name for s in rehearsal.STEPS] == ["sooner", "later"]
-    monkeypatch.setattr(server, "_rehearsal_contexts", lambda state: [])
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: None)
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
     scheduler = FakeScheduler()
     status = {}

@@ -2114,6 +2114,12 @@ def _sparse_capacity(needed: int, dense_limit: int) -> int:
     return -(-needed // SPARSE_CAPACITY_STEP) * SPARSE_CAPACITY_STEP
 
 
+def sparse_rows(context: int, reserve: int = 512) -> int:
+    """Rows Nano's sparse layers open on for a chat of ``context`` tokens."""
+
+    return _sparse_capacity(int(context) + int(reserve), 2048)
+
+
 def promote_kv_cache_offsets(
     cache: Any,
     *,

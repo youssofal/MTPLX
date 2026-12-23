@@ -156,25 +156,37 @@ def stretch(cache: Sequence[Any], context: int) -> int:
 
     import mlx.core as mx
 
+    from .models.nemochonk import NemoChonkDSACache, NemoChonkGDPCache
     from .models.qwen4_exp import QSACache
 
     def rows(array: Any, axis: int, have: int, want: int) -> Any:
         return mx.contiguous(mx.take(array, mx.arange(want, dtype=mx.int32) % have, axis=axis))
 
+    def known(entry: Any) -> bool:
+        if isinstance(entry, QSACache):
+            return entry.kv.keys is not None and entry.pooled is not None and entry.pooled_len > 0 and entry.kv_i8 is None
+        return isinstance(entry, NemoChonkGDPCache) or (
+            isinstance(entry, NemoChonkDSACache) and entry.kv_cache is not None and not entry.tensor_offset_active)
+
     growing = [entry for entry in cache if hasattr(entry, "offset")]
-    if not growing or not all(
-        isinstance(entry, QSACache) and entry.kv.keys is not None and entry.raw_keys is not None
-        and entry.pooled is not None and entry.pooled_len > 0 and entry.kv_i8 is None
-        for entry in growing
-    ):
+    have = min((int(entry.offset) for entry in growing), default=0)
+    want = int(context) // 4 * 4  # whole blocks of the attention index
+    if have <= 0 or want <= have or not all(known(entry) for entry in growing):
         return 0
-    want = 0
     for entry in growing:
-        have, ratio = int(entry.kv.offset), int(entry.ratio)
-        want = max(have, int(context)) // ratio * ratio
-        entry.kv.keys, entry.kv.values = (rows(a, 2, have, want) for a in (entry.kv.keys, entry.kv.values))
-        entry.raw_keys = rows(entry.raw_keys, 1, have, want)
-        entry.pooled = rows(entry.pooled, 1, int(entry.pooled_len), want // ratio)
-        entry.pooled_len, entry.pooled_f32_t, entry.kv.offset = want // ratio, None, want
-        mx.eval(entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
+        if isinstance(entry, QSACache):
+            blocks = want // int(entry.ratio)
+            entry.kv.keys, entry.kv.values = (rows(a, 2, have, want) for a in (entry.kv.keys, entry.kv.values))
+            entry.raw_keys = rows(entry.raw_keys, 1, have, want)
+            entry.pooled = rows(entry.pooled, 1, int(entry.pooled_len), blocks)
+            entry.pooled_len, entry.pooled_f32_t, entry.kv.offset = blocks, None, want
+            mx.eval(entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
+        elif isinstance(entry, NemoChonkDSACache):
+            entry.kv_cache = rows(entry.kv_cache, 1, have, want)
+            if entry.idx_k_cache is not None:
+                entry.idx_k_cache, entry.idx_offset = rows(entry.idx_k_cache, 1, have, want), want
+            entry.offset = want
+            mx.eval([a for a in (entry.kv_cache, entry.idx_k_cache) if a is not None])
+        else:
+            entry.offset = want
     return want
