@@ -5580,9 +5580,6 @@ class V3ContinuousScheduler:
         self._drain_last_turn.pop(slot.slot_id, None)
         if self._next_prefill_slot is slot:
             self._next_prefill_slot = None
-        read = self._read_of_locked(slot)
-        if read is not None and all(s is slot or s.is_terminal for s in read.slots):
-            self._reads_in_flight.remove(read)
         self._cow_deferred_slot_ids.clear()
         if isinstance(slot.metadata, dict):
             slot.metadata.pop("_qwen4_paged_cohort", None)
@@ -5667,6 +5664,9 @@ class V3ContinuousScheduler:
         with self._lock:
             if not self._pending_slot_releases:
                 return False
+            # Dropping a paused chunk closes its forward, so it happens here and not where a
+            # client's thread cancels the last prompt in it.
+            self._reads_in_flight = [r for r in self._reads_in_flight if not all(s.is_terminal for s in r.slots)]
             pending: list[V3Slot] = []
             for slot in self._pending_slot_releases:
                 if not slot.slot_release_dispatched:
