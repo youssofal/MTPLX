@@ -55779,6 +55779,18 @@ class _AuthRateLimitMiddleware:
         await self.app(scope, receive, send)
 
 
+def _reply_headers(priority_warning: str | None) -> dict[str, str]:
+    """Headers of a reply that carries what a person wrote or was answered.
+
+    ``no-store``: a client's HTTP cache kept whole chats on disk after they
+    were deleted (#802).
+    """
+    headers = {"Cache-Control": "no-store"}
+    if priority_warning:
+        headers[PRIORITY_WARNING_HEADER] = priority_warning
+    return headers
+
+
 class _OriginPolicyMiddleware:
     """Same-origin-by-default browser gate, with CORS answered in one place.
 
@@ -68925,9 +68937,7 @@ def create_app(state: ServerState) -> FastAPI:
             request_observability["request_priority"] = request_priority
         if priority_warning:
             request_observability["request_priority_warning"] = priority_warning
-        priority_response_headers = (
-            {PRIORITY_WARNING_HEADER: priority_warning} if priority_warning else None
-        )
+        priority_response_headers = _reply_headers(priority_warning)
         if constraint_spec is not None:
             request_observability["constrained_decoding"] = constraint_spec.source_type
         if vision_splice is not None:
@@ -74179,11 +74189,7 @@ def create_app(state: ServerState) -> FastAPI:
             return chat_response
         if chat_response.status_code >= 400:
             return chat_response
-        passthrough_headers = (
-            {PRIORITY_WARNING_HEADER: chat_response.headers[PRIORITY_WARNING_HEADER]}
-            if PRIORITY_WARNING_HEADER in chat_response.headers
-            else None
-        )
+        passthrough_headers = _reply_headers(chat_response.headers.get(PRIORITY_WARNING_HEADER))
         if request.stream:
             if not isinstance(chat_response, StreamingResponse):
                 return chat_response
@@ -74281,10 +74287,9 @@ def create_app(state: ServerState) -> FastAPI:
         )
         chat_request.stream = bool(request.stream)
         response = await chat_completions(raw_request, chat_request)
-        passthrough_headers = (
-            {PRIORITY_WARNING_HEADER: response.headers[PRIORITY_WARNING_HEADER]}
+        passthrough_headers = _reply_headers(
+            response.headers.get(PRIORITY_WARNING_HEADER)
             if isinstance(response, (JSONResponse, StreamingResponse))
-            and PRIORITY_WARNING_HEADER in response.headers
             else None
         )
         if request.stream:
@@ -74561,9 +74566,7 @@ def create_app(state: ServerState) -> FastAPI:
             request_observability["request_priority"] = request_priority
         if priority_warning:
             request_observability["request_priority_warning"] = priority_warning
-        priority_response_headers = (
-            {PRIORITY_WARNING_HEADER: priority_warning} if priority_warning else None
-        )
+        priority_response_headers = _reply_headers(priority_warning)
         if completions_cross_yield is not None:
             request_observability["postcommit_cross_session_yield"] = (
                 completions_cross_yield

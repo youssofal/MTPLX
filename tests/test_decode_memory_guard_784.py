@@ -380,3 +380,26 @@ class TestDecodeMemoryGuardRefusal:
         assert err.detail["memory"]["phase"] == "decode"
         assert "during decode" in err.detail["message"]
         assert "The prefill stopped" not in err.detail["message"]
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole"])
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/completions", {"prompt": "hi"}),
+        ("/v1/responses", {"input": "hi"}),
+        ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}]}),
+    ],
+)
+def test_no_reply_may_be_stored_by_a_client(monkeypatch, path, body, stream):
+    """#802: the Mac app's HTTP cache kept chats on disk after they were deleted."""
+    monkeypatch.setattr(
+        srv, "generate_mtpk", lambda _rt, _ids, **kw: _fake_decode_output([ord("O")], "O", "stop")
+    )
+    limit = {"max_output_tokens": 4} if path == "/v1/responses" else {"max_tokens": 4}
+    with TestClient(srv.create_app(_make_state())) as client:
+        with client.stream("POST", path, json={**body, **limit, "stream": stream}) as response:
+            response.read()
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
