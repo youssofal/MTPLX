@@ -25432,7 +25432,8 @@ def generate_mtpk(
         _walk = _rehearsing.start(
             # Fewer drafts than usual: the last round of an answer that reaches its limit.
             range(speculative_depth + 1, 1, -1),
-            range(2, compiled_verify_bank.max_verify_len + 1)
+            # The widest first: nearly every looked-up or copied round takes it.
+            range(compiled_verify_bank.max_verify_len, 1, -1)
             if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
         )
         stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False

@@ -166,6 +166,24 @@ def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, to
         assert sum(map(len, drafts)) == sum(live.stats.drafted_by_depth) > 0
 
 
+def test_the_start_rehearses_the_looked_up_round_people_meet_first(on_cpu, monkeypatch):
+    """Time runs out on the rare widths: 174 of 182 looked-up and copied rounds in real answers were the widest."""
+    from mtplx import generation, rehearsal
+    from mtplx.models.nemochonk import nemochonk_reference_mode
+    from mtplx.runtime import MTPContract, MTPLXRuntime
+
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "on")
+    tokenizer = SimpleNamespace(eos_token_id=0, eos_token_ids={0}, encode=lambda t: [3, 9, 1, 5], decode=lambda ids, **kw: "")
+    rt = MTPLXRuntime(_make_random_nano(_tiny_nano_args(pattern="M-*E", mtp_layers=1)), tokenizer, pathlib.Path("."), True,
+                      MTPContract(), backend_id="nemochonk", config={})
+    with nemochonk_reference_mode(), rehearsal.rehearsing(0, seconds=0.0) as start:
+        generation.generate_mtpk(
+            rt, [3, 9, 1, 5], max_tokens=64, sampler=SAMPLER, draft_sampler=SAMPLER, speculative_depth=2,
+            verify_strategy="capture_commit", mtp_cache_policy="persistent", mtp_history_policy="committed",
+        )
+    assert list(start.walk.left)[:8] == [(None, 3), (3, 3), (3, 6), (6, 3), (3, 5), (5, 3), (3, 4), (4, 3)]
+
+
 # A custom kernel runs on the GPU in a run pinned to the processor too, and several of these hold it for seconds.
 gpu = pytest.mark.skipif(not mx.metal.is_available() or mx.default_device() != mx.gpu, reason="needs a GPU")
 
