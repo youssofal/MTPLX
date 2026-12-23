@@ -236,6 +236,8 @@ def test_fan_mode_detach_timeout_fails_closed_and_max_to_smart_verifies_auto(
     restored_auto = threading.Event()
     hw = {"mode": "auto", "rpm": 1200}
     monkeypatch.setattr(thermal_mod, "check_and_recover_stale_max", lambda: None)
+    monkeypatch.setattr(thermal_mod, "_macos_limits_the_chip", lambda: False)
+    monkeypatch.setattr(thermal_mod, "detect_thermal_control", lambda: {"selected": {"kind": "thermalforge"}})
     monkeypatch.setattr(
         thermal_mod,
         "soc_temperature_c",
@@ -283,7 +285,7 @@ def test_fan_mode_detach_timeout_fails_closed_and_max_to_smart_verifies_auto(
         ),
     )
 
-    ctrl = thermal_mod.SmartFanController(restore_delay_s=30.0, desktop=False)
+    ctrl = thermal_mod.SmartFanController(restore_delay_s=30.0, desktop=False, quiet_start_s=0)
     ctrl._DETACH_DRAIN_TIMEOUT_S = 0.05
     try:
         state_race = _fake_state()

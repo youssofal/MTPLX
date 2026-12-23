@@ -2,6 +2,7 @@ from mtplx import thermal
 import subprocess
 import threading as _threading
 import time as _time
+from types import SimpleNamespace
 
 import pytest
 
@@ -223,6 +224,16 @@ _RAMPED_SUMMARY = {
 }
 
 
+_MAY_TAKE_THE_FANS = thermal.SmartFanController._may_take_the_fans
+
+
+@pytest.fixture(autouse=True)
+def _calm_mac(monkeypatch):
+    """Smart reads the chip and macOS itself; this Mac's own state must not decide a test."""
+    monkeypatch.setattr(thermal, "_macos_limits_the_chip", lambda: False)
+    monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", lambda self: True)
+
+
 def _patch_smart_fan_hardware(monkeypatch, calls, *, set_results=None):
     """Stub every hardware touchpoint the SmartFanController worker uses."""
 
@@ -242,14 +253,8 @@ def _patch_smart_fan_hardware(monkeypatch, calls, *, set_results=None):
     )
     monkeypatch.setattr(thermal, "set_thermal_profile", fake_set)
     monkeypatch.setattr(thermal, "fan_summary", lambda: _RAMPED_SUMMARY)
-    # #227's heat-soak hold made the worker's restore path probe the real
-    # SoC die temperature (soc_temperature_c -> `thermalforge status`).
-    # Stub it like every other hardware touchpoint: on a machine whose die
-    # is above MTPLX_SMART_FAN_SOAK_RELEASE_C (75C) -- routine late in a
-    # full pytest battery -- the hold defers the restore, and any test that
-    # waits for "auto" without end_request's wait_for_restore soak bypass
-    # times out. "No usable reading" selects the legacy instant restore;
-    # soak-specific tests override this via _patch_soak_probe.
+    monkeypatch.setattr(thermal, "_macos_limits_the_chip", lambda: False)
+    monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", lambda self: True)
     monkeypatch.setattr(
         thermal,
         "soc_temperature_c",
@@ -261,7 +266,7 @@ def test_smart_fan_controller_keeps_max_until_final_request(monkeypatch):
     calls: list[str] = []
     _patch_smart_fan_hardware(monkeypatch, calls)
 
-    controller = thermal.SmartFanController(restore_delay_s=0, sensorless_delay_s=0)
+    controller = thermal.SmartFanController(restore_delay_s=0, quiet_start_s=0)
     controller.begin_request("first")
     # begin_request is non-blocking; synchronize with the worker before
     # asserting on the hardware call log.
@@ -304,7 +309,7 @@ def test_smart_fan_controller_begin_does_not_block_on_hardware(monkeypatch):
     monkeypatch.setattr(thermal, "fan_summary", lambda: _RAMPED_SUMMARY)
     monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": False, "celsius": None, "sensor": None})
 
-    controller = thermal.SmartFanController(restore_delay_s=0, sensorless_delay_s=0)
+    controller = thermal.SmartFanController(restore_delay_s=0, quiet_start_s=0)
     import time as _time
 
     started = _time.monotonic()
@@ -331,7 +336,7 @@ def test_smart_fan_controller_retries_failed_ramp_once(monkeypatch):
         ],
     )
 
-    controller = thermal.SmartFanController(restore_delay_s=0, sensorless_delay_s=0)
+    controller = thermal.SmartFanController(restore_delay_s=0, quiet_start_s=0)
     controller.begin_request("req")
 
     assert controller.wait_for_ramp(5.0) is True
@@ -353,7 +358,7 @@ def test_smart_fan_controller_reports_failure_without_hammering(monkeypatch):
         ],
     )
 
-    controller = thermal.SmartFanController(restore_delay_s=0, sensorless_delay_s=0)
+    controller = thermal.SmartFanController(restore_delay_s=0, quiet_start_s=0)
     controller.begin_request("req")
 
     assert controller.wait_for_ramp(5.0) is False
@@ -370,7 +375,7 @@ def test_smart_fan_controller_detach_never_touches_hardware(monkeypatch):
     calls: list[str] = []
     _patch_smart_fan_hardware(monkeypatch, calls)
 
-    controller = thermal.SmartFanController(restore_delay_s=0, sensorless_delay_s=0)
+    controller = thermal.SmartFanController(restore_delay_s=0, quiet_start_s=0)
     controller.begin_request("req")
     assert controller.wait_for_ramp(5.0) is True
 
@@ -432,7 +437,7 @@ def test_smart_fan_restore_retries_with_backoff_until_verified(monkeypatch):
         thermal.SmartFanController, "_RESTORE_RETRY_BACKOFF_S", (0.05, 0.05, 0.05, 0.05)
     )
 
-    controller = thermal.SmartFanController(restore_delay_s=0, sensorless_delay_s=0)
+    controller = thermal.SmartFanController(restore_delay_s=0, quiet_start_s=0)
     controller.begin_request("req")
     assert controller.wait_for_ramp(5.0) is True
     controller.end_request("req", wait_for_restore=True)
@@ -457,7 +462,7 @@ def test_smart_fan_stale_lease_reconciler_drops_leaked_leases(monkeypatch):
     monkeypatch.setenv("MTPLX_SMART_FAN_STALE_LEASE_S", "0.2")
 
     controller = thermal.SmartFanController(
-        restore_delay_s=0, sensorless_delay_s=0, activity_probe=lambda: False
+        restore_delay_s=0, quiet_start_s=0, activity_probe=lambda: False
     )
     controller.begin_request("leaked-lease")
     assert controller.wait_for_ramp(5.0) is True
@@ -481,7 +486,7 @@ def test_smart_fan_stale_lease_reconciler_never_fires_while_engine_busy(monkeypa
     monkeypatch.setenv("MTPLX_SMART_FAN_STALE_LEASE_S", "0.1")
 
     controller = thermal.SmartFanController(
-        restore_delay_s=0, sensorless_delay_s=0, activity_probe=lambda: True
+        restore_delay_s=0, quiet_start_s=0, activity_probe=lambda: True
     )
     controller.begin_request("long-generation")
     assert controller.wait_for_ramp(5.0) is True
@@ -1561,7 +1566,7 @@ def test_install_always_restores_fans_even_when_verification_fails(monkeypatch, 
     thermal.detect_thermal_control.cache_clear()
 
 
-# -- heat-soak release hold (#227) ------------------------------------------
+# -- Smart's rule: quiet start, only up while working, hold until macOS is calm ---
 
 
 def _wait_for(predicate, timeout_s: float = 5.0) -> bool:
@@ -1573,113 +1578,146 @@ def _wait_for(predicate, timeout_s: float = 5.0) -> bool:
     return False
 
 
-def _patch_soak_probe(monkeypatch, temps):
-    """soc_temperature_c stub returning readings from ``temps`` (last repeats)."""
-    sequence = list(temps)
-
-    def fake_probe():
-        value = sequence.pop(0) if len(sequence) > 1 else sequence[0]
-        if value is None:
-            return {"ok": False, "celsius": None, "sensor": None}
-        return {"ok": True, "celsius": float(value), "sensor": "TCMb"}
-
-    monkeypatch.setattr(thermal, "soc_temperature_c", fake_probe)
-    monkeypatch.setattr(thermal.SmartFanController, "_SOAK_PROBE_INTERVAL_S", 0.01)
-
-
-def test_smart_fan_soak_hold_keeps_max_until_cooled(monkeypatch):
-    calls: list[str] = []
+def _smart(monkeypatch, calls, *, temp=95.0, limited=False, **kwargs):
+    """A controller on stubbed hardware. Change ``mac["temp"]`` and ``mac["limited"]`` as it runs."""
     _patch_smart_fan_hardware(monkeypatch, calls)
-    _patch_soak_probe(monkeypatch, [92.0, 91.0, 60.0])
-
-    controller = thermal.SmartFanController(restore_delay_s=0)
-    controller.begin_request("burst")
-    assert controller.wait_for_ramp(5.0) is True
-
-    controller.end_request("burst")
-
-    assert _wait_for(lambda: "auto" in calls), controller.status()
-    status = controller.status()
-    assert status["soak_holds"] >= 1
-    assert status["soak_release_reason"] == "cooled"
-    assert status["soak_last_temp_c"] == 60.0
+    mac = {"temp": temp, "limited": limited}
+    monkeypatch.setattr(
+        thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": mac["temp"], "sensor": "TCMb"}
+    )
+    monkeypatch.setattr(thermal, "_macos_limits_the_chip", lambda: mac["limited"])
+    monkeypatch.setattr(thermal.SmartFanController, "_ACTIVE_TEMP_POLL_S", 0.01)
+    return thermal.SmartFanController(desktop=False, **kwargs), mac
 
 
-def test_smart_fan_soak_hold_cap_bounds_the_pin(monkeypatch):
+def test_smart_fan_stays_silent_for_a_short_answer_on_a_hot_chip(monkeypatch):
     calls: list[str] = []
-    _patch_smart_fan_hardware(monkeypatch, calls)
-    _patch_soak_probe(monkeypatch, [95.0])
-    monkeypatch.setenv("MTPLX_SMART_FAN_SOAK_HOLD_CAP_S", "0.2")
+    controller, _mac = _smart(monkeypatch, calls, quiet_start_s=0.3)
+    controller.begin_request("one line")
+    _time.sleep(0.1)
+    controller.end_request("one line", wait_for_restore=True)
+    assert calls == []
 
-    controller = thermal.SmartFanController(restore_delay_s=0)
-    controller.begin_request("burst")
+    controller._active_started_at = None  # a new stretch of work
+    controller.begin_request("long")
+    _time.sleep(0.1)
+    assert calls == []
     assert controller.wait_for_ramp(5.0) is True
-
-    controller.end_request("burst")
-
-    # The die never cools, but the cap guarantees the fans come back.
-    assert _wait_for(lambda: "auto" in calls), controller.status()
-    assert controller.status()["soak_release_reason"] == "hold_cap"
-
-
-def test_smart_fan_soak_probe_failure_falls_back_to_legacy_restore(monkeypatch):
-    calls: list[str] = []
-    _patch_smart_fan_hardware(monkeypatch, calls)
-    _patch_soak_probe(monkeypatch, [None])
-
-    controller = thermal.SmartFanController(restore_delay_s=0, sensorless_delay_s=0)
-    controller.begin_request("burst")
-    assert controller.wait_for_ramp(5.0) is True
-
-    controller.end_request("burst")
-
-    assert _wait_for(lambda: "auto" in calls), controller.status()
-    status = controller.status()
-    assert status["soak_holds"] == 0
-    assert status["soak_release_reason"] is None
-
-
-def test_smart_fan_soak_disabled_by_env_restores_immediately(monkeypatch):
-    calls: list[str] = []
-    _patch_smart_fan_hardware(monkeypatch, calls)
-    probes: list[str] = []
-
-    def fake_probe():
-        probes.append("probe")
-        return {"ok": True, "celsius": 99.0, "sensor": "TCMb"}
-
-    monkeypatch.setattr(thermal, "soc_temperature_c", fake_probe)
-    monkeypatch.setenv("MTPLX_SMART_FAN_SOAK_RELEASE_C", "0")
-
-    controller = thermal.SmartFanController(restore_delay_s=0)
-    controller.begin_request("burst")
-    assert controller.wait_for_ramp(5.0) is True
-    probes.clear()
-
-    controller.end_request("burst", wait_for_restore=True)
-
+    controller.end_request("long", wait_for_restore=True)
     assert calls == ["performance", "auto"]
-    assert probes == []
 
 
-def test_smart_fan_wait_for_restore_bypasses_soak_hold(monkeypatch):
+def test_smart_fan_goes_to_full_at_once_when_macos_limits_the_chip(monkeypatch):
     calls: list[str] = []
-    _patch_smart_fan_hardware(monkeypatch, calls)
-    _patch_soak_probe(monkeypatch, [95.0])
-
-    controller = thermal.SmartFanController(restore_delay_s=0)
-    controller.begin_request("bench")
+    controller, _mac = _smart(monkeypatch, calls, temp=60.0, limited=True, quiet_start_s=60)
+    controller.begin_request("next turn on a hot Mac")
     assert controller.wait_for_ramp(5.0) is True
+    controller.end_request("next turn on a hot Mac", wait_for_restore=True)
 
-    # Bench lanes and shutdown paths must not sit behind a hot-die hold.
-    controller.end_request("bench", wait_for_restore=True)
 
+def test_smart_fan_never_slows_down_while_a_model_works(monkeypatch):
+    calls: list[str] = []
+    controller, mac = _smart(monkeypatch, calls, restore_delay_s=0, quiet_start_s=0)
+    controller.begin_request("long")
+    assert controller.wait_for_ramp(5.0) is True
+    mac["temp"] = 50.0  # the starved chip cools
+    _time.sleep(0.1)
+    assert controller.status()["current_level"] == 3
+    assert calls == ["performance"]
+    controller.end_request("long")
+    assert _wait_for(lambda: calls == ["performance", "auto"]), calls
+
+
+def test_smart_fan_holds_until_macos_is_calm_and_never_past_the_cap(monkeypatch):
+    calls: list[str] = []
+    controller, mac = _smart(monkeypatch, calls, limited=True, restore_delay_s=0.05, quiet_start_s=0)
+    controller.begin_request("a")
+    assert controller.wait_for_ramp(5.0) is True
+    controller.end_request("a")
+    _time.sleep(0.2)
+    assert controller.status()["holding"] is True
+    assert calls == ["performance"]
+    mac["limited"] = False
+    assert _wait_for(lambda: calls == ["performance", "auto"]), calls
+
+    mac["limited"] = True
+    monkeypatch.setattr(thermal.SmartFanController, "_HOLD_MAX_S", 0.2)
+    controller.begin_request("b")
+    assert controller.wait_for_ramp(5.0) is True
+    controller.end_request("b")
+    assert _wait_for(lambda: calls[-1] == "auto"), calls
+
+
+def test_smart_fan_keeps_the_speed_through_the_gaps_of_an_agent_session(monkeypatch):
+    calls: list[str] = []
+    controller, _mac = _smart(monkeypatch, calls, restore_delay_s=1.0, quiet_start_s=0.2)
+    for turn in range(4):  # turns shorter than the quiet start, closer than the hold
+        controller.begin_request(str(turn))
+        _time.sleep(0.1)
+        controller.end_request(str(turn))
+        _time.sleep(0.02)
+    assert calls == ["performance"]
+    controller.restore_now()
     assert calls == ["performance", "auto"]
+
+
+def test_smart_fan_repeats_its_order_because_macos_takes_the_fans_back(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(thermal, "MAX_SESSION_REASSERT_INTERVAL_S", 0.05)
+    controller, _mac = _smart(monkeypatch, calls, quiet_start_s=0)
+    controller.begin_request("ten minutes")
+    assert _wait_for(lambda: len(calls) >= 3), calls
+    controller.end_request("ten minutes", wait_for_restore=True)
+    assert set(calls[:-1]) == {"performance"} and calls[-1] == "auto"
+
+
+def test_smart_fan_leaves_fans_alone_that_somebody_set_by_hand(monkeypatch):
+    calls: list[str] = []
+    said: list[str] = []
+    controller, _mac = _smart(monkeypatch, calls, quiet_start_s=0, log=said.append)
+    monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", _MAY_TAKE_THE_FANS)
+    monkeypatch.setattr(thermal.SmartFanController, "_NOT_OURS_RECHECK_S", 0.01)
+    monkeypatch.setattr(thermal, "detect_thermal_control", lambda: _FAKE_THERMALFORGE_DETECTION)
+    by_hand = {"ok": True, "fans": [{"mode": "manual", "target_rpm": 3000}]}
+    monkeypatch.setattr(thermal, "fan_summary", lambda: by_hand)
+    controller.begin_request("long")
+    _time.sleep(0.1)
+    controller.end_request("long", wait_for_restore=True)
+    assert calls == []
+    assert len(said) == 1 and "set by hand" in said[0]
+
+
+def test_smart_fan_without_a_fan_helper_says_so_once_and_stays_out(monkeypatch):
+    calls: list[str] = []
+    said: list[str] = []
+    controller, _mac = _smart(monkeypatch, calls, quiet_start_s=0, log=said.append)
+    monkeypatch.setattr(thermal.SmartFanController, "_may_take_the_fans", _MAY_TAKE_THE_FANS)
+    monkeypatch.setattr(thermal.SmartFanController, "_NOT_OURS_RECHECK_S", 0.01)
+    monkeypatch.setattr(thermal, "detect_thermal_control", lambda: {"available": False, "selected": None})
+    monkeypatch.setattr(thermal, "_detect_v2_daemon_socket", lambda **_kw: None)
+    for turn in ("a", "b"):
+        controller.begin_request(turn)
+        _time.sleep(0.05)
+        controller.end_request(turn, wait_for_restore=True)
+    assert calls == []
+    assert len(said) == 1 and "mtplx max --install" in said[0]
+
+
+def test_soc_temperature_reads_m5_in_process(monkeypatch):
+    from mtplx import overdrive
+
+    monkeypatch.setattr(
+        overdrive, "read_thermal_telemetry", lambda **_kw: SimpleNamespace(tcmb_c=88.4)
+    )
+    monkeypatch.setattr(thermal, "thermal_status", lambda: pytest.fail("started the fan helper"))
+    assert thermal.soc_temperature_c() == {"ok": True, "celsius": 88.4, "sensor": "TCMb"}
 
 
 def _patch_status_temperatures(monkeypatch, temperatures):
     import json as _json
+    from mtplx import overdrive
 
+    monkeypatch.setattr(overdrive, "read_thermal_telemetry", lambda **_kw: SimpleNamespace(tcmb_c=None))
     monkeypatch.setattr(
         thermal,
         "thermal_status",
@@ -1710,15 +1748,6 @@ def test_soc_temperature_filters_sentinel_values_and_falls_back(monkeypatch):
 
     assert reading["ok"] is True
     assert reading["sensor"] == "Tp0C"
-
-
-def test_soc_temperature_pinned_sensor_env(monkeypatch):
-    _patch_status_temperatures(monkeypatch, {"TCMb": 91.8, "TCDX": 60.9})
-    monkeypatch.setenv("MTPLX_SMART_FAN_SOAK_SENSOR", "TCDX")
-
-    reading = thermal.soc_temperature_c()
-
-    assert reading == {"ok": True, "celsius": 60.9, "sensor": "TCDX"}
 
 
 def test_soc_temperature_without_temperature_data_is_not_ok(monkeypatch):
@@ -1805,7 +1834,7 @@ def test_smart_fan_cool_turn_stays_on_auto_with_zero_hardware_calls(monkeypatch)
     monkeypatch.setattr(thermal, "set_fan_rpm", lambda rpm: calls.append(("rpm", rpm)) or {"ok": True, "rpm": rpm})
     monkeypatch.setattr(thermal, "soc_temperature_c", lambda: {"ok": True, "celsius": 60.0, "sensor": "TCMb"})
 
-    controller = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    controller = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     controller.begin_request("cool")
     assert controller.wait_for_step(5.0) == 0
     assert controller.status()["current_level"] == 0
@@ -1817,7 +1846,7 @@ def test_smart_fan_cool_turn_stays_on_auto_with_zero_hardware_calls(monkeypatch)
     controller._shutdown = True
 
 
-def test_smart_fan_stepped_ramp_and_hysteresis_laptop_and_desktop(monkeypatch):
+def test_smart_fan_stepped_ramp_laptop_and_desktop(monkeypatch):
     calls: list[object] = []
     _patch_smart_fan_hardware(monkeypatch, calls)
     fan_mode = ["auto"]
@@ -1856,7 +1885,7 @@ def test_smart_fan_stepped_ramp_and_hysteresis_laptop_and_desktop(monkeypatch):
     )
     monkeypatch.setattr(thermal.SmartFanController, "_ACTIVE_TEMP_POLL_S", 0.02)
 
-    controller = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    controller = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     assert controller.status()["profile_kind"] == "laptop"
     controller.begin_request("r1")
     assert controller.wait_for_step(5.0) == 0
@@ -1866,7 +1895,7 @@ def test_smart_fan_stepped_ramp_and_hysteresis_laptop_and_desktop(monkeypatch):
     assert _wait_until(lambda: controller.status()["current_level"] == 1)
     assert calls[-1] == ("rpm", 3200)
 
-    # Drop slightly to 69C: hysteresis (70 - 5 = 65) keeps level 1
+    # Cooler while it works: the step stays
     current_temp[0] = 69.0
     _time.sleep(0.08)
     assert controller.status()["current_level"] == 1
@@ -1880,16 +1909,11 @@ def test_smart_fan_stepped_ramp_and_hysteresis_laptop_and_desktop(monkeypatch):
     current_temp[0] = 92.0
     assert _wait_until(lambda: controller.status()["current_level"] == 3 and controller.status()["commanded_max"] is True)
 
-    # Cool down to 64C while still active -> steps down cleanly and eventually returns to auto
-    current_temp[0] = 64.0
-    assert _wait_until(lambda: controller.status()["current_level"] == 0)
-    assert "silent" in calls
-
     controller.end_request("r1", wait_for_restore=True)
     controller._shutdown = True
 
     # Desktop profile (Mac Studio): higher thresholds and gentler RPM fractions
-    desktop_ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=True)
+    desktop_ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=True, quiet_start_s=0)
     assert desktop_ctrl.status()["profile_kind"] == "desktop"
     assert desktop_ctrl._desired_level_for_temp(72.0, 0) == 0
     assert desktop_ctrl._desired_level_for_temp(77.0, 0) == 1
@@ -1899,10 +1923,10 @@ def test_smart_fan_stepped_ramp_and_hysteresis_laptop_and_desktop(monkeypatch):
     desktop_ctrl._shutdown = True
 
 
-def test_smart_fan_sensorless_delay_avoids_ramp_on_short_turn(monkeypatch):
+def test_smart_fan_without_a_sensor_is_quiet_on_a_short_turn(monkeypatch):
     calls: list[str] = []
     _patch_smart_fan_hardware(monkeypatch, calls)
-    controller = thermal.SmartFanController(restore_delay_s=0, sensorless_delay_s=0.25)
+    controller = thermal.SmartFanController(restore_delay_s=0, quiet_start_s=0.25)
     controller.begin_request("short")
     assert controller.wait_for_step(5.0) == 0
     assert calls == []
@@ -1923,7 +1947,7 @@ def test_smart_fan_step_active_detach_race_never_touches_hardware_or_restores(mo
     _patch_smart_fan_hardware(monkeypatch, calls)
 
     # Case 1: detach fires while soc_temperature_c() is in flight
-    c1 = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    c1 = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     monkeypatch.setattr(c1, "_ensure_lifecycle_hooks", lambda *_a, **_k: calls.append("hooks") or True)
     monkeypatch.setattr(c1, "_ensure_worker_locked", lambda: None)
     c1.begin_request("r1")
@@ -1944,7 +1968,7 @@ def test_smart_fan_step_active_detach_race_never_touches_hardware_or_restores(mo
     # Case 2: detach fires while set_fan_rpm() is in flight (hooks armed before write;
     # detach clears _cleanup and fences state updates without restoring auto)
     calls.clear()
-    c2 = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    c2 = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     monkeypatch.setattr(c2, "_ensure_lifecycle_hooks", lambda *_a, **_k: calls.append("hooks") or True)
     monkeypatch.setattr(c2, "_ensure_worker_locked", lambda: None)
     c2.begin_request("r2")
@@ -1985,7 +2009,7 @@ def test_smart_fan_unsupported_and_failed_step_avoid_hook_leak_and_retry_storm(m
         "set_fan_rpm",
         lambda rpm: (rpm_attempts.append(rpm), {"ok": False, "unsupported_controller": True, "rpm": rpm, "message": "unsupported"})[1],
     )
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     ctrl.begin_request("u1")
     assert ctrl.wait_for_ramp(5.0) is True
     _time.sleep(0.08)  # multiple 20ms temp polls at steady 76C
@@ -2010,7 +2034,7 @@ def test_smart_fan_unsupported_and_failed_step_avoid_hook_leak_and_retry_storm(m
             {"ok": False, "rpm": rpm, "hw_mutated": False, "restore_verified": True, "message": "sudo denied"},
         )[1],
     )
-    ctrl2 = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl2 = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     ctrl2.begin_request("f1")
     assert ctrl2.wait_for_ramp(5.0) is False
     _time.sleep(0.06)
@@ -2079,7 +2103,7 @@ def test_smart_fan_end_request_during_in_flight_set_fan_rpm_restores_auto(monkey
 
     monkeypatch.setattr(thermal, "set_fan_rpm", slow_set_fan_rpm)
 
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     ctrl.begin_request("r1")
     assert entered.wait(timeout=5.0)
 
@@ -2317,7 +2341,7 @@ def test_smart_fan_unverified_manual_write_retains_cleanup_until_restore_verifie
         },
     )
 
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     try:
         ctrl.begin_request("r1")
         assert ctrl.wait_for_ramp(5.0) is False
@@ -2348,7 +2372,7 @@ def test_smart_fan_transient_step_failure_recovers_after_backoff(monkeypatch):
         return {"ok": True, "rpm": rpm, "hw_mutated": True}
 
     monkeypatch.setattr(thermal, "set_fan_rpm", flaky_set_rpm)
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     try:
         ctrl.begin_request("transient")
         assert ctrl.wait_for_ramp(5.0) is False
@@ -2381,7 +2405,7 @@ def test_smart_fan_detach_drains_in_flight_step_and_restore_before_max_mode(monk
 
     monkeypatch.setattr(thermal, "set_fan_rpm", slow_rpm)
 
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     try:
         ctrl.begin_request("r1")
         assert entered.wait(timeout=5.0)
@@ -2426,14 +2450,14 @@ def test_smart_fan_detach_drains_in_flight_step_and_restore_before_max_mode(monk
     monkeypatch.setattr(thermal, "restore_thermal_profile_verified", slow_failed_restore)
     monkeypatch.setattr(thermal.SmartFanController, "_RESTORE_RETRY_BACKOFF_S", (0.02, 0.02))
 
-    ctrl2 = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl2 = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     try:
         with ctrl2._cond:
             ctrl2._commanded_max = True
             ctrl2._current_level = 3
             ctrl2._target_verified = True
             ctrl2._idle_since = _time.monotonic() - 1.0
-            ctrl2._soak_bypass = True
+            ctrl2._release_now = True
             ctrl2._ensure_worker_locked()
             ctrl2._cond.notify_all()
         assert restore_entered.wait(timeout=5.0)
@@ -2473,7 +2497,7 @@ def test_smart_fan_nested_step_to_ramp_preserves_hw_op_depth(monkeypatch):
     )
 
     depths_seen: list[int] = []
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     monkeypatch.setattr(ctrl, "_ensure_worker_locked", lambda: None)
 
     def observe_profile(profile):
@@ -2512,7 +2536,7 @@ def test_smart_fan_status_active_reflects_verified_boost_only(monkeypatch):
     monkeypatch.setattr(thermal, "set_fan_rpm", lambda rpm: calls.append(("rpm", rpm)) or {"ok": True, "rpm": rpm, "hw_mutated": True})
     monkeypatch.setattr(thermal.SmartFanController, "_ACTIVE_TEMP_POLL_S", 0.02)
 
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     try:
         assert ctrl.status()["active"] is False
         assert ctrl.status()["active_count"] == 0
@@ -2860,7 +2884,7 @@ def test_smart_fan_detach_timeout_returns_false_and_fences_stale_writes(monkeypa
 
     monkeypatch.setattr(thermal, "set_fan_rpm", wedged_set_rpm)
 
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     try:
         ctrl.begin_request("r1")
         assert entered.wait(timeout=5.0)
@@ -2941,7 +2965,7 @@ def test_smart_fan_detach_fences_in_flight_set_fan_rpm_cli_retry_and_fallback_re
         lambda **_kw: rollback_calls.append("auto") or {"ok": True},
     )
 
-    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0, desktop=False, quiet_start_s=0)
     try:
         ctrl.begin_request("r-fence")
         assert entered_verify.wait(timeout=5.0)
@@ -3220,7 +3244,7 @@ def test_smart_fan_failed_detach_retains_hw_dirty_and_auto_cleanup_ownership(
 
     monkeypatch.setattr(thermal, "set_fan_rpm", slow_set_rpm)
 
-    ctrl = thermal.SmartFanController(restore_delay_s=0.0, desktop=False)
+    ctrl = thermal.SmartFanController(restore_delay_s=0.0, desktop=False, quiet_start_s=0)
     try:
         ctrl.begin_request("r-race")
         assert entered.wait(timeout=5.0)

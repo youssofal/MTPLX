@@ -71,6 +71,8 @@ If no supported thermal tool is detected, install ThermalForge or TG Pro and ens
 
 ## Fans Stay On Briefly After a Response (Smart Mode)
 
-That is intentional, not a leak. After the response finishes streaming, MTPLX may run a short background "postcommit" pass that re-processes the conversation into the session cache so your *next* message starts from a warm prefix instead of a cold prefill. That pass uses the GPU at full tilt for a few seconds, so Smart fan mode deliberately holds the fan lease through it and only restores the Apple automatic curve once the GPU work is actually done (plus a ~2 s debounce so back-to-back agent tool calls don't flap the fans down and up).
+That is intentional, not a leak. Smart keeps the speed for 20 seconds after the last answer, and until macOS reports that the Mac has cooled, at most three minutes. The gaps of an agent session then drain the heat, and your next turn starts at full speed. Then Apple's automatic curve takes over again.
 
-In Smart mode the ramp is issued the moment your request arrives — before prompt processing starts — and the server verifies the fan daemon accepted the target RPM (retrying once if it didn't). You can watch this in `GET /health`: `smart_fan_target_verified`, `smart_fan_actual_ramp_verified`, `smart_fan_ramp_latency_s`, and `smart_fan_last_error` tell you exactly what the fan controller last did. If `smart_fan_last_error` mentions sudo, run `mtplx max --grant-sudo` once.
+While a model works, Smart stays silent for the first 8 seconds, so a short answer makes no noise. After that the fans rise with the chip's temperature and never slow down before the work ends. If macOS already reports heat, they go to full at once. Fans that you or another tool set by hand are left alone.
+
+`GET /health` shows what the fan controller last did, under `thermal.smart`: `target_verified`, `actual_ramp_verified`, `ramp_latency_s` and `last_error`. If the error mentions sudo, run `mtplx max --grant-sudo` once.
