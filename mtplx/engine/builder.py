@@ -115,6 +115,13 @@ def _constant_read_size(step: tuple, trace_id: int) -> int | None:
           and len(bindings) == 6 and [arg for arg, _ in inline] == [1, 3]):
         # Pooled scoring reads only meta[0] (the active uint32 block count).
         slot, size = 6, 4
+    elif name.startswith("custom_kernel_nc_moe_router_") and len(bindings) in (5, 9) and not inline:
+        # Nano's router, alone or with its worklist, reads params[0..5] as uint32.
+        slot, size = 2, 6 * 4
+    elif (name.startswith("custom_kernel_nc_moe_build_paired_worklist_")
+          and len(bindings) == 6 and not inline):
+        # The worklist of a round of one or of seven and more rows reads params[0..2].
+        slot, size = 1, 3 * 4
     elif (name == "gg1_copyint32int32" and len(bindings) == 2
           and step[7] and step[8] == (1, 1, 1)
           and inline == [(3, bytes(8)), (4, bytes(8))]):
