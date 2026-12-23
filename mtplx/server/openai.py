@@ -38904,8 +38904,8 @@ class _Qwen4BatchedExecutionDriver:
         import mlx.core as mx
 
         entry = bank[idx]
-        if callable(take_back := getattr(entry, "_take_back_pages", None)):
-            take_back()
+        if hasattr(entry, "_take_back_pages"):
+            entry._take_back_pages()
         if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
             return 0
         before_bytes = int(entry.nbytes)
