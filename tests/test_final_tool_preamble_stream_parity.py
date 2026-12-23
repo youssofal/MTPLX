@@ -175,11 +175,29 @@ def test_endpoint_explicit_think_tool_turn_agrees_on_content(monkeypatch):
     # the F40 channel divergence. The CHANNEL parity is what F40 pins:
     # identical visible text on content, interior never leaking into it.
     assert stream["content"].strip() == nonstream_message["content"]
-    # The explicit think interior is reasoning on the stream and absent from
-    # content on both paths.
+    # The explicit think interior belongs to the reasoning field on both paths.
     assert stream["reasoning"].strip() == "I will plan the write here."
+    assert nonstream_message["reasoning_content"] == stream["reasoning"].strip()
     assert "plan the write" not in (nonstream_message["content"] or "")
     assert "plan the write" not in stream["content"]
+
+
+@pytest.mark.parametrize("prefix", ["", "Plan: "])
+def test_nonstream_tool_call_in_thinking_filters_markup(monkeypatch, prefix):
+    """A call recovered from the thinking block must only appear in tool_calls."""
+    text = f"<think>{prefix}{TOOL_MARKUP}</think>"
+    _, client, headers = _clients(monkeypatch, text)
+    choice = client.post(
+        "/v1/chat/completions", headers=headers, json=_tool_body(text)
+    ).json()["choices"][0]
+    message = choice["message"]
+    assert choice["finish_reason"] == "tool_calls"
+    assert message["content"] is None
+    assert [call["function"]["name"] for call in message["tool_calls"]] == ["write"]
+    if prefix:
+        assert message["reasoning_content"].strip() == prefix.strip()
+    else:
+        assert "reasoning_content" not in message
 
 
 def test_endpoint_auto_preamble_recovery_marks_the_stat(monkeypatch):
