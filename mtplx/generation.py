@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Literal
@@ -18066,6 +18066,31 @@ def _nemochonk_accept_arrays(
 _nemochonk_compiled_accept = mx.compile(_nemochonk_accept_arrays)
 
 
+@mx.compile
+def _nemochonk_accept_round(
+    logits: mx.array, tokens: mx.array, q_ids: mx.array, q_probs: mx.array, draws: mx.array,
+    *captures: mx.array,
+) -> tuple[mx.array, ...]:
+    """Acceptance of a whole native round: every row of the check, one draw a draft and the last draw.
+
+    ``captures`` are the recurrent layers' ``(snapshots, conv_history)``; their
+    state after the kept rows follows the five acceptance results.
+    """
+    from .kernels.nemochonk_gdp import gdp_rollback_o1
+
+    drafts = int(tokens.size)
+    results = _nemochonk_accept_arrays(
+        logits[0].astype(mx.float32), tokens, q_ids, q_probs, draws[:drafts], draws[drafts],
+        _nc_draft_program.NATIVE_SAMPLER, True, True,
+    )
+    states: list[mx.array] = []
+    for snapshots, conv in zip(captures[::2], captures[1::2]):
+        states += gdp_rollback_o1(
+            snapshots, results[0] + 1, conv_history=conv, conv_state_len=int(conv.shape[1]) - drafts - 1
+        )
+    return (*results, *states)
+
+
 def _nemochonk_mtp_on_device_accept(
     accept_logits_2d: mx.array,
     draft_tokens: Sequence[int],
@@ -18075,8 +18100,12 @@ def _nemochonk_mtp_on_device_accept(
     u_sample: float | Sequence[float],
     *,
     need_bonus: bool,
+    done: tuple[mx.array, ...] | None = None,
 ) -> tuple[int, int | None, int | None, list[float]]:
-    """On-device full-vocab MTP/copy accept + residual/bonus draw via N9 ``nemochonk_lm_head``."""
+    """On-device full-vocab MTP/copy accept + residual/bonus draw via N9 ``nemochonk_lm_head``.
+
+    ``done`` is what ``_nemochonk_accept_round`` already gave for this round.
+    """
     drafts = len(draft_tokens)
     vocab = int(accept_logits_2d.shape[-1])
     n_rows = drafts + (1 if need_bonus else 0)
@@ -18127,7 +18156,7 @@ def _nemochonk_mtp_on_device_accept(
             else:
                 q_rows_mx.append(mx.array(np.asarray(dq, dtype=np.float32), dtype=mx.float32))
         q_probs_mx = mx.stack(q_rows_mx, axis=0)
-    accepted_n, next_tok, alpha, row_bad, draft_q_bad = accept(
+    accepted_n, next_tok, alpha, row_bad, draft_q_bad = done or accept(
         logits_f32,
         d_ids_mx if device_proposals else mx.array(draft_tokens, dtype=mx.int32),
         q_ids_mx,
@@ -23750,24 +23779,36 @@ def generate_mtpk(
         token_ids: list[int],
         *,
         after_decode: bool = False,
+        checked_rows: mx.array | None = None,
     ) -> float:
         """Commit ``token_ids`` to the draft history, which may be none.
 
         A commit with nothing to append still ends a round whose draft may
         have staged a row nothing read, so it schedules the history too.
         ``after_decode`` marks the final pending-token commit, which runs
-        after the measured decode window.
+        after the measured decode window. ``checked_rows`` are all the rows of
+        the check that kept these tokens: Nano's next rollout adds them itself.
         """
 
         nonlocal mtp_history_tokens_since_materialize, mtp_history_materialize_events
         nonlocal trace_mtp_history_append_nbytes, trace_accounting_time_s
-        nonlocal mtp_history_live_appended
+        nonlocal mtp_history_live_appended, _pending_mtp_advance
         flushed = (
             flush_pending_mtp_advance(mtp_cache, after_decode=after_decode)
             if (mtp_cache is mtp_history_cache and _pending_mtp_advance is not None)
             else 0.0
         )
         settled = flushed + settle_before_history_commit(mtp_cache, after_decode=after_decode)
+        if (
+            checked_rows is not None
+            and _nemochonk_draft_prog is not None
+            and mtp_cache is mtp_history_cache
+            and int(checked_rows.shape[1]) == speculative_depth + 1
+        ):
+            _pending_mtp_advance = _qwen4_mtp_advance.PendingMtpAdvance(
+                hidden_states, tuple(int(t) for t in token_ids), checked_rows
+            )
+            return settled
         if not token_ids:
             return settled
         if (
@@ -23802,6 +23843,8 @@ def generate_mtpk(
             mtp_history_materialize_every > 0
             and mtp_history_tokens_since_materialize >= mtp_history_materialize_every
         )
+        if _nemochonk_draft_prog is not None:
+            _nemochonk_draft_prog.drop()  # drafts started ahead are still writing behind the history
         _nc_draft_program.ensure_mtp_cache_capacity(mtp_cache, len(token_ids))
         elapsed = _append_mtp_history(
             rt,
@@ -24879,6 +24922,9 @@ def generate_mtpk(
         and mtp_position_mode == "cache"
         else None
     )
+    if _nemochonk_draft_prog is not None:
+        # However the answer ends, nothing it started is left on the GPU.
+        _ACTIVE_SMODE_STACK.get().callback(_nemochonk_draft_prog.drop)
     if (
         _draft_site_base is None
         and _nemochonk_draft_prog is not None
@@ -25294,6 +25340,17 @@ def generate_mtpk(
         and (sampler.temperature, sampler.top_p, sampler.min_p, sampler.top_k)
         == _nc_draft_program.NATIVE_SAMPLER
     )
+    # The check can follow the drafts on the GPU when nothing on the host has
+    # to see them first.
+    _nc_check_follows = (
+        _nc_keep_device_rows
+        and compiled_verify_bank is not None
+        and verify_strategy in {"capture_commit", "graphbank_capture_commit"}
+        and not _need_draft_events
+        and not _lazy_bonus_verify_enabled()
+        and not trace.enabled
+    )
+    _nc_next_u: list[float] | None = None  # the draws of drafts started a round early
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
     _pending_greedy_primary: tuple[Any, int] | None = None
@@ -28684,9 +28741,9 @@ def generate_mtpk(
                                 _draft_native_rounds += 1
                             else:
                                 _request_decline_counters["qwen4_draft_non_native"] += 1
-        _nc_greedy_rollout_preferred = bool(
+        _nc_rollout_ready = bool(
             _nemochonk_draft_prog is not None
-            and cycle_depth >= 2
+            and cycle_depth >= 1
             and mtp_cache_policy == "persistent"
             and mtp_cache is not None
             and mtp_position_offset_for_cache(mtp_cache) is None
@@ -28712,7 +28769,7 @@ def generate_mtpk(
         )
         if (
             _greedy_chain_eligible
-            and not _nc_greedy_rollout_preferred
+            and not _nc_rollout_ready
             and not _greedy_policy_metrics_from_chain
             and not _greedy_chain_used
             and not used_device_core
@@ -28875,6 +28932,7 @@ def generate_mtpk(
             and cycle_depth > 0
             and _pending_mtp_advance is not None
             and mtp_cache is mtp_history_cache
+            and not (_nc_rollout_ready and cycle_depth == speculative_depth)
         ):
             draft_time += flush_pending_mtp_advance(mtp_cache)
         _serial_draft_start = (
@@ -28925,53 +28983,61 @@ def generate_mtpk(
         if _serial_draft_start < _serial_draft_end:
             _uniform_stream.sync()
         _nc_rolled_out = False
+        _nc_open = _nc_draws = _nc_accepted = None
         _nc_device_q = None
         if (
-            _nemochonk_draft_prog is not None
+            _nc_rollout_ready
             and _serial_draft_start == 0
-            and _serial_draft_end >= 2
-            and mtp_cache_policy == "persistent"
-            and mtp_cache is not None
-            and mtp_position_offset_for_cache(mtp_cache) is None
-            and not adapter_ensemble_q
-            and draft_program is None
+            and _serial_draft_end >= 1
             and _full_step is None
-            and not combine_greedy_draft_read
-            and not target_prefix_verify
-            and not correction_cache_enabled
-            and mtp_topk_reranker is None
-            and not _draft_conf_needed
-            and draft_margin_threshold is None
-            and not wants_policy_metrics
-            and _frspec_legacy_ids is None
-            and mtp_corrector is None
-            and not online_hidden_enabled
-            and a3b_target_prefix_route is None
-            and constraint is None
-            and not _steer_active
-            and float(getattr(draft_sampler, "presence_penalty", 0.0) or 0.0) == 0.0
-            and float(getattr(draft_sampler, "frequency_penalty", 0.0) or 0.0) == 0.0
-            and float(getattr(draft_sampler, "repetition_penalty", 1.0) or 1.0) == 1.0
-            and not getattr(draft_sampler, "logit_bias", None)
         ):
             _nc_roll_started = time.perf_counter()
-            _nc_roll_u = (
-                [float(rng.random()) for _ in range(_serial_draft_end)]
-                if float(getattr(draft_sampler, "temperature", 0.0) or 0.0) > 0.0
-                else None
-            )
-            _nc_roll_res = _nemochonk_draft_prog.rollout(
+            _nc_rollout = partial(
+                _nemochonk_draft_prog.rollout,
                 draft_hidden,
                 int(next_token),
                 mtp_cache,
                 _serial_draft_end,
                 committed=len(tokens),
                 draft_sampler=draft_sampler,
-                uniforms=_nc_roll_u,
                 return_distributions=(sampler.temperature > 0),
                 device_proposals=_nc_keep_device_rows and _serial_draft_end <= 3,
+                lead=_nc_check_follows and _serial_draft_end <= 3,
             )
-            if _nc_roll_res is not None:
+            # The last round's acceptance may have started these drafts already.
+            _nc_roll_res = _nemochonk_draft_prog.claim(
+                -1 if _pending_mtp_advance is None else _pending_mtp_advance.rows, int(next_token)
+            ) or _nc_rollout(
+                uniforms=_nc_next_u or (
+                    [float(rng.random()) for _ in range(_serial_draft_end)]
+                    if float(getattr(draft_sampler, "temperature", 0.0) or 0.0) > 0.0
+                    else None
+                ),
+                resume=(
+                    None if _pending_mtp_advance is None
+                    else (_pending_mtp_advance.full_window, _pending_mtp_advance.tokens)
+                ),
+            )
+            _nc_next_u = None
+            if _pending_mtp_advance is not None:
+                if _nc_roll_res is None:
+                    draft_time += flush_pending_mtp_advance(mtp_cache)
+                else:
+                    mtp_history_live_appended += _pending_mtp_advance.rows
+                    _pending_mtp_advance = None
+            if isinstance(_nc_roll_res, _nc_draft_program.OpenRollout):
+                # The check is encoded while the GPU drafts, and starts behind
+                # it. The tokens are read when both are done.
+                _nc_open = _nc_roll_res
+                draft_time += time.perf_counter() - _nc_roll_started
+                draft_tokens.extend([-1] * _serial_draft_end)
+                draft_cache_keys.extend([None] * _serial_draft_end)
+                drafted += _serial_draft_end
+                for _ri in range(_serial_draft_end):
+                    drafted_by_depth[_ri] += 1
+                _serial_draft_steps = 1
+                _nc_rolled_out = True
+            elif _nc_roll_res is not None:
                 _nc_roll_toks, _nc_roll_dists, _nc_roll_h = _nc_roll_res
                 _nc_roll_elapsed = time.perf_counter() - _nc_roll_started
                 draft_time += _nc_roll_elapsed
@@ -29498,6 +29564,10 @@ def generate_mtpk(
                 _serial_draft_native_steps, _, _serial_site_fb_reason = _draft_site_delta(
                     _serial_dp_mark, _serial_draft_steps, _serial_dp_site
                 )
+            if _nc_open is not None:
+                # The last round may have started it, before this round's mark.
+                _serial_draft_native_steps = int(not _nc_open.declined)
+                _serial_site_fb_reason = f"native_site:{_nc_open.declined}"
             if (
                 _serial_draft_start == 0
                 and _serial_draft_native_steps >= _serial_draft_steps
@@ -29607,7 +29677,10 @@ def generate_mtpk(
                 draft_tokens[:-1] if lazy_bonus_verify else draft_tokens
             )
             verified_token_count = len(verify_input)
-            verify_input_array = None if _qwen4_round_verified else mx.array([verify_input])
+            if _nc_open is not None:
+                verify_input_array = _nc_open.window
+            else:
+                verify_input_array = None if _qwen4_round_verified else mx.array([verify_input])
         if lazy_bonus_verify:
             lazy_bonus_verify_calls += 1
         if _event_dicts_enabled:
@@ -29685,6 +29758,8 @@ def generate_mtpk(
                                 return_hidden=True,
                                 hidden_variant=base_hidden_variant,
                                 committed_count=len(tokens) - 1,
+                                # One GPU submission: drafts, check, acceptance.
+                                **({"lead": True} if _nc_open is not None else {}),
                             )
                         )
                         event["verify_route"] = (
@@ -29828,6 +29903,30 @@ def generate_mtpk(
                         hidden_variant=base_hidden_variant,
                     )
             elapsed_verify_forward = time.perf_counter() - started_forward
+        if _nc_open is not None:
+            _nc_draws = [_uniform_stream.draw() for _ in range(len(draft_tokens) + 1)]
+            # The GPU goes on to the next drafts while the host reads this
+            # round, unless the answer can end before they are checked.
+            if cycle_depth == speculative_depth and max_tokens - len(tokens) > 2 * (cycle_depth + 1):
+                _nc_next_u = [_uniform_stream.draw() for _ in range(cycle_depth)]
+            _nc_accepted, _nc_lead_s = _nemochonk_draft_prog.accept(
+                _nemochonk_accept_round, verify_logits, verify_hidden, _nc_open, _nc_draws, cache,
+                committed=len(tokens), should_stop=abort_check,
+                ahead=_nc_next_u and partial(_nc_rollout, uniforms=_nc_next_u),
+            )
+            draft_time += _nc_lead_s
+            elapsed_verify_forward = time.perf_counter() - started_forward - _nc_lead_s
+            draft_tokens[:], _nc_open_q, draft_hidden = _nc_open.read()
+            if isinstance(_nc_open_q, _nc_draft_program.DeviceProposals):
+                _nc_device_q = _nc_open_q
+            else:
+                # A draft whose odds need the host's double precision: accept there.
+                _nc_accepted = None
+                draft_probs.extend(_nc_open_q)
+            next_token = draft_tokens[-1]
+            if any(_is_stop(token, stop_token_ids) for token in draft_tokens):
+                bonus_distribution_row_needed = False
+                target_distribution_rows_needed = len(draft_tokens)
         verify_forward_time += elapsed_verify_forward
         _add_timing(event, "verify_forward", elapsed_verify_forward)
         # The rows the window is verified and sampled against. Under a grammar
@@ -30340,16 +30439,17 @@ def generate_mtpk(
                 bonus_distribution_row_needed
                 and int(accept_logits.shape[1]) >= len(_nc_drafts) + 1
             )
-            _nc_u_acc = [_uniform_stream.draw() for _ in range(len(_nc_drafts))]
-            _nc_u_smp = _uniform_stream.draw()
+            if _nc_draws is None:
+                _nc_draws = [_uniform_stream.draw() for _ in range(len(_nc_drafts) + 1)]
             _nc_nacc, _nc_corr, _nc_bonus, _nc_alphas = _nemochonk_mtp_on_device_accept(
                 accept_logits[0],
                 _nc_drafts,
                 _nc_device_q if _nc_device_q is not None else draft_probs,
                 sampler,
-                _nc_u_acc,
-                _nc_u_smp,
+                _nc_draws[:-1],
+                _nc_draws[-1],
                 need_bonus=_nc_need_bonus,
+                done=_nc_accepted,
             )
             for _nc_di, _nc_dt in enumerate(_nc_drafts):
                 _nc_acc_now = _nc_di < _nc_nacc
@@ -31052,6 +31152,7 @@ def generate_mtpk(
                             mtp_cache,
                             verify_hidden[:, : max(0, len(committed) - 1), :],
                             committed[1:],
+                            checked_rows=None if lazy_bonus_verify else verify_hidden,
                         )
             if lazy_bonus_verify:
                 started_bonus_commit_forward = time.perf_counter()
@@ -31744,6 +31845,7 @@ def generate_mtpk(
                         mtp_cache,
                         history_hidden,
                         history_tokens,
+                        checked_rows=verify_hidden if committed_from_capture else None,
                     )
         maybe_detach_dirty_state(cache_committed_token_count)
         logits, hidden = own_live_logits_hidden(

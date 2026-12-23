@@ -559,6 +559,9 @@ class Engine:
         self.validate = validate
         self._builds_refused: dict[str, int] = {}
         self._last_reason = ""
+        # The leads not yet accounted for, oldest first: whose each is, and
+        # its outputs by id, which the replay that takes them does not wait for.
+        self.leads: list[tuple[Any, dict[int, Any]]] = []
         # How a replay orders its launches on the GPU, read once.  Every form
         # computes the same bits; see DISPATCH and BARRIERS.
         dispatch = os.environ.get("MTPLX_NATIVE_ENGINE_DISPATCH", "").strip().lower()
@@ -1068,6 +1071,55 @@ class Engine:
             return None, decline
         self._maybe_lose(program)
         return outputs, ""
+
+    def lead(
+        self, program: Program, inputs: list, *, extra_refs: int = 1, owner: Any = None
+    ) -> tuple[list | None, str]:
+        """Commit a replay the next one follows on the GPU: ``(outputs, "")``.
+
+        The outputs are arrays still being computed; reading one waits for it,
+        and so does any MLX work that uses it. The next replay starts behind
+        this one without the host in between. ``owner``, a replay site, gets
+        its times when ``finish_leads`` has them.
+        """
+
+        dispatch, barriers = self._form(program)
+        reason, outputs = self._native.lead(
+            program.native, inputs, self._program_split(program), extra_refs, dispatch, barriers, self.min_run
+        )
+        decline, lost = _failure(reason, program)
+        if lost is not None:
+            raise lost
+        if decline:
+            return None, decline
+        self.leads.append((owner, {id(a): a for a in outputs}))
+        return outputs, ""
+
+    def finish_leads(self, through: Any = None) -> float:
+        """Wait for the open leads, up to the last one of ``through`` when given.
+
+        A program can run again only when its last run is finished and nothing
+        else holds that run's outputs. Returns the GPU seconds of ``through``.
+        """
+
+        owners = [owner for owner, _ in self.leads]
+        count = len(owners)
+        while through is not None and count and owners[count - 1] is not through:
+            count -= 1
+        reason = self._native.finish_leads(len(owners) - count)
+        runs = self._native.lead_runs()
+        del self.leads[: len(runs)]
+        _, lost = _failure(reason, None)
+        if lost is not None:
+            self.leads.clear()
+            raise lost
+        seconds = 0.0
+        for owner, run in zip(owners, runs):
+            if owner is not None:
+                owner.count_lead(run)
+            if owner is through:
+                seconds += int(run["gpu_ns"]) / 1e9
+        return seconds
 
     def give_up(self) -> None:
         """Stop waiting for the replay in flight, as if it had passed its bound.
