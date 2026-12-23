@@ -288,8 +288,11 @@ class PieceMemo:
         self._recent: list[tuple[list[int | str], list[int], list[int]]] = []
         _PIECE_MEMOS.add(self)
 
-    def encode(self, pieces: list[int | str]) -> tuple[list[int], list[int]]:
-        """The ids, and for every piece where its ids start (one more: the end)."""
+    def encode(
+        self, pieces: list[int | str]
+    ) -> tuple[list[int], list[int], dict[str, int]]:
+        """The ids; for every piece where its ids start (one more: the end);
+        and what was copied, as the request log's ``chat_segment_memo``."""
 
         with self._lock:
             recent = list(self._recent)
@@ -303,6 +306,9 @@ class PieceMemo:
         else:
             starts = source[2][: shared + 1]
             ids = source[1][: starts[-1]]
+        reuse = {
+            "hits": shared, "misses": len(pieces) - shared, "reused_tokens": len(ids)
+        }
         for piece in pieces[shared:]:
             if isinstance(piece, str):
                 ids += self._encode(piece)
@@ -320,7 +326,7 @@ class PieceMemo:
                 and sum(len(kept[1]) for kept in self._recent) > self.MAX_TOKENS
             ):
                 self._recent.pop(0)
-        return TokenList(ids), starts
+        return TokenList(ids), starts, reuse
 
     def clear(self) -> int:
         with self._lock:

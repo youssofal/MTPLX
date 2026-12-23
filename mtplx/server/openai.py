@@ -21835,6 +21835,7 @@ def _encode_messages_uncached(
             )
             template_observability["prefix_anchor_key"] = encoded_q4.prefix_anchor_key
             template_observability["qwen4_media_count"] = len(encoded_q4.media_items)
+            template_observability["chat_segment_memo"] = encoded_q4.reuse
             template_observability["qwen4_ordered_tool_call_ids"] = [
                 str(m["tool_call_id"])
                 for m in encoded_q4.ordered_messages
@@ -21896,17 +21897,17 @@ def _encode_messages_uncached(
             in {_TOOL_PROMPT_MODE_NATIVE, _TOOL_PROMPT_MODE_HYBRID}
             else None
         )
+        encoded_tekken = tekken.encode_chat(
+            tekken_messages,
+            tools=effective_tekken_tools,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            add_generation_prompt=add_generation_prompt,
+        )
         if template_observability is not None:
             template_observability["backend_chat_encoding"] = "tekken_v15"
-        return encode_chat_messages(
-            tokenizer,
-            tekken_messages,
-            enable_thinking=enable_thinking,
-            reasoning_effort=reasoning_effort,
-            add_generation_prompt=add_generation_prompt,
-            preserve_thinking=not strip_assistant_reasoning_history,
-            tools=effective_tekken_tools,
-        )
+            template_observability["chat_segment_memo"] = encoded_tekken.reuse
+        return encoded_tekken.token_ids
 
     # Scoped mode keeps reasoning_content on the normalized messages and
     # passes preserve_thinking=False so the template's own rolling checkpoint
