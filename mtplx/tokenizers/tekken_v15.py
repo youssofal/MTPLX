@@ -34,6 +34,8 @@ try:
 except ImportError:  # pragma: no cover - fallback when regex package absent
     _regex_mod = None
 
+from mtplx.chat_encode_cache import remembering
+
 TEKKEN_V15_VERSION = "v15"
 TEKKEN_V15_PROFILE = "n4-v6"
 TEKKEN_V15_DEFAULT_VOCAB_SIZE = 262144
@@ -260,6 +262,7 @@ class TekkenV15Tokenizer:
         self._special_split_re = re.compile(
             "(" + "|".join(re.escape(s) for s in sorted_specials) + ")"
         )
+        self._encode_text = remembering(self._encode_bpe)
 
     @property
     def sampling_defaults(self) -> dict[str, Any]:
@@ -281,8 +284,9 @@ class TekkenV15Tokenizer:
 
     def encode_plain(self, text: str) -> list[int]:
         """Encode untrusted text purely via byte-level BPE (never matches special tokens)."""
-        if not text:
-            return []
+        return self._encode_text(text)
+
+    def _encode_bpe(self, text: str) -> list[int]:
         ids: list[int] = []
         offset = self.num_special_tokens
         ranks = self._mergeable_ranks
