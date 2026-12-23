@@ -8251,6 +8251,12 @@ def forward(
         else None
     )
 
+    # An M1 or M2 runs the rows of the router and the shared expert one by one, and the fused launches add them in the
+    # order every library uses from M3 on.  There both are the library's own calls (``one_read_rows`` lets them share a
+    # read), beside the routed launches, whose pairs it runs one by one on every Mac: every bit stays the library's.
+    row_by_row = 1 < rows <= 16 and not packing.has_lut4 and one_read_rows.library_repeats_reads()
+    if row_by_row:
+        packing = packing._replace(has_shared=False)
     has_shared = bool(packing.has_shared)
     has_unfused_shared = (not has_shared) and (getattr(block, "shared_expert", None) is not None)
     if has_shared:
@@ -8759,9 +8765,12 @@ def forward(
             )
     else:
         # Launch 1: high-occupancy router logits (+ optional shared_expert_gate logit).
-        logits, shared_logits = route_logits(
-            flat_x, router_pack, sgate_pack, packing=packing, geom=geom
-        )
+        if row_by_row:
+            logits, shared_logits = block.gate(flat_x), None
+        else:
+            logits, shared_logits = route_logits(
+                flat_x, router_pack, sgate_pack, packing=packing, geom=geom
+            )
 
         # Narrow widths M <= 3 in fused mode: fold per-row softmax + top-k directly into gate+up!
         groups: Optional[ExpertGroups] = None
@@ -9427,7 +9436,7 @@ def install(
                     else:
                         want = _run_in_context(
                             launch_cuts.COMPILED,
-                            lambda a, b, c: _as_plain_decode(_stock_block_forward, block, a, b, c),
+                            lambda a, b, c: _stock_block_forward(block, a, b, c),
                             x, hyper, inject,
                         )
                     wide_fused_err: Optional[str] = None
@@ -9491,8 +9500,6 @@ def install(
                         elif launch_cuts.bits_equal(want, got):
                             if m > 16:
                                 wide_fused_route_rows.add(m)
-                        elif m <= 16 and one_read_rows.library_repeats_reads() and _lut4_outputs_close(want, got, dtype) is None:
-                            pass  # An M1's library sums these rows one at a time, this kernel as every library does from M3 on.
                         else:
                             wide_fused_err = "bit mismatch"
 

@@ -48,12 +48,12 @@ step body (the fused elementwise lowering), at 2 to 8 rows, in bfloat16 or
 float16, with unquantized mixers, on a single-die GPU of generation 15 or
 newer or an M5 Ultra (where MLX serves these projections with its wide gemv).
 A single-die M1 or M2, where MLX runs a tiled GEMM, takes the products of
-``hc_read_older_gpus`` instead, held to half a 16-bit step rather than to the
-bit. The two-die M1 to M3 Ultras keep the stock chain until they are
-measured. ``install`` proves every width it enables on this GPU against the
-compiled stock chain with the model's own weights before the first verify
-trace; a difference, a build failure or a refused thread count turns the read
-off for the process with a printed reason, and the stock chain serves.
+``hc_read_older_gpus`` instead, which add in that GEMM's order. The two-die
+M1 to M3 Ultras keep the stock chain until they are measured. ``install``
+proves every width it enables on this GPU against the compiled stock chain
+with the model's own weights before the first verify trace; a difference, a
+build failure or a refused thread count turns the read off for the process
+with a printed reason, and the stock chain serves.
 
 Rollback: ``MTPLX_QWEN4_HC_VERIFY_READ=0`` keeps the stock chain everywhere.
 """
@@ -1924,9 +1924,6 @@ def _probe_case(
         pairs.append(("inject", ref_inject.reshape(rows, hc), inject))
         if pending:
             pairs.append(("written stream", ref_written.reshape(rows, hcd), written))
-    if 2 <= rows < 16 and hc_read_older_gpus.serves(hc, width, lowrank):
-        off = [(name, hc_read_older_gpus.disagreement(want, got)) for name, want, got in pairs]
-        return next((f"{name} at {rows} rows: {why}" for name, why in off if why), None)
     checks = [mx.array_equal(_bits(want), _bits(got)) for _name, want, got in pairs]
     mx.eval(*checks)
     for (name, _want, _got), same in zip(pairs, checks):
@@ -2296,8 +2293,7 @@ def install(
     )
     print(
         f"[mtplx] hyper-connection verify read on: rows={widths}, dtype={dtype}, "
-        f"{cases} probe cases {'within half a 16-bit step of' if hc_read_older_gpus.serves(*geometry) else 'bit-equal to'} "
-        "the compiled stock chain",
+        f"{cases} probe cases bit-equal to the compiled stock chain",
         flush=True,
     )
     report.update(engagement())
