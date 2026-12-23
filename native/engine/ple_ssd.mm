@@ -35,6 +35,8 @@
 namespace mtplx_engine {
 namespace {
 
+using PleIoPool = IoPool;  // the expert reader shares its threads
+
 constexpr size_t kSmallBatchStackLimit = 512;
 constexpr size_t kSmallMincoreLimit = 512;
 constexpr uint32_t kMaxConfigurableSmallMincoreLimit = 4096;
@@ -316,7 +318,7 @@ inline void execute_pread_spans_single(
     std::string first_err;
   } shared;
 
-  IoPool::instance().parallel_for(span_count, max_workers, [&](size_t idx) noexcept {
+  PleIoPool::instance().parallel_for(span_count, max_workers, [&](size_t idx) noexcept {
     if (shared.failed.load(std::memory_order_relaxed)) {
       return;
     }
@@ -2570,7 +2572,7 @@ void PleSsdTable::execute_dequant_locked(
           std::mutex err_mu;
           std::string first_err;
         } shared;
-        IoPool::instance().parallel_for(span_count, max_workers, [&](size_t idx) noexcept {
+        PleIoPool::instance().parallel_for(span_count, max_workers, [&](size_t idx) noexcept {
           if (shared.failed.load(std::memory_order_relaxed)) {
             return;
           }
