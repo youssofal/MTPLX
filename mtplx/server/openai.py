@@ -38753,6 +38753,22 @@ class _Qwen4BatchedExecutionDriver:
                 cap = max(cap, int(getattr(entry, "pool_cap", 0) or 0))
         return cap
 
+    def draft_base(self, slot: Any) -> int:
+        """Tokens at the start of ``slot``'s conversation that its draft head does not hold.
+
+        The scheduler prices groups with it from any thread, so it takes no lock.
+        """
+        sid = int(slot.slot_id)
+        if sid in self._slot_single_mtp_caches or (
+            self._active_mtp_cache is not None and sid in self._active_slot_ids
+        ):
+            return self._slot_mtp_position_bases.get(sid, 0)
+        if slot.tokens_generated:
+            # It writes without a draft history. A new one starts where it stands.
+            return int(slot.total_context_tokens)
+        window = self._resolve_mtp_window_tokens(slot.prompt_len)
+        return max(0, int(slot.prompt_len) - window - 1) if window else 0
+
     def _reclaimable_paged_pool_bytes(self) -> tuple[int, int]:
         """Return ``(total_reclaimable_bytes, max_single_layer_transient_bytes)``."""
         for pool in [ref() for ref in self._resting_pools]:
@@ -38779,36 +38795,26 @@ class _Qwen4BatchedExecutionDriver:
         return reclaim_total, max_layer_transient
 
     def compact_active_paged_pool(self) -> int:
-        """Compact retained free pages layer-by-layer, releasing each old layer immediately."""
+        """Give the free pages of the group's pool back, layer by layer. Returns the bytes freed."""
+        return sum(self._compact_pool_layer(idx) for idx in range(len(self._active_cache or ())))
+
+    def _compact_pool_layer(self, idx: int) -> int:
+        """Replace one layer of the group's pool by a copy without free pages."""
         import mlx.core as mx
 
-        cache = self._active_cache
-        if not cache:
+        entry = self._active_cache[idx]
+        if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
             return 0
-        reclaimed_total = 0
-        for idx in range(len(cache)):
-            entry = cache[idx]
-            if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
-                entry = None
-                continue
-            if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
-                entry = None
-                continue
-            before_bytes = int(getattr(entry, "nbytes", 0) or 0)
-            compacted = entry.compact()
-            buf: Any = None
-            for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
-                buf = getattr(compacted, attr, None)
-                if buf is not None:
-                    mx.eval(buf)
-            buf = None
-            cache[idx] = compacted
-            after_bytes = int(getattr(compacted, "nbytes", 0) or 0)
-            reclaimed_total += max(0, before_bytes - after_bytes)
-            compacted = None
-            entry = None
-            _release_allocator_pool()
-        return reclaimed_total
+        before_bytes = int(entry.nbytes)
+        compacted = entry.compact()
+        for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
+            buf = getattr(compacted, attr, None)
+            if buf is not None:
+                mx.eval(buf)
+        self._active_cache[idx] = compacted
+        del entry  # the old layer goes before the next one is copied
+        _release_allocator_pool()
+        return max(0, before_bytes - int(compacted.nbytes))
 
     def _newcomer_private_prefill_floor_bytes(self, slot: Any) -> int:
         """Private KV/index allocation a newcomer must fund before merging into a paged pool."""
@@ -46247,6 +46253,7 @@ def _init_v3_scheduler_adapter(
                     "ar_cutoff_batch",
                     None,
                 ),
+                draft_base=resolved_hooks.qwen4_driver.draft_base,
             )
         return adapter
     except Exception as exc:
@@ -47541,6 +47548,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "decode_partitioned_paged_calls",
     "sessionbank_snapshot_bytes",
     "sessionbank_skipped_oversized_snapshot",
+    "session_save_skipped",
     "hardware_acceleration_eligible",
     "hardware_acceleration_confirmed",
     "prefill_route",
@@ -56646,6 +56654,8 @@ def _run_v3_scheduler_generation_dispatched(
         "server_seed": int(generation_seed),
         **v3_slot_stats,
     }
+    if "session_save_skipped" in slot.metadata:
+        raw_stats["session_save_skipped"] = slot.metadata["session_save_skipped"]
     if first_token_s is not None and finished_s is not None:
         # The scheduler timestamps the end of the first emission.
         raw_stats["decode_initial_tokens"] = initial_batch_size(token_times) or 1

@@ -2989,8 +2989,7 @@ class V3ContinuousScheduler:
                         slots, shared_pages=shared_pages, private_pages=private_pages
                     )
                     if actual_cap > est_cap:
-                        pg = max(4, int(capacity.page_size_tokens))
-                        base += (actual_cap - est_cap) * pg * capacity.bytes_per_row
+                        base += (actual_cap - est_cap) * capacity.pool_page_bytes
                 base += self._retained_extra_dense_cow_bytes_locked()
         return base
 
@@ -3013,7 +3012,7 @@ class V3ContinuousScheduler:
         if paged_before and after_slots and draining is None:
             # Free pages the pool kept cannot hold a newcomer's own bank before it joins.
             kept = self._active_paged_pool_cap_locked() - capacity._paged_pool_cap(before_slots)
-            peak += max(0, kept) * max(4, int(capacity.page_size_tokens)) * capacity.bytes_per_row
+            peak += max(0, kept) * capacity.pool_page_bytes
         if paged_before or (after_slots and capacity._uses_paged_layout(after_slots)[0]):
             peak += self._retained_extra_dense_cow_bytes_locked()
         return peak
@@ -3035,8 +3034,7 @@ class V3ContinuousScheduler:
                 if actual_cap > 0:
                     est_cap = capacity._paged_pool_cap(merged)
                     if actual_cap > est_cap:
-                        pg = max(4, int(capacity.page_size_tokens))
-                        base += (actual_cap - est_cap) * pg * capacity.bytes_per_row
+                        base += (actual_cap - est_cap) * capacity.pool_page_bytes
                 base += self._retained_extra_dense_cow_bytes_locked()
         return base
 
@@ -4989,36 +4987,12 @@ class V3ContinuousScheduler:
             joining = [s for s in cohort if s.decode_rounds_run == 0]
         if not joining:
             return [], False, 0
-        merging_cohort, _, isolated_cohort = capacity._partition_ar_sampler_slots(cohort)
-        cohort_uses_paged, _ = capacity._uses_paged_layout(cohort)
-        if not cohort_uses_paged:
-            cohort_id_set = {id(s) for s in cohort}
-            other_active = [s for s in active if id(s) not in cohort_id_set]
-            if isolated_cohort and len(merging_cohort) >= 2:
-                join_peak = (
-                    Qwen4BatchCapacity.peak(
-                        capacity,
-                        merging_cohort,
-                        serial=self._serial_peer,
-                        serial_rows=self._serial_rows,
-                        draining=None,
-                    )
-                    + sum(
-                        capacity.slot_reserved_bytes(s)
-                        for s in (*isolated_cohort, *other_active)
-                    )
-                )
-            else:
-                join_peak = (
-                    Qwen4BatchCapacity.peak(
-                        capacity,
-                        cohort,
-                        serial=self._serial_peer,
-                        serial_rows=self._serial_rows,
-                        draining=None,
-                    )
-                    + sum(capacity.slot_reserved_bytes(s) for s in other_active)
-                )
+        if not capacity._uses_paged_layout(cohort)[0]:
+            # At most one of them can share a round: nobody merges.
+            cohort_ids = {id(s) for s in cohort}
+            join_peak = Qwen4BatchCapacity.peak(
+                capacity, cohort, serial=self._serial_peer, serial_rows=self._serial_rows,
+            ) + sum(capacity.slot_reserved_bytes(s) for s in active if id(s) not in cohort_ids)
             return joining, False, join_peak
         merged = self._qwen4_merged_slots_locked(active)
         join_peak = (
