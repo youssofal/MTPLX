@@ -351,7 +351,9 @@ class _Bank:
         return SimpleNamespace(prefix_len=len(kw["token_ids"]))
 
 
-def test_an_answer_that_ends_beside_others_is_saved_without_a_pass_of_the_model(driver, cost, monkeypatch) -> None:
+def _ending(driver):
+    """Two agents write, and the second reaches its limit."""
+
     from mtplx.engine.contracts import StopReason
 
     for sid in (1, 2):
@@ -368,6 +370,27 @@ def test_an_answer_that_ends_beside_others_is_saved_without_a_pass_of_the_model(
         committed_tokens=prompt + answer[:-1], last_logits=mx.zeros((1, 1, 16)), pending_widened=mx.zeros((1, 1, 8)),
         session_bank_identity={"mtp_history_policy": "committed"},
     )
+    return slot, state, answer
+
+
+def test_a_save_that_fails_costs_only_the_saved_chat(driver, monkeypatch) -> None:
+    slot, state, _ = _ending(driver)
+    real = q4.extract_qwen4_slot_cache
+
+    def fail(*_a, **_k):
+        raise MemoryError("no room")
+
+    monkeypatch.setattr(q4, "extract_qwen4_slot_cache", fail)
+    driver.free_slot_state_fn(state)
+    monkeypatch.setattr(q4, "extract_qwen4_slot_cache", real)
+    assert slot.metadata["session_save_skipped"] == "no room" and "_final_state" not in slot.metadata
+    assert driver._active_slot_ids == (1,)
+    assert _same(driver._active_cache[0].extract_slot(0), _bank(1000, 10)) and not driver._active_cache[0]._held
+    assert driver._active_mtp_cache[0].offsets == [999]
+
+
+def test_an_answer_that_ends_beside_others_is_saved_without_a_pass_of_the_model(driver, cost) -> None:
+    slot, state, answer = _ending(driver)
     cost.waits = 0
     driver.free_slot_state_fn(state)
     assert cost.waits == 0 and driver._active_slot_ids == (1,)

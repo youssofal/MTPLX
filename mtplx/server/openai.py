@@ -45346,7 +45346,18 @@ class _Qwen4BatchedExecutionDriver:
                     # The pressure path funded compact survivors only.
                     self._retain_cohort((), park=True)
                 else:
-                    self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=publish)
+                    others = tuple(i for i in self._active_slot_ids if i != sid)
+                    try:
+                        self._retain_cohort(others, park=publish)
+                    except Exception as exc:
+                        if not publish:
+                            raise
+                        # The others go on, and this chat's next turn is read again.
+                        publish = False
+                        LOGGER.warning("Qwen4 chat not saved, its next turn is read again: %s", exc)
+                        if slot_ref is not None:
+                            slot_ref.metadata["session_save_skipped"] = str(exc)
+                        self._retain_cohort(others)
             others_write = bool(self._active_slot_ids)
             slot_cache = self._slot_single_caches.pop(sid, None)
             slot_mtp_cache = self._slot_single_mtp_caches.pop(sid, None)
