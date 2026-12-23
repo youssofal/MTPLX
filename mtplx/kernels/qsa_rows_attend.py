@@ -596,12 +596,12 @@ def _library_source_paged(loop_barrier: bool = True) -> str:
 def _built_rows(rows: int) -> int:
     """The row count a kernel is built for; 0 takes it from the input and serves every count.
 
-    Only the arithmetic of positions uses it. Rounds have up to 16 rows, few counts, met before
-    anyone waits. A prompt's last 17 to 32 rows come in any count, and building the two kernels
-    again for each held the first word by 0.4 s.
+    Only the arithmetic of positions uses it. Rounds check 4 or 8 rows and keep a build each.
+    The end of a prompt has any count: M5 brings 17 to 32 rows here, M1 to M4 2 to 32, and
+    building both kernels again for a new count held the first word by 0.4 s.
     """
 
-    return rows if rows <= 16 else 0
+    return rows if rows in (4, 8) else 0
 
 
 @lru_cache(maxsize=None)

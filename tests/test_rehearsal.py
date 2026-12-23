@@ -269,7 +269,7 @@ def test_an_idle_rehearsal_reads_a_long_and_a_short_piece_of_prompt():
 
 
 def test_a_prompt_of_any_short_length_asks_for_the_same_kernels(monkeypatch):
-    """The 17 to 32 last rows of a prompt: one build of the two sparse attention kernels."""
+    """The last rows of a prompt: one build of the two sparse attention kernels."""
     from mtplx.kernels import qsa_rows_attend
 
     asked = []
@@ -294,7 +294,7 @@ def test_a_prompt_of_any_short_length_asks_for_the_same_kernels(monkeypatch):
         return tuple(asked)
 
     try:
-        assert ask(17) == ask(23) == ask(32)
+        assert ask(3) == ask(17) == ask(23) == ask(32)
         assert all("uint ROWS = uint(" in source and "ROWS =" not in header for _, header, source in ask(24))
         assert ask(4) != ask(8) and "ROWS = 8u" in ask(8)[0][1]  # a round keeps its own
     finally:
