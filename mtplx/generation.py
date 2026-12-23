@@ -8175,6 +8175,7 @@ def select_exact_prefix_source(
                     "policy_fingerprint": policy_fingerprint,
                     "near_prefix": False,
                     "require_mtp_history": require_mtp_history,
+                    "returning": True,
                 }
                 if require_block_draft_ring:
                     _plan_kwargs["require_block_draft_ring"] = True

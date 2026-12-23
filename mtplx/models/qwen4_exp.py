@@ -49,7 +49,7 @@ import weakref
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import mlx.core as mx
 
@@ -70,6 +70,7 @@ from mlx_lm.models.qwen3_next import (
 from mtplx import moe_sorted_gather, nax_detect
 from mtplx.backends import fences as _fences
 from mtplx.attention_context import current_attention_phase
+from mtplx.batching.layer_slices import LayerSlices, current_slices, run_to_end
 from mtplx.compile_state import compiled_step_body, in_compiled_step_body
 from mtplx.kernels import hc_verify_read
 from mtplx.kernels.launch_cuts import traced_body as _launch_cuts_traced_body
@@ -7464,6 +7465,8 @@ class BatchedQSACache:
             new_v[:, :, :cur, :] = self.values
         self.keys = new_k
         self.values = new_v
+        if cur > 0:
+            mx.eval(new_k, new_v)  # the old copy goes before the next layer grows
 
     def _ensure_raw_capacity(self, needed: int, raw: mx.array) -> None:
         cur = 0 if self.raw_keys is None else int(self.raw_keys.shape[1])
@@ -7475,6 +7478,8 @@ class BatchedQSACache:
         if self.raw_keys is not None and cur > 0:
             grown[:, :cur, :] = self.raw_keys
         self.raw_keys = grown
+        if cur > 0:
+            mx.eval(grown)
 
     def _ensure_pooled_capacity(self, needed_blocks: int, blocks: mx.array) -> None:
         cur = 0 if self.pooled is None else int(self.pooled.shape[1])
@@ -7853,6 +7858,47 @@ def attach_qsa_cow_pages(
     return aligned_tokens
 
 
+def _page_runs(pids: Sequence[int]) -> list[tuple[int, int, int]]:
+    """``(first position, first page, pages)`` of every stretch of neighbouring pages.
+
+    A context's pages mostly sit side by side, so a stretch moves as one copy.
+    Page by page, an 80K-token context is 13,000 copies.
+    """
+
+    runs: list[tuple[int, int, int]] = []
+    for at, pid in enumerate(pids):
+        if runs and pid == runs[-1][1] + runs[-1][2]:
+            first, start, n = runs[-1]
+            runs[-1] = (first, start, n + 1)
+        else:
+            runs.append((at, pid, 1))
+    return runs
+
+
+def _pages_to_rows(pool: mx.array, pids: Sequence[int]) -> mx.array:
+    """The rows ``[..., T, D]`` that ``pids`` of a pool ``[P, ..., per_page, D]`` hold, copied out of it."""
+
+    lead, (per_page, width) = pool.shape[1:-2], pool.shape[-2:]
+    parts = [mx.moveaxis(pool[pid : pid + n], 0, -3) for _, pid, n in _page_runs(pids)]
+    rows = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=-3)
+    return mx.contiguous(rows).reshape(*lead, len(pids) * per_page, width)
+
+
+def _rows_into_pages(pool: mx.array, pids: Sequence[int], rows: mx.array) -> None:
+    """Write rows ``[..., T, D]`` into ``pids`` of a pool ``[P, ..., per_page, D]``."""
+
+    lead, (per_page, width) = pool.shape[1:-2], pool.shape[-2:]
+    total = int(rows.shape[-2])
+    for at, pid, n in _page_runs(pids[: (total + per_page - 1) // per_page]):
+        start = at * per_page
+        full = min(n, (total - start) // per_page)
+        if full > 0:
+            whole = rows[..., start : start + full * per_page, :].reshape(*lead, full, per_page, width)
+            pool[pid : pid + full] = mx.moveaxis(whole, -3, 0)
+        if full < n:
+            pool[pid + full, ..., : total - start - full * per_page, :] = rows[..., start + full * per_page :, :]
+
+
 def _bucket_pool_cap(needed: int, *, min_bucket: int = 64) -> int:
     """Round paged pool capacity up in bounded 64-page steps (matching admission pricing)."""
     from mtplx.batching.admission import qwen4_paged_pool_cap
@@ -8125,6 +8171,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                 grown[:cur] = self.pooled_pages
             self.pooled_pages = grown
         self._pool_cap = new_cap
+        if cur > 0:
+            mx.eval(qwen4_cache_arrays(self))  # the old copy goes before the next layer grows
 
     def _ensure_buffer_shapes(
         self,
@@ -8173,6 +8221,12 @@ class PagedBatchedQSACache(BatchedQSACache):
             self._shared_key_to_pid[shared_key] = pid
             self._pid_to_shared_key[pid] = shared_key
         return pid
+
+    def _alloc_private_pages(self, count: int) -> list[int]:
+        """``count`` writable pages, in ascending order so a context lands in few runs."""
+
+        self._free_pages.sort(reverse=True)
+        return sorted(self._alloc_page(immutable=False) for _ in range(count))
 
     def _release_page_ref(self, pid: int) -> None:
         if pid < 0 or pid >= len(self._page_refcounts):
@@ -8417,34 +8471,27 @@ class PagedBatchedQSACache(BatchedQSACache):
                 self.pooled_pages[pid] = pg_obj.pooled
                 slot_pages.append(pid)
 
+        # Rows ahead of the private pages: a parked slot holds only what follows its shared prefix.
         tail_only = bool(getattr(src, "_cow_parked_tail_only", False))
-        prefix_toks = n_shared * pg
-        prefix_blks = n_shared * bpp
+        held_toks, held_blks = (n_shared * pg, n_shared * bpp) if tail_only else (0, 0)
         total_pages = (off + pg - 1) // pg if off > 0 else 1
-        for lp in range(n_shared, total_pages):
-            pid = self._alloc_page(immutable=False)
-            self._ensure_buffer_shapes(
-                k_sample=k_s,
-                v_sample=v_s,
-                raw_sample=r_s,
-                pooled_sample=p_s,
-            )
-            t0 = (lp * pg - prefix_toks) if tail_only else (lp * pg)
-            t1 = min((off - prefix_toks) if tail_only else off, t0 + pg)
-            n_tok = max(0, t1 - t0)
-            if n_tok > 0:
-                if k_s is not None and self.k_pages is not None:
-                    self.k_pages[pid, :, :n_tok, :] = k_s[0, :, t0:t1, :]
-                if v_s is not None and self.v_pages is not None:
-                    self.v_pages[pid, :, :n_tok, :] = v_s[0, :, t0:t1, :]
-                if r_s is not None and self.raw_pages is not None:
-                    self.raw_pages[pid, :n_tok, :] = r_s[0, t0:t1, :]
-            b0 = (lp * bpp - prefix_blks) if tail_only else (lp * bpp)
-            b1 = min((nb - prefix_blks) if tail_only else nb, b0 + bpp)
-            n_blk = max(0, b1 - b0)
-            if n_blk > 0 and p_s is not None and self.pooled_pages is not None:
-                self.pooled_pages[pid, :n_blk, :] = p_s[0, b0:b1, :]
-            slot_pages.append(pid)
+        private = self._alloc_private_pages(total_pages - n_shared)
+        self._ensure_buffer_shapes(
+            k_sample=k_s,
+            v_sample=v_s,
+            raw_sample=r_s,
+            pooled_sample=p_s,
+        )
+        for pool, rows, per_page, end, held in (
+            (self.k_pages, k_s, pg, off, held_toks),
+            (self.v_pages, v_s, pg, off, held_toks),
+            (self.raw_pages, r_s, pg, off, held_toks),
+            (self.pooled_pages, p_s, bpp, nb, held_blks),
+        ):
+            start = n_shared * per_page
+            if rows is not None and pool is not None and end > start:
+                _rows_into_pages(pool, private, rows[0, ..., start - held : end - held, :])
+        slot_pages.extend(private)
         self._slot_pages[slot_idx] = slot_pages
         self._invalidate_page_table()
 
@@ -8617,10 +8664,8 @@ class PagedBatchedQSACache(BatchedQSACache):
                 tail_blks = max(0, nb - n_shared * bpp)
                 if self.k_pages is not None and self.v_pages is not None:
                     if tail_toks > 0 and priv_pids:
-                        k_parts = [self.k_pages[p] for p in priv_pids]
-                        v_parts = [self.v_pages[p] for p in priv_pids]
-                        out.kv.keys = mx.concatenate(k_parts, axis=1)[None, :, :tail_toks, :]
-                        out.kv.values = mx.concatenate(v_parts, axis=1)[None, :, :tail_toks, :]
+                        out.kv.keys = _pages_to_rows(self.k_pages, priv_pids)[None, :, :tail_toks, :]
+                        out.kv.values = _pages_to_rows(self.v_pages, priv_pids)[None, :, :tail_toks, :]
                     else:
                         hkv = int(self.k_pages.shape[1])
                         kd = int(self.k_pages.shape[3])
@@ -8630,16 +8675,16 @@ class PagedBatchedQSACache(BatchedQSACache):
                     out.kv.offset = off
                 if self.raw_pages is not None:
                     if tail_toks > 0 and priv_pids:
-                        r_parts = [self.raw_pages[p] for p in priv_pids]
-                        out.raw_keys = mx.concatenate(r_parts, axis=0)[None, :tail_toks, :]
+                        out.raw_keys = _pages_to_rows(self.raw_pages, priv_pids)[None, :tail_toks, :]
                     else:
                         d_idx = int(self.raw_pages.shape[2])
                         out.raw_keys = mx.zeros((1, 0, d_idx), dtype=self.raw_pages.dtype)
                 if self.pooled_pages is not None:
                     if tail_blks > 0 and priv_pids:
                         n_priv_blk_pg = (tail_blks + bpp - 1) // bpp
-                        p_parts = [self.pooled_pages[p] for p in priv_pids[:n_priv_blk_pg]]
-                        out.pooled = mx.concatenate(p_parts, axis=0)[None, :tail_blks, :]
+                        out.pooled = _pages_to_rows(self.pooled_pages, priv_pids[:n_priv_blk_pg])[
+                            None, :tail_blks, :
+                        ]
                     else:
                         d_idx = int(self.pooled_pages.shape[2])
                         out.pooled = mx.zeros((1, 0, d_idx), dtype=self.pooled_pages.dtype)
@@ -8648,18 +8693,14 @@ class PagedBatchedQSACache(BatchedQSACache):
                 out._cow_parked_tail_only = True
             else:
                 if self.k_pages is not None and self.v_pages is not None:
-                    k_parts = [self.k_pages[p] for p in used_pids]
-                    v_parts = [self.v_pages[p] for p in used_pids]
-                    out.kv.keys = mx.concatenate(k_parts, axis=1)[None, :, :off, :]
-                    out.kv.values = mx.concatenate(v_parts, axis=1)[None, :, :off, :]
+                    out.kv.keys = _pages_to_rows(self.k_pages, used_pids)[None, :, :off, :]
+                    out.kv.values = _pages_to_rows(self.v_pages, used_pids)[None, :, :off, :]
                     out.kv.offset = off
                 if self.raw_pages is not None:
-                    r_parts = [self.raw_pages[p] for p in used_pids]
-                    out.raw_keys = mx.concatenate(r_parts, axis=0)[None, :off, :]
+                    out.raw_keys = _pages_to_rows(self.raw_pages, used_pids)[None, :off, :]
                 if nb > 0 and self.pooled_pages is not None:
                     n_pg_blk = (nb + bpp - 1) // bpp
-                    p_parts = [self.pooled_pages[p] for p in pids[:n_pg_blk]]
-                    out.pooled = mx.concatenate(p_parts, axis=0)[None, :nb, :]
+                    out.pooled = _pages_to_rows(self.pooled_pages, pids[:n_pg_blk])[None, :nb, :]
                     out.pooled_len = nb
                     out.pooled_f32_t = None
         out.indexer_budget = self.indexer_budget
@@ -8905,6 +8946,38 @@ class PagedBatchedQSACache(BatchedQSACache):
                 peak = max(peak, accum_out + out_b)
             accum_out += out_b
         return peak
+
+
+def qwen4_cache_arrays(entry: Any) -> list[mx.array]:
+    """Every array one layer of a request's or a group's cache holds."""
+    if getattr(entry, "is_paged", False):
+        arrays = (entry.k_pages, entry.v_pages, entry.raw_pages, entry.pooled_pages)
+    elif hasattr(entry, "kv") or getattr(entry, "is_batched_qsa", False):
+        packed = getattr(entry, "kv_i8", None)
+        kv = getattr(entry, "kv", entry)
+        rows = (kv.keys, kv.values) if packed is None else packed.leaves()
+        arrays = (*rows, entry.raw_keys, entry.pooled)
+    else:
+        arrays = getattr(entry, "state", ())
+    return [a for a in arrays if a is not None]
+
+
+def regroup_by_layer(change: Callable[..., list[Any]], *sources: list[Any]) -> list[list[Any]]:
+    """Rebuild caches one layer at a time and empty ``sources`` on the way.
+
+    ``change`` gets one layer of every source, each as a list of one entry, and returns
+    that layer of every new cache. The source is let go before its layer is computed, so pages
+    that stay are written in place, and requests that join, leave or split a group never hold
+    more than one layer twice.
+    """
+    layers = []
+    for i in range(len(sources[0])):
+        made = change(*([source[i]] for source in sources))
+        for source in sources:
+            source[i] = None
+        mx.eval([a for entry in made for a in qwen4_cache_arrays(entry)])
+        layers.append(made)
+    return [list(cache) for cache in zip(*layers)]
 
 
 def _merge_arrays_caches(caches: Sequence[ArraysCache]) -> ArraysCache:
@@ -16506,10 +16579,24 @@ class Qwen4ExpTextModel(nn.Module):
         return take_boundary_captures(cache)
 
     def __call__(self, inputs, cache=None, input_embeddings=None, taps=None):
+        return run_to_end(self.forward_steps(inputs, cache, input_embeddings, taps))
+
+    def forward_steps(self, inputs, cache=None, input_embeddings=None, taps=None):
+        """The forward as a generator. It yields only where ``LayerSlices`` pauses a prompt read."""
+
         if qwen4_opdiet_enabled("rope"):
             with _rope_table_scope():
-                return self._forward(inputs, cache, input_embeddings, taps)
-        return self._forward(inputs, cache, input_embeddings, taps)
+                return (yield from self._forward(inputs, cache, input_embeddings, taps))
+        return (yield from self._forward(inputs, cache, input_embeddings, taps))
+
+    def _prompt_slices(self, rows: int) -> LayerSlices | None:
+        """The pauses asked of this forward, or None: only prompt reads pause."""
+
+        slices = current_slices()
+        if slices is None or current_attention_phase() != "prefill" or in_compiled_step_body():
+            return None
+        slices.begin(rows, [layer.is_linear for layer in self.layers])
+        return slices
 
     def _maybe_extend_hc_batched_verify(self, dtype: Any, total_rows: int) -> None:
         if (
@@ -16616,6 +16703,7 @@ class Qwen4ExpTextModel(nn.Module):
                 )
                 last = len(self.layers) - 1
                 total_rows = int(h.shape[0]) * int(h.shape[1])
+                slices = self._prompt_slices(total_rows)
                 defer_active = (
                     _deferred_combine_enabled()
                     and _is_gpu_metal_context()
@@ -16653,7 +16741,8 @@ class Qwen4ExpTextModel(nn.Module):
                         and getattr(next_layer, "ple", None) is not None
                     )
                     capture_needed = taps is not None and index in taps
-                    midloop_flush = bool(
+                    pause = slices is not None and slices.ends_at(index)
+                    midloop_flush = pause or bool(
                         midloop and index < last and (index + 1) % midloop == 0
                     )
                     layer_is_base = _layer_supports_deferred_combine(layer)
@@ -16729,7 +16818,12 @@ class Qwen4ExpTextModel(nn.Module):
                         )
                         if not next_can_reuse:
                             taps[index] = h
-                    if midloop_flush:
+                    if pause:
+                        mx.eval(h, *_midloop_state_arrays(cache[slices.first : index + 1]))
+                        slices.close()
+                        yield
+                        slices.reopen()
+                    elif midloop_flush:
                         flush_fn = mx.eval if midloop_sync else mx.async_eval
                         flush_fn(
                             h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
@@ -16758,11 +16852,14 @@ class Qwen4ExpTextModel(nn.Module):
         spans: Sequence[tuple[int, int] | PackedPrefillSpan],
         caches: Sequence[Sequence[Any]],
     ) -> mx.array:
-        """Concatenated multi-request prefill returning pre-mixer widened stream ``[1, T_total, hc*H]``."""
+        """Concatenated multi-request prefill returning pre-mixer widened stream ``[1, T_total, hc*H]``.
+
+        A generator, like ``forward_steps``.
+        """
         if qwen4_opdiet_enabled("rope"):
             with _rope_table_scope():
-                return self._forward_packed_prefill(token_ids_1d, spans, caches)
-        return self._forward_packed_prefill(token_ids_1d, spans, caches)
+                return (yield from self._forward_packed_prefill(token_ids_1d, spans, caches))
+        return (yield from self._forward_packed_prefill(token_ids_1d, spans, caches))
 
     def _forward_packed_prefill(
         self,
@@ -16805,6 +16902,7 @@ class Qwen4ExpTextModel(nn.Module):
             midloop and _prefill_midloop_sync_required(kv_offset=max_kv_offset)
         )
         last = n_layers - 1
+        slices = self._prompt_slices(t_total)
         defer_active = (
             _deferred_combine_enabled()
             and _is_gpu_metal_context()
@@ -16825,7 +16923,10 @@ class Qwen4ExpTextModel(nn.Module):
             next_has_ple = (
                 next_layer is not None and getattr(next_layer, "ple", None) is not None
             )
-            midloop_flush = bool(midloop and index < last and (index + 1) % midloop == 0)
+            pause = slices is not None and slices.ends_at(index)
+            midloop_flush = pause or bool(
+                midloop and index < last and (index + 1) % midloop == 0
+            )
             layer_is_base = _layer_supports_deferred_combine(layer)
             can_defer = (
                 defer_active
@@ -16849,11 +16950,17 @@ class Qwen4ExpTextModel(nn.Module):
             else:
                 h, pending = out_l, None
             if midloop_flush:
-                flush_fn = mx.eval if midloop_sync else mx.async_eval
+                first = slices.first if pause else index + 1 - midloop
                 state_arrs: list[Any] = []
                 for c in caches:
-                    state_arrs.extend(_midloop_state_arrays(c[index + 1 - midloop : index + 1]))
-                flush_fn(h, *state_arrs)
+                    state_arrs.extend(_midloop_state_arrays(c[first : index + 1]))
+                if pause:
+                    mx.eval(h, *state_arrs)
+                    slices.close()
+                    yield
+                    slices.reopen()
+                else:
+                    (mx.eval if midloop_sync else mx.async_eval)(h, *state_arrs)
         if pending is not None:
             h = _hyper_residual_write(h, *pending)
             pending = None
@@ -17696,6 +17803,18 @@ class TextModel(nn.Module):
         # away 128 times per 262K cold prefill — the #393 audit receipt).
         # taps: see Qwen4ExpTextModel._forward.
         out = self.model(inputs, cache, input_embeddings, taps=taps)
+        return self._head(out, return_hidden, emit_logits, logits_keep)
+
+    def read_steps(self, inputs, cache, *, input_embeddings=None, emit_logits: bool = True):
+        """Read one prompt chunk, pausing where ``LayerSlices`` says.
+
+        Generator form of ``__call__``. Returns the last row's logits, or None for a chunk
+        that only fills the cache.
+        """
+        out = yield from self.model.forward_steps(inputs, cache, input_embeddings)
+        return self._head(out, False, emit_logits, 1)
+
+    def _head(self, out, return_hidden: bool, emit_logits: bool, logits_keep: int):
         if not emit_logits:
             return (None, self.model._last_widened) if return_hidden else None
         if logits_keep:
@@ -17724,7 +17843,7 @@ class TextModel(nn.Module):
     ):
         """Packed multi-request prefill computing LM-head logits ONLY on final-chunk spans.
 
-        Returns ``logits_by_span`` (list of ``[1, 1, V]`` or ``None`` for non-final spans),
+        A generator: it pauses where ``LayerSlices`` says and returns ``logits_by_span`` (list of ``[1, 1, V]`` or ``None`` for non-final spans),
         or ``(logits_by_span, widened_by_span)`` when ``return_hidden=True``.
         """
         span_pairs: list[tuple[int, int]] = []
@@ -17739,7 +17858,7 @@ class TextModel(nn.Module):
         if is_final is not None and len(is_final) != len(span_pairs):
             raise ValueError(f"is_final length {len(is_final)} != spans length {len(span_pairs)}")
 
-        widened = self.model.forward_packed_prefill(token_ids_1d, spans, caches)
+        widened = yield from self.model.forward_packed_prefill(token_ids_1d, spans, caches)
         final_slots = [idx for idx, fin in enumerate(final_flags) if fin]
         logits_by_span: list[Optional[mx.array]] = [None] * len(span_pairs)
         if final_slots:
@@ -18084,6 +18203,11 @@ class Model(nn.Module):
             hidden_variant=hidden_variant,
             emit_logits=emit_logits,
             logits_keep=logits_keep,
+        )
+
+    def read_steps(self, inputs, cache, *, input_embeddings=None, emit_logits: bool = True):
+        return self.language_model.read_steps(
+            inputs, cache, input_embeddings=input_embeddings, emit_logits=emit_logits
         )
 
     @property

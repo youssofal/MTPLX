@@ -53,7 +53,6 @@ from .state import (
     preset_config,
 )
 from .v3_scheduler import (
-    DEFAULT_MAX_DECODE_PAUSE_S,
     DEFAULT_MIN_COALESCE_PREFIX_TOKENS,
     DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS,
     DEFAULT_TARGET_CB_MS,
@@ -91,7 +90,6 @@ __all__ = [
     "BatchSchedulerStats",
     "CowPrefixStore",
     "CowSlotView",
-    "DEFAULT_MAX_DECODE_PAUSE_S",
     "DEFAULT_MIN_COALESCE_PREFIX_TOKENS",
     "DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS",
     "DEFAULT_TARGET_CB_MS",

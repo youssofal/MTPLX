@@ -45,6 +45,7 @@ from fastapi.testclient import TestClient
 import mtplx.engine_session as engine_session
 import mtplx.pi as pi_mod
 import mtplx.server.openai as srv
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import (
     Qwen4SlotExecutionState,
@@ -94,6 +95,9 @@ class _TinyHybridModel:
     def history(self, hidden: Any, embeddings: Any, cache: list[Any]) -> None:
         kv = cache[0].kv
         kv.update_and_fetch(hidden[:, None], embeddings[:, None])
+
+    def read_steps(self, x: Any, cache: list[Any], *, input_embeddings: Any = None, emit_logits: bool = True) -> Any:
+        return read_in_one_go(self, x, cache, input_embeddings)
 
     def __call__(
         self, x: Any, cache: list[Any], input_embeddings: Any = None
@@ -2778,17 +2782,17 @@ def test_solo_decode_elapsed_repayment_excludes_prefill_and_peer_work_and_preser
     class _FakeScheduler:
         def __init__(self) -> None:
             self.hooks = SimpleNamespace(qwen4_concurrency_gate=None)
-            self.config = SimpleNamespace(max_decode_pause_s=0.1)
             self.stats = SimpleNamespace(decode_rounds=0)
-            self._decode_ready: list[Any] = []
-            self._prefill: list[Any] = []
 
         def has_pending_work(self) -> bool:
             events.append(("has_pending_work", None))
             return has_pending[0]
 
-        def credit_external_decode(self, dt: float) -> None:
-            events.append(("credit_external_decode", dt))
+        def has_waiting_read(self) -> bool:
+            return False
+
+        def record_external_decode(self, dt: float) -> None:
+            events.append(("record_external_decode", dt))
             credited.append(dt)
 
     sched = _FakeScheduler()
@@ -2802,7 +2806,8 @@ def test_solo_decode_elapsed_repayment_excludes_prefill_and_peer_work_and_preser
             return owner_work[0]
 
         def pump_step(self, **_kw: Any) -> bool:
-            events.append(("pump_step", getattr(srv._SERIAL_V3_YIELD_TLS, "solo_decoding", False)))
+            events.append(("pump_step", None))
+            sched.stats.decode_rounds += 1
             return True
 
     class _FakeOwnerSched:
@@ -2847,9 +2852,8 @@ def test_solo_decode_elapsed_repayment_excludes_prefill_and_peer_work_and_preser
     assert ran == 2
     assert credited == [0.042]
     names = [e[0] for e in events]
-    assert names.index("yield_to_higher_priority") < names.index("credit_external_decode")
-    assert names.index("credit_external_decode") < names.index("pump_step")
-    assert ("pump_step", True) in events
+    assert names.index("yield_to_higher_priority") < names.index("record_external_decode")
+    assert names.index("record_external_decode") < names.index("pump_step")
 
     # Guard 4: prefill_elapsed_s > 0 NEVER credits external decode!
     credited.clear()
@@ -3215,7 +3219,6 @@ def test_reverse_prefill_feedback_and_suspended_solo_session_id(monkeypatch):
     class _FeedbackScheduler:
         def __init__(self) -> None:
             self.hooks = hooks
-            self.config = SimpleNamespace(max_decode_pause_s=0.1)
             self.stats = SimpleNamespace(decode_rounds=0)
             self._decode_ready: list[Any] = []
             self._prefill: list[Any] = []
@@ -3262,6 +3265,12 @@ def test_reverse_prefill_feedback_and_suspended_solo_session_id(monkeypatch):
         def record_external_decode(self, dt: float) -> float:
             decode_samples.append(dt)
             return 0.0
+
+        def read_budget_s(self) -> float:
+            return 0.0
+
+        def has_waiting_read(self) -> bool:
+            return False
 
     sched = _FeedbackScheduler()
 
@@ -3597,6 +3606,9 @@ def test_v3_winning_partial_ssd_checkpoint_beats_shared_ram_prefix_and_fallback(
 
             def make_cache(self) -> list[Any]:
                 return [QSACache(4), QSACache(4), ArraysCache(size=2)]
+
+            def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+                return read_in_one_go(self, x, cache, input_embeddings)
 
             def __call__(self, x: Any, cache: Any, **_kw: Any) -> Any:
                 self.seen.append(

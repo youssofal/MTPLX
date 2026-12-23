@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.v3_scheduler import (
     Qwen4SlotExecutionState, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig,
 )
@@ -90,6 +91,9 @@ class _BatchedRows(_Rows):
         active_cache[0].trim_slots([int(verified_tokens) - int(k) for k in keep_tokens_per_slot])
         self._set_gdn(active_cache)
         return True
+
+    def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+        return read_in_one_go(self, x, cache, input_embeddings)
 
     def __call__(self, x, cache, input_embeddings=None):
         self.calls.append(int(x.shape[1]))

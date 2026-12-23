@@ -23,10 +23,13 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx import memory_plan as mp
 from mtplx.batching.mtp_group_planner import (
+    GROUP_CHECK_ROWS,
     PARK_MAX_STEPS,
     PARK_MIN_STEPS,
+    PLAIN_FROM_STREAMS,
     MtpGroupPlanner,
     ParkMemory,
     cohort_size_bucket,
@@ -647,8 +650,8 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         pm.record_comparison("qwen4-35b-q8", 8, mtp_tok_s=80.0, ar_tok_s=100.0)
     assert pm.snapshot()[("qwen4-35b-q8", 8)]["park_duration"] == PARK_MAX_STEPS == 4096
 
-    # 4B. Planner integrates ParkMemory + default AR cutoffs (Q8: B>=6, Q4: B>=8) while
-    # leaving B=1..4 speculative MTP untouched.
+    # 4B. A group drafts while its drafts fit the rows the expert step reads at the low price, on every
+    # pack: three each up to four streams, one each up to eight. From nine it writes plainly.
     def _make_driver_with_bits(bits: int) -> Any:
         drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
         drv._lock = threading.RLock()
@@ -670,7 +673,7 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         drv._warmed_mtp_shapes = set()
         drv.mtp_planner = MtpGroupPlanner(
             model_id=drv._planner_model_id(),
-            ar_cutoff_batch=drv._default_ar_cutoff_batch(),
+            ar_cutoff_batch=PLAIN_FROM_STREAMS,
         )
         drv._has_mtp = lambda slot=None: True  # type: ignore[method-assign]
         drv._is_gpu_batched_sampleable = lambda _slot: True  # type: ignore[method-assign]
@@ -679,8 +682,7 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
 
     drv_q8 = _make_driver_with_bits(8)
     drv_q4 = _make_driver_with_bits(4)
-    assert drv_q8._default_ar_cutoff_batch() == 6
-    assert drv_q4._default_ar_cutoff_batch() == 8
+    assert GROUP_CHECK_ROWS == 16 and PLAIN_FROM_STREAMS == 9
 
     def _mk_batch(n: int):
         pairs = [
@@ -695,24 +697,16 @@ def test_park_memory_ar_cutoff_and_stale_refresh() -> None:
         assert drv_q8._choose_mtp_depth_locked(sts, sls, 3) >= 1
         assert drv_q4._choose_mtp_depth_locked(sts, sls, 3) >= 1
 
-    # Q8 picks depth=0 AR at B >= 6; Q4 keeps speculative at B=6 and picks AR at B >= 8!
-    sts6, sls6 = _mk_batch(6)
-    sts8, sls8 = _mk_batch(8)
-    sts64, sls64 = _mk_batch(64)
-    assert drv_q8._choose_mtp_depth_locked(sts6, sls6, 3) == 0
-    assert drv_q8._choose_mtp_depth_locked(sts8, sls8, 3) == 0
-    assert drv_q8._choose_mtp_depth_locked(sts64, sls64, 3) == 0
-    assert drv_q4._choose_mtp_depth_locked(sts6, sls6, 3) >= 1
-    assert drv_q4._choose_mtp_depth_locked(sts8, sls8, 3) == 0
-    assert drv_q4._choose_mtp_depth_locked(sts64, sls64, 3) == 0
+    for streams, depth in ((4, 3), (5, 2), (6, 1), (8, 1), (9, 0), (64, 0)):
+        sts, sls = _mk_batch(streams)
+        assert drv_q8._choose_mtp_depth_locked(sts, sls, 3) == depth
+        assert drv_q4._choose_mtp_depth_locked(sts, sls, 3) == depth
 
-    # ParkMemory triggered at B=6 on Q4 immediately parks B=6 AND B=7..64.
+    # A slow drafted round teaches the depth, never plain writing: that would cost every stream its draft history.
+    sts6, sls6 = _mk_batch(6)
     drv_q4.mtp_planner.observe(0, batch_size=6, drafted=0, accepted=0, wall_ms=10.0, completion_tokens=5, mode_key="sampled")
     drv_q4.mtp_planner.observe(1, batch_size=6, drafted=6, accepted=1, wall_ms=15.0, completion_tokens=5, mode_key="sampled")
-    assert drv_q4._choose_mtp_depth_locked(sts6, sls6, 3) == 0
-    # B=4 remains speculative!
-    sts4, sls4 = _mk_batch(4)
-    assert drv_q4._choose_mtp_depth_locked(sts4, sls4, 3) >= 1
+    assert drv_q4._choose_mtp_depth_locked(sts6, sls6, 3) == 1
 
     # 4C. Drop from B=8 (native AR with mtp_hidden_stale=True) -> B=2 refreshes MTP cleanly!
     drv = _make_driver_with_bits(8)
@@ -1513,12 +1507,6 @@ def test_r1_p1_3_pre_partition_ar_width_24_and_64_and_paged_empty_draft_reserve(
     w_small = drv_small.resolve_decode_widths(small_slots)
     assert all(v == 4 for v in w_small.values())
 
-    # Storage alignment: MTP-capable slots at B=24 (>= ar_cutoff) MUST NOT force contiguous storage!
-    for sid in range(1, 25):
-        drv_small._live_slots[sid] = _make_slot_and_state(sid, verify_width=4)[1]
-    assert drv_small._cohort_wants_contiguous_for_mtp(tuple(range(1, 25))) is False
-    assert drv_small._cohort_wants_contiguous_for_mtp((1, 2, 3, 4)) is True
-
     # Paged empty draft reservation: _reserve with a PagedBatchedQSACache template MUST succeed
     # without AttributeError and allocate exact draft batch_size (NOT POOL_CAP)!
     lm = _build_mini_qwen4_lm(seed=409, page_budget=16)
@@ -1680,10 +1668,12 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
     p35_compact.ensure_tail_pages_writable(1, bucket_pool=True, pad_batch=48)
     assert p35_compact._pool_cap == 2176  # 1 scratch page fits inside 2176 with ZERO extra growth!
 
-    # Project physical overlapping pools (under explicit compaction) + store + handoff + 48 padded AR linear lanes!
+    # Pools change one layer at a time: the old pool, one layer of the compacted one, store, handoff
+    # and 48 padded AR linear lanes!
+    one_layer = -(-p35_compact._pool_cap // cap.layers)
     assert qwen4_ar_bucket_lanes(36) == 48 and qwen4_ar_bucket_lanes(35) == 48
     physical_shrink_peak = (
-        (p36._pool_cap + p35_compact._pool_cap + 2 + 2) * 256 * cap.bytes_per_row
+        (p36._pool_cap + one_layer + 2 + 2) * 256 * cap.bytes_per_row
         + 48 * cap.fixed_bytes
     )
     res_36 = cap.peak(slots_36)
@@ -1698,13 +1688,13 @@ def test_r1_p1_4_honest_admission_pricing_36_to_35_paged_pool_and_padded_ar() ->
         f"Bounded 36->35 AR must stay within 128 GB budget ({cap.budget_bytes / mp.GIB:.2f} GiB)"
     )
     # Explicitly verify 48 padded lanes are charged (strictly > 35 real lanes).
-    assert res_35 == (2 * 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert res_35 == (2176 + one_layer + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
     # Production O(1) drop retains p35._pool_cap == 2240; scheduler retained-pool pricing
     # carries the physical pool capacity into peak and transition pricing.
     adapter.scheduler.qwen4_capacity = cap
     adapter.scheduler.hooks = SimpleNamespace(active_paged_pool_cap=lambda: p35.pool_cap)
     retained_res_35 = adapter.scheduler._qwen4_peak_locked(slots_35)
-    assert retained_res_35 == (2240 + 2176 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
+    assert retained_res_35 == (2240 + one_layer + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
     assert retained_res_35 >= (2240 + 2 + 2) * 256 * cap.bytes_per_row + 48 * cap.fixed_bytes
 
     # Contiguous Qwen4BatchCapacity also prices 48 padded AR lanes for 35 AR slots!
@@ -1780,15 +1770,14 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     """R2 P1: 6x768 shared + 1x9 penalty=0.2 + 1x81900 shared on 48 GB Bare-Speed (11.35 GiB, cutoff=8).
 
     Proves:
-      1. Admission and pre-merge join pricing count ONLY sampler-eligible slots toward
-         ar_cutoff_batch, so the 1 penalty slot cannot push 7 -> 8 to unlock a paged
-         discount; the 81,900-token request is held instead of admitted over budget.
+      1. The six drafting streams already share one pool, so the 81,900-token request joins them
+         for the price of its own pages, inside the budget, whatever the penalty slot does.
       2. Even if an isolated penalty or runtime prefill-EOS slot splits 8 -> 7 before
          first merge, the driver's shared-COW dense-conversion guard keeps the 7 peers
          in PagedBatchedQSACache instead of allocating an unfunded 7 x 81,920 rectangle.
       3. With presence_penalty=0.0, all 8 requests still admit within 11.35 GiB,
          resolve to width 1, and execute together in ONE PagedBatchedQSACache.
-      4. All-eligible B=4 speculative MTP cohorts still merge into contiguous buffers.
+      4. All-eligible B=4 speculative MTP cohorts share one pool too, beside a small draft bank.
     """
     from mtplx.batching.admission import (
         Qwen4BatchCapacity,
@@ -1923,6 +1912,9 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         def make_mtp_cache(self) -> list[Any]:
             return [QSACache(4)]
 
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
+
         def __call__(self, x: mx.array, cache: list[Any]) -> mx.array:
             q = cache[0]
             b_sz, t = int(x.shape[0]), int(x.shape[1])
@@ -1964,7 +1956,7 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
             args=SimpleNamespace(generation_mode="mtp"),
         )
         dr = openai_mod._Qwen4BatchedExecutionDriver(st, tiny, tiny)
-        assert dr.mtp_planner.ar_cutoff_batch == 8
+        dr.mtp_planner.ar_cutoff_batch = 8  # eight streams write plainly here, whatever the default
         hooks = Qwen4ConcurrentBatchCoordinator(
             prefill_fn=dr.prefill_fn,
             batched_decode_fn=dr.batched_decode_fn,
@@ -2043,39 +2035,19 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     long_slot = _submit_req(
         sched_pen, "long-81900", 81_900, shared=True, sampler=s_pen_base
     )
-    for _ in range(10):
+    for _ in range(300):
         sched_pen.step()
-    assert long_slot.request_id not in sched_pen._active, (
-        "81,900-token request must NOT be admitted via a paged AR discount unlocked by a penalty slot"
-    )
-    assert long_slot in sched_pen._waiting
+        if dr_pen._active_cache is not None:
+            break
+    assert long_slot.request_id in sched_pen._active
     assert sched_pen._reserved_bytes <= cap_pen.budget_bytes
-    assert dr_pen._active_cache is None or dr_pen._active_cache[0].batch_size <= 7
+    assert isinstance(dr_pen._active_cache[0], PagedBatchedQSACache)
 
-    # Verify admission + pre-merge join pricing directly on the 8-slot cohort.
-    probe_long = SimpleNamespace(
-        slot_id=99,
-        prompt_len=81_900,
-        max_tokens=32,
-        tokens_generated=0,
-        verify_width=4,
-        reserved_tokens=cap_pen.reserve_rows(81_900 + 4 + 1),
-        is_terminal=False,
-        has_grammar=False,
-        cohort_key=next(iter(sched_pen._active.values())).cohort_key,
-        cow_view=next(
-            sl.cow_view
-            for sl in sched_pen._active.values()
-            if sl.cow_view is not None and sl.cow_view.lease is not None
-        ),
-        metadata={"sampler": s_pen_base},
-        decode_rounds_run=0,
-    )
-    all_8_pen = [*sched_pen._active.values(), probe_long]
-    assert cap_pen._uses_paged_layout(all_8_pen)[0] is False
-    assert cap_pen.peak(all_8_pen) > cap_pen.budget_bytes
+    # The price it was admitted at covers all eight.
+    assert cap_pen._uses_paged_layout(list(sched_pen._active.values()))[0] is True
+    assert cap_pen.peak(list(sched_pen._active.values())) <= cap_pen.budget_bytes
 
-    # Every other sampler/grammar isolation trigger must likewise be excluded from ar_cutoff_batch.
+    # Every sampler/grammar isolation trigger is recognised, and none of them moves the others out of the pool.
     for bad_meta, bad_grammar in (
         ({"sampler": SamplerConfig(temperature=0.0, frequency_penalty=0.2)}, False),
         ({"sampler": SamplerConfig(temperature=0.0, repetition_penalty=1.1)}, False),
@@ -2092,15 +2064,15 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
             reserved_tokens=cap_pen.reserve_rows(14),
             is_terminal=False,
             has_grammar=bad_grammar,
-            cohort_key=probe_long.cohort_key,
+            cohort_key=long_slot.cohort_key,
             cow_view=None,
             metadata=bad_meta,
         )
         assert qwen4_slot_native_ar_sampler_eligible(bad_slot) is False
         seven_elig = [
             sl for sl in sched_pen._active.values() if sl.request_id != "pen-9"
-        ] + [probe_long]
-        assert cap_pen._uses_paged_layout([*seven_elig, bad_slot])[0] is False
+        ]
+        assert cap_pen._uses_paged_layout([*seven_elig, bad_slot])[0] is True
 
     def _prefill_all_unmerged(sched: V3ContinuousScheduler, target_n: int) -> None:
         for _ in range(200):
@@ -2114,8 +2086,8 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     # 2. Belt-and-suspenders in openai.py (_sync_active_cohort):
     #    Even if 8 slots (6x768 + 1x81900 shared + 1x9 penalty=0.2, OR runtime prefill-EOS
     #    on the 9-tok slot) reach _decode_cohort_locked unmerged, sampler isolation splits
-    #    8 -> 7 (< cutoff 8) and the driver MUST keep the 7 sharing peers paged instead of
-    #    allocating an unfunded 7 x 81,920 contiguous trunk or draft rectangle!
+    #    8 -> 7 (< cutoff 8) and the 7 sharing peers live in one pool, never in an unfunded
+    #    7 x 81,920 trunk rectangle.
     for split_mode in ("presence_penalty", "runtime_eos"):
         sched_bs, dr_bs, cap_bs = _build_env()
         # Submit first 7 (6x768 shared + 1x9) and prefill, THEN submit 81,900 shared (exact R2 order).
@@ -2133,13 +2105,13 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         slot_9 = sched_bs._active["bs-9"]
         if split_mode == "presence_penalty":
             slot_9.metadata["sampler"] = s_pen_02
-            # Join check MUST also reject the 8-slot cohort once slot_9 has penalty=0.2!
+            # The join is priced as the pool the other seven share, and it fits.
             with sched_bs._lock:
                 _, join_paged, join_peak = sched_bs._qwen4_pre_merge_join_peak_locked(
                     list(sched_bs._decode_ready)
                 )
-            assert join_paged is False
-            assert join_peak > cap_bs.budget_bytes
+            assert join_paged is True
+            assert 0 < join_peak <= cap_bs.budget_bytes
         else:
             st_9 = sched_bs.hooks._slot_states[slot_9.slot_id]
             st_9.extra["stop_token_ids"] = {int(st_9.extra["pending_token"])}
@@ -2147,8 +2119,6 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         # Execute the real driver decode cohort (with sampler isolation splitting 8 -> 7).
         ready_slots = tuple(sched_bs._decode_ready)
         ready_states = tuple(sched_bs.hooks._slot_states[s.slot_id] for s in ready_slots)
-        seven_ids = tuple(int(s.slot_id) for s in ready_slots if s.request_id != "bs-9")
-        assert sched_bs.can_convert_qwen4_to_contiguous(seven_ids, from_paged=False) is False
 
         res_bs = dr_bs.batched_decode_fn(ready_states, SimpleNamespace(slots=ready_slots), ())
         assert len(res_bs) == 8
@@ -2162,9 +2132,8 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         # 2 shared + 6*1 private (768=2*256+256) + 318 private (81900=2*256+318*256) = 326 live pages -> 384 cap
         # vs 7 * 320 = 2,240 dense pages (12.65 GiB)!
         assert qsa_bs._pool_cap <= qwen4_paged_pool_cap(2 + 6 * 2 + 319)
-        assert dr_bs._active_mtp_cache is None, (
-            f"[{split_mode}] Must not allocate an unfunded 7 x 81,920 contiguous draft rectangle"
-        )
+        # The draft head is one layer. Its bank stays contiguous beside the pool.
+        assert len(dr_bs._active_mtp_cache) == 1 and type(dr_bs._active_mtp_cache[0]) is BatchedQSACache
 
     # 3. Penalty=0.0 fast path: all 8 admit within 11.35 GiB, resolve to W=1, and stay paged!
     sched_ok, dr_ok, cap_ok = _build_env()
@@ -2189,17 +2158,17 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
     assert qsa_ok.shared_page_count == 2
     assert dr_ok._active_mtp_cache is None
 
-    # 4. Small all-eligible speculative MTP cohort (B=4, width=4, sharing 512) stays contiguous untouched!
+    # 4. A small drafting cohort (B=4, width=4, sharing 512) lives in one pool as well.
     sched_m4, dr_m4, cap_m4 = _build_env()
     for i in range(4):
         _submit_req(sched_m4, f"m4-{i}", 768, shared=True, sampler=s_pen_base)
     _prefill_all_unmerged(sched_m4, 4)
     assert len(sched_m4._active) == 4
     four_ids = tuple(int(s.slot_id) for s in sched_m4._decode_ready)
-    assert sched_m4.can_convert_qwen4_to_contiguous(four_ids, from_paged=False) is True
     dr_m4._sync_active_cohort(four_ids)
     assert dr_m4._active_cache is not None
-    assert type(dr_m4._active_cache[0]) is BatchedQSACache
+    assert isinstance(dr_m4._active_cache[0], PagedBatchedQSACache)
+    assert dr_m4._active_cache[0].shared_page_count == 2
     assert dr_m4._active_mtp_cache is not None
     assert type(dr_m4._active_mtp_cache[0]) is BatchedQSACache
 
@@ -2217,32 +2186,11 @@ def test_r2_p1_penalty_slot_cannot_unlock_paged_ar_discount_or_overbudget_merge(
         # before the driver releases the cancelled slot's cache.
         victim = "r-81900" if cancel_target == "long" else "r768-0"
         assert sched_r.cancel(victim) is True
-        assert sched_r.can_convert_qwen4_to_contiguous(all_eight_ids, from_paged=False) is False
-        assert sched_r.can_convert_qwen4_to_contiguous(all_eight_ids, from_paged=True) is False
         # Even syncing the still-selected 8-slot cohort must keep it paged (zero dense rectangle!).
         dr_r._sync_active_cohort(all_eight_ids)
         assert dr_r._active_cache is not None
         assert isinstance(dr_r._active_cache[0], PagedBatchedQSACache)
         assert dr_r._active_mtp_cache is None
-
-    # 2-slot cancel edge case: requesting 2 IDs where 1 was cancelled leaves len(target)==1,
-    # and the missing-ID check MUST fire before the short-target return!
-    sched_2, _dr_2, _cap_2 = _build_env()
-    _submit_req(sched_2, "two-a", 768, shared=True, sampler=s_pen_base)
-    _submit_req(sched_2, "two-b", 768, shared=True, sampler=s_pen_base)
-    _prefill_all_unmerged(sched_2, 2)
-    two_ids = tuple(int(s.slot_id) for s in sched_2._decode_ready)
-    assert sched_2.can_convert_qwen4_to_contiguous(two_ids, from_paged=False) is True
-    # Active drain owner must also refuse multi-slot dense conversion while allowing single-slot.
-    with sched_2._lock:
-        sched_2._set_drain_owner_locked(sched_2._decode_ready[0])
-    assert sched_2.can_convert_qwen4_to_contiguous(two_ids, from_paged=False) is False
-    assert sched_2.can_convert_qwen4_to_contiguous((two_ids[0],), from_paged=False) is True
-    with sched_2._lock:
-        sched_2._set_drain_owner_locked(None)
-    assert sched_2.cancel("two-b") is True
-    assert sched_2.can_convert_qwen4_to_contiguous(two_ids, from_paged=False) is False
-    assert sched_2.can_convert_qwen4_to_contiguous((two_ids[0],), from_paged=False) is True
 
 
 def test_session_bank_identity_preserves_explicit_dense_layout_and_isolates_int8():
@@ -2616,7 +2564,6 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
     cfg = V3SchedulerConfig(
         max_lanes=16,
         prefill_chunk_tokens=300,
-        active_decode_prefill_chunk_tokens=300,
         total_kv_budget_bytes=64 << 30,
         kv_bytes_per_token=2048,
         enable_prefix_coalescing=True,
@@ -2675,7 +2622,7 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
     t2_slots = []
     for i in range(4):
         p2 = t1_prompts[i] + tuple((i * 53 + j * 5 + 29) % 300 + 1 for j in range(100))
-        t2_slots.append(sched.submit(_spec(f"t2-{i}", f"agent-{i}", p2, out=8)))
+        t2_slots.append(sched.submit(_spec(f"t2-{i}", f"agent-{i}", p2, out=24)))
 
     # Step until all 4 Turn-2 slots are admitted, prefilled, and merged into decode!
     saw_paged_shared = False
@@ -2702,10 +2649,10 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
     assert cow_store.stats()["active_leases"] == 0
 
 
-def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
+def test_growth_fits_sheds_decoding_sessions_under_high_b_deficit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When idle bank entries cannot cover a decode growth deficit, Tier 2 sheds already-decoding V3 entries."""
+    """The saved states of turns that are already writing make room for a decode growth deficit."""
     from mtplx.batching.state import RequestPhase
     from mtplx.server.openai import _Qwen4BatchedExecutionDriver
 
@@ -2820,7 +2767,7 @@ def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
     bank = _Bank()
     state.session_bank = bank
     monkeypatch.setattr(openai_mod, "_in_flight_session_ids", lambda _s: {"dec-a", "dec-b", "pf-c"})
-    # Initial deficit > 0 (active=95_000 vs line~85_000), after Tier 2 shrink drops to 50_000.
+    # Initial deficit > 0 (active=95_000 vs line~85_000), after the shrink drops to 50_000.
     active_seq = iter([95_000, 95_000, 50_000])
     monkeypatch.setattr(
         openai_mod,
@@ -2832,12 +2779,10 @@ def test_growth_fits_tier2_sheds_decoding_sessions_under_high_b_deficit(
     monkeypatch.setattr(openai_mod, "_release_allocator_pool", lambda: None)
 
     assert drv.growth_fits(10_000, dec_a) is True
-    # Tier 1 saw all 3 busy (0 reclaimable); Tier 2 dropped dec-a & dec-b while keeping pf-c & pf-c's donor!
-    assert len(price_log) == 2
-    assert price_log[0]["keep"] == {"dec-a", "dec-b", "pf-c"}
-    assert price_log[1]["keep"] == {"pf-c"}
-    assert (7, 8, 9) in price_log[1]["protect_keys"]
+    # dec-a & dec-b are writing, so their used-up states may go; pf-c still reads, so it and its donor stay.
+    assert len(price_log) == 1
+    assert price_log[0]["keep"] == {"pf-c"}
+    assert (7, 8, 9) in price_log[0]["protect_keys"]
     assert len(shrink_log) == 1
-    assert shrink_log[0]["reason"] == "qwen4_batch_growth_decode_shed"
     assert shrink_log[0]["keep"] == {"pf-c"}
     assert (7, 8, 9) in shrink_log[0]["protect_keys"]

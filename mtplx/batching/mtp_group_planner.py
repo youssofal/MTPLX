@@ -28,6 +28,11 @@ import threading
 from typing import Any
 
 SUPPORTED_DEPTHS: tuple[int, ...] = (0, 1, 2, 3)
+#: Rows a group checks in one drafted round. Sixteen rows are the widest the expert step reads
+#: at the low price: 24 cost 1.3 times as much with 4-bit experts and twice as much with 8-bit ones.
+GROUP_CHECK_ROWS: int = 16
+#: Streams from which a group writes plainly: a draft each no longer fits those rows.
+PLAIN_FROM_STREAMS: int = GROUP_CHECK_ROWS // 2 + 1
 PRIOR_TRIALS: int = 8
 MAX_POOLED_TRIALS: int = 128
 _MAX_TRACKED_COHORTS: int = 256
@@ -635,11 +640,13 @@ class MtpGroupPlanner:
 
 __all__ = [
     "DepthStats",
+    "GROUP_CHECK_ROWS",
     "MAX_POOLED_TRIALS",
     "MtpGroupPlanner",
     "PARK_MAX_STEPS",
     "PARK_MIN_STEPS",
     "PARK_RATIO_THRESHOLD",
+    "PLAIN_FROM_STREAMS",
     "PRIOR_TRIALS",
     "ParkEntry",
     "ParkMemory",

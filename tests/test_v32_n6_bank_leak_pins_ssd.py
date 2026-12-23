@@ -29,6 +29,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from tests.prompt_doubles import read_in_one_go
 from mtplx.cache_bank import cold_tier as ct
 from mtplx.cache_bank.codec import (
     ColdEncodeInterrupted,
@@ -3014,6 +3015,9 @@ def test_r2_p3_exact_logical_kv_offset_validation_qwen4_prefill_driver(
         def make_mtp_cache(self):
             return []
 
+        def read_steps(self, x, cache, *, input_embeddings=None, emit_logits=True):
+            return read_in_one_go(self, x, cache, input_embeddings)
+
         def __call__(self, x, cache=None, **_kwargs):
             observed["first_token_id"] = int(x[0, 0].item())
             observed["installed_offset"] = int(cache[0].offset)
@@ -3342,10 +3346,10 @@ def test_issue_795_budget_eviction_writes_out_live_ref_leases_and_spares_active_
         assert entry_b is not None and entry_b.live_ref_only is True
         del cache_b
 
-        # Main left RAM immediately with 0 leaked live-cache refs, and ZERO
-        # synchronous blob writes ran inside put().
+        # Main left the bank immediately and ZERO synchronous blob writes ran
+        # inside put(). Only its queued write still holds the live cache, for
+        # main to take back if it returns first.
         assert entry_a.token_ids not in bank._entries
-        assert ref_a() is None
         assert bank.entry_is_durable(entry_a) is False
         assert len(queued_jobs) == 3
         stale_idle_a, evict_spill_a, _idle_b = queued_jobs
@@ -3357,12 +3361,13 @@ def test_issue_795_budget_eviction_writes_out_live_ref_leases_and_spares_active_
         assert stale_idle_a() is False
 
         # Running the dispatched eviction job writes main durably to SSD and
-        # releases its detached snapshot without GC.
+        # releases its detached snapshot and the live cache without GC.
         gc.disable()
         try:
             assert evict_spill_a() is True
         finally:
             gc.enable()
+        assert ref_a() is None
         assert all(r() is None for r in captured_snaps)
         assert bank.entry_is_durable(entry_a) is True
         assert any(

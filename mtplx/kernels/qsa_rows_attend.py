@@ -276,16 +276,26 @@ def _library_templates_paged(loop_barrier: bool = True) -> tuple[Optional[str], 
             "static_cast<AccT>(static_cast<T>(in_vec[bm + tm]))",
             2,
         )
-        paged_idx = (
-            "mat[(size_t((uint(max(0, mtplx_rows[bm + tm])) / PAGE_SIZE) < mtplx_max_pages "
-            "? max(0, mtplx_page_table[uint(max(0, mtplx_rows[bm + tm])) / PAGE_SIZE]) : 0) "
-            "* size_t(KV_HEADS) * size_t(PAGE_SIZE) "
-            "+ size_t(uint(max(0, mtplx_rows[bm + tm])) % PAGE_SIZE)) * size_t(marix_ld) + out_col + tn]"
+        # One page lookup per token, ahead of its columns. Written inside the
+        # column loop the lookup's guarded load is repeated for every element,
+        # which made this read four times as slow as the contiguous one.
+        paged_row = (
+            "const uint mtplx_token = uint(max(0, mtplx_rows[bm + tm]));\n"
+            "          const uint mtplx_page = mtplx_token / PAGE_SIZE;\n"
+            "          const size_t mtplx_pool = mtplx_page < mtplx_max_pages "
+            "? size_t(max(0, mtplx_page_table[mtplx_page])) : size_t(0);\n"
+            "          const device T* mtplx_row = mat + (mtplx_pool * size_t(KV_HEADS) * size_t(PAGE_SIZE) "
+            "+ size_t(mtplx_token % PAGE_SIZE)) * size_t(marix_ld) + out_col;\n"
         )
+        for head in (
+            "auto vc = static_cast<AccT>(v_coeff[tm]);\n",
+            "for (int tm = 0; tm < TM && bm + tm < in_vec_size; tm++) {\n",
+        ):
+            columns = _once(columns, head, head + "          " + paged_row)
         columns = _once(
             columns,
             "mat[size_t(bm + tm) * marix_ld + out_col + tn]",
-            paged_idx,
+            "mtplx_row[tn]",
             2,
         )
         if not loop_barrier:

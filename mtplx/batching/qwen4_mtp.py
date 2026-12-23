@@ -463,6 +463,7 @@ class _Runner:
                 weights=_weights, pin_operands=True, settle_copies=True,
                 split=_resolve_round_split(),
                 transform_recording=transform,
+                family_warm_calls=0,
             )
             # A one-row survivor lazily builds the draft head's hyper-connection
             # packs after the multi-row site's initial pin. Both tapes must see
@@ -508,12 +509,15 @@ class _Runner:
         if extra_inputs:
             inputs.extend(extra_inputs)
         keys, depth, blocks, draft_blocks, _, _, copying, _ = geometry
+        # A stream that joins or ends changes the rows, not the step. Once one
+        # size has run live the next is recorded on its first round.
+        laws = frozenset(keys)
         if stage == "draft":
             site_key = _draft_key(geometry)
-            family = keys, depth, bool(draft_blocks)
+            family = laws, depth, bool(draft_blocks)
         else:
             site_key = geometry
-            family = keys, depth, bool(blocks), bool(draft_blocks), copying
+            family = laws, depth, bool(blocks), bool(draft_blocks), copying
         if site.plan(site_key, family=family):
             ticket = site.begin(
                 site_key, inputs, planned=True, kin=family, windows=windows, admit=room_for_check_copies,
