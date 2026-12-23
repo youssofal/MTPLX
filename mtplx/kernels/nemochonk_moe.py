@@ -62,6 +62,9 @@ _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
 
 _PAIRED_MAX_ROWS = 32
 _PAIRED_MAX_PICKS = 320
+# Up to here a Mac without tensor units reads a prompt faster with the kernels that write answers:
+# few rows share an expert yet, and they skip the inputs the activation left at zero.
+_ROWS_BEFORE_SORTING = 128
 _Worklist = tuple[mx.array, mx.array, mx.array, mx.array]
 
 _ROUTE_COUNTERS: dict[str, int] = {
@@ -1008,7 +1011,8 @@ def moe_mxfp4_latent_forward(
       MXFP4 kernels (``moe_build_paired_worklist`` + fused ``moe_mxfp4_up_act`` +
       ``moe_mxfp4_down`` + ``moe_weighted_sum_rmsnorm``).
     - Prompts (``T > 32``, or ``wide``): the picks sorted by expert, many rows to one read
-      of an expert (:func:`moe_prompt_experts`).
+      of an expert (:func:`moe_prompt_experts`). Without tensor units the decode kernels
+      take the short ones (``_ROWS_BEFORE_SORTING``), 32 rows at a time.
     On CPU (when Metal is unavailable or ``mx.default_device() == mx.cpu``) or
     when ``use_gather_qmm=True`` is requested explicitly, routes through
     ``mx.gather_qmm(..., mode="mxfp4")``.
@@ -1043,7 +1047,19 @@ def moe_mxfp4_latent_forward(
         )
         return out_2d.reshape(*lead_shape, D)
 
-    if not _is_paired_width(T, top_k) if wide is None else wide:
+    if wide is None:
+        wide = not _is_paired_width(T, top_k)
+        if wide and T <= _ROWS_BEFORE_SORTING and not nax_detect.nax_available():
+            step = min(_PAIRED_MAX_ROWS, _PAIRED_MAX_PICKS // top_k)
+            return mx.concatenate([
+                moe_mxfp4_latent_forward(
+                    z_2d[at : at + step], w1_packed, w1_scales, w2_packed, w2_scales,
+                    ids_2d[at : at + step], wts_2d[at : at + step], latent_norm_weight, output_signs=output_signs,
+                    clamp_scale=clamp_scale, round_clamped_io=round_clamped_io, eps=eps,
+                )
+                for at in range(0, T, step)
+            ]).reshape(*lead_shape, D)
+    if wide:
         y_picks = moe_prompt_experts(
             z_2d, w1_packed, w1_scales, w2_packed, w2_scales, moe_prompt_plan(ids_2d, int(w1_packed.shape[0])),
             clamp_scale=clamp_scale, round_clamped_io=round_clamped_io,

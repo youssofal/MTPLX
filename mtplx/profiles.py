@@ -199,6 +199,10 @@ def runtime_knob_env(
 # merely pin the profile's own value are not listed (nothing degraded).
 profile_env_overridden: list[dict[str, str]] = []
 
+# What this process's start put into the environment itself: the profile's values and the
+# model's own. A value that differs from it is an operator's choice.
+start_env: dict[str, str] = {}
+
 OPTIMIZED_SPEED_V1_HF_MODEL_ID = "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed"
 OPTIMIZED_SPEED_V2_HF_MODEL_ID = "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-V2"
 DEFAULT_FP16_HF_MODEL_ID = "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed-FP16"
@@ -1273,6 +1277,8 @@ def apply_profile_env(
         target[key] = value
     announce_runtime_gated_env(target, profile_name=profile.name)
     if environ is None:
+        start_env.clear()
+        start_env.update(expected)
         # The gates that generation/kernels froze at import must follow the
         # env just written (model-family lane defaults included); nothing has
         # been loaded or compiled yet at every call site of this function.
@@ -1280,6 +1286,11 @@ def apply_profile_env(
 
         refresh_env_flags()
     return previous
+
+
+def name_env(key: str, value: str, overrides: MutableMapping[str, str]) -> None:
+    """A setting the server chooses itself once the model is loaded."""
+    os.environ[key] = overrides[key] = start_env[key] = value
 
 
 def restore_profile_env(

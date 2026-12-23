@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,7 +10,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mtplx import generation, nax_detect
+from mtplx import generation, nax_detect, profiles
+from mtplx.backends import family_settings as fs
 from mtplx.kernels import nemochonk_dsa as dsa
 from mtplx.kernels import nemochonk_gdp as gdp
 from mtplx.models import nemochonk as nano
@@ -261,15 +263,35 @@ def test_queries_that_share_the_rows_attend_as_exactly_as_alone(monkeypatch, dty
     assert picks is None or not np.any(_values(shared[2]))
 
 
-def test_steps_are_wide_a_short_rest_joins_and_tight_memory_gets_a_narrower_one(monkeypatch) -> None:
+def _steps(n: int) -> list[int]:
+    chunk = generation._prefill_chunk_size(n)
+    return [b - a for a, b in generation._whole_steps(generation._build_prefill_chunk_spans(n, chunk), chunk)]
+
+
+def test_a_started_server_reads_wide_steps_and_a_short_rest_joins_the_last(monkeypatch) -> None:
+    """With the settings a real start leaves behind on an M5, not with a width set by hand."""
+    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g17s")
     monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE")
-    steps = lambda n, chunk: [b - a for a, b in generation._whole_steps(generation._build_prefill_chunk_spans(n, chunk), chunk)]
-    assert steps(4241, 4096) == [4241] and steps(4241, 2048) == [2048, 2193]
-    assert steps(6000, 4096) == [4096, 1904] and steps(33000, 4096)[-1] == 4328
-    monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "4096")
+    on_m5 = fs.fast_lane_env_stamp("nemochonk", capabilities=(fs.TENSOR_UNIT_GPU,))
+    profiles.apply_profile_env("sustained", runtime_env_overrides=on_m5)
+    assert _steps(4241) == [4241] and _steps(6000) == [4096, 1904]
+    assert _steps(8193) == [4096, 4097] and _steps(33000)[-1] == 4328
     rt = SimpleNamespace(backend_id="nemochonk")
     assert generation.prefill_forward_widths(rt, 30_000, None) == [4096, 2048]
     assert generation.prefill_forward_widths(SimpleNamespace(backend_id="other"), 30_000, None) == [4096]
     # Checkpoints stay where 2,048-token steps would leave them, whatever the step.
     inside = generation._checkpoints_inside([(0, 4241)], 4240, (60,))
     assert {60, 2048, 4240} <= set(inside)
+    # Where memory asked for 2,048, no step is wider than what was priced.
+    with generation.prefill_chunk_size_override(2048):
+        assert _steps(4241) == [2048, 2048, 145]
+    # A width an operator exports is kept to the row, on the same Mac.
+    os.environ.update(MTPLX_PREFILL_CHUNK_SIZE_DENSE="1024", MTPLX_PREFILL_CHUNK_SIZE_REPAGE="1024")
+    assert _steps(4241) == [1024] * 4 + [145]
+
+
+def test_macs_without_tensor_units_read_2048_and_join_too(monkeypatch) -> None:
+    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g16s")
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE")
+    profiles.apply_profile_env("sustained", runtime_env_overrides=fs.fast_lane_env_stamp("nemochonk"))
+    assert _steps(4241) == [2048, 2193] and _steps(6000) == [2048, 2048, 1904]

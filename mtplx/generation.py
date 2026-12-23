@@ -1341,16 +1341,19 @@ def _prefill_chunk_env_is_pinned() -> bool:
     """Whether an operator moved the legacy chunk knobs off their defaults.
 
     Every profile stamps ``MTPLX_PREFILL_CHUNK_SIZE=auto`` with 2,048 for both
-    layouts, so the keys being present says nothing.  A number in the single
-    knob, or a layout width other than 2,048, is somebody's decision.
+    layouts, and a model may name a width of its own (Mistral 5 Nano: 4,096),
+    so the keys being present says nothing.  A number in the single knob, or a
+    layout width the start did not name, is somebody's decision.
     """
 
     raw = (os.environ.get("MTPLX_PREFILL_CHUNK_SIZE") or "auto").strip().lower()
     if raw != "auto":
         return True
+    from .profiles import start_env
+
     for name in ("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "MTPLX_PREFILL_CHUNK_SIZE_REPAGE"):
         value = (os.environ.get(name) or "2048").strip()
-        if value != "2048":
+        if value not in ("2048", start_env.get(name)):
             return True
     return False
 
