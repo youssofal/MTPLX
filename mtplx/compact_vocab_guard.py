@@ -228,7 +228,7 @@ def open_for(rt: Any) -> Guard | None:
     return for_head(compact)
 
 
-def for_head(compact: Any) -> Guard | None:
+def for_head(compact: Any, *, enter: float = ENTER, exit: float = EXIT) -> Guard | None:
     """A guard over ``compact``'s table, or None: switched off, or no such table."""
 
     mask = _in_table(compact) if enabled() else None
@@ -237,8 +237,8 @@ def for_head(compact: Any) -> Guard | None:
     return Guard(
         mask,
         window=_number("WINDOW", WINDOW, int),
-        enter=_number("ENTER", ENTER),
-        exit=_number("EXIT", EXIT),
+        enter=_number("ENTER", enter),
+        exit=_number("EXIT", exit),
         min_observed=_number("MIN_OBSERVED", MIN_OBSERVED, int),
     )
 
