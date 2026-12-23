@@ -679,7 +679,7 @@ def _nemochonk_geometry(config: dict | None) -> dict[str, int | bool] | None:
 
 # Fewest experts a layer may keep in memory on average, of 512. With a quarter of
 # them one round already waits for about 80 reads.
-NANO_MIN_SLOTS = 128
+NANO_MIN_SLOTS = 125
 # Room for the conversation comes before slots: this many tokens per GiB of
 # engine budget (about 200K on a 64 GB Mac, 110K on a 36 GB Mac).
 NANO_STREAM_TOKENS_PER_GIB = 4096
@@ -762,6 +762,8 @@ def nano_placement(
         mtp_history_bytes_per_token_from_config(config) or 0
     )
     fixed = int(gdn_state_bytes_from_config(config) or 0)
+    # The draft heads search one sign bit per weight of the output matrix first.
+    fixed += int(text.get("vocab_size") or 0) * int(text.get("hidden_size") or text.get("dim") or 0) // 8
     shortlist = int(resolve_nemochonk_draft_head_layout(config, mtp_enabled=True).shared_shortlist_bytes or 0)
     plan = plan_memory(
         total_ram_bytes=ram, model_weights_bytes=pack_bytes, kv_bytes_per_token=per_token,
