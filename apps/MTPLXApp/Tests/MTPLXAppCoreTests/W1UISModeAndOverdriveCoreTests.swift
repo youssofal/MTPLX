@@ -207,12 +207,8 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
             }
 
             XCTAssertEqual(
-                DrafterAutoFetch.decision(
-                    configuration: config,
-                    chipGeneration: 5,
-                    memoryBytes: 512 << 30
-                ),
-                .skip(.noDrafterForModel),
+                DrafterAutoFetch.decision(configuration: config),
+                .skip(.leftToTheEngine),
                 "\(model) must never trigger DrafterAutoFetch in S-Mode"
             )
         }
@@ -228,12 +224,8 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
             computeMode: MTPLXComputeMode.smodeStandard.rawValue
         )
         XCTAssertEqual(
-            DrafterAutoFetch.decision(
-                configuration: localConfig,
-                chipGeneration: 5,
-                memoryBytes: 512 << 30
-            ),
-            .skip(.noDrafterForModel)
+            DrafterAutoFetch.decision(configuration: localConfig),
+            .skip(.leftToTheEngine)
         )
 
         // Store persistence and live /health activeComputeMode with MTP (blockDrafterActive == false).
