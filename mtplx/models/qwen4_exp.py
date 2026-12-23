@@ -8252,6 +8252,14 @@ class PagedBatchedQSACache(BatchedQSACache):
                 self._shared_key_to_page.pop(old_key, None)
             self._free_pages.append(pid)
 
+    def release_slot(self, slot_idx: int) -> None:
+        """Give a slot's pages back once its rows are copied out. It stays in the batch, empty."""
+        for pid in self._slot_pages[slot_idx]:
+            self._release_page_ref(pid)
+        self._slot_pages[slot_idx] = []
+        self.offsets[slot_idx] = self.pooled_lens[slot_idx] = 0
+        self._invalidate_page_table()
+
     def _copy_page_contents(self, src_pid: int, dst_pid: int) -> None:
         if self.k_pages is not None:
             self.k_pages[dst_pid] = self.k_pages[src_pid]
@@ -8899,6 +8907,11 @@ class PagedBatchedQSACache(BatchedQSACache):
             if buf is not None:
                 total += buf.nbytes
         return total
+
+    def slot_bank_nbytes(self, slot_idx: int) -> int:
+        """Bytes of the bank ``extract_slot`` gives a slot."""
+        pages = bank_rows(self.offsets[slot_idx]) // self.page_size
+        return int(self.nbytes) * pages // max(1, int(self._pool_cap))
 
     @property
     def live_nbytes(self) -> int:

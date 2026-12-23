@@ -521,7 +521,7 @@ def test_192g_raised_wired_180g_preserves_full_176g_budget_and_8_slot_growth(
     monkeypatch.setattr(srv, "_qwen4_model_and_lm_for_state", lambda _s: (object(), object()))
     m2_ultra = v3_mod.device_work_profile_for_chip("m2_ultra")
     stub_hooks = SimpleNamespace(
-        qwen4_driver=SimpleNamespace(growth_fits=lambda _peak, _slot: True),
+        qwen4_driver=SimpleNamespace(growth_fits=lambda _peak, _slot: True, draft_base=lambda _slot: 0),
         qwen4_coordinator=None,
     )
     adapter = srv._init_v3_scheduler_adapter(

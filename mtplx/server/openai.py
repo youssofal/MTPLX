@@ -37834,36 +37834,26 @@ class _Qwen4BatchedExecutionDriver:
         return reclaim_total, max_layer_transient
 
     def compact_active_paged_pool(self) -> int:
-        """Compact retained free pages layer-by-layer, releasing each old layer immediately."""
+        """Give the free pages of the group's pool back, layer by layer. Returns the bytes freed."""
+        return sum(self._compact_pool_layer(idx) for idx in range(len(self._active_cache or ())))
+
+    def _compact_pool_layer(self, idx: int) -> int:
+        """Replace one layer of the group's pool by a copy without free pages."""
         import mlx.core as mx
 
-        cache = self._active_cache
-        if not cache:
+        entry = self._active_cache[idx]
+        if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
             return 0
-        reclaimed_total = 0
-        for idx in range(len(cache)):
-            entry = cache[idx]
-            if entry is None or not hasattr(entry, "reclaimable_compact_nbytes"):
-                entry = None
-                continue
-            if int(getattr(entry, "reclaimable_free_pages", 0) or 0) <= 0:
-                entry = None
-                continue
-            before_bytes = int(getattr(entry, "nbytes", 0) or 0)
-            compacted = entry.compact()
-            buf: Any = None
-            for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
-                buf = getattr(compacted, attr, None)
-                if buf is not None:
-                    mx.eval(buf)
-            buf = None
-            cache[idx] = compacted
-            after_bytes = int(getattr(compacted, "nbytes", 0) or 0)
-            reclaimed_total += max(0, before_bytes - after_bytes)
-            compacted = None
-            entry = None
-            _release_allocator_pool()
-        return reclaimed_total
+        before_bytes = int(entry.nbytes)
+        compacted = entry.compact()
+        for attr in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
+            buf = getattr(compacted, attr, None)
+            if buf is not None:
+                mx.eval(buf)
+        self._active_cache[idx] = compacted
+        del entry  # the old layer goes before the next one is copied
+        _release_allocator_pool()
+        return max(0, before_bytes - int(compacted.nbytes))
 
     def _newcomer_private_prefill_floor_bytes(self, slot: Any) -> int:
         """Private KV/index allocation a newcomer must fund before merging into a paged pool."""
@@ -40445,6 +40435,62 @@ class _Qwen4BatchedExecutionDriver:
             self._sync_scheduler_layout_state(ids, is_paged=True)
         # Lazy gathers alone keep the complete source batch alive.
         self._materialize_cache_leaves(detached, self._active_mtp_cache)
+
+    def _end_row_locked(self, sid: int, slot: Any, *, save: bool) -> bool:
+        """Let the others go on without a stream that ended. Returns whether its rows are there to save."""
+        others = tuple(i for i in self._active_slot_ids if i != sid)
+        missed = self._copy_ending_row(sid, slot) if save and others else None
+        if missed:
+            LOGGER.warning("Qwen4 chat not saved, its next turn is read again: %s", missed)
+            if slot is not None:
+                slot.metadata["session_save_skipped"] = missed
+        self._retain_cohort(others, park=save and not others)
+        return save and not missed
+
+    def _copy_ending_row(self, sid: int, slot: Any) -> str | None:
+        """Copy an ending stream's rows out of its group for the saved chat. Returns why it could not.
+
+        The group keeps every stream until the caller drops this one, so a copy that fails costs the
+        saved chat and nobody else's answer. When a second copy of the chat does not fit, each layer
+        of the pool gives the chat's pages back once they are copied: one layer exists twice, as in
+        every change the group is charged for.
+        """
+        import mlx.core as mx
+        from mtplx.models.qwen4_exp import extract_qwen4_slot_cache, qwen4_cache_arrays
+
+        group, drafts = self._active_cache, self._active_mtp_cache or []
+        idx, lanes = self._active_slot_ids.index(sid), len(self._active_slot_ids)
+        capped = (getattr(self.state, "metal_memory_caps", None) or {}).get("memory_limit_bytes")
+
+        def fits(nbytes: int) -> bool:
+            return not capped or self.growth_fits(0, slot, checkpoint_bytes=nbytes)
+
+        whole = fits(sum(
+            entry.slot_bank_nbytes(idx) if getattr(entry, "is_paged", False) else entry.nbytes // lanes
+            for entry in (*group, *drafts) if entry is not None
+        ))
+        row, pending = [], []
+        try:
+            for i in range(len(group)):
+                in_place = not whole and getattr(group[i], "is_paged", False)
+                if in_place and not fits(group[i].nbytes):
+                    return "no room"
+                row += extract_qwen4_slot_cache([group[i]], idx, parked=True)
+                pending += qwen4_cache_arrays(row[-1])
+                if in_place:
+                    mx.eval(pending)
+                    pending = []
+                    group[i].release_slot(idx)
+                    self._compact_pool_layer(i)
+            history = extract_qwen4_slot_cache(drafts, idx)
+            mx.eval(pending, *(qwen4_cache_arrays(entry) for entry in history))
+        except Exception as exc:
+            return f"copy failed: {exc}"
+        self._slot_single_caches[sid] = row
+        if history:
+            self._tag_mtp_position_base(history, self._slot_mtp_position_bases.get(sid, 0))
+            self._slot_single_mtp_caches[sid] = history
+        return None
 
     def _regroup(self, change: Callable[..., list[Any]], *rows: list[Any]) -> list[list[Any]]:
         """Rebuild the group's cache layer by layer. A failure leaves no half-changed group behind."""
@@ -44359,7 +44405,7 @@ class _Qwen4BatchedExecutionDriver:
                     # The pressure path funded compact survivors only.
                     self._retain_cohort((), park=True)
                 else:
-                    self._retain_cohort(tuple(i for i in self._active_slot_ids if i != sid), park=publish)
+                    publish = self._end_row_locked(sid, slot_ref, save=publish)
             slot_cache = self._slot_single_caches.pop(sid, None)
             slot_mtp_cache = self._slot_single_mtp_caches.pop(sid, None)
             if identity.get("mtp_history_policy") == "cycle":
@@ -46507,6 +46553,7 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "decode_partitioned_paged_calls",
     "sessionbank_snapshot_bytes",
     "sessionbank_skipped_oversized_snapshot",
+    "session_save_skipped",
     "hardware_acceleration_eligible",
     "hardware_acceleration_confirmed",
     "prefill_route",
@@ -55612,6 +55659,8 @@ def _run_v3_scheduler_generation_dispatched(
         "server_seed": int(generation_seed),
         **v3_slot_stats,
     }
+    if "session_save_skipped" in slot.metadata:
+        raw_stats["session_save_skipped"] = slot.metadata["session_save_skipped"]
     if first_token_s is not None and finished_s is not None:
         # The scheduler timestamps the end of the first emission.
         raw_stats["decode_initial_tokens"] = initial_batch_size(token_times) or 1

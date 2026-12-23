@@ -1,7 +1,8 @@
-"""Agents in one group: each keeps its own sampling, and the group is charged for what it really holds."""
+"""Agents in one group: each keeps its own sampling and its own answer, and the group is charged what it holds."""
 
 from __future__ import annotations
 
+import contextlib
 import gc
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from test_w2_concurrency_scheduler import DeterministicV3Hooks
 from mtplx.batching import qwen4_mtp
 from mtplx.batching.admission import Qwen4BatchCapacity, qwen4_batch_rows
 from mtplx.batching.v3_scheduler import RequestPhase, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig
+from mtplx.engine.contracts import StopReason
 from mtplx.models import qwen4_exp as q4
 from mtplx.sampling import SamplerConfig
 
@@ -227,3 +229,90 @@ def test_a_group_out_of_room_takes_turns_instead_of_losing_an_answer() -> None:
             break
     assert sched._draining is not None
     assert not any("memory_stop" in s.metadata for s in slots)
+
+
+def _written(entry) -> list:
+    """The rows of one layer of a stream's own cache, without the room behind them."""
+    rows = entry.offset
+    return [entry.kv.keys[:, :, :rows], entry.kv.values[:, :, :rows], entry.raw_keys[:, :rows], entry.pooled[:, :rows // 4]]
+
+
+def _rows_of(driver, sid) -> list:
+    """What one stream of the group has written, layer by layer."""
+    idx = driver._active_slot_ids.index(sid)
+    rows = [_written(entry) for entry in q4.extract_qwen4_slot_cache(driver._active_cache, idx)]
+    mx.eval(rows)
+    return rows
+
+
+def _same(some, others) -> bool:
+    return all(mx.array_equal(a, b) for x, y in zip(some, others, strict=True) for a, b in zip(x, y, strict=True))
+
+
+def _end(driver, slot) -> list:
+    """The stream's answer ends and its chat is to be saved. Returns the caches handed to the store."""
+    saved = []
+    driver._commit_slot_cache_to_bank = lambda **chat: saved.append(chat["cache"])
+    slot.error, slot.stop_reason, slot.emitted_tokens = None, StopReason.EOS, []
+    with contextlib.suppress(RuntimeError):
+        driver.free_slot_state_fn(SimpleNamespace(slot_id=slot.slot_id, prompt_len=slot.prompt_len, extra={
+            "slot_ref": slot, "session_bank": object(), "committed_tokens": slot.prompt_ids,
+        }))
+    return saved
+
+
+def _leave_room_for(driver, nbytes: int) -> None:
+    driver.state.metal_memory_caps = {"memory_limit_bytes": 1}
+    driver.growth_fits = lambda _peak, _slot, checkpoint_bytes=0: checkpoint_bytes <= nbytes
+
+
+@pytest.mark.parametrize("roomy", [True, False])
+@pytest.mark.parametrize("lengths", [(900, 700), (900, 700, 500)])
+def test_a_save_that_fails_costs_only_the_saved_chat(monkeypatch, lengths, roomy) -> None:
+    driver, slots = _streams(lengths)
+    driver._sync_active_cohort(tuple(s.slot_id for s in slots))
+    staying = tuple(s.slot_id for s in slots[1:])
+    before = [_rows_of(driver, sid) for sid in staying]
+    if not roomy:
+        _leave_room_for(driver, driver._active_cache[0].nbytes)
+
+    copies = iter(range(1_000))
+    copy = q4._pages_to_rows
+
+    def runs_out_of_memory(*args):
+        if next(copies) == 17:  # in the fifth layer
+            raise RuntimeError("[malloc] Unable to allocate")
+        return copy(*args)
+
+    monkeypatch.setattr(q4, "_pages_to_rows", runs_out_of_memory)
+    assert not _end(driver, slots[0])
+    monkeypatch.undo()
+    driver._sync_active_cohort(staying)  # the next round of the others
+    assert all(_same(_rows_of(driver, sid), rows) for sid, rows in zip(staying, before, strict=True))
+    assert slots[0].metadata["session_save_skipped"]
+
+
+def test_a_long_chat_that_ends_short_of_room_is_not_held_twice() -> None:
+    # 190,000 tokens beside two agents that have just begun.
+    driver, slots = _streams((190_000, 510, 510))
+    driver._sync_active_cohort(tuple(s.slot_id for s in slots))
+    whole = _rows_of(driver, 1)
+    pool = [entry.nbytes for entry in driver._active_cache]
+    held = sum(pool) + driver._active_mtp_cache[0].nbytes
+    _leave_room_for(driver, pool[0])
+    saved = []
+    peak = ROW_BYTES * _rows_at_peak(driver, lambda: saved.extend(_end(driver, slots[0])))
+    assert peak - held < 2 * pool[0] < sum(pool) / 4
+    [chat] = saved
+    assert chat[0].offset == 190_000 and _same([_written(entry) for entry in chat], whole)
+    assert driver._active_slot_ids == (2, 3)
+    assert driver._active_cache[0].pool_cap == 64
+
+
+def test_a_long_chat_that_ends_with_room_to_spare_moves_nobody() -> None:
+    driver, slots = _streams((9_000, 510, 510))
+    driver._sync_active_cohort(tuple(s.slot_id for s in slots))
+    pages = [entry.k_pages for entry in driver._active_cache]
+    [chat] = _end(driver, slots[0])
+    assert chat[0].offset == 9_000
+    assert all(entry.k_pages is before for entry, before in zip(driver._active_cache, pages, strict=True))
