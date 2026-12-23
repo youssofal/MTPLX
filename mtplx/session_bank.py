@@ -2670,6 +2670,12 @@ class SessionBankEntry:
     # materialized state spans.
     cache_snapshot_prefix_len: int | None = None
     mtp_history_snapshot_prefix_len: int | None = None
+    # Only on the copy an evicted lease's queued SSD write holds: the lease
+    # itself, for its conversation to take back while that write waits
+    # (``_put_back_evicted_lease``). Same buffers, no extra memory.
+    evicted_lease: SessionBankEntry | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def prefix_len(self) -> int:
@@ -2738,6 +2744,7 @@ class SessionBankEntry:
         self.mtp_history_snapshot = None
         self.cache_snapshot = CacheSnapshot(states=(), meta_states=())
         self.extra_state = None
+        self.evicted_lease = None
         self.lease_pinned_nbytes = 0
         self.lease_aux_nbytes = 0
 
@@ -5605,6 +5612,7 @@ class SessionBank:
             require_block_draft_ring=require_block_draft_ring,
             has_runtime_block_draft_ring=has_runtime_block_draft_ring,
             runtime=runtime,
+            returning=True,
         )
         ram_reuse = int(ram_plan["reuse_tokens"])
         ssd_full: dict[str, Any] | None = None
@@ -10030,6 +10038,7 @@ class SessionBank:
                 mtp_history_cache_ref=None,
                 gdn_boundaries=list(victim.gdn_boundaries),
                 boundary_aux_state=dict(victim.boundary_aux_state),
+                evicted_lease=replace(victim),
             )
             key = cold_persistence_key(victim)
             gen = self._bump_persistence_generation(key)
@@ -10072,6 +10081,50 @@ class SessionBank:
             snapshot = None
             mtp_snapshot = None
             view = None
+
+    def _evicted_leases(self) -> dict[int, SessionBankEntry]:
+        """The queued write's copy of each evicted lease not on the SSD yet, by
+        the lease's ``id()``."""
+
+        with self._persistence_pending_lock:
+            waiting = [ref() for ref in self._persistence_pending.values()]
+            return {
+                id(view.evicted_lease): view
+                for view in waiting
+                if view is not None
+                and view.evicted_lease is not None
+                and int(self._persistence_active.get(id(view), 0)) <= 0
+            }
+
+    def _put_back_evicted_lease(self, view: SessionBankEntry) -> None:
+        """Give a returning conversation its evicted lease back.
+
+        Until its write lands, the SSD does not have the conversation and the
+        bank no longer lists it, though the queued write holds all of it in
+        memory: a client that returned in that window (two to three seconds
+        for a 2.8 GB chat, longer while other agents keep the engine busy)
+        had everything read again (#795). The lease returns as it left, with a
+        write of its own queued in place of the old one.
+        """
+
+        with self._persistence_pending_lock:
+            lease, view.evicted_lease = view.evicted_lease, None
+        if lease is None:
+            return
+        lease.last_access_s = time.time()
+        lease.eviction_reason = None
+        self._insert_entry(lease)
+        self._schedule_live_ref_spill(lease)
+        self._release_evicted_entry_payload(view)
+        self.eviction_log.append(
+            {
+                "reason": "evicted_lease_put_back",
+                "session_id": lease.session_id,
+                "prefix_len": lease.prefix_len,
+                "token_hash": lease.token_hash,
+                "nbytes": int(lease.held_nbytes),
+            }
+        )
 
     def _run_evicted_live_ref_spill(
         self,
@@ -10470,6 +10523,7 @@ class SessionBank:
         require_block_draft_ring: bool = False,
         has_runtime_block_draft_ring: bool = False,
         runtime: Any | None = None,
+        returning: bool = False,
     ) -> dict[str, Any]:
         """What the prompt's restore would read from RAM, by its own rules.
 
@@ -10496,6 +10550,11 @@ class SessionBank:
         An entry idle past ``idle_ttl_s`` is never a source: ``restore`` and
         the near-prefix lookup purge expired entries before matching, so the
         restore cannot read it.
+
+        ``returning`` says the prompt is about to be restored: an evicted lease
+        whose SSD write still waits then competes as if it had never left, and
+        is put back when it is the source (``_put_back_evicted_lease``). A
+        question about another turn's sources leaves it where it is.
         """
 
         keys: set[tuple[int, ...]] = set()
@@ -10505,7 +10564,8 @@ class SessionBank:
             "source": None,
             "mode": "none",
         }
-        if not prompt_tokens or not self._entries:
+        evicted = self._evicted_leases() if returning else {}
+        if not prompt_tokens or not (self._entries or evicted):
             return plan
         tokens = as_token_tuple(prompt_tokens)
         (
@@ -10545,11 +10605,20 @@ class SessionBank:
                 plan["source"] = entry
                 plan["mode"] = mode
 
+        def planned() -> dict[str, Any]:
+            view = evicted.get(id(plan["source"]))
+            if view is not None:
+                self._put_back_evicted_lease(view)
+            return plan
+
         now = time.time()
         live = [
             entry
-            for entry in list(self._entries.values())
-            if not self._expired(entry, now)
+            for entry in (
+                *self._entries.values(),
+                *(view.evicted_lease for view in evicted.values()),
+            )
+            if entry is not None and not self._expired(entry, now)
         ]
         exact_candidates = sorted(
             (
@@ -10596,7 +10665,7 @@ class SessionBank:
             assert exact is not None
             take(exact, exact_len, "exact")
         if not near_prefix or len(tokens) < 2:
-            return plan
+            return planned()
         knobs = _near_prefix_knobs()
         matches: list[tuple[SessionBankEntry, int]] = []
         for entry in live:
@@ -10644,7 +10713,7 @@ class SessionBank:
                         )
                     take(entry, reach, "near_prefix")
                     break
-        return plan
+        return planned()
 
     def exact_boundary_ram_candidate(
         self,

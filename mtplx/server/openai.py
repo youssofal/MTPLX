@@ -31195,6 +31195,8 @@ def _run_prefill_admission(
                         plan_fn, _opt_kw
                     ):
                         plan_identity.pop(_opt_kw, None)
+                if _callable_accepts_keyword(plan_fn, "returning"):
+                    plan_identity["returning"] = True
                 plan = plan_fn(probe_ids, near_prefix=True, **plan_identity)
             except Exception:
                 plan = None
