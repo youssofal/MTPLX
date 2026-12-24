@@ -1090,7 +1090,7 @@ final class ModelPackIntegrityTests: XCTestCase {
         await validStore.refreshModelUpdates(force: true)
         validStore.installFasterDrafter(for: validSeed)
         let deadline = Date().addingTimeInterval(5)
-        while validStore.modelPackUpdatingRepoID != nil && Date() < deadline {
+        while validStore.modelPackTransfer?.isRunning == true && Date() < deadline {  // the pack is checked after its download
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertNil(validStore.modelPackTransfer)
@@ -1237,7 +1237,7 @@ final class ModelPackIntegrityTests: XCTestCase {
         store.updateModelPack(staleInstalledRow)
         XCTAssertEqual(store.modelPackTransfer, ModelPackTransfer(packID: staleInstalledRow.id, kind: .drafter))
         let pickerDeadline = Date().addingTimeInterval(5)
-        while store.modelPackUpdatingRepoID != nil && Date() < pickerDeadline {
+        while store.modelPackTransfer?.isRunning == true && Date() < pickerDeadline {  // the pack is checked after its download
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         let pickerLogged = try String(contentsOf: pickerArgvLog, encoding: .utf8)
