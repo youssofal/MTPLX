@@ -92,10 +92,10 @@ def test_a_versions_first_start_prepares_the_second_chat_before_it_is_ready(fake
     assert named == fake_engine == []  # macOS has the kernels from an earlier start: this one is not made longer
     qwen4_mtp.runner_of(driver).native.macos.new_to_mac = 600
     gr.before_first_start(state)
-    first = {n: driver.mtp_planner.choose_depth(n, min(2, most_drafts(n)), min_depth=1, mode_key="sampled") for n in (1, 2, 3, 4)}
-    assert named == [(64, rows, n, first[n]) for rows in (16_172, 300) for n in (1, 2, 3, 4)]
-    # Beside a chat that writes on its own the second one is a group of one: its steps are live by now.
-    assert fake_engine == [(64, 16_172, 1, first[1])] * 3 + [(64, 300, 1, first[1])] * 3
+    assert sorted(named) == sorted((64, rows, n, d) for rows in (16_172, 300) for n in (1, 2, 3, 4) for d in range(min(1, n - 1), 3))
+    # Beside a chat that writes on its own the second one is a group of one: the steps it begins with are live by now.
+    alone = driver.mtp_planner.choose_depth(1, 2, min_depth=1, mode_key="sampled")
+    assert fake_engine == [(64, 16_172, 1, alone)] * 3 + [(64, 300, 1, alone)] * 3
 
 
 def test_a_request_does_not_wait_while_macos_builds_a_steps_kernels(fake_engine, named) -> None:
