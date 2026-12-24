@@ -8250,6 +8250,17 @@ def cmd_pull_public(args: Any) -> int:
             repo_id=sanitize_download_text(repo_id_from_model_ref(model) or model),
         )
         progress_interval_s = 0.4
+    if callback is not None:
+        from mtplx import kernel_prebuild
+
+        report = callback
+
+        def callback(event: dict[str, Any]) -> None:
+            # The weights take minutes. As soon as the pack's description is here, macOS builds its kernels
+            # beside them, on two cores only, and the first start of a new model does not wait for them.
+            report(event)
+            kernel_prebuild.begin(event.get("path"), threads=2)
+
     try:
         pull_kwargs = {
             "cache_dir": getattr(args, "cache_dir", None),
