@@ -18,7 +18,6 @@ struct AcceptanceSection: View {
     private let backend: MTPLXBackendStore
     @StateObject private var changes: BackendProjection<Shown>
     @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.displayScale) private var displayScale
 
     /// Everything the section reads from the store.
     private struct Shown: Equatable {
@@ -208,17 +207,16 @@ struct AcceptanceSection: View {
                     .contentTransition(.numericText())
             }
             GeometryReader { proxy in
-                let fill = Self.barFill(rate: rate, track: proxy.size.width, scale: displayScale)
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(Brand.separator)
                     Capsule()
                         .fill(barGradient(rate: rate))
-                        .frame(width: fill.width)
+                        .frame(width: proxy.size.width * max(0, min(1, rate)))
                         // Gated like the Live tab's other motion: under
                         // Performance mode or Reduce Motion the bar moves
                         // without the 0.3 s glide restarted on every update.
-                        .animation(motionEnabled ? Motion.metricBar : nil, value: fill)
+                        .animation(motionEnabled ? Motion.metricBar : nil, value: rate)
                 }
             }
             .frame(height: 10)
@@ -230,23 +228,6 @@ struct AcceptanceSection: View {
                 .contentTransition(.numericText())
         }
         .frame(minHeight: Self.rowHeight, alignment: .top)
-    }
-
-    /// Where a bar's fill ends and which tone it wears: what the glide is
-    /// keyed on. The rate moves in its third decimal with every progress
-    /// frame, five times a second, and keyed on the rate the 0.3 s glide
-    /// was restarted for each of those, for moves no pixel showed. The
-    /// fill ends on a whole device pixel, so the bar glides when that pixel
-    /// moves (or the tone changes) and rests otherwise.
-    struct BarFill: Equatable {
-        let width: CGFloat
-        let tone: Int
-    }
-
-    static func barFill(rate: Double, track: CGFloat, scale: CGFloat) -> BarFill {
-        let pixels = max(1, scale)
-        let width = (track * max(0, min(1, rate)) * pixels).rounded() / pixels
-        return BarFill(width: width, tone: rate >= 0.9 ? 3 : rate >= 0.7 ? 2 : rate >= 0.5 ? 1 : 0)
     }
 
     /// Acceptance bar palette - tonal chrome instead of the V0 "blue
