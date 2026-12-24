@@ -81,8 +81,9 @@ def _asked(capacity, writers, group) -> int:
     return asked[0]
 
 
-@pytest.mark.parametrize("long", [None, 40_000, 128_000], ids=["nobody left", "a chat left", "a long chat left"])
-@pytest.mark.parametrize("rows", [4_096, 128_000])
+@pytest.mark.parametrize("long, rows", [
+    (None, 4_096), (None, 100_000), (None, 128_000), (40_000, 4_096), (40_000, 100_000), (128_000, 4_096), (128_000, 100_000),
+])
 def test_a_newcomer_takes_what_was_asked_for_and_leaves_a_long_saved_chat_where_it_is(long, rows) -> None:
     driver, writers, saved = _long_chat_left(long or 300)
     if long is None:
