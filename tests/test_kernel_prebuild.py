@@ -95,6 +95,8 @@ def test_a_program_mlx_makes_from_given_answers_is_made_by_its_name() -> None:
     answers = "_has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_n"
     assert metal.build(None, 0, [plain + answers], library)
     assert not metal.build(None, 0, ["no_such_function" + answers], library)
+    assert not metal.build(None, 0, [plain], library)  # without its answers Metal would end this process
+    assert metal.build(None, 0, ["vn_copyfloat32float32"], library)
 
 
 def test_texts_of_another_mlx_are_left_alone(start, monkeypatch) -> None:

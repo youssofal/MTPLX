@@ -135,6 +135,10 @@ class _Metal:
                     function = self._answered(library, name)
                 else:
                     function = send(library, b"newFunctionWithName:", self._string(name.encode()), takes=(c_void_p,))
+                    if text is None and function and send(send(function, b"functionConstantsDictionary"), b"count", gives=c_ulong):
+                        # Metal ends the process when a function that still has an open question becomes a program.
+                        send(function, b"release", gives=None)
+                        function = None
                 program = function and send(
                     self.device, b"newComputePipelineStateWithFunction:error:", send(function, b"autorelease"), byref(error),
                     takes=(c_void_p, POINTER(c_void_p)), method=self._program,
