@@ -758,6 +758,8 @@ class MTPLXRuntime:
     _forward_ar_supports_logits_keep: bool | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        # The field's None would hide the backend a runtime class names, as InklingRuntime does.
+        self.backend_id = self.backend_id or type(self).backend_id
         if self.backend_id == "nemochonk":
             self.compiled_verify_default = True
 
