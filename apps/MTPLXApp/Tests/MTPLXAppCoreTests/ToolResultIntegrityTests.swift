@@ -238,6 +238,46 @@ final class ToolResultIntegrityTests: XCTestCase {
         XCTAssertFalse(toolResult.contains("\"results\""), "a failed search must not look like an empty result set")
     }
 
+    /// Several calls of one round go back in the order the model made them,
+    /// in the round after and in every later turn. They used to leave a
+    /// dictionary in any order.
+    @MainActor
+    func testSeveralCallsGoBackInTheOrderTheModelMadeThem() async throws {
+        let daemon = try await ChatFakeDaemon.start(chatHandler: """
+        with open(os.path.join(os.path.dirname(CANCEL_MARKER), "request-%d" % count), "wb") as f:
+            f.write(body)
+        if count == 1:
+            for i in range(7):
+                self.wfile.write(sse({"id": "chatcmpl-1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": i,
+                    "id": "call_%d" % i, "type": "function", "function": {"name": "fetch_url",
+                    "arguments": json.dumps({"url": "https://example.com/%d" % i})}}]}}]}))
+            self.wfile.write(sse({"id": "chatcmpl-1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}))
+        else:
+            self.wfile.write(sse({"id": "chatcmpl-%d" % count, "choices": [{"index": 0, "delta": {"content": "Answer."}}]}))
+            self.wfile.write(sse({"id": "chatcmpl-%d" % count, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
+        self.wfile.write(b"data: [DONE]\\n\\n")
+        """)
+        defer { daemon.terminate() }
+        let (viewModel, _) = try makeChatViewModel(daemon: daemon, toolFactory: offlineFactory())
+        _ = viewModel.createNewConversation()
+        viewModel.webSearchEnabled = true
+        func messages(ofRequest number: Int) throws -> [NSDictionary] {
+            let file = daemon.cancelMarkerURL.deletingLastPathComponent().appendingPathComponent("request-\(number)")
+            let body = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? NSDictionary
+            return try XCTUnwrap(body?["messages"] as? [NSDictionary])
+        }
+        for (question, settled) in [("Read these seven", 10), ("And now?", 12)] {
+            viewModel.send(question)
+            try await pollUntil("the turn settles") { !viewModel.isStreaming && viewModel.visibleMessages.count == settled }
+        }
+
+        let made = (0..<7).map { "call_\($0)" }
+        let second = try messages(ofRequest: 2)
+        XCTAssertEqual((second[1]["tool_calls"] as? [NSDictionary])?.compactMap { $0["id"] as? String }, made)
+        XCTAssertEqual(second.compactMap { $0["tool_call_id"] as? String }, made)
+        XCTAssertEqual(try Array(messages(ofRequest: 3).prefix(second.count)), second, "the next turn sends the same again")
+    }
+
     /// A failed fetch names its URL in the call arguments; it must not
     /// turn into a source pill for a page that was never read.
     @MainActor
@@ -370,8 +410,7 @@ final class ToolResultIntegrityTests: XCTestCase {
         )
 
         let request = ChatViewModel.buildRequestMessages(
-            from: [user, assistant, toolResult],
-            overrideLastUserContent: nil
+            from: [user, assistant, toolResult]
         )
 
         let assistantEntry = try XCTUnwrap(

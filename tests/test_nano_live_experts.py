@@ -225,7 +225,7 @@ def test_loaded_experts_are_stored_for_the_kernels_and_answer_the_same(dtype: mx
     model = _init_random_model(args, seed=5)
     model.set_dtype(dtype)
     moe = model.model.layers[1].mlp
-    x = {rows: (mx.random.normal((1, rows, args.hidden_size)) * 0.4).astype(dtype) for rows in (1, 3, 48, 300)}
+    x = {rows: (mx.random.normal((1, rows, args.hidden_size)) * 0.4).astype(dtype) for rows in (1, 3, 48, 500)}
     before = {rows: moe(v, v) for rows, v in x.items()}
     mx.eval(before)
     assert moe.w2.weight.ndim == 3
@@ -243,7 +243,7 @@ def test_loaded_experts_are_stored_for_the_kernels_and_answer_the_same(dtype: mx
     for rows, v in x.items():
         assert np.array_equal(_bits(moe(v, v)), _bits(before[rows])), rows
     counters = nc_moe.route_counters()
-    # 300 rows are sorted, and both multiplies read an expert once for many of them. So are 48 on
+    # 500 rows are sorted, and both multiplies read an expert once for many of them. So are 48 on
     # tensor units. Elsewhere they take the decode kernels twice, for 32 and 16 rows.
     wanted = (2, 4, 0) if tensor_units else (4, 0, 2)
     assert tuple(counters[k] for k in ("moe_down_live", "moe_prompt_panel", "moe_prompt_blocks")) == wanted
@@ -254,6 +254,7 @@ def test_a_short_prompt_without_tensor_units_has_the_bits_of_its_rows_alone(firs
     monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
     _, stored = _both_layouts(first_experts, experts)
     most = nc_moe._ROWS_BEFORE_SORTING
+    assert most < 256  # the prompt a start rehearses has to build the sorted kernels
     z = (mx.random.normal((most + 1, N)) * 0.8).astype(dtype)
     ids, share, norm = _uneven(most + 1, 10), mx.full((most + 1, 10), 0.316), mx.ones((N,), dtype=dtype)
     read = lambda a, b: nc_moe.moe_mxfp4_latent_forward(z[a:b], *stored, ids[a:b], share[a:b], norm)

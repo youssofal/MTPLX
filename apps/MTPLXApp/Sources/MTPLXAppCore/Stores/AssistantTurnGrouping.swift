@@ -178,6 +178,11 @@ public enum ChatTranscriptItem: Identifiable, Equatable {
         }
     }
 
+    public var question: ChatMessage? {
+        if case .user(let message) = self { return message }
+        return nil
+    }
+
     public static func == (lhs: ChatTranscriptItem, rhs: ChatTranscriptItem) -> Bool {
         switch (lhs, rhs) {
         case (.user(let a), .user(let b)):
@@ -191,6 +196,16 @@ public enum ChatTranscriptItem: Identifiable, Equatable {
 }
 
 public enum ChatTranscriptGrouping {
+    /// The row above which a shortened chat (`ChatWindow`) says so: the first
+    /// question after the turns that were left out, or the first row on
+    /// screen while that question is hidden. Nil for a chat that is sent whole.
+    public static func firstItemAfterCut(in items: [ChatTranscriptItem], shownFrom first: Int) -> UUID? {
+        guard let cut = items.lastIndex(where: { $0.question?.leftOut != nil }),
+              let next = items[(cut + 1)...].firstIndex(where: { $0.question != nil })
+        else { return nil }
+        return items[max(next, first)].id
+    }
+
     /// Fold an ordered message list into transcript items. CONSECUTIVE
     /// assistant messages sharing a non-nil `turnGroupID` collapse into
     /// one `AssistantTurnGroup`; assistant messages without a group id

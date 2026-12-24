@@ -1285,11 +1285,14 @@ final class StreamingProseNSView: NSView {
         StreamingStaticLayer.backingScale(for: self)
     }
 
+    // The bands and their host are `StreamingStaticLayer`s: no change to
+    // them ever animates, so nothing below opens a transaction to switch
+    // animation off. One opened on a reveal tick is the outermost, and its
+    // commit sent the window's whole layer tree to the window server in the
+    // middle of the tick, before the pass that grows the bubble sent it
+    // again: two commits and two composites for every frame of text.
     private func updateBandBackingScale() {
         let scale = currentBackingScale
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
         for band in bandLayers where abs(band.contentsScale - scale) >= 0.01 {
             band.contentsScale = scale
             band.setNeedsDisplay()
@@ -1325,16 +1328,10 @@ final class StreamingProseNSView: NSView {
         )
         guard offset != devicePixelSnapOffset else { return }
         devicePixelSnapOffset = offset
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
         layer.sublayerTransform = CATransform3DMakeTranslation(offset.width, offset.height, 0)
-        CATransaction.commit()
     }
 
     private func invalidateAllBands() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
         for band in bandLayers {
             band.setNeedsDisplay()
             bandInvalidationCounts[band.bandIndex, default: 0] += 1
@@ -1353,10 +1350,6 @@ final class StreamingProseNSView: NSView {
             ? 0
             : max(1, Int(ceil(max(1, height) / Self.bandHeight)))
         let scale = currentBackingScale
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
 
         // Remove excess trailing bands if chunk shrank (e.g. 64-line split).
         if bandLayers.count > neededCount {

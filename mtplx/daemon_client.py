@@ -44,7 +44,10 @@ ATTACH_CHAT_CONNECT_TIMEOUT_S = 5.0
 # (or a dead connection) puts nothing on the wire for this long, so waiting
 # it out never trips on a slow prefill of a large prompt.
 ATTACH_CHAT_INACTIVITY_TIMEOUT_S = 120.0
-DEFAULT_STOP_GRACE_S = 10.0
+# The longest clean exit of a server: up to 5 s until open streams are closed,
+# then up to 10 s to write the chats it has not saved yet to the SSD. Killed
+# before that, each of them is read again in full after the restart.
+DEFAULT_STOP_GRACE_S = 16.0
 JIT_ROUTER_STOP_GRACE_S = 15.0
 
 
@@ -1154,9 +1157,7 @@ def stop_daemon(
 
     is_jit_router = _is_jit_router_daemon(daemon)
     if grace_s is None:
-        effective_grace_s = (
-            JIT_ROUTER_STOP_GRACE_S if is_jit_router else DEFAULT_STOP_GRACE_S
-        )
+        effective_grace_s = DEFAULT_STOP_GRACE_S
     else:
         effective_grace_s = max(0.0, float(grace_s))
         if is_jit_router and effective_grace_s > 0.0:

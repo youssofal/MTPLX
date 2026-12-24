@@ -1334,6 +1334,7 @@
 "Show less" = "إظهار أقل";
 "Show more" = "إظهار المزيد";
 "Show older messages" = "إظهار الرسائل الأقدم";
+"Earlier messages are no longer sent to the model: this chat is longer than its context window." = "لم تعد الرسائل السابقة تُرسَل إلى النموذج: هذه المحادثة أطول من نافذة السياق الخاصة به.";
 "Show Sidebar" = "إظهار الشريط الجانبي";
 "Show sidebar" = "إظهار الشريط الجانبي";
 "Show the unfinished forges with per-build actions" = "إظهار عمليات Forge غير المكتملة مع إجراءات لكل بناء";

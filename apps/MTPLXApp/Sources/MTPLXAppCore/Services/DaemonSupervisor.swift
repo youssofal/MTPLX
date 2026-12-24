@@ -1354,8 +1354,12 @@ public final class DaemonSupervisor: @unchecked Sendable {
         return existing
     }
 
+    /// Before it exits, the server writes chats it has not saved yet to the SSD:
+    /// up to 5 s until open streams are closed, then up to 10 s of writing. Killed
+    /// earlier it loses them, and each is read again in full after the restart.
+    /// The wait ends as soon as the server is gone.
     public func stop(
-        graceSeconds: TimeInterval = 2,
+        graceSeconds: TimeInterval = 16,
         additionalProcessIDs: [pid_t] = []
     ) async {
         await stopInternal(

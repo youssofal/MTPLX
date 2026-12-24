@@ -8786,8 +8786,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         // And the NEXT request's payload replays that non-empty result for
         // the call id - the exact surface the model reads.
         let payload = ChatViewModel.buildRequestMessages(
-            from: viewModel.visibleMessages,
-            overrideLastUserContent: nil
+            from: viewModel.visibleMessages
         )
         let toolEntry = try XCTUnwrap(
             payload.first { $0.role == "tool" && $0.toolCallId == "call_term" }
@@ -9051,105 +9050,6 @@ final class MTPLXAppCoreTests: XCTestCase {
     }
 
     @MainActor
-    func testChatRequestMessagesCompactOldCodeHistoryWhenPromptWouldBeHuge() throws {
-        let conversation = ChatConversation(title: "Long code thread")
-        let oldCode = String(repeating: "OLD_HISTORY_LINE = 'not needed anymore'\n", count: 2_400)
-        var persisted: [ChatMessage] = [
-            ChatMessage(
-                role: .user,
-                visibleContent: "generate a game",
-                createdAt: Date(timeIntervalSince1970: 100),
-                conversation: conversation
-            ),
-            ChatMessage(
-                role: .assistant,
-                visibleContent: "```python\n\(oldCode)```",
-                createdAt: Date(timeIntervalSince1970: 101),
-                conversation: conversation
-            ),
-        ]
-        for index in 0..<6 {
-            persisted.append(
-                ChatMessage(
-                    role: index.isMultiple(of: 2) ? .user : .assistant,
-                    visibleContent: "recent turn \(index)",
-                    createdAt: Date(timeIntervalSince1970: Double(102 + index)),
-                    conversation: conversation
-                )
-            )
-        }
-        persisted.append(
-            ChatMessage(
-                role: .assistant,
-                visibleContent: "```python\nprint('LATEST_KEEP')\n```",
-                createdAt: Date(timeIntervalSince1970: 108),
-                conversation: conversation
-            )
-        )
-        persisted.append(
-            ChatMessage(
-                role: .user,
-                visibleContent: "fix the latest error",
-                createdAt: Date(timeIntervalSince1970: 109),
-                conversation: conversation
-            )
-        )
-
-        let requestMessages = ChatViewModel.buildRequestMessages(
-            from: persisted,
-            overrideLastUserContent: nil
-        )
-        let joined = requestMessages.compactMap(\.content).joined(separator: "\n")
-
-        XCTAssertFalse(joined.contains("OLD_HISTORY_LINE"))
-        XCTAssertTrue(joined.contains("omitted historical python code block"))
-        XCTAssertTrue(joined.contains("LATEST_KEEP"))
-        XCTAssertEqual(requestMessages.last?.content, "fix the latest error")
-    }
-
-    @MainActor
-    func testChatRetryRequestDropsTrailingFailedAssistantTurn() throws {
-        let conversation = ChatConversation(title: "Retry thread")
-        let firstUser = ChatMessage(
-            role: .user,
-            visibleContent: "first turn",
-            createdAt: Date(timeIntervalSince1970: 300),
-            conversation: conversation
-        )
-        let settledAssistant = ChatMessage(
-            role: .assistant,
-            visibleContent: "first answer",
-            createdAt: Date(timeIntervalSince1970: 301),
-            conversation: conversation
-        )
-        let retryUser = ChatMessage(
-            role: .user,
-            visibleContent: "please retry",
-            createdAt: Date(timeIntervalSince1970: 302),
-            conversation: conversation
-        )
-        let failedAssistant = ChatMessage(
-            role: .assistant,
-            visibleContent: "partial failed answer",
-            finishReason: "error",
-            createdAt: Date(timeIntervalSince1970: 303),
-            conversation: conversation
-        )
-        let requestMessages = ChatViewModel.buildRetryRequestMessages(
-            from: [firstUser, settledAssistant, retryUser, failedAssistant],
-            retrying: retryUser,
-            fullUserContent: "please retry"
-        )
-        let roles = requestMessages.map(\.role)
-        let joined = requestMessages.compactMap(\.content).joined(separator: "\n")
-
-        XCTAssertEqual(roles, ["user", "assistant", "user"])
-        XCTAssertTrue(joined.contains("first answer"))
-        XCTAssertTrue(joined.contains("please retry"))
-        XCTAssertFalse(joined.contains("partial failed answer"))
-    }
-
-    @MainActor
     func testChatRequestMessagesCompactLargeToolResultsBeforePrefill() throws {
         let conversation = ChatConversation(title: "Web thread")
         let pageContent = """
@@ -9211,8 +9111,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         ]
 
         let requestMessages = ChatViewModel.buildRequestMessages(
-            from: persisted,
-            overrideLastUserContent: nil
+            from: persisted
         )
         let toolMessage = try XCTUnwrap(requestMessages.first { $0.role == "tool" })
         let compactedToolContent = try XCTUnwrap(toolMessage.content)
@@ -9285,8 +9184,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         ]
 
         let requestMessages = ChatViewModel.buildRequestMessages(
-            from: persisted,
-            overrideLastUserContent: nil
+            from: persisted
         )
         let requestContent = try XCTUnwrap(requestMessages.first?.content)
 
