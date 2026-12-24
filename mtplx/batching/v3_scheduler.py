@@ -3025,7 +3025,9 @@ class V3ContinuousScheduler:
             )
             peak = base_serial + pending * capacity.bytes_per_row
         if not apart and capacity.saved_room(slots):
-            return capacity.growth_guard(peak, slot, saved_room=lambda: capacity.saved_room(slots))
+            # A join is dearest at its start, with the newcomer's own rows, or at its end, with the larger pool.
+            start = max(0, peak - self._qwen4_peak_locked(slots))
+            return capacity.growth_guard(peak, slot, saved_room=lambda: max(0, capacity.saved_room(slots) - start))
         return capacity.growth_guard(peak, slot)
 
     def _refresh_qwen4_reservation_locked(self) -> None:

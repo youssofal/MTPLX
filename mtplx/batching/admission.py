@@ -502,7 +502,7 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
             more, grows = held.room(at, pages[at])
             lasting += layers * max(0, more - max(0, cap - now))
             if grows:
-                twice = max(twice, now - max(caps))  # one layer of the old pool; ``peak`` has one of the new
+                twice = max(twice, now + more - max(caps))  # the layer that exists twice is larger than in ``peak``
         return (lasting + twice) * max(4, int(self.page_size_tokens)) * self.bytes_per_row // self.layers
 
     def _own_rows(self, slots: list[Any]) -> int:

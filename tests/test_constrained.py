@@ -133,12 +133,13 @@ def _runtime(model, backend_id: str | None = None) -> MTPLXRuntime:
     return rt
 
 
-def test_generate_ar_constraint_overrides_model_preference():
+@pytest.mark.parametrize("max_tokens", [10, 3])
+def test_generate_ar_constraint_overrides_model_preference(max_tokens):
     constraint = _ForcingConstraint([5, 2, 7])
     out = generate_ar(
         _runtime(_RampModel()),
         [1, 2],
-        max_tokens=10,
+        max_tokens=max_tokens,
         sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
         seed=0,
         stop_token_ids=set(),
