@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 #if canImport(PDFKit)
 import PDFKit
@@ -13,6 +14,7 @@ import PDFKit
 // Per format:
 //   - pdf:  PDFKit page-by-page, joined with "\n\n"
 //   - txt/md:  UTF-8 string, trimmed
+//   - rtf:  the words, without the markup
 //   - docx: spawn `/usr/bin/unzip` to extract the archive in a temp
 //           directory, then regex-strip `word/document.xml` paragraph
 //           tags. Aphanes does the exact same thing and ships it; not
@@ -126,12 +128,6 @@ public enum FileExtractorError: LocalizedError {
 }
 
 public enum FileExtractor {
-    /// Supported file extensions the composer's NSOpenPanel should
-    /// allow. Kept in one place so the UI and extractor stay in sync.
-    public static let supportedExtensions: Set<String> = [
-        "pdf", "txt", "md", "docx",
-    ]
-
     // Extraction caps. The text is inlined into the user message
     // verbatim on every turn, so an unbounded attachment is an unbounded
     // prefill for a local model. Generous on purpose: a long paper or a
@@ -164,7 +160,8 @@ public enum FileExtractor {
 
         let data: Data
         do {
-            data = try Data(contentsOf: url)
+            // Mapped, not read: a film dropped by mistake is refused at its first bytes.
+            data = try Data(contentsOf: url, options: .mappedIfSafe)
         } catch {
             throw FileExtractorError.unreadable(
                 filename: filename,
@@ -188,6 +185,11 @@ public enum FileExtractor {
 
         case "docx":
             rawText = (extractDocxText(from: data) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        case "rtf":
+            // TextEdit's own format.
+            rawText = (NSAttributedString(rtf: data, documentAttributes: nil)?.string ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
         default:
