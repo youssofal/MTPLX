@@ -202,6 +202,9 @@ public final class ChatViewModel: ObservableObject {
     private let modelName: () -> String?
     private let reasoningEnabledProvider: @MainActor () -> Bool?
     private let systemPromptProvider: @MainActor () -> String?
+    /// The longest chat, answer included, the running engine takes; nil while
+    /// it has not said.
+    private let contextWindow: @MainActor () -> Int?
     private let onDaemonUnreachable: @MainActor () -> Void
     private let maxToolRounds: Int
     /// Turns a dropped file into attachment data, off the main actor.
@@ -260,9 +263,6 @@ public final class ChatViewModel: ObservableObject {
     /// vsync-paced instead of firing off-phase mid-SSE flushes.
     static let streamBufferFlushBackstop = 4_096
     private static let liveDecodeUpdateInterval: TimeInterval = 0.20
-    private static let requestContextCharacterBudget = 64_000
-    private static let requestRecentVerbatimMessageCount = 8
-    private static let requestHistoricalContentLimit = 1_600
     static let requestToolResultContentLimit = 20_000
     private static let requestToolResultMaxResults = 5
     static let requestToolResultExcerptLimit = 2_400
@@ -278,7 +278,8 @@ public final class ChatViewModel: ObservableObject {
         attachmentExtractor: @escaping AttachmentExtractor = ChatViewModel.extractAttachment,
         performanceLock: Bool = false,
         performanceLockPublisher: AnyPublisher<Bool, Never>? = nil,
-        systemPromptProvider: @escaping @MainActor () -> String? = { nil }
+        systemPromptProvider: @escaping @MainActor () -> String? = { nil },
+        contextWindow: @escaping @MainActor () -> Int? = { nil }
     ) {
         self.container = container
         self.chatClientProvider = chatClientProvider
@@ -286,6 +287,7 @@ public final class ChatViewModel: ObservableObject {
         self.modelName = modelName
         self.reasoningEnabledProvider = reasoningEnabledProvider
         self.systemPromptProvider = systemPromptProvider
+        self.contextWindow = contextWindow
         self.onDaemonUnreachable = onDaemonUnreachable
         self.maxToolRounds = maxToolRounds
         self.attachmentExtractor = attachmentExtractor
@@ -624,18 +626,9 @@ public final class ChatViewModel: ObservableObject {
             attachmentStates[attachment.id] = nil
         }
 
-        let fencedAttachmentText = Self.buildAttachmentContext(attachments: attachments)
-        let visibleUserContent = text
-        let fullUserContent: String =
-            attachments.isEmpty
-            ? visibleUserContent
-            : (visibleUserContent.isEmpty
-                ? fencedAttachmentText
-                : "\(visibleUserContent)\n\n\(fencedAttachmentText)")
-
         let userMessage = ChatMessage(
             role: .user,
-            visibleContent: visibleUserContent,
+            visibleContent: text,
             createdAt: Date(),
             conversation: conversation,
             attachments: attachments
@@ -646,33 +639,19 @@ public final class ChatViewModel: ObservableObject {
         context.insert(userMessage)
         conversation.messages.append(userMessage)
         conversation.updatedAt = userMessage.createdAt
-        if conversation.titleIsPlaceholder, !visibleUserContent.isEmpty {
-            conversation.title = ChatConversationTitle.derived(from: visibleUserContent)
+        if conversation.titleIsPlaceholder, !text.isEmpty {
+            conversation.title = ChatConversationTitle.derived(from: text)
         }
         saveContext()
         publishVisibleMessages(for: conversation, ensuring: userMessage)
         refreshConversations()
 
-        startStream(fullUserContent: fullUserContent, conversation: conversation)
+        startStream(conversation: conversation)
     }
 
     public func retryLastUserMessage() {
         guard !isStreaming, let conversation = current else { return }
-        let messages = loadMessages(for: conversation)
-        guard let userMessage = messages.last(where: { $0.role == .user }) else { return }
-        let fullUserContent = Self.fullUserContent(for: userMessage)
-        let retryMessages = Self.buildRetryRequestMessages(
-            from: messages,
-            retrying: userMessage,
-            fullUserContent: fullUserContent,
-            systemPrompt: systemPromptProvider()
-        )
-        guard !retryMessages.isEmpty else { return }
-        startStream(
-            fullUserContent: fullUserContent,
-            conversation: conversation,
-            requestMessages: retryMessages
-        )
+        startStream(conversation: conversation)
     }
 
     /// User Stop for the VISIBLE conversation's turn (composer stop
@@ -728,11 +707,9 @@ public final class ChatViewModel: ObservableObject {
 
     // MARK: - Streaming
 
-    private func startStream(
-        fullUserContent: String,
-        conversation: ChatConversation,
-        requestMessages: [ChatRequestMessage]? = nil
-    ) {
+    /// Answers the last question of the visible conversation.
+    private func startStream(conversation: ChatConversation) {
+        guard let question = visibleMessages.lastIndex(where: { $0.role == .user }) else { return }
         let stream = ChatTurnStream(
             conversation: conversation,
             phase: reasoningEnabledProvider() == false ? .generating : .thinking
@@ -747,11 +724,9 @@ public final class ChatViewModel: ObservableObject {
         ensureStreamFlushLoop()
 
         // Take a snapshot of the request shape so the loop is reentrant.
-        let initialMessages = requestMessages ?? Self.buildRequestMessages(
-            from: visibleMessages,
-            overrideLastUserContent: fullUserContent,
-            systemPrompt: systemPromptProvider()
-        )
+        let messages = Array(visibleMessages[...question])
+        fitToWindow(messages)
+        let systemPrompt = systemPromptProvider()
         // One conversation is one daemon session for its whole life,
         // across Stop and across app restarts (see cancelTurn).
         let sessionId = conversation.id
@@ -768,7 +743,8 @@ public final class ChatViewModel: ObservableObject {
                 stream: stream,
                 client: client,
                 sessionId: sessionId,
-                messages: initialMessages,
+                messages: messages,
+                systemPrompt: systemPrompt,
                 model: model,
                 tools: tools,
                 toolChoice: toolChoice
@@ -776,11 +752,21 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
+    /// Leaves the oldest turns out when the chat has outgrown the engine's
+    /// window (`ChatWindow`). False when nothing was left out.
+    @discardableResult
+    private func fitToWindow(_ messages: [ChatMessage], refused: Bool = false) -> Bool {
+        let shortened = ChatWindow.fit(messages, into: contextWindow(), refused: refused)
+        if context.hasChanges { saveContext() }
+        return shortened
+    }
+
     private func runToolLoop(
         stream: ChatTurnStream,
         client: MTPLXChatClient,
         sessionId: UUID,
-        messages initial: [ChatRequestMessage],
+        messages initial: [ChatMessage],
+        systemPrompt: String?,
         model: String?,
         tools: [ChatRequestTool]?,
         toolChoice initialToolChoice: String?
@@ -799,7 +785,7 @@ public final class ChatViewModel: ObservableObject {
             round += 1
             let request = ChatRequest(
                 model: model,
-                messages: messages,
+                messages: Self.buildRequestMessages(from: messages, systemPrompt: systemPrompt),
                 stream: true,
                 tools: tools,
                 toolChoice: toolChoice
@@ -848,6 +834,14 @@ public final class ChatViewModel: ObservableObject {
             flushStreamingBuffers(of: stream)
 
             if let streamError {
+                if case MTPLXChatClientError.tooLong = streamError {
+                    if fitToWindow(messages, refused: true) {
+                        round -= 1
+                        continue loop
+                    }
+                    ChatWindow.takeBack(messages, since: stream.startedAt)
+                    saveContext()
+                }
                 handleStreamError(streamError, stream: stream)
                 return
             }
@@ -899,9 +893,7 @@ public final class ChatViewModel: ObservableObject {
                     traces: [],
                     reasoningOverride: currentRoundReasoning(of: stream)
                 )
-                messages.append(
-                    Self.assistantRequestMessage(from: assistantMessage)
-                )
+                messages.append(assistantMessage)
 
                 for call in accumulatedToolCalls.values {
                     if Task.isCancelled { break }
@@ -954,14 +946,6 @@ public final class ChatViewModel: ObservableObject {
                         resultJSON: result,
                         status: status
                     )
-                    let requestResult = Self.compactToolResultContent(result)
-                    messages.append(
-                        ChatRequestMessage(
-                            role: "tool",
-                            content: requestResult,
-                            toolCallId: call.id
-                        )
-                    )
                     let toolStorageMessage = ChatMessage(
                         role: .tool,
                         visibleContent: result,
@@ -972,8 +956,10 @@ public final class ChatViewModel: ObservableObject {
                     )
                     context.insert(toolStorageMessage)
                     conversation.messages.append(toolStorageMessage)
+                    messages.append(toolStorageMessage)
                 }
                 saveContext()
+                fitToWindow(messages)
                 refreshVisibleMessages()
 
                 // Single-card continuity: the thinking document is NOT
@@ -2112,6 +2098,7 @@ public final class ChatViewModel: ObservableObject {
                 onDaemonUnreachable()
                 reportedError = .daemonStopped
             case .httpStatus(let code, let body): reportedError = .http(code, body)
+            case .tooLong(let message): reportedError = .server(message)
             case .bodyEncodingFailed: reportedError = .malformedRequest
             case .invalidResponse: reportedError = .streamLost
             }
@@ -2380,27 +2367,23 @@ public final class ChatViewModel: ObservableObject {
         return urls.isEmpty ? nil : urls
     }
 
+    /// The chat as the engine is sent it: a turn has the same words in every
+    /// request, the first one and Retry included, attachments and all.
     static func buildRequestMessages(
         from persisted: [ChatMessage],
-        overrideLastUserContent: String?,
         systemPrompt: String? = nil
     ) -> [ChatRequestMessage] {
         var output: [ChatRequestMessage] = []
         if let prompt = MTPLXAppConfiguration.normalizedChatSystemPrompt(systemPrompt) {
             output.append(ChatRequestMessage(role: "system", content: prompt))
         }
-        for (index, message) in persisted.enumerated() {
+        for message in ChatWindow.sent(persisted) {
             switch message.role {
             case .user:
-                // Every turn sends what the first one sent, attachments included: a
-                // follow-up asks about the same document, and the server goes on from
-                // the chat it kept only while the words before are the same.
-                let isLast = (index == persisted.count - 1)
-                let content = (isLast ? overrideLastUserContent : nil) ?? fullUserContent(for: message)
                 output.append(
                     ChatRequestMessage(
                         role: "user",
-                        content: content,
+                        content: fullUserContent(for: message),
                         imageDataURLs: Self.imageDataURLs(for: message)
                     )
                 )
@@ -2418,106 +2401,7 @@ public final class ChatViewModel: ObservableObject {
                 output.append(ChatRequestMessage(role: "system", content: message.visibleContent))
             }
         }
-        return compactRequestMessagesIfNeeded(output)
-    }
-
-    static func buildRetryRequestMessages(
-        from persisted: [ChatMessage],
-        retrying userMessage: ChatMessage,
-        fullUserContent: String,
-        systemPrompt: String? = nil
-    ) -> [ChatRequestMessage] {
-        guard let retryIndex = persisted.lastIndex(where: { $0.id == userMessage.id }) else {
-            return []
-        }
-        let retryWindow = Array(persisted.prefix(through: retryIndex))
-        return buildRequestMessages(
-            from: retryWindow,
-            overrideLastUserContent: fullUserContent,
-            systemPrompt: systemPrompt
-        )
-    }
-
-    private static func compactRequestMessagesIfNeeded(
-        _ messages: [ChatRequestMessage]
-    ) -> [ChatRequestMessage] {
-        guard requestCharacterCount(messages) > requestContextCharacterBudget else {
-            return messages
-        }
-
-        let verbatimStart = max(0, messages.count - requestRecentVerbatimMessageCount)
-        var compacted = messages.enumerated().map { index, message in
-            index < verbatimStart ? compactHistoricalRequestMessage(message) : message
-        }
-        var omittedCount = 0
-
-        while requestCharacterCount(compacted) > requestContextCharacterBudget,
-              compacted.count > requestRecentVerbatimMessageCount {
-            guard let removalIndex = compacted.indices.first(where: { index in
-                index < compacted.count - requestRecentVerbatimMessageCount
-                    && compacted[index].role != "system"
-            }) else {
-                break
-            }
-            compacted.remove(at: removalIndex)
-            omittedCount += 1
-        }
-
-        if omittedCount > 0 {
-            let insertIndex = compacted.firstIndex(where: { $0.role != "system" }) ?? compacted.endIndex
-            compacted.insert(
-                ChatRequestMessage(
-                    role: "system",
-                    content: "Earlier conversation turns were omitted from this request to keep local chat responsive. The full transcript remains visible in the app."
-                ),
-                at: insertIndex
-            )
-        }
-        return compacted
-    }
-
-    private static func compactHistoricalRequestMessage(
-        _ message: ChatRequestMessage
-    ) -> ChatRequestMessage {
-        if message.role == "system" {
-            return message
-        }
-        var copy = message
-        guard let content = message.content, !content.isEmpty else {
-            return copy
-        }
-        let withoutLargeCode: String
-        if message.role == "assistant" {
-            withoutLargeCode = compactCodeFences(in: content)
-        } else {
-            withoutLargeCode = content
-        }
-        copy.content = clampHistoricalContent(withoutLargeCode)
-        return copy
-    }
-
-    private static func requestCharacterCount(_ messages: [ChatRequestMessage]) -> Int {
-        messages.reduce(0) { total, message in
-            let contentCount = message.content?.count ?? 0
-            let toolCallCount = message.toolCalls?.reduce(0) { partial, call in
-                partial + call.function.arguments.count + call.function.name.count
-            } ?? 0
-            return total + contentCount + toolCallCount
-        }
-    }
-
-    private static func clampHistoricalContent(_ content: String) -> String {
-        guard content.count > requestHistoricalContentLimit else { return content }
-        let headCount = requestHistoricalContentLimit / 2
-        let tailCount = requestHistoricalContentLimit - headCount
-        let omitted = max(0, content.count - requestHistoricalContentLimit)
-        return """
-        \(content.prefix(headCount))
-
-        [omitted \(omitted) historical characters]
-
-        \(content.suffix(tailCount))
-        """
+        return output
     }
 
     static func compactToolResultContent(_ content: String) -> String {
@@ -2625,51 +2509,6 @@ public final class ChatViewModel: ObservableObject {
 
         \(content.suffix(tailCount))
         """
-    }
-
-    private static func compactCodeFences(in source: String) -> String {
-        guard source.contains("```") else { return source }
-        var result = ""
-        var cursor = source.startIndex
-
-        while cursor < source.endIndex {
-            guard let openingFence = source.range(of: "```", range: cursor..<source.endIndex) else {
-                result.append(contentsOf: source[cursor..<source.endIndex])
-                break
-            }
-
-            result.append(contentsOf: source[cursor..<openingFence.upperBound])
-            let languageStart = openingFence.upperBound
-            guard let languageEnd = source[languageStart...].firstIndex(of: "\n") else {
-                result.append(contentsOf: source[languageStart..<source.endIndex])
-                break
-            }
-
-            let rawLanguage = String(source[languageStart..<languageEnd])
-            result.append(rawLanguage)
-            result.append("\n")
-            let bodyStart = source.index(after: languageEnd)
-            let closingFence = source.range(of: "```", range: bodyStart..<source.endIndex)
-            let bodyEnd = closingFence?.lowerBound ?? source.endIndex
-            let code = source[bodyStart..<bodyEnd]
-            let languageLabel = rawLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = languageLabel.isEmpty ? "code" : languageLabel
-
-            if code.count > requestHistoricalContentLimit {
-                result.append("[omitted historical \(label) code block, \(code.count) characters]\n")
-            } else {
-                result.append(contentsOf: code)
-            }
-
-            if let closingFence {
-                result.append("```")
-                cursor = closingFence.upperBound
-            } else {
-                cursor = source.endIndex
-            }
-        }
-
-        return result
     }
 
     private static func assistantRequestMessage(from message: ChatMessage) -> ChatRequestMessage {

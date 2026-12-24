@@ -5,6 +5,9 @@ import Foundation
 public enum MTPLXChatClientError: Error, Equatable {
     case invalidResponse
     case httpStatus(Int, String)
+    /// The engine refused the request for its length, in its own words. No
+    /// word of an answer has arrived.
+    case tooLong(String)
     case unauthorized
     case daemonUnreachable
     case bodyEncodingFailed
@@ -404,6 +407,7 @@ public struct MTPLXChatClient: Sendable {
                 if body.count >= 4096 { break }
             }
             let text = String(data: body, encoding: .utf8) ?? ""
+            try throwIfTooLong(text)
             throw MTPLXChatClientError.httpStatus(http.statusCode, text)
         }
 
@@ -415,7 +419,7 @@ public struct MTPLXChatClient: Sendable {
         var accumulator = SSELineAccumulator()
         var emittedRequestId = false
 
-        func coalescedEvents(from payloads: [String]) -> (events: [ChatStreamEvent], hitDone: Bool) {
+        func coalescedEvents(from payloads: [String]) throws -> (events: [ChatStreamEvent], hitDone: Bool) {
             var batch: [ChatStreamEvent] = []
             batch.reserveCapacity(payloads.count)
             for payload in payloads {
@@ -423,6 +427,7 @@ public struct MTPLXChatClient: Sendable {
                     return (batch, true)
                 }
                 guard let chunk = decodeChunk(payload) else { continue }
+                if chunk.error != nil { try throwIfTooLong(payload) }
                 if !emittedRequestId, let id = chunk.id {
                     emittedRequestId = true
                     batch.append(.requestId(id))
@@ -450,7 +455,7 @@ public struct MTPLXChatClient: Sendable {
                 }
             }
             guard !payloads.isEmpty else { continue }
-            let (batch, hitDone) = coalescedEvents(from: payloads)
+            let (batch, hitDone) = try coalescedEvents(from: payloads)
             for event in batch {
                 try Task.checkCancellation()
                 await onEvent(event)
@@ -460,7 +465,7 @@ public struct MTPLXChatClient: Sendable {
         // Server closed without a trailing blank line; flush any trailing
         // data line buffered inside the accumulator.
         if let trailing = accumulator.consume(0x0A) ?? accumulator.consume(0x0A) {
-            let (batch, _) = coalescedEvents(from: [trailing.data])
+            let (batch, _) = try coalescedEvents(from: [trailing.data])
             for event in batch {
                 await onEvent(event)
             }
@@ -546,6 +551,14 @@ public struct MTPLXChatClient: Sendable {
         components.query = nil
         components.fragment = nil
         return components.url!
+    }
+
+    /// Longer than the window, or than this Mac's memory can hold however long
+    /// one waits: the engine's verdicts that only a shorter chat changes.
+    private func throwIfTooLong(_ error: String) throws {
+        let verdicts = ["context_length_exceeded", "never_at_this_limit", "not_without_a_shorter_prompt", "answer_room"]
+        guard verdicts.contains(where: { error.contains("\"\($0)\"") }) else { return }
+        throw MTPLXChatClientError.tooLong(decodeChunk(error)?.error?.message ?? error)
     }
 
     private func decodeChunk(_ payload: String) -> ChatCompletionChunk? {

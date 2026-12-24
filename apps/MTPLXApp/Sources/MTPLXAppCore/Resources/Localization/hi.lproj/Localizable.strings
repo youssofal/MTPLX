@@ -1334,6 +1334,7 @@
 "Show less" = "कम दिखाएं";
 "Show more" = "अधिक दिखाएं";
 "Show older messages" = "पुराने संदेश दिखाएं";
+"Earlier messages are no longer sent to the model: this chat is longer than its context window." = "पहले के संदेश अब मॉडल को नहीं भेजे जाते: यह चैट उसकी कॉन्टेक्स्ट विंडो से लंबी है।";
 "Show Sidebar" = "साइडबार दिखाएं";
 "Show sidebar" = "साइडबार दिखाएं";
 "Show the unfinished forges with per-build actions" = "प्रति-बिल्ड कार्रवाइयों के साथ अधूरे Forge बिल्ड दिखाएं";

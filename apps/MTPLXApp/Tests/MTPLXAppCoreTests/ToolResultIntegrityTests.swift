@@ -370,8 +370,7 @@ final class ToolResultIntegrityTests: XCTestCase {
         )
 
         let request = ChatViewModel.buildRequestMessages(
-            from: [user, assistant, toolResult],
-            overrideLastUserContent: nil
+            from: [user, assistant, toolResult]
         )
 
         let assistantEntry = try XCTUnwrap(

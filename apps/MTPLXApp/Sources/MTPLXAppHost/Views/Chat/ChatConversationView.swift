@@ -85,6 +85,9 @@ struct ChatConversationView: View {
                     .id("hidden-heavy-transcript-summary")
                 }
                 ForEach(plan.transcriptItems) { item in
+                    if item.id == plan.firstItemAfterCut {
+                        ChatCutLine()
+                    }
                     switch item {
                     case .user(let message):
                         UserBubbleView(message: message)
@@ -437,6 +440,23 @@ struct ChatConversationView: View {
     }
 }
 
+/// The one quiet line in a chat that has outgrown the model's window
+/// (`ChatWindow`), at the place where it was shortened.
+struct ChatCutLine: View {
+    var body: some View {
+        Text(tr("Earlier messages are no longer sent to the model: this chat is longer than its context window."))
+            .font(.system(size: 11))
+            .foregroundStyle(Brand.typeTertiary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 12)
+            .overlay(alignment: .top) {
+                Rectangle().fill(Brand.separator).frame(height: 1)
+            }
+    }
+}
+
 /// The one notice under the transcript when a turn went wrong: card surface
 /// and a hairline, the warning tint on the icon alone. It is also the one
 /// place a failed turn's message is shown while it is on screen
@@ -644,6 +664,8 @@ private struct ChatConversationRenderPlan {
     /// in half).
     let transcriptItems: [ChatTranscriptItem]
     let hiddenTranscriptSummary: HiddenTranscriptSummary?
+    /// The row the `ChatCutLine` stands above.
+    let firstItemAfterCut: UUID?
     let usesHeavyTranscriptScrollGuard: Bool
 
     private let sourceMessageCount: Int
@@ -694,11 +716,12 @@ private struct ChatConversationRenderPlan {
             excludingTurnGroupID: excludedTurnGroupID
         )
 
-        guard !showFullHeavyTranscript,
-              heavy,
-              allItems.count > Self.heavyTranscriptTailItemCount
-        else {
-            self.transcriptItems = allItems
+        let hidesHistory = !showFullHeavyTranscript && heavy && allItems.count > Self.heavyTranscriptTailItemCount
+        let shownItems = hidesHistory ? allItems.suffix(Self.heavyTranscriptTailItemCount) : allItems[...]
+        self.transcriptItems = Array(shownItems)
+        self.firstItemAfterCut = ChatTranscriptGrouping.firstItemAfterCut(
+            in: allItems, shownFrom: shownItems.startIndex)
+        guard hidesHistory else {
             self.hiddenTranscriptSummary = nil
             return
         }
@@ -720,7 +743,6 @@ private struct ChatConversationRenderPlan {
                 }
             }
         }
-        self.transcriptItems = Array(allItems.suffix(Self.heavyTranscriptTailItemCount))
         self.hiddenTranscriptSummary = HiddenTranscriptSummary(
             messageCount: hiddenMessageCount,
             characterCount: hiddenCharacters

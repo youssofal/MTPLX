@@ -188,6 +188,9 @@ struct MTPLXApp: App {
                 .eraseToAnyPublisher(),
             systemPromptProvider: { [backend] in
                 backend.configuration.chatSystemPrompt
+            },
+            contextWindow: { [backend] in
+                backend.health?.executionWindow?.tokens ?? backend.health?.contextWindow
             }
         )
         _backend = State(initialValue: backend)
