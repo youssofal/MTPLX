@@ -405,7 +405,6 @@
 "Copy" = "कॉपी करें";
 "Copy code" = "कोड कॉपी करें";
 "Copy command" = "कमांड कॉपी करें";
-"Copy full reply" = "पूरा उत्तर कॉपी करें";
 "Copy install command" = "इंस्टॉल कमांड कॉपी करें";
 "Copy reply to clipboard" = "उत्तर क्लिपबोर्ड पर कॉपी करें";
 "Correct" = "सही";
@@ -1329,7 +1328,6 @@
 "Show %@" = "%@ दिखाएं";
 "Show %lld sources" = "%lld स्रोत दिखाएं";
 "Show all %lld sources" = "सभी %lld स्रोत दिखाएं";
-"Show full reply" = "पूरा उत्तर दिखाएं";
 "Show in Finder" = "Finder में दिखाएँ";
 "Show less" = "कम दिखाएं";
 "Show more" = "अधिक दिखाएं";

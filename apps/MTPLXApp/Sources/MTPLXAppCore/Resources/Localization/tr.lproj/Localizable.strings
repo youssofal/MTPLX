@@ -405,7 +405,6 @@
 "Copy" = "Kopyala";
 "Copy code" = "Kodu kopyala";
 "Copy command" = "Komutu kopyala";
-"Copy full reply" = "Yanıtın tamamını kopyala";
 "Copy install command" = "Kurulum komutunu kopyala";
 "Copy reply to clipboard" = "Yanıtı panoya kopyala";
 "Correct" = "Doğru";
@@ -1329,7 +1328,6 @@
 "Show %@" = "%@ göster";
 "Show %lld sources" = "%lld kaynağı göster";
 "Show all %lld sources" = "%lld kaynağın tümünü göster";
-"Show full reply" = "Yanıtın tamamını göster";
 "Show in Finder" = "Finder'da göster";
 "Show less" = "Daha az göster";
 "Show more" = "Daha fazla göster";

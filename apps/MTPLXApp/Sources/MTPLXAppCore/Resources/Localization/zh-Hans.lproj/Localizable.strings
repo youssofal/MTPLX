@@ -405,7 +405,6 @@
 "Copy" = "复制";
 "Copy code" = "复制代码";
 "Copy command" = "复制命令";
-"Copy full reply" = "复制完整回复";
 "Copy install command" = "复制安装命令";
 "Copy reply to clipboard" = "复制回复到剪贴板";
 "Correct" = "正确";
@@ -1329,7 +1328,6 @@
 "Show %@" = "显示 %@";
 "Show %lld sources" = "显示 %lld 个来源";
 "Show all %lld sources" = "显示全部 %lld 个来源";
-"Show full reply" = "显示完整回复";
 "Show in Finder" = "在访达中显示";
 "Show less" = "显示更少";
 "Show more" = "显示更多";

@@ -405,7 +405,6 @@
 "Copy" = "복사";
 "Copy code" = "코드 복사";
 "Copy command" = "명령어 복사";
-"Copy full reply" = "전체 응답 복사";
 "Copy install command" = "설치 명령어 복사";
 "Copy reply to clipboard" = "응답을 클립보드에 복사";
 "Correct" = "정답";
@@ -1329,7 +1328,6 @@
 "Show %@" = "%@ 보기";
 "Show %lld sources" = "소스 %lld개 보기";
 "Show all %lld sources" = "%lld개 소스 모두 보기";
-"Show full reply" = "전체 응답 보기";
 "Show in Finder" = "Finder에서 보기";
 "Show less" = "간략히 보기";
 "Show more" = "더 보기";

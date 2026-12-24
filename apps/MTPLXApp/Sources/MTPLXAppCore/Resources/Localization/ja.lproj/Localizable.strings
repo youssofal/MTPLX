@@ -405,7 +405,6 @@
 "Copy" = "コピー";
 "Copy code" = "コードをコピー";
 "Copy command" = "コマンドをコピー";
-"Copy full reply" = "返答全体をコピー";
 "Copy install command" = "インストールコマンドをコピー";
 "Copy reply to clipboard" = "返答をクリップボードにコピー";
 "Correct" = "正解";
@@ -1329,7 +1328,6 @@
 "Show %@" = "%@を表示";
 "Show %lld sources" = "%lld件のソースを表示";
 "Show all %lld sources" = "全%lld件のソースを表示";
-"Show full reply" = "返答全体を表示";
 "Show in Finder" = "Finderに表示";
 "Show less" = "折りたたむ";
 "Show more" = "もっと見る";
