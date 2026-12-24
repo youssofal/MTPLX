@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from mtplx import system_memory
 from mtplx.batching import group_rehearsal as gr
 from mtplx.batching import qwen4_mtp
 from mtplx.batching.mtp_group_planner import MtpGroupPlanner, most_drafts
@@ -183,6 +184,8 @@ def test_a_real_group_finds_its_steps_ready(monkeypatch) -> None:
     monkeypatch.setattr(gr, "CHATS", (16_384,))
     monkeypatch.setattr(gr, "AGENTS", (2,))
     monkeypatch.setattr(gr, "PLAIN", (4,))
+    # The step's first check copies one bank and asks for the memory. The suite hides it from everybody else.
+    monkeypatch.setattr(system_memory, "_reader", system_memory._read_kernel)
     state, driver = _server(_build_mini_qwen4_lm())
     runner = qwen4_mtp.runner_of(driver)
     if runner.disabled:
