@@ -9,8 +9,9 @@ pages now. The real page pool, the real bank, and rows that spell their tokens.
 from __future__ import annotations
 
 import mlx.core as mx
+import numpy as np
 import pytest
-from test_chat_rows_held_once import RATIO, Agents, _address, _attention, _on_the_processor, _spells  # noqa: F401
+from test_chat_rows_held_once import Agents, _attention, _on_the_processor, _spells  # noqa: F401
 
 from mtplx.cache_bank.codec import TreeCodec
 from mtplx.models import qwen4_exp as q4
@@ -38,6 +39,11 @@ def at_rest():
     (trunk, row), (head, history) = _ends_beside(OTHER, states[-1]), _ends_beside(OTHER, states[-1][:-1])
     agents.put(states[-1], lease=True, prompt_len=len(states[-2]), rows=(row, history))
     return agents, {len(tokens): tokens for tokens in states}, trunk, head
+
+
+def _buffer(rows):
+    mx.eval(rows)
+    return np.array(rows, copy=False).__array_interface__["data"][0]
 
 
 def _layers(entry):
@@ -86,9 +92,10 @@ def test_a_group_that_needs_the_pages_gets_them_for_one_copy_of_the_chat(at_rest
     for pool in (trunk, head):
         pool._make_room(needed)
         assert pool.free_pages >= needed and not pool._held
-    assert len({_address(entry) for entry in agents.held() if entry.live_ref_only}) == 1
-    snapshots = [entry.cache_snapshot.states[0] for entry in agents.held() if not entry.live_ref_only]
-    assert snapshots and all(type(layer) is q4.QSACache for layer in snapshots)
+    for at in (0, 1):  # trunk and draft head: every state reads the one copy
+        layers = [_layers(entry)[at] for entry in agents.held()]
+        assert len(layers) > 4 and all(type(layer) is q4.QSACache for layer in layers)
+        assert len({_buffer(layer.state[0]) for layer in layers}) == 1
     _every_state_restores(agents, states)
 
 
