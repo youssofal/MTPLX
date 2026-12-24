@@ -114,6 +114,10 @@ public final class ChatViewModel: ObservableObject {
     @Published public private(set) var conversations: [ChatConversation] = []
     @Published public private(set) var current: ChatConversation?
     @Published public private(set) var visibleMessages: [ChatMessage] = []
+    /// The chats whose answer is being written, the open one or not: the
+    /// list of chats says so. Changes when an answer starts or ends, never
+    /// with its words.
+    @Published public private(set) var writingConversationIDs: Set<UUID> = []
     @Published public var pendingAttachments: [ChatAttachment] = []
     @Published public var lastError: ChatError?
 
@@ -216,7 +220,11 @@ public final class ChatViewModel: ObservableObject {
     /// as it owns its conversation's live surface; cancel/replace
     /// detaches the entry first, so a still-draining task's late
     /// events resolve to nothing and are dropped.
-    private var turnStreams: [UUID: ChatTurnStream] = [:]
+    private var turnStreams: [UUID: ChatTurnStream] = [:] {
+        didSet {
+            if turnStreams.keys != oldValue.keys { writingConversationIDs = Set(turnStreams.keys) }
+        }
+    }
     private var currentTurnStream: ChatTurnStream? {
         guard let current else { return nil }
         return turnStreams[current.id]
