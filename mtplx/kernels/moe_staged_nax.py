@@ -1488,6 +1488,9 @@ def _gate_up_glu_sources(
         else "if (group_idx >= num_unique[0]) {\n    return;\n  }"
     )
 
+    # Written out here: Python 3.11 allows no backslash inside an f-string's braces.
+    rows_decl = "" if grouped_x else f"constant constexpr uint32_t ROWS = {m}u;\nconstant constexpr uint32_t TILE_R = {tile_r}u;\n"
+
     header = f"""{_METAL_MPP_GUARD}
 {_m27.stream_load_metal_header(stream_hint)}
 {fwht_hdr}
@@ -1501,7 +1504,7 @@ constant constexpr uint32_t INTER = {inter}u;
 constant constexpr uint32_t PACKED_K = {packed_k}u;
 constant constexpr uint32_t NUM_GROUPS = {num_groups}u;
 #if MTPLX_HAS_METAL4_MPP
-{'' if grouped_x else f'constant constexpr uint32_t ROWS = {m}u;\nconstant constexpr uint32_t TILE_R = {tile_r}u;\n'}constant constexpr uint32_t K_STEPS = {k_steps}u;
+{rows_decl}constant constexpr uint32_t K_STEPS = {k_steps}u;
 constant constexpr uint32_t COLUMN_MAX_ROWS = {column_max_rows}u;
 #endif
 
