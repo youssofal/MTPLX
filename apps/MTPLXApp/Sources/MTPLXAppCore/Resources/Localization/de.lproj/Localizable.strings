@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "RUNTIME WIRD AKTUALISIERT";
 "Updating runtime" = "Runtime wird aktualisiert";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "Die Engine dieser Version wird installiert. Das geschieht einmal nach einem Update und kann einige Minuten dauern.";
+"Getting this version ready for your Mac while the model loads. This happens once." = "Diese Version wird für deinen Mac vorbereitet, während das Modell lädt. Das geschieht nur einmal.";
 "Installing faster drafter" = "Schnellerer Drafter wird installiert";
 "Installing faster drafter..." = "Schnellerer Drafter wird installiert …";
 "INSTALLING DRAFTER" = "DRAFTER WIRD INSTALLIERT";

@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "रनटाइम अपडेट हो रहा है";
 "Updating runtime" = "रनटाइम अपडेट हो रहा है";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "इस संस्करण का इंजन इंस्टॉल हो रहा है। यह अपडेट के बाद एक बार होता है और इसमें कुछ मिनट लग सकते हैं।";
+"Getting this version ready for your Mac while the model loads. This happens once." = "मॉडल लोड होने के दौरान इस संस्करण को आपके Mac के लिए तैयार किया जा रहा है। यह एक बार होता है।";
 "Installing faster drafter" = "तेज़ ड्राफ़्टर इंस्टॉल हो रहा है";
 "Installing faster drafter..." = "तेज़ ड्राफ़्टर इंस्टॉल हो रहा है...";
 "INSTALLING DRAFTER" = "ड्राफ़्टर इंस्टॉल हो रहा है";

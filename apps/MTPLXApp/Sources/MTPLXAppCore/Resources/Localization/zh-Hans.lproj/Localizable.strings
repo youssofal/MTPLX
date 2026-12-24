@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "正在更新运行时";
 "Updating runtime" = "正在更新运行时";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "正在安装此版本的引擎。更新后只会进行一次，可能需要几分钟。";
+"Getting this version ready for your Mac while the model loads. This happens once." = "正在加载模型，并为你的 Mac 准备此版本。只会进行一次。";
 "Installing faster drafter" = "正在安装更快的起草器";
 "Installing faster drafter..." = "正在安装更快的起草器...";
 "INSTALLING DRAFTER" = "正在安装起草器";

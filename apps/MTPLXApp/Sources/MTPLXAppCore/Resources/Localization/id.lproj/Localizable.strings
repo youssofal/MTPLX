@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "MEMPERBARUI RUNTIME";
 "Updating runtime" = "Memperbarui runtime";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "Memasang mesin versi ini. Ini terjadi sekali setelah pembaruan dan dapat memakan beberapa menit.";
+"Getting this version ready for your Mac while the model loads. This happens once." = "Menyiapkan versi ini untuk Mac Anda sementara model dimuat. Ini hanya terjadi sekali.";
 "Installing faster drafter" = "Memasang drafter lebih cepat";
 "Installing faster drafter..." = "Memasang drafter lebih cepat...";
 "INSTALLING DRAFTER" = "MEMASANG DRAFTER";

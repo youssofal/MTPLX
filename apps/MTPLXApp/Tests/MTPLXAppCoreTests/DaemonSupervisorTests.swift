@@ -2397,6 +2397,34 @@ extension DaemonSupervisorTests {
         await supervisor.stop(graceSeconds: 0)
     }
 
+    /// The one start that builds a version's Metal kernels says so, from the
+    /// line the engine prints. Every other start does not.
+    @MainActor
+    func testTheStartThatBuildsKernelsSaysThatItPreparesThisMac() async throws {
+        let payload = try Self.healthyUnverifiedRampPayload()
+        let line = "[4/6] Building this version's Metal kernels beside the load, once per Mac"
+        for (said, expected) in [(line, [DaemonStartupPhase.launching, .waitingForOwnedHealth, .preparingForThisMac, .warming, .ready]),
+                                 ("[5/6] Loading model weights", [.launching, .waitingForOwnedHealth, .warming, .ready])] {
+            let started = Date()
+            let supervisor = DaemonSupervisor(
+                initialHealthProbe: { _, _ in nil },
+                healthWaitProbe: { _, _ in Date().timeIntervalSince(started) > 2 ? payload : nil }
+            )
+            let phases = PhaseLog()
+            _ = try await supervisor.start(
+                command: DaemonCommand(
+                    executableURL: URL(fileURLWithPath: "/bin/sh"),
+                    arguments: ["-c", "echo \"$0\"; trap 'exit 0' TERM; while :; do sleep 1; done", said]
+                ),
+                healthBaseURL: URL(string: "http://127.0.0.1:9")!,
+                timeoutSeconds: 30,
+                onPhase: { phases.add($0) }
+            )
+            XCTAssertEqual(phases.all, expected)
+            await supervisor.stop(graceSeconds: 0)
+        }
+    }
+
     /// A health budget shorter than the ramp grace still classifies as
     /// fanRampTimeout - the timeout taxonomy is unchanged.
     @MainActor
@@ -2424,6 +2452,13 @@ extension DaemonSupervisorTests {
         }
         XCTAssertFalse(supervisor.isRunning())
     }
+}
+
+private final class PhaseLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var phases: [DaemonStartupPhase] = []
+    var all: [DaemonStartupPhase] { lock.withLock { phases } }
+    func add(_ phase: DaemonStartupPhase) { lock.withLock { phases.append(phase) } }
 }
 
 private func isolatedSettingsStore() -> MTPLXSettingsStore {

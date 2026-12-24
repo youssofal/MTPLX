@@ -391,7 +391,7 @@ struct BenchmarkOverlay: View {
             return tr("Installing faster drafter...")
         case .launching:
             return tr("Starting runtime...")
-        case .waitingForOwnedHealth:
+        case .waitingForOwnedHealth, .preparingForThisMac:
             return tr("Loading model...")
         case .rampingFans:
             return tr("Preparing fans...")
