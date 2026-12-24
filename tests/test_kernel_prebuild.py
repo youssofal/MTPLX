@@ -99,6 +99,20 @@ def test_a_program_mlx_makes_from_given_answers_is_made_by_its_name() -> None:
     assert metal.build(None, 0, ["vn_copyfloat32float32"], library)
 
 
+def test_a_pack_without_a_list_takes_the_one_of_its_family(start, monkeypatch, tmp_path) -> None:
+    start.file = tmp_path / "tiny-float16-0000aaaa-plain.xz"
+    made = []
+    monkeypatch.setattr(kp, "build", lambda metal, kernels, threads, seen: made.append(list(kernels)) or {"known": True})
+    for other in ("tiny-bfloat16-1111bbbb-plain.xz", "tiny-float16-1111bbbb-tensor-units.xz", "tall-float16-1111bbbb-plain.xz"):
+        _file(tmp_path / other, [_unseen(0)])
+    start()
+    assert made == []
+    kernels = [_unseen(1)]
+    _file(tmp_path / "tiny-float16-1111bbbb-plain.xz", kernels)
+    start()
+    assert made == [kernels]
+
+
 def test_texts_of_another_mlx_are_left_alone(start, monkeypatch) -> None:
     _file(start.file, [_unseen(0)], mlx="0.0.1")
     monkeypatch.setattr(kp._Metal, "build", lambda *_: pytest.fail("built a text MLX will not ask for"))

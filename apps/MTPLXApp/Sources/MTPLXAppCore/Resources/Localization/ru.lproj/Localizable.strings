@@ -1586,6 +1586,7 @@
 "waiting" = "ожидание";
 "Waiting for fan data…" = "Ожидание данных вентиляторов…";
 "WAITING FOR MODEL" = "ОЖИДАНИЕ МОДЕЛИ";
+"ONE-TIME SETUP" = "РАЗОВАЯ ПОДГОТОВКА";
 "Waiting for problem…" = "Ожидание задачи…";
 "Waiting for the requested fan profile." = "Ожидание запрошенного профиля вентиляторов.";
 "Waiting on Hugging Face" = "Ожидание Hugging Face";

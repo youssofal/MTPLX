@@ -1586,6 +1586,7 @@
 "waiting" = "aguardando";
 "Waiting for fan data…" = "Aguardando dados das ventoinhas…";
 "WAITING FOR MODEL" = "AGUARDANDO O MODELO";
+"ONE-TIME SETUP" = "PREPARAÇÃO ÚNICA";
 "Waiting for problem…" = "Aguardando problema…";
 "Waiting for the requested fan profile." = "Aguardando o perfil de ventoinha solicitado.";
 "Waiting on Hugging Face" = "Aguardando o Hugging Face";

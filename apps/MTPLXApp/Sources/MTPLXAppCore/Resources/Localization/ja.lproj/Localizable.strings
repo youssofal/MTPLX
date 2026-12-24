@@ -1586,6 +1586,7 @@
 "waiting" = "待機中";
 "Waiting for fan data…" = "ファンデータを待機中…";
 "WAITING FOR MODEL" = "モデルを待機中";
+"ONE-TIME SETUP" = "初回のみの準備中";
 "Waiting for problem…" = "問題を待機中…";
 "Waiting for the requested fan profile." = "要求されたファンプロファイルを待機中。";
 "Waiting on Hugging Face" = "Hugging Faceを待機中";

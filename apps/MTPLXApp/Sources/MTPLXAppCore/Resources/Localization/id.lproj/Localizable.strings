@@ -1586,6 +1586,7 @@
 "waiting" = "menunggu";
 "Waiting for fan data…" = "Menunggu data kipas…";
 "WAITING FOR MODEL" = "MENUNGGU MODEL";
+"ONE-TIME SETUP" = "PERSIAPAN SEKALI SAJA";
 "Waiting for problem…" = "Menunggu soal…";
 "Waiting for the requested fan profile." = "Menunggu profil kipas yang diminta.";
 "Waiting on Hugging Face" = "Menunggu Hugging Face";

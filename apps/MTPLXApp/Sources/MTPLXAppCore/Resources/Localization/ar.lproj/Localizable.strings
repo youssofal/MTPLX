@@ -1586,6 +1586,7 @@
 "waiting" = "في الانتظار";
 "Waiting for fan data…" = "في انتظار بيانات المروحة…";
 "WAITING FOR MODEL" = "في انتظار النموذج";
+"ONE-TIME SETUP" = "إعداد لمرة واحدة";
 "Waiting for problem…" = "في انتظار المسألة…";
 "Waiting for the requested fan profile." = "في انتظار ملف تعريف المروحة المطلوب.";
 "Waiting on Hugging Face" = "في انتظار Hugging Face";
