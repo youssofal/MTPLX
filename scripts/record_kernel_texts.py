@@ -28,7 +28,7 @@ NOTES_ENV = "MTPLX_NOTE_KERNELS_IN"
 
 def install(notes: str) -> list:
     """From here on every library this process has macOS build from text goes to ``notes``, and the name of every
-    program made: one JSON line each. It sits in Metal's own methods, so nothing that MLX or we build gets past it.
+    program made: one JSON line each. It sits in Metal's own methods, so nothing that MLX or we ask for gets past it.
     Metal calls what this returns as long as the process lives: keep it."""
 
     objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
@@ -74,7 +74,8 @@ def install(notes: str) -> list:
         before = shape(objc.method_getImplementation(method))
 
         def noted(*call, before=before, note=note):
-            note(*call)
+            if not threading.current_thread().name.startswith("kernel-"):  # the start's own building from the file
+                note(*call)
             return before(*call)
 
         instead = shape(noted)
@@ -91,7 +92,7 @@ def environment(notes: Path) -> dict[str, str]:
         "import os, runpy, sys\n"
         "if 'mtplx.server.openai' in sys.orig_argv:\n"
         f"    kept = runpy.run_path({str(Path(__file__).resolve())!r})['install'](os.environ[{NOTES_ENV!r}])\n")
-    return {"PYTHONPATH": str(folder), NOTES_ENV: str(notes.resolve()), "MTPLX_KERNEL_PREBUILD": "0"}
+    return {"PYTHONPATH": str(folder), NOTES_ENV: str(notes.resolve())}
 
 
 def pack(model: str, notes: list[str]) -> Path:
@@ -100,7 +101,7 @@ def pack(model: str, notes: list[str]) -> Path:
     sys.path.insert(0, str(ROOT))
     from importlib.metadata import version
 
-    from mtplx.kernel_prebuild import texts_file
+    from mtplx.kernel_prebuild import read, texts_file
 
     texts, programs = {}, {}
     for name in notes:
@@ -121,11 +122,14 @@ def pack(model: str, notes: list[str]) -> Path:
     # What is left comes from the library that ships with MLX. Ones that are made for given constants refuse, cheaply.
     lines += [(programs[name], [0, [name], None]) for name in left]
     path = texts_file(model)
+    had = {text for _, _, text in read(path)} if path.exists() else set()
     path.parent.mkdir(exist_ok=True)
     with lzma.open(path, "wt", preset=6, encoding="utf-8") as out:
         out.write(json.dumps({"mlx": version("mlx")}) + "\n")
         out.writelines(json.dumps(line) + "\n" for _, line in sorted(lines, key=lambda pair: pair[0]))
-    print(f"{path}: {len(texts)} texts, {len(programs)} programs, {len(left)} of them from MLX's own library, {path.stat().st_size / 1e3:.0f} kB")
+    new = sum(text is not None and text not in had for _, (_, _, text) in lines)
+    print(f"{path}: {len(lines) - len(left)} texts, {new} of them new; {len(programs)} programs, {len(left)} of them from "
+          f"MLX's own library; {path.stat().st_size / 1e3:.0f} kB")
     return path
 
 

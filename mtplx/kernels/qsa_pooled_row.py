@@ -1073,19 +1073,21 @@ __all__ = [
 
 
 def _inplace_probe() -> Optional[str]:
-    """The always-completing row against the selecting one where the block completes."""
+    """The always-completing row against the selecting one where the block completes, in the
+    spelling the model's install has found, or in each of them before one is."""
 
-    from mtplx.kernels import launch_cuts
+    from mtplx.kernels import gdn_conv_norm, launch_cuts
 
     head_dim, half, ratio = HEAD_DIM, 32, 4
     inv_freq = 1.0 / (10_000_000.0 ** (mx.arange(0, 2 * half, 2, dtype=mx.float32) / (2 * half)))
-    for dtype in (mx.bfloat16, mx.float16):
+    spellings = (_STATE["spelling"],) if _STATE["installed"] else ((0, 0), (0, 1), (0, 2), (1, 0))
+    for dtype in gdn_conv_norm.gdn_probe_dtypes():
         for capacity_blocks in (7, 23, 2048):
             keys = mx.random.split(mx.random.key(611 + capacity_blocks), 3)
             raw = (mx.random.normal((1, capacity_blocks * ratio, head_dim), key=keys[0]) * 2.0).astype(dtype)
             bank = mx.random.normal((1, capacity_blocks, head_dim), key=keys[1]).astype(dtype)
             gamma = (1.0 + 0.1 * mx.random.normal((head_dim,), key=keys[2])).astype(dtype)
-            for spelling in ((0, 0), (0, 1), (0, 2), (1, 0)):
+            for spelling in spellings:
                 for num_blocks in (1, 2, 3, 4):
                     if capacity_blocks < num_blocks:
                         continue
