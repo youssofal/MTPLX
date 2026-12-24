@@ -684,12 +684,13 @@ def test_v3_ar_exact_retry_rules_exact_wins_live_ref_ram_only_vision_and_zero_mt
         driver.release_slot(sid)
     near_calls[0] = prefix_restore_calls[0] = 0
 
-    # 4. Corrupt/missing/wrong-position boundary_logits and expired entry: miss with zero clone.
+    # 4. Corrupt/missing/wrong-position boundary_logits: the prompt goes on below its end, and the answer is
+    # a cold read's. An expired entry is no candidate.
     orig_bl, orig_access = entry.boundary_logits, entry.last_access_s
     for sid, bad_bl in ((9, None), (10, (len(p), None)), (11, (len(p) - 1, orig_bl[1]))):
         entry.boundary_logits = bad_bl
         sl, _ = _v3_prefill(sched, driver, bank, sid, p, "iso-owner", commit_prompt=False, commit_final=False)
-        assert sl.prefix_restored_tokens == 0 and near_calls[0] == 0 and prefix_restore_calls[0] == 0
+        assert sl.prefix_restored_tokens < len(p) and list(sl.emitted_tokens) == exp[:1]
         driver.release_slot(sid)
     entry.boundary_logits = orig_bl
     entry.last_access_s = 0.0
