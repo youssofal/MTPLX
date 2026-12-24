@@ -122,9 +122,11 @@ def test_the_command_line_names_the_model() -> None:
 def test_the_recorder_writes_what_the_start_reads(tmp_path, monkeypatch) -> None:
     recorder = runpy.run_path(str(RECORDER))
     math_mode, names, text = _unseen(0)
+    wider = text.replace("2 * x[i]", "3 * x[i]")  # one kernel at another width: another text, the same name
     (tmp_path / "notes.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (
         {"program": "vn_copyfloat32float32"}, {"math": 0, "text": "never made into a program"}, {"math": math_mode, "text": text},
-        {"program": names[0]}, {"math": math_mode, "text": text}, {"program": names[0]})))
+        {"program": names[0]}, {"math": math_mode, "text": text}, {"program": names[0]}, {"math": math_mode, "text": wider},
+        {"program": names[0]})))
     monkeypatch.setattr(kp, "texts_file", lambda _model: tmp_path / "kernels" / "tiny.xz")
     path = recorder["pack"]("a pack", [str(tmp_path / "notes.jsonl")])
-    assert list(kp.read(path)) == [[0, ["vn_copyfloat32float32"], None], [math_mode, names, text]]
+    assert list(kp.read(path)) == [[0, ["vn_copyfloat32float32"], None], [math_mode, names, text], [math_mode, names, wider]]

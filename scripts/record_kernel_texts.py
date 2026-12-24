@@ -103,24 +103,24 @@ def pack(model: str, notes: list[str]) -> Path:
 
     from mtplx.kernel_prebuild import read, texts_file
 
-    texts, programs = {}, {}
-    for name in notes:
-        for line in open(name):
-            row = json.loads(line)
-            if "text" in row:
-                texts.setdefault((row["math"], row["text"]), len(texts))
-            else:
-                programs.setdefault(row["program"], len(programs))
+    texts, programs = {}, {}  # each with the place in the notes where it first came
+    for at, line in enumerate(line for name in notes for line in open(name)):
+        row = json.loads(line)
+        if "text" in row:
+            texts.setdefault((row["math"], row["text"]), at)
+        else:
+            programs.setdefault(row["program"], at)
     lines, left = [], dict(programs)
-    for math_mode, text in texts:
+    for (math_mode, text), at in texts.items():
         # A name is a word of the text it was made from: the function's own, or the one it is exported under.
-        found = sorted(set(re.findall(r"\w+", text)) & left.keys(), key=programs.get)
+        # Two texts may carry the same name, so a name found once is looked for in every text.
+        found = sorted(set(re.findall(r"\w+", text)) & programs.keys(), key=programs.get)
         for name in found:
-            del left[name]
+            left.pop(name, None)
         if found:
-            lines.append((programs[found[0]], [math_mode, found, text]))
+            lines.append((at, [math_mode, found, text]))
     # What is left comes from the library that ships with MLX. Ones that are made for given constants refuse, cheaply.
-    lines += [(programs[name], [0, [name], None]) for name in left]
+    lines += [(at, [0, [name], None]) for name, at in left.items()]
     path = texts_file(model)
     had = {text for _, _, text in read(path)} if path.exists() else set()
     path.parent.mkdir(exist_ok=True)
