@@ -217,7 +217,7 @@ def _join_that_fails(driver, ids, at, monkeypatch):
             mac.setattr(mx, name, refuses(getattr(mx, name)))
         try:
             driver._sync_active_cohort(ids)
-        except server._NoRoomToJoin as full:
+        except RuntimeError as full:
             return full
     return None
 
@@ -262,6 +262,17 @@ def test_a_long_chat_that_wrote_alone_writes_on_when_a_second_one_finds_no_memor
             assert layer.batch_size == 1 and layer.offsets[0] in (9_000, 8_999)
             assert bool(mx.all(layer.keys[0, 0, : layer.offsets[0]] == 1))
     assert at >= TRUNK + 1
+
+
+def test_a_new_group_that_finds_no_memory_leaves_nothing_the_next_agents_could_run_into(monkeypatch) -> None:
+    for at in range(99):
+        driver, _ = _streams([510, 300])
+        if _join_that_fails(driver, (1, 2), at, monkeypatch) is None:
+            break
+        for sid in (1, 2):
+            driver.release_slot(sid)
+        assert driver._active_cache is None and driver.held_pools() == (0, 0, 0, (), (), None) and not driver._pools()
+    assert at == 2 * (TRUNK + 1)
 
 
 def test_the_scheduler_goes_on_with_the_others_when_one_finds_no_room() -> None:
