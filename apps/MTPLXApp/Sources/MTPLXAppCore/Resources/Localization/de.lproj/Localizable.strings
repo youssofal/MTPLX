@@ -405,7 +405,6 @@
 "Copy" = "Kopieren";
 "Copy code" = "Code kopieren";
 "Copy command" = "Befehl kopieren";
-"Copy full reply" = "Vollständige Antwort kopieren";
 "Copy install command" = "Installationsbefehl kopieren";
 "Copy reply to clipboard" = "Antwort in die Zwischenablage kopieren";
 "Correct" = "Richtig";
@@ -1329,7 +1328,6 @@
 "Show %@" = "%@ einblenden";
 "Show %lld sources" = "%lld Quellen anzeigen";
 "Show all %lld sources" = "Alle %lld Quellen anzeigen";
-"Show full reply" = "Vollständige Antwort anzeigen";
 "Show in Finder" = "Im Finder zeigen";
 "Show less" = "Weniger anzeigen";
 "Show more" = "Mehr anzeigen";

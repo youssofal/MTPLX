@@ -403,7 +403,6 @@
 "Copy" = "Скопировать";
 "Copy code" = "Скопировать код";
 "Copy command" = "Скопировать команду";
-"Copy full reply" = "Скопировать весь ответ";
 "Copy install command" = "Скопировать команду установки";
 "Copy reply to clipboard" = "Скопировать ответ в буфер обмена";
 "Correct" = "Верно";
@@ -1329,7 +1328,6 @@
 "Show %@" = "Показать %@";
 "Show %lld sources" = "Показать источники: %lld";
 "Show all %lld sources" = "Показать все источники (%lld)";
-"Show full reply" = "Показать полный ответ";
 "Show in Finder" = "Показать в Finder";
 "Show less" = "Показать меньше";
 "Show more" = "Показать больше";

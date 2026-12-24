@@ -405,7 +405,6 @@
 "Copy" = "Salin";
 "Copy code" = "Salin kode";
 "Copy command" = "Salin perintah";
-"Copy full reply" = "Salin balasan lengkap";
 "Copy install command" = "Salin perintah pemasangan";
 "Copy reply to clipboard" = "Salin balasan ke papan klip";
 "Correct" = "Benar";
@@ -1329,7 +1328,6 @@
 "Show %@" = "Tampilkan %@";
 "Show %lld sources" = "Tampilkan %lld sumber";
 "Show all %lld sources" = "Tampilkan semua %lld sumber";
-"Show full reply" = "Tampilkan balasan lengkap";
 "Show in Finder" = "Tampilkan di Finder";
 "Show less" = "Tampilkan lebih sedikit";
 "Show more" = "Tampilkan lebih banyak";

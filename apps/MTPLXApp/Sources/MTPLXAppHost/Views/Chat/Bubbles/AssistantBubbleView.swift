@@ -37,12 +37,10 @@ struct AssistantBubbleView: View {
     /// completed turns, user stops, and failures recorded before the
     /// message was persisted.
     private let failure: ChatTurnFailure?
-    private let longReplyPreviewText: String?
     /// The conversation's error notice below the transcript already shows
     /// this turn's failure message, so the bubble does not say it again.
     private let failureShownByConversationNotice: Bool
     @State private var isHovered: Bool = false
-    @State private var expandedLongReply: Bool = false
     @State private var expandedDetail: TurnActivityModel.Detail = .none
 
     init(group: AssistantTurnGroup, failureShownByConversationNotice: Bool = false) {
@@ -66,7 +64,6 @@ struct AssistantBubbleView: View {
             finishReason: finalMessage.finishReason,
             statsJSON: finalMessage.statsJSON
         )
-        self.longReplyPreviewText = Self.longReplyPreview(for: self.replyCopyText)
     }
 
     init(message: ChatMessage) {
@@ -157,26 +154,11 @@ struct AssistantBubbleView: View {
             let hasToolCalls = message.toolCallsJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             if hasVisibleAnswer {
                 HStack(alignment: .top, spacing: 0) {
-                    Group {
-                        if isInterruptedReply && !expandedLongReply {
-                            LongAssistantReplyPreview(
-                                status: Self.interruptedReplyStatus(
-                                    finishReason: message.finishReason,
-                                    failure: failure
-                                ),
-                                previewText: longReplyPreviewText ?? replyCopyText,
-                                characterCount: message.visibleContent.count,
-                                onCopy: { copyToPasteboard(replyCopyText) },
-                                onExpand: { expandedLongReply = true }
-                            )
-                        } else {
-                            AssistantMarkdownView(
-                                message.visibleContent,
-                                isStreaming: false,
-                                plainTextOnly: performanceLock
-                            )
-                        }
-                    }
+                    AssistantMarkdownView(
+                        message.visibleContent,
+                        isStreaming: false,
+                        plainTextOnly: performanceLock
+                    )
                         .frame(maxWidth: 576, alignment: .leading)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 11)
@@ -202,8 +184,8 @@ struct AssistantBubbleView: View {
                         )
                     Spacer(minLength: 60)
                 }
-                if let failureNotice {
-                    failureNoticeLine(failureNotice)
+                if isInterruptedReply {
+                    interruptedReplyLine
                 }
             } else if failure != nil {
                 // The daemon failed before any answer text: the failure
@@ -312,13 +294,16 @@ struct AssistantBubbleView: View {
         }
     }
 
-    /// The failure message under a partial reply: quiet, wrapped to three
-    /// lines at most, selectable so it can be pasted into a report.
-    private func failureNoticeLine(_ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: "exclamationmark.triangle")
+    /// Under a partial reply, which stays on screen as it was: the
+    /// daemon's own message when it failed, else one short word. Quiet,
+    /// three lines at most, selectable so it can go into a report.
+    private var interruptedReplyLine: some View {
+        let status = Self.interruptedReplyStatus(finishReason: message.finishReason, failure: failure)
+        let text = failureNotice ?? status.label
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: status == .failed ? "exclamationmark.triangle" : "stop.circle")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Brand.warning)
+                .foregroundStyle(status == .failed ? Brand.warning : Brand.typeTertiary)
             Text(text)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Brand.typeSecondary)
@@ -357,10 +342,8 @@ struct AssistantBubbleView: View {
         return tr("Interrupted reply")
     }
 
-    /// Why a partial reply stopped, as the one word its header shows. The
-    /// header never carries the daemon's own sentence: a 120-character
-    /// watchdog message set in heavy monospace beside the Copy and Show
-    /// buttons wrapped to three lines and read as the card's code label.
+    /// Why a partial reply stopped, in a word or two, never in the
+    /// daemon's own sentence.
     enum InterruptedReplyStatus: Equatable {
         /// The daemon reported a failure (`finish_reason: "error"`).
         case failed
@@ -369,12 +352,11 @@ struct AssistantBubbleView: View {
         /// The stream ended without a terminal chunk.
         case interrupted
 
-        /// Nil where the header's own "Interrupted reply" says it all.
-        var label: String? {
+        var label: String {
             switch self {
             case .failed: return tr("Error")
             case .stopped: return tr("Stopped")
-            case .interrupted: return nil
+            case .interrupted: return tr("Interrupted reply")
             }
         }
     }
@@ -388,31 +370,12 @@ struct AssistantBubbleView: View {
         return .interrupted
     }
 
-    /// The header of a partial reply's preview card: always this one short
-    /// line, whatever the daemon said.
-    static func interruptedReplyHeader() -> String {
-        tr("Interrupted reply")
-    }
-
     static func failureNotice(
         failure: ChatTurnFailure?,
         shownByConversationNotice: Bool
     ) -> String? {
         guard let failure, !shownByConversationNotice else { return nil }
         return interruptedReplyTitle(failure: failure)
-    }
-
-    private static func longReplyPreview(for text: String) -> String? {
-        guard text.count > 1_200 else { return nil }
-        let head = text.prefix(760)
-        let tail = text.suffix(320)
-        return """
-        \(head)
-
-        ...
-
-        \(tail)
-        """
     }
 
     private static func formattedMetrics(from statsJSON: String?) -> [MetricItem] {
@@ -475,151 +438,6 @@ struct AssistantBubbleView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-    }
-
-    private struct LongAssistantReplyPreview: View {
-        let status: InterruptedReplyStatus
-        let previewText: String
-        let characterCount: Int
-        let onCopy: () -> Void
-        let onExpand: () -> Void
-
-        var body: some View {
-            VStack(alignment: .leading, spacing: 10) {
-                // One line at every width. The first arrangement that fits
-                // is used: everything; then without the character count;
-                // then with the buttons as icons. Nothing here wraps.
-                ViewThatFits(in: .horizontal) {
-                    header(showsCount: true, labelsButtons: true)
-                    header(showsCount: false, labelsButtons: true)
-                    header(showsCount: false, labelsButtons: false)
-                }
-
-                AssistantReplyPreviewViewport(text: previewText)
-                    .frame(height: 220)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-
-        private func header(showsCount: Bool, labelsButtons: Bool) -> some View {
-            HStack(spacing: 8) {
-                Image(systemName: "doc.text")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Brand.typeTertiary)
-                Text(AssistantBubbleView.interruptedReplyHeader())
-                    .textCase(.uppercase)
-                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .tracking(0.8)
-                    .foregroundStyle(Brand.typeSecondary)
-                    .lineLimit(1)
-                if let label = status.label {
-                    Text(label)
-                        .textCase(.uppercase)
-                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(status == .failed ? Brand.warning : Brand.typeTertiary)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(
-                                    (status == .failed ? Brand.warning : Brand.wash)
-                                        .opacity(status == .failed ? 0.14 : 0.08)
-                                )
-                        )
-                }
-                if showsCount {
-                    Text(Self.formatCount(characterCount))
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Brand.typeTertiary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                headerButton(
-                    tr("Copy"), systemImage: "doc.on.doc",
-                    help: tr("Copy full reply"), labeled: labelsButtons, action: onCopy
-                )
-                headerButton(
-                    tr("Show"), systemImage: "arrow.down.right.and.arrow.up.left",
-                    help: tr("Show full reply"), labeled: labelsButtons, action: onExpand
-                )
-            }
-        }
-
-        private func headerButton(
-            _ title: String,
-            systemImage: String,
-            help: String,
-            labeled: Bool,
-            action: @escaping () -> Void
-        ) -> some View {
-            Button(action: action) {
-                Group {
-                    if labeled {
-                        Label(title, systemImage: systemImage)
-                    } else {
-                        Label(title, systemImage: systemImage).labelStyle(.iconOnly)
-                    }
-                }
-                .font(.system(size: 10, weight: .semibold))
-                .fixedSize()
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Brand.typeSecondary)
-            .help(help)
-            .accessibilityLabel(help)
-        }
-
-        private static func formatCount(_ value: Int) -> String {
-            if value >= 1000 {
-                return tr("%.1fk chars", Double(value) / 1000.0)
-            }
-            return tr("%lld chars", value)
-        }
-    }
-
-    private struct AssistantReplyPreviewViewport: NSViewRepresentable {
-        let text: String
-
-        func makeNSView(context: Context) -> NSScrollView {
-            let scrollView = NSScrollView()
-            scrollView.drawsBackground = false
-            scrollView.borderType = .noBorder
-            scrollView.hasVerticalScroller = true
-            scrollView.hasHorizontalScroller = false
-            scrollView.autohidesScrollers = true
-
-            let textView = NSTextView()
-            textView.drawsBackground = false
-            textView.isEditable = false
-            textView.isSelectable = true
-            textView.isRichText = false
-            textView.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-            textView.textColor = MTPLXCodeHighlighter.Palette.adaptive.base
-            textView.textContainerInset = NSSize(width: 0, height: 0)
-            textView.textContainer?.lineFragmentPadding = 0
-            textView.textContainer?.widthTracksTextView = true
-            textView.isHorizontallyResizable = false
-            textView.isVerticallyResizable = true
-            textView.minSize = NSSize(width: 0, height: 0)
-            textView.maxSize = NSSize(
-                width: CGFloat.greatestFiniteMagnitude,
-                height: CGFloat.greatestFiniteMagnitude
-            )
-            textView.string = text
-
-            scrollView.documentView = textView
-            return scrollView
-        }
-
-        func updateNSView(_ scrollView: NSScrollView, context: Context) {
-            guard let textView = scrollView.documentView as? NSTextView else { return }
-            if textView.string != text {
-                textView.string = text
-            }
-        }
     }
 
     private static func formatCount(_ value: Int) -> String {

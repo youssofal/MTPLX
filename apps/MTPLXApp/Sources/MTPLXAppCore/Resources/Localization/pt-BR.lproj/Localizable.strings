@@ -403,7 +403,6 @@
 "Copy" = "Copiar";
 "Copy code" = "Copiar código";
 "Copy command" = "Copiar comando";
-"Copy full reply" = "Copiar resposta completa";
 "Copy install command" = "Copiar comando de instalação";
 "Copy reply to clipboard" = "Copiar resposta para a área de transferência";
 "Correct" = "Correto";
@@ -1329,7 +1328,6 @@
 "Show %@" = "Mostrar %@";
 "Show %lld sources" = "Mostrar %lld fontes";
 "Show all %lld sources" = "Mostrar todas as %lld fontes";
-"Show full reply" = "Mostrar resposta completa";
 "Show in Finder" = "Mostrar no Finder";
 "Show less" = "Mostrar menos";
 "Show more" = "Mostrar mais";
