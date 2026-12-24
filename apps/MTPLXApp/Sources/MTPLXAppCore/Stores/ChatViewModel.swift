@@ -869,7 +869,9 @@ public final class ChatViewModel: ObservableObject {
                 return
             }
 
-            let accumulatedToolCalls = stream.roundToolCalls
+            // In the order the model made them: sent back in another one, the
+            // engine does not know its own words again.
+            let accumulatedToolCalls = stream.roundToolCalls.sorted { $0.key < $1.key }.map(\.value)
             let finalUsage = stream.roundUsage
             let finalStats = stream.roundStats
 
@@ -892,13 +894,13 @@ public final class ChatViewModel: ObservableObject {
                     finishReason: finishReason,
                     usage: finalUsage,
                     stats: finalStats,
-                    toolCalls: Array(accumulatedToolCalls.values),
+                    toolCalls: accumulatedToolCalls,
                     traces: [],
                     reasoningOverride: currentRoundReasoning(of: stream)
                 )
                 messages.append(assistantMessage)
 
-                for call in accumulatedToolCalls.values {
+                for call in accumulatedToolCalls {
                     if Task.isCancelled { break }
                     // pendingToolTraces accumulates across rounds (the
                     // live strip shows the whole turn), so the UI trace
@@ -1008,7 +1010,7 @@ public final class ChatViewModel: ObservableObject {
                 finishReason: finishReason,
                 usage: finalUsage,
                 stats: finalStats,
-                toolCalls: Array(accumulatedToolCalls.values),
+                toolCalls: accumulatedToolCalls,
                 traces: [],
                 publishImmediately: false,
                 reasoningOverride: currentRoundReasoning(of: stream),
@@ -1023,7 +1025,7 @@ public final class ChatViewModel: ObservableObject {
             // but I do not receive any result or output back". Every call
             // gets a non-empty, truthful error result instead of silence.
             if finishReason == "tool_calls", !accumulatedToolCalls.isEmpty {
-                for call in accumulatedToolCalls.values {
+                for call in accumulatedToolCalls {
                     let result = Self.unexecutedToolResultJSON(toolName: call.name)
                     persistToolTrace(
                         on: assistantMessage,
