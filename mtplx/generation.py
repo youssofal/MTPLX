@@ -25549,7 +25549,7 @@ def generate_mtpk(
         stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
         # It ends as an answer does, with the step that puts the chat away.
         capture_final_state = capture_final_state or not _rehearsing.context
-        _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context)
+        _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context, stop=abort_check)
         _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
         if others_wait is not None and (step == 0 or others_wait()):
