@@ -18,15 +18,62 @@ final class AppStopCoordinator: ObservableObject {
     }
 }
 
+/// Quit waits for the clean-up, which ends when the server's process is gone:
+/// the server may need some seconds to save its chats. Whoever opens MTPLX
+/// again in those seconds wants MTPLX, so the quit is called off and the same
+/// app stays, with the server still on its way out. A start in it waits for
+/// that server to be gone, as every start does.
 @MainActor
-private final class AppTerminationCoordinator {
+final class AppTerminationCoordinator {
     static let shared = AppTerminationCoordinator()
 
+    /// Stops everything the app runs; returns when the server's process is gone.
     var cleanup: (() async -> Void)?
-    var isCleaningUp = false
+    /// Takes the menu bar item out for a quit and puts it back for a reopen.
+    var showMenuBarItem: ((Bool) -> Void)?
+    /// What a launch does once its window is up, for an app opened again
+    /// during a quit; runs when that quit's clean-up has ended.
+    var afterReopen: (() async -> Void)?
+
+    /// A quit is waiting for the clean-up.
+    private(set) var isQuitting = false
+    private var end: (() -> Void)?
+    private var isCleaningUp = false
+
+    /// `end` ends the app; it runs when the clean-up has, unless MTPLX was
+    /// opened again meanwhile. A quit that follows such a reopen while the
+    /// first clean-up still runs waits for that same clean-up.
+    func quit(end: @escaping () -> Void) {
+        isQuitting = true
+        self.end = end
+        showMenuBarItem?(false)
+        guard !isCleaningUp else { return }
+        isCleaningUp = true
+        Task { @MainActor in
+            await cleanup?()
+            isCleaningUp = false
+            if isQuitting {
+                self.end?()
+            } else {
+                await afterReopen?()
+            }
+        }
+    }
+
+    /// MTPLX was opened again. True when that called a waiting quit off.
+    func reopen() -> Bool {
+        guard isQuitting else { return false }
+        isQuitting = false
+        end = nil
+        showMenuBarItem?(true)
+        return true
+    }
 }
 
 private final class MTPLXApplicationDelegate: NSObject, NSApplicationDelegate {
+    /// The windows a quit took off the screen, for a reopen to put back.
+    private var windowsHiddenForQuit: [NSWindow] = []
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // One window, no document tabs: without this macOS adds Show Tab
         // Bar and Show All Tabs to the View and Window menus.
@@ -34,20 +81,32 @@ private final class MTPLXApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let coordinator = AppTerminationCoordinator.shared
-        guard !coordinator.isCleaningUp else {
-            return .terminateNow
-        }
-        coordinator.isCleaningUp = true
         // The server may need some seconds to save its chats. Whoever quits is done with
         // MTPLX and sees nothing of that: the windows and the Dock icon go at once.
-        sender.windows.forEach { $0.orderOut(nil) }
-        sender.setActivationPolicy(.accessory)
-        Task { @MainActor in
-            await coordinator.cleanup?()
+        // A second Quit in those seconds changes nothing: AppKit does not ask again
+        // while a quit waits, so the server is never left behind half saved.
+        // The menu bar item goes first, so its own window is not among those kept.
+        AppTerminationCoordinator.shared.quit {
             sender.reply(toApplicationShouldTerminate: true)
         }
+        let visible = sender.windows.filter(\.isVisible)
+        windowsHiddenForQuit += visible.filter { $0.styleMask.contains(.titled) }
+        visible.forEach { $0.orderOut(nil) }
+        sender.setActivationPolicy(.accessory)
         return .terminateLater
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Opened again (Dock, Finder, Spotlight, `open -a`) while a quit waits for the
+        // server: macOS wakes this hidden app, not a new one. It used to show a window
+        // and then end under it. Now the quit is off and the app is back as it was.
+        guard AppTerminationCoordinator.shared.reopen() else { return true }
+        sender.reply(toApplicationShouldTerminate: false)
+        sender.setActivationPolicy(.regular)
+        windowsHiddenForQuit.forEach { $0.orderFront(nil) }
+        windowsHiddenForQuit = []
+        MenuBarController.showMainWindow()
+        return false
     }
 }
 
@@ -254,6 +313,14 @@ struct MTPLXApp: App {
             // stopDaemon() now detaches the slow process reap; wait for it
             // here so quitting the app never orphans the serve child.
             await backend.awaitDaemonTeardown()
+        }
+        AppTerminationCoordinator.shared.showMenuBarItem = { [menuBarController] shown in
+            if shown { menuBarController.start() } else { menuBarController.stop() }
+        }
+        AppTerminationCoordinator.shared.afterReopen = { [backend] in
+            if backend.configuration.onboardingCompletedAt != nil, backend.configuration.launchDaemonOnOpen {
+                await backend.startDaemon()
+            }
         }
     }
 
