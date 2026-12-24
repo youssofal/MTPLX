@@ -619,4 +619,5 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
             return after
         here = {id(s) for s in before_slots}
         joining = sum(self.slot_reserved_bytes(s) for s in after_slots if id(s) not in here)
-        return max(after, self.peak(before_slots, **prices) + joining)
+        larger = max(0, self._held_rows(after_slots)[1] - self._held_rows(before_slots)[1])  # the first layer it takes over
+        return max(after, self.peak(before_slots, **prices) + joining + larger * self.bytes_per_row // self.layers)

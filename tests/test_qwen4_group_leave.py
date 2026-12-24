@@ -468,6 +468,33 @@ def test_chats_that_are_let_go_make_the_pool_smaller(driver) -> None:
     assert driver._resting_pools[0]() is kept._pool and kept._pool.pool_cap == 4 and _same(kept, _bank(1000, 10))
 
 
+@pytest.mark.parametrize("start", ("its own", "shared", "shared, only its tail in memory"))
+def test_a_newcomer_the_pool_grows_for_keeps_every_row(driver, start) -> None:
+    for sid, rows in ((1, 3000), (2, 3000), (3, 14_000)):
+        driver.arrive(sid, rows)
+    for layer in (0, 2) if start != "its own" else ():
+        prefix = _bank(600, 500 + layer)
+        pages = q4.pack_qsa_cow_pages(prefix, checkpoint_id=9, prefix_tokens=512)
+        for sid in (1, 2, 3):
+            mine = driver._slot_single_caches[sid][layer]
+            mine.kv.keys[:, :, :512], mine.kv.values[:, :, :512] = prefix.kv.keys[:, :, :512], prefix.kv.values[:, :, :512]
+            mine.raw_keys[:, :512], mine.pooled[:, :128] = prefix.raw_keys[:, :512], prefix.pooled[:, :128]
+            mine._cow_prefix_pages = pages
+    chats = {sid: (*driver._slot_single_caches[sid][::2], *driver._slot_single_mtp_caches[sid]) for sid in (1, 2, 3)}
+    want = {sid: [[a + 0 for a in _rows(layer)] for layer in chat] for sid, chat in chats.items()}
+    if start.endswith("memory"):
+        assert all(layer.compact_to_parked_tail() for layer in chats[3][:2])
+    driver._sync_active_cohort((1, 2))
+    before = driver.held_pools()
+    driver._sync_active_cohort((1, 2, 3))
+    assert driver.held_pools().group > before.group and driver.held_pools().draft > before.draft
+    for at, sid in enumerate((1, 2, 3)):
+        for pool, rows in zip((*driver._active_cache[::2], *driver._active_mtp_cache), want[sid], strict=True):
+            assert all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(pool.extract_slot(at)), rows, strict=True))
+    shared = 0 if start == "its own" else 2
+    assert [pool.total_live_pages for pool in driver._active_cache[::2]] == [shared + 2 * (12 - shared) + 55 - shared] * 2
+
+
 def test_saved_chats_give_their_memory_back_whoever_has_written_since(driver) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 20_000)
