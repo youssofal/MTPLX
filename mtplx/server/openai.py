@@ -41663,11 +41663,11 @@ class _Qwen4BatchedExecutionDriver:
                 layer, new, agents=len(ids), seats=seats, paged=True, pages_ahead=pages_ahead, **limits))
             return made[-1]
 
-        failed = None
+        failed, here = None, (*ids, *joining)
         try:
             [group] = regroup_by_layer(change, group, *rows)
         except Exception as exc:
-            failed = _detach_exception_traceback(exc)  # its frames hold the layers
+            failed, here = _detach_exception_traceback(exc), ids  # its frames hold the layers
             rows.clear()
             for at in range(len(made)):
                 # A chat that wrote alone gets rows of its own again.
@@ -41677,7 +41677,7 @@ class _Qwen4BatchedExecutionDriver:
             for entry in group:
                 if getattr(entry, "is_paged", False):
                     entry._take_over_held(entry)
-        self._active_cache, self._active_slot_ids = group[:contexts], ids
+        self._active_cache, self._active_slot_ids = group[:contexts], here
         self._active_mtp_cache = group[contexts:] if drafting else drafts
         if failed is not None:
             raise _NoRoomToJoin(joining, failed) from failed
@@ -41812,7 +41812,6 @@ class _Qwen4BatchedExecutionDriver:
             HeldQSACache,
             merge_qwen4_caches,
             regroup_by_layer,
-            start_cache_copies,
         )
 
         self._leave_beside_locked(self._beside[2] if self._memory_is_short() else req_ids)
@@ -41895,7 +41894,6 @@ class _Qwen4BatchedExecutionDriver:
                     self._active_mtp_cache = self._merged_draft_head(req_ids, limits)
                 else:
                     self._prune_unaligned_private_mtp(req_ids)
-                self._active_slot_ids = req_ids
                 return
 
             # Nobody who writes stays: the next group starts from what each of its members holds.
@@ -41909,6 +41907,7 @@ class _Qwen4BatchedExecutionDriver:
         [self._active_cache] = regroup_by_layer(
             lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **room), pools, *singles,
         )
+        self._active_slot_ids = req_ids  # from here on a failure is cleaned up like any stream that ends
         if paged:
             self._sync_scheduler_layout_state(req_ids, is_paged=True)
         if not self._cohort_prefers_ar_locked(req_ids) and self._cohort_has_mtp(req_ids):
@@ -41916,8 +41915,6 @@ class _Qwen4BatchedExecutionDriver:
         else:
             self._prune_unaligned_private_mtp(req_ids)
             self._active_mtp_cache = None
-        start_cache_copies(self._active_mtp_cache)
-        self._active_slot_ids = req_ids
 
     @staticmethod
     def _materialize_cache_leaves(
