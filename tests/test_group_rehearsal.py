@@ -59,9 +59,63 @@ def fake_engine(monkeypatch):
             slots[0].metadata["qwen4_mtp_receipt"].update({"draft_replay" if drafts else "ar_replay": 1}, verify_replay=1)
         return ()
 
+    macos = SimpleNamespace(new_to_mac=0, busy=0)  # kernels it had to build at this start, looks until it is done
+
+    def done(wait_s):
+        macos.busy -= 1
+        return macos.busy < 0
+
+    native = SimpleNamespace(
+        side_by_side_count=lambda: {"new_to_mac": macos.new_to_mac}, side_by_side_done=done,
+        build_side_by_side=lambda outputs, wait_s: 0, macos=macos)
     monkeypatch.setattr(qwen4_mtp, "decode", decode)
-    monkeypatch.setattr(qwen4_mtp._Runner, "__init__", lambda self, lm: self.__dict__.update(disabled=None, programs={}))
+    monkeypatch.setattr(qwen4_mtp._Runner, "__init__", lambda self, lm: self.__dict__.update(disabled=None, programs={}, native=native))
     return ran
+
+
+@pytest.fixture
+def named(monkeypatch):
+    """The steps traced for their kernels: (chat pages, agents, drafts)."""
+
+    steps = []
+
+    def name(stage, states, slots, drafts):
+        trunk = next(e for e in stage._active_cache if getattr(e, "is_paged", False))
+        steps.append((int(trunk.replay_page_table().shape[1]), trunk.max_offset, len(slots), drafts))
+
+    monkeypatch.setattr(qwen4_mtp, "name", name)
+    return steps
+
+
+def test_a_second_chats_steps_are_proved_before_the_server_is_ready(fake_engine, named, monkeypatch) -> None:
+    state, driver = _server(_build_mini_qwen4_lm())
+    # Beside a chat that writes on its own the second one is a group of one.
+    alone = driver.mtp_planner.choose_depth(1, 2, min_depth=1, mode_key="sampled")
+    proved = [(64, 16_172, 1, alone)] * 3 + [(64, 300, 1, alone)] * 3
+    gr.before_ready(state)
+    assert fake_engine == proved and named == []  # macOS has the kernels from an earlier start
+    fake_engine.clear()
+    qwen4_mtp.runner_of(driver).native.macos.new_to_mac = 600
+    gr.before_ready(state)
+    assert sorted(named) == sorted((64, rows, n, d) for rows in (16_172, 300) for n in (1, 2, 3, 4) for d in range(min(1, n - 1), 3))
+    assert fake_engine == proved
+    fake_engine.clear()
+    monkeypatch.setattr(gr, "BEFORE_READY_S", (0.0, 0.0))
+    gr.before_ready(state)
+    assert fake_engine == []  # a Mac that is much slower does not wait for it
+
+
+def test_a_request_does_not_wait_while_macos_builds_a_steps_kernels(fake_engine, named) -> None:
+    state, driver = _server(_build_mini_qwen4_lm())
+    macos = qwen4_mtp.runner_of(driver).native.macos
+    macos.new_to_mac, macos.busy = 600, 100
+    asked = iter([False] * 6 + [True])
+    assert gr.run(state, lambda: next(asked)) is False
+    assert len(named) == 1 and macos.busy > 90 and fake_engine == []
+    macos.busy = 0
+    calls = iter([False] * 12 + [True] * 9)
+    assert gr.run(state, lambda: next(calls)) is False
+    assert fake_engine and named[1] == named[0]  # built meanwhile, so the rounds begin
 
 
 def test_the_idle_server_proves_every_step_and_goes_on_where_a_request_stopped_it(fake_engine) -> None:

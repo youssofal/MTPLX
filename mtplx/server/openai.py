@@ -45902,7 +45902,7 @@ def _build_qwen4_concurrent_coordinator(
             free_slot_state_fn=driver.free_slot_state_fn,
         )
         # The idle server proves a group's steps before there is a group.
-        _rehearsal.add(group_rehearsal.NAME, group_rehearsal.ORDER, group_rehearsal.run)
+        _rehearsal.add(group_rehearsal.NAME, group_rehearsal.ORDER, group_rehearsal.run, group_rehearsal.before_ready)
         return coord, driver
     except Exception:
         return None, None
@@ -60127,6 +60127,17 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         except Exception as exc:  # warming never blocks startup; the error is shown in /health
             status["gqa_packed_pipelines"] = {"warmed": False, "error": f"{type(exc).__name__}: {exc}"}
         status["gqa_packed_pipelines"]["elapsed_s"] = round(time.perf_counter() - prewarm_started, 3)
+        for step in _rehearsal.STEPS:
+            if step.before_ready is not None:
+                step_started = time.perf_counter()
+                receipt = status.setdefault("before_ready", {})[step.name] = {}
+                try:
+                    _submit_foreground_model_work(
+                        state, lambda step=step: step.before_ready(state), batch_key="startup.before_ready"
+                    ).result()
+                except Exception as exc:  # as above
+                    receipt["error"] = f"{type(exc).__name__}: {exc}"
+                receipt["elapsed_s"] = round(time.perf_counter() - step_started, 3)
         if _background_warmup_enabled():
             # Lane E2: run the extended pass on the idle model lane instead
             # of blocking startup. The status key is created here — before

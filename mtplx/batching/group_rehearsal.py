@@ -7,6 +7,12 @@ drafts and each doubling of the longest chat. The first group on a fresh server 
 pay for those steps while everybody waited. Here the idle server runs the same rounds
 with invented agents (``mtplx/rehearsal.py``), so a real group finds its steps ready.
 
+A server that is never idle proves nothing, and a second chat may open while the first one writes.
+Beside it, that chat is a group of one: the two steps such a group begins with, for a short and for a
+long chat, are proved before the server is ready (``before_ready``). On a version's first start macOS
+has yet to build the kernels of all the others, which used to take seconds with everybody waiting. So
+that start also traces the steps of up to four agents, and macOS builds them beside the running server.
+
 The agents share one short invented prompt. A long chat is laid out by naming the same
 page of it again and again, so a rehearsal holds one small page pool, whatever length it
 stands for, and touches nothing of the live group.
@@ -15,6 +21,7 @@ stands for, and touches nothing of the live group.
 from __future__ import annotations
 
 import logging
+import time
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -38,6 +45,10 @@ AGENTS = (2, 4, 1, 3, 5, 6, 8, 7)
 PLAIN = tuple(n for n in qwen4_mtp.AR_BATCH_BUCKETS if PLAIN_FROM_STREAMS <= n <= 32)
 #: Rounds a step may take to be proved: two recordings, a check, and spares for a held buffer.
 ROUNDS = 8
+#: Kernels that were new to macOS during a start, from which it counts as this version's first.
+NEW_KERNELS = 8
+#: Seconds the proof before ready may take on a later start and on a first one, which builds the kernels it needs.
+BEFORE_READY_S = 2.0, 8.0
 _PROMPT = 300  # one full page to name again, and a tail to write in
 
 
@@ -68,7 +79,9 @@ def _agent(driver: Any) -> tuple[list[Any], list[Any], mx.array]:
         _, wide = lm(ids, cache=cache, return_hidden=True, emit_logits=False)
         lm.mtp.fuse_and_run_history(wide[:, :-1], lm.model.embed_tokens(ids[:, 1:]), head)
     last = mx.contiguous(wide[:, -1:])
-    mx.eval(last, [qwen4_cache_arrays(entry) for entry in (*cache, *head)])
+    made = [last, *(a for entry in (*cache, *head) for a in qwen4_cache_arrays(entry))]
+    qwen4_mtp.build_kernels(qwen4_mtp.runner_of(driver).native, made)
+    mx.eval(made)
     return cache, head, last
 
 
@@ -142,35 +155,85 @@ def steps(planner: Any, drafts: int) -> list[tuple[int, int, int, bool]]:
     return plan + [(CHATS[0], n, 0, False) for n in PLAIN] + [(CHATS[0], n, first[n], True) for n in AGENTS]
 
 
-def run(state: Any, should_stop: Callable[[], bool]) -> bool:
-    """The server's idle step. True once every step is proved, or when there is nothing to prove here."""
+def _lane(state: Any) -> tuple[Any, Any, int, int, SamplerConfig] | None:
+    """(driver, runner, lanes, context window, sampler), or None when there is nothing to prove here."""
 
     adapter = getattr(state, "v3_scheduler", None)
     driver = getattr(getattr(getattr(adapter, "scheduler", None), "hooks", None), "qwen4_driver", None)
     if driver is None or not driver._has_mtp():
-        return True
+        return None
     runner = qwen4_mtp.runner_of(driver)
     if runner.disabled:
-        return True
-    lanes = int(getattr(adapter, "max_lanes", 1) or 1)
-    if runner.unproved is None:
-        window = int(getattr(state, "context_window", 0) or 0) or CHATS[-1]
-        plan = steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
-        runner.unproved = [
-            s for s in plan if s[1] <= lanes and s[0] <= window and (runner.short_head is not None or not s[3])]
-    args, agent = state.args, None
+        return None
+    args = state.args
     sampler = SamplerConfig(  # what a request gets that names no sampler of its own
         temperature=float(args.temperature), top_p=float(args.top_p), top_k=int(args.top_k),
         min_p=float(getattr(args, "min_p", None) or 0.0),
         presence_penalty=float(getattr(args, "default_presence_penalty", None) or 0.0),
         frequency_penalty=float(getattr(args, "default_frequency_penalty", None) or 0.0))
+    window = int(getattr(state, "context_window", 0) or 0) or CHATS[-1]
+    return driver, runner, int(getattr(adapter, "max_lanes", 1) or 1), window, sampler
+
+
+def _first_start(runner: Any) -> bool:
+    """Whether macOS had to build this version's kernels at this start, whoever asked. It keeps them for the next one."""
+
+    return runner.native.side_by_side_count()["new_to_mac"] >= NEW_KERNELS
+
+
+def before_ready(state: Any) -> None:
+    """Prove what a second chat needs beside a writing one; on a version's first start, name the other groups' kernels."""
+
+    lane = _lane(state)
+    if lane is None:
+        return
+    driver, runner, lanes, window, sampler = lane
+    new = _first_start(runner)
+    until = time.monotonic() + BEFORE_READY_S[new]
+    agent = _agent(driver)
+    first = [s for s in steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
+             if s[0] in CHATS[:2] and s[0] <= window and s[1] <= min(4, lanes) and not s[3]]
+    for chat, agents, drafts, _ in first if new else ():
+        with rehearsal.rehearsing(chat):
+            qwen4_mtp.name(*_group(driver, agent, agents, chat, sampler), drafts)
+    for chat, agents, drafts, _ in [s for s in first if s[1] == 1][:2]:  # what it picks at either length
+        with rehearsal.rehearsing(chat):
+            _prove(*_group(driver, agent, agents, chat, sampler), drafts, lambda: time.monotonic() > until)
+    runner.programs.clear()
+
+
+def _build_kernels(runner: Any, group: tuple, drafts: int, should_stop: Callable[[], bool]) -> bool:
+    """Have macOS build what this step needs while the model's thread stays free for a request. False: one came."""
+
+    qwen4_mtp.name(*group, drafts)
+    while not runner.native.side_by_side_done(0.05):
+        if should_stop():
+            return False
+    return True
+
+
+def run(state: Any, should_stop: Callable[[], bool]) -> bool:
+    """The server's idle step. True once every step is proved, or when there is nothing to prove here."""
+
+    lane = _lane(state)
+    if lane is None:
+        return True
+    driver, runner, lanes, window, sampler = lane
+    if runner.unproved is None:
+        plan = steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
+        runner.unproved = [
+            s for s in plan if s[1] <= lanes and s[0] <= window and (runner.short_head is not None or not s[3])]
+    agent = None
     while runner.unproved:
         chat, agents, drafts, all_words = runner.unproved[0]
         if not _check_experts(state, agents * (1 + drafts), should_stop) or should_stop():
             return False
         agent = agent or _agent(driver)
+        group = lambda: _group(driver, agent, agents, chat, sampler, all_words)  # noqa: E731
         with rehearsal.rehearsing(chat):
-            proved = _prove(*_group(driver, agent, agents, chat, sampler, all_words), drafts, should_stop)
+            if _first_start(runner) and not _build_kernels(runner, group(), drafts, should_stop):
+                return False
+            proved = _prove(*group(), drafts, should_stop)
         if proved is None:
             return False
         runner.unproved.pop(0)
