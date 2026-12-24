@@ -5,6 +5,9 @@ import Foundation
 public enum MTPLXChatClientError: Error, Equatable {
     case invalidResponse
     case httpStatus(Int, String)
+    /// The engine refused the request for its length, in its own words. No
+    /// word of an answer has arrived.
+    case tooLong(String)
     case unauthorized
     case daemonUnreachable
     case bodyEncodingFailed
@@ -404,6 +407,7 @@ public struct MTPLXChatClient: Sendable {
                 if body.count >= 4096 { break }
             }
             let text = String(data: body, encoding: .utf8) ?? ""
+            try decodeChunk(text)?.error?.throwIfTooLong()
             throw MTPLXChatClientError.httpStatus(http.statusCode, text)
         }
 
@@ -415,7 +419,7 @@ public struct MTPLXChatClient: Sendable {
         var accumulator = SSELineAccumulator()
         var emittedRequestId = false
 
-        func coalescedEvents(from payloads: [String]) -> (events: [ChatStreamEvent], hitDone: Bool) {
+        func coalescedEvents(from payloads: [String]) throws -> (events: [ChatStreamEvent], hitDone: Bool) {
             var batch: [ChatStreamEvent] = []
             batch.reserveCapacity(payloads.count)
             for payload in payloads {
@@ -423,6 +427,7 @@ public struct MTPLXChatClient: Sendable {
                     return (batch, true)
                 }
                 guard let chunk = decodeChunk(payload) else { continue }
+                try chunk.error?.throwIfTooLong()
                 if !emittedRequestId, let id = chunk.id {
                     emittedRequestId = true
                     batch.append(.requestId(id))
@@ -450,7 +455,7 @@ public struct MTPLXChatClient: Sendable {
                 }
             }
             guard !payloads.isEmpty else { continue }
-            let (batch, hitDone) = coalescedEvents(from: payloads)
+            let (batch, hitDone) = try coalescedEvents(from: payloads)
             for event in batch {
                 try Task.checkCancellation()
                 await onEvent(event)
@@ -460,7 +465,7 @@ public struct MTPLXChatClient: Sendable {
         // Server closed without a trailing blank line; flush any trailing
         // data line buffered inside the accumulator.
         if let trailing = accumulator.consume(0x0A) ?? accumulator.consume(0x0A) {
-            let (batch, _) = coalescedEvents(from: [trailing.data])
+            let (batch, _) = try coalescedEvents(from: [trailing.data])
             for event in batch {
                 await onEvent(event)
             }
@@ -683,11 +688,43 @@ private struct ChatCompletionChunk: Decodable {
     }
 }
 
-/// Only `message` is read: `type`/`code` vary in shape across servers
-/// (string or number), and a field nobody consumes must never be able
-/// to fail the decode and drop the whole failure frame.
+/// Every field is read leniently: they vary in shape across servers (`code`
+/// is a string or a number), and none of them may fail the decode and drop
+/// the whole failure frame.
 private struct ChatCompletionError: Decodable {
+    struct Detail: Decodable {
+        struct Memory: Decodable {
+            var action: String?
+            var retry_when: String?
+        }
+        var code: String?
+        var memory: Memory?
+    }
+
     var message: String?
+    var code: String?
+    var detail: Detail?
+
+    private enum CodingKeys: String, CodingKey {
+        case message, code, detail
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        message = try? fields.decode(String.self, forKey: .message)
+        code = try? fields.decode(String.self, forKey: .code)
+        detail = try? fields.decode(Detail.self, forKey: .detail)
+    }
+
+    /// Longer than the window, or than this Mac's memory can hold however
+    /// long one waits: only a shorter chat helps.
+    func throwIfTooLong() throws {
+        guard [code, detail?.code].contains("context_length_exceeded")
+            || detail?.memory?.action == "answer_room"
+            || ["never_at_this_limit", "not_without_a_shorter_prompt"].contains(detail?.memory?.retry_when)
+        else { return }
+        throw MTPLXChatClientError.tooLong(message ?? "")
+    }
 }
 
 private struct ChatCompletionChoice: Decodable {
