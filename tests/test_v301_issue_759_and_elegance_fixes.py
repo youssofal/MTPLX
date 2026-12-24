@@ -760,17 +760,8 @@ def test_moe_grouped_verify_install_binds_passing_row_subset_on_partial_mismatch
 ) -> None:
     from mtplx.kernels import launch_cuts, moe_grouped_verify as mgv
 
-    fake_packing = SimpleNamespace(
-        has_lut4=False,
-        has_shared=True,
-        routed_mode="affine",
-        routed_bits=8,
-        routed_group=64,
-        eff_routed_down_mode="affine",
-        eff_routed_down_bits=8,
-        eff_routed_down_group=64,
-    )
-    fake_geom = SimpleNamespace(hidden=16, inter=8, top_k=2, hc_count=4)
+    fake_packing = mgv.OPTIMIZED_QUALITY
+    fake_geom = mgv.GroupedMoeGeometry(hidden=16, inter=8, top_k=2)
 
     monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
     monkeypatch.setattr(mgv, "_block_contract_reason", lambda block, *, layer, rows: None)
