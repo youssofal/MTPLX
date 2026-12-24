@@ -1425,9 +1425,11 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
 
     # The fixed bank's pooled-key row (mean, norm, rotation, select) in one
     # kernel before the stock bank write, proved against the compiled update.
-    from mtplx.kernels import qsa_pooled_row
+    # Its own probe asks for a launch cut, which proves itself then: for this pack's dtype alone.
+    from mtplx.kernels import gdn_conv_norm, qsa_pooled_row
 
-    runtime._mtplx_qsa_pooled_row = qsa_pooled_row.install(inner)
+    with gdn_conv_norm.probe_dtype_scope(stream_dtype):
+        runtime._mtplx_qsa_pooled_row = qsa_pooled_row.install(inner)
 
     # Standalone bit-exact MoE routing-tail fusion for non-stage-3 packs
     # (e.g. Bare-Speed Q4/g64 and Q2 on M1/M2; PR #660). ON by default, with
@@ -1448,7 +1450,7 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     # probe and the first round finds its kernels built. Scope probes to this
     # pack's stream dtype so FP16 siblings never compile/probe bfloat16 kernels
     # (issue #720, M1/M2 Apple7-8 safety).
-    from mtplx.kernels import gdn_conv_norm, launch_cuts
+    from mtplx.kernels import launch_cuts
 
     with gdn_conv_norm.probe_dtype_scope(stream_dtype):
         runtime._mtplx_launch_cuts = launch_cuts.prove_all()
