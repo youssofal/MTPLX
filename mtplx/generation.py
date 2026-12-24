@@ -20820,6 +20820,8 @@ def generate_ar(
         stop_token_ids=stop_token_ids,
         max_tokens=max_tokens,
     )
+    if constraint is not None and constraint.stopped:
+        finish_reason = "stop"  # a completed document, not truncation, also on the last token it may have
     # Stamp elapsed before the final-state tail forward below: that pass is
     # session-bank bookkeeping done after the response is complete, and
     # billing it to AR would inflate every MTP-vs-AR comparison.

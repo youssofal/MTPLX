@@ -37751,10 +37751,10 @@ def _gpu_batched_speculative_verify(
 
 
 class _NoRoomToJoin(RuntimeError):
-    """Memory ran out for ``slot_ids``, which were about to join a group. Nobody's rows were touched, and the group writes on."""
+    """``slot_ids`` could not join a group, for want of memory above all. The group is what it was, and writes on."""
 
     def __init__(self, slot_ids: Sequence[int], cause: BaseException):
-        super().__init__(f"no memory left to join the group: {cause}")
+        super().__init__(f"could not join the other agents: {cause}")
         self.slot_ids = frozenset(slot_ids)
 
 
