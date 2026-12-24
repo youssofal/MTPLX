@@ -56449,13 +56449,20 @@ def _install_nano_turns(state: Any, scheduler_config: Any) -> tuple[Any | None, 
 
     from mtplx.server.inkling_streams import StreamHub, stream_cap
 
-    plan = getattr(state, "memory_plan", None)
-    if scheduler_config.mode == SchedulerMode.HYPER or not getattr(state.runtime, "mtp_enabled", False):
-        return None, "one request at a time: hyper mode, or a pack without its draft heads"
-    if getattr(state.runtime, "dflash2", None) is not None:
-        return None, "one request at a time: a block drafter writes whole answers"
-    if plan is None or not getattr(plan, "available", False):
-        return None, "one request at a time: the memory plan is unavailable"
+    plan, runtime, off = getattr(state, "memory_plan", None), state.runtime, None
+    if scheduler_config.mode == SchedulerMode.HYPER or not getattr(runtime, "mtp_enabled", False):
+        off = "hyper mode, or a pack without its draft heads"
+    elif getattr(runtime, "dflash2", None) is not None:
+        off = "a block drafter writes whole answers"
+    elif getattr(getattr(runtime, "model", None), "expert_stream", None) is not None:
+        # Every turn would read back the experts the other chats pushed out, and a wide prompt step
+        # over the SSD cannot pause for them.
+        off = "this Mac reads the experts from the SSD"
+    elif plan is None or not getattr(plan, "available", False):
+        off = "the memory plan is unavailable"
+    if off is not None:
+        _startup_line(f"[5/6] Chats: one at a time ({off})")
+        return None, f"one request at a time: {off}"
     explicit = getattr(state.args, "max_active_requests", None)
     cap, receipt = stream_cap(
         usable_bytes=int(plan.usable_bytes),

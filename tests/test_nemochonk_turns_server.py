@@ -139,3 +139,10 @@ def test_the_server_says_how_many_chats_write(monkeypatch, plan, says):
         setattr(state.memory_plan, name, value)
     hub, off = _install(state, monkeypatch, lines)
     assert off is None and hub.lane == "nano_turns" and says in lines[-1], lines
+
+
+def test_a_mac_that_reads_experts_from_the_ssd_answers_one_chat_after_the_other(monkeypatch):
+    state, lines = _install_state(backend="nemochonk"), []
+    state.runtime.model = SimpleNamespace(expert_stream=object())
+    hub, off = _install(state, monkeypatch, lines)
+    assert hub is None and "SSD" in off and "one at a time" in lines[-1], lines
