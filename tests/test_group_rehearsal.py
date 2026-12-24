@@ -64,7 +64,9 @@ def fake_engine(monkeypatch):
         macos.busy -= 1
         return macos.busy < 0
 
-    native = SimpleNamespace(side_by_side_count=lambda: {"new_to_mac": macos.new_to_mac}, side_by_side_done=done, macos=macos)
+    native = SimpleNamespace(
+        side_by_side_count=lambda: {"new_to_mac": macos.new_to_mac}, side_by_side_done=done,
+        build_side_by_side=lambda outputs, wait_s: 0, macos=macos)
     monkeypatch.setattr(qwen4_mtp, "decode", decode)
     monkeypatch.setattr(qwen4_mtp._Runner, "__init__", lambda self, lm: self.__dict__.update(disabled=None, programs={}, native=native))
     return ran

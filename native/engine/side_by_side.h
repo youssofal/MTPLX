@@ -20,12 +20,14 @@ struct SideBySide {
   int new_to_mac = 0;  // kernels MLX built itself that macOS had not kept from an earlier start
 };
 
-// Hands over every kernel `outputs` still have to launch and this process does not know. Returns how
-// many; they are built in the background.
-int build_side_by_side(const std::vector<mlx::core::array>& outputs);
-// Waits until none is left, at most `wait_s` seconds. True when none is left.
+// Hands over every kernel `outputs` still have to launch and this process does not know, and waits for
+// them at most `wait_s` seconds. Returns how many are not built yet: those go on in the background.
+int build_side_by_side(const std::vector<mlx::core::array>& outputs, double wait_s);
+// Waits at most `wait_s` seconds for everything that was handed over. True when nothing is left.
 bool side_by_side_done(double wait_s);
 SideBySide side_by_side_count();
+// Whether this thread only wants to read ``text``, which was then kept: Metal is not asked to build it.
+bool text_only(NSString* text);
 // Every library this process asked Metal for passes here (kernels.mm): what MLX built needs no building.
 void note_library(NSString* text, MTLCompileOptions* options, double seconds);
 

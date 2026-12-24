@@ -77,7 +77,9 @@ def _agent(driver: Any) -> tuple[list[Any], list[Any], mx.array]:
         _, wide = lm(ids, cache=cache, return_hidden=True, emit_logits=False)
         lm.mtp.fuse_and_run_history(wide[:, :-1], lm.model.embed_tokens(ids[:, 1:]), head)
     last = mx.contiguous(wide[:, -1:])
-    mx.eval(last, [qwen4_cache_arrays(entry) for entry in (*cache, *head)])
+    made = [last, *(a for entry in (*cache, *head) for a in qwen4_cache_arrays(entry))]
+    qwen4_mtp.build_kernels(qwen4_mtp.runner_of(driver).native, made)
+    mx.eval(made)
     return cache, head, last
 
 

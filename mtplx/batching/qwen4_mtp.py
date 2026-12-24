@@ -408,6 +408,7 @@ class _Named(Exception):
 
 
 class _Runner:
+    native = None  # the compiled engine, where this group runs on it
     naming = False  # trace the next round for the kernels it needs, and compute nothing (``name``)
     short_head = None  # (projection, token ids) of the likely words, where the pack has them
     unproved = None  # steps the idle server still has to run once (``group_rehearsal``), None before it began
@@ -586,9 +587,8 @@ class _Runner:
                 raise RuntimeError("Qwen4 MTP output layout mismatch")
             inputs.clear()
             if not replay:
-                if not self.naming and self.native.build_side_by_side(outputs):
-                    # A kernel nobody has built yet: all of the step's at once, not one after another.
-                    self.native.side_by_side_done(60.0)
+                if not self.naming:
+                    build_kernels(self.native, outputs)
                 mx.eval(*outputs)
         except Exception as exc:
             if ticket is not None:
@@ -1202,6 +1202,13 @@ def runner_of(driver):
     if getattr(driver, "_batch_mtp_runner", None) is None:
         driver._batch_mtp_runner = _Runner(driver.lm)
     return driver._batch_mtp_runner
+
+
+def build_kernels(native, outputs) -> None:
+    """The kernels these unevaluated arrays need and nobody has built yet: all at once, not one after another."""
+
+    if native is not None:
+        native.build_side_by_side(outputs, 60.0)
 
 
 def name(driver, states, slots, depth) -> None:

@@ -396,6 +396,9 @@ __attribute__((ns_returns_retained)) id hook_library(
     NSString* text,
     MTLCompileOptions* options,
     NSError* __autoreleasing* error) {
+  if (text_only(text)) {
+    return nil;
+  }
   const CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
   id made = g_orig_library(device, sel, text, options, error);
   note_library(text, options, CFAbsoluteTimeGetCurrent() - began);
