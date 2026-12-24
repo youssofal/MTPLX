@@ -66,6 +66,10 @@ struct ComposerInputTextView: NSViewRepresentable {
         // dead-key accents) is unaffected - its marked text comes from the
         // input method, not this trait.
         textView.inlinePredictionType = .no
+        // macOS puts its Writing Tools mark, a small ring, on the edge of the
+        // box, in a window of its own that stays over the Live page when the
+        // chat closes. Only this setting takes it away.
+        if #available(macOS 15.0, *) { textView.writingToolsBehavior = .none }
         textView.font = .systemFont(ofSize: 14)
         textView.textColor = NSColor(Brand.typeHi)
         textView.insertionPointColor = NSColor(Brand.typeHi)
