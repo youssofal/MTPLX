@@ -272,7 +272,13 @@ def begin(model_path: Path | str | None, say: Callable[[str], None] = lambda lin
         return None
     try:
         path = texts_file(model_path)
-        if path is None or not path.exists():
+        if path is None:
+            return None
+        if not path.exists():
+            # Packs of one family differ in their expert kernels and share most others.
+            family, dtype, _, units = path.name.split("-", 3)
+            path = min(path.parent.glob(f"{family}-{dtype}-*-{units}"), default=None)
+        if path is None:
             return None
         _begun = True
         metal, note = _Metal(), _built_before(path)
