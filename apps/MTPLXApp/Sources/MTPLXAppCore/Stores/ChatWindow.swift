@@ -81,11 +81,13 @@ enum ChatWindow {
             kept.insert(turn[0].id)
         }
         // Then the newest of the other turns, up to half of what is left, so
-        // that the next cut is far away.
-        var rest = (room - newest - files) / 2
-        for turn in earlier where turn[0].attachments.isEmpty {
-            rest -= cost(turn)
-            guard rest >= 0 else { break }
+        // that the next cut is far away. One that is longer by itself, a
+        // question the engine refused, is passed over.
+        let half = (room - newest - files) / 2
+        var others = 0.0
+        for turn in earlier where turn[0].attachments.isEmpty && cost(turn) <= half {
+            others += cost(turn)
+            guard others <= half else { break }
             kept.insert(turn[0].id)
         }
 
@@ -94,6 +96,12 @@ enum ChatWindow {
         let mark = LeftOutTurn(at: Date(), window: window)
         for turn in dropped { turn[0].leftOut = mark }
         return !dropped.isEmpty
+    }
+
+    /// Takes back what was left out since `start`: the engine still refused, so
+    /// it was not the talk before that made the request too long.
+    static func takeBack(_ messages: [ChatMessage], since start: Date) {
+        for message in messages where (message.leftOut?.at ?? .distantPast) >= start { message.leftOut = nil }
     }
 
     /// The size of the next request: what the engine counted for the last one,

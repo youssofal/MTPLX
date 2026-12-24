@@ -407,7 +407,7 @@ public struct MTPLXChatClient: Sendable {
                 if body.count >= 4096 { break }
             }
             let text = String(data: body, encoding: .utf8) ?? ""
-            try decodeChunk(text)?.error?.throwIfTooLong()
+            try throwIfTooLong(text)
             throw MTPLXChatClientError.httpStatus(http.statusCode, text)
         }
 
@@ -427,7 +427,7 @@ public struct MTPLXChatClient: Sendable {
                     return (batch, true)
                 }
                 guard let chunk = decodeChunk(payload) else { continue }
-                try chunk.error?.throwIfTooLong()
+                if chunk.error != nil { try throwIfTooLong(payload) }
                 if !emittedRequestId, let id = chunk.id {
                     emittedRequestId = true
                     batch.append(.requestId(id))
@@ -551,6 +551,14 @@ public struct MTPLXChatClient: Sendable {
         components.query = nil
         components.fragment = nil
         return components.url!
+    }
+
+    /// Longer than the window, or than this Mac's memory can hold however long
+    /// one waits: the engine's verdicts that only a shorter chat changes.
+    private func throwIfTooLong(_ error: String) throws {
+        let verdicts = ["context_length_exceeded", "never_at_this_limit", "not_without_a_shorter_prompt", "answer_room"]
+        guard verdicts.contains(where: { error.contains("\"\($0)\"") }) else { return }
+        throw MTPLXChatClientError.tooLong(decodeChunk(error)?.error?.message ?? error)
     }
 
     private func decodeChunk(_ payload: String) -> ChatCompletionChunk? {
@@ -688,43 +696,11 @@ private struct ChatCompletionChunk: Decodable {
     }
 }
 
-/// Every field is read leniently: they vary in shape across servers (`code`
-/// is a string or a number), and none of them may fail the decode and drop
-/// the whole failure frame.
+/// Only `message` is read: `type`/`code` vary in shape across servers
+/// (string or number), and a field nobody consumes must never be able
+/// to fail the decode and drop the whole failure frame.
 private struct ChatCompletionError: Decodable {
-    struct Detail: Decodable {
-        struct Memory: Decodable {
-            var action: String?
-            var retry_when: String?
-        }
-        var code: String?
-        var memory: Memory?
-    }
-
     var message: String?
-    var code: String?
-    var detail: Detail?
-
-    private enum CodingKeys: String, CodingKey {
-        case message, code, detail
-    }
-
-    init(from decoder: Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        message = try? fields.decode(String.self, forKey: .message)
-        code = try? fields.decode(String.self, forKey: .code)
-        detail = try? fields.decode(Detail.self, forKey: .detail)
-    }
-
-    /// Longer than the window, or than this Mac's memory can hold however
-    /// long one waits: only a shorter chat helps.
-    func throwIfTooLong() throws {
-        guard [code, detail?.code].contains("context_length_exceeded")
-            || detail?.memory?.action == "answer_room"
-            || ["never_at_this_limit", "not_without_a_shorter_prompt"].contains(detail?.memory?.retry_when)
-        else { return }
-        throw MTPLXChatClientError.tooLong(message ?? "")
-    }
 }
 
 private struct ChatCompletionChoice: Decodable {

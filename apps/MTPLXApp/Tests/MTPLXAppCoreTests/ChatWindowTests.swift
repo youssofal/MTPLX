@@ -265,6 +265,20 @@ final class ChatWindowTests: XCTestCase {
         XCTAssertEqual(leftOut, 0)
     }
 
+    func testAQuestionTheEngineRefusedIsPassedOverLaterAndTheTalkBeforeItStays() throws {
+        engine.window = 32_768
+        for turn in 0..<10 {
+            ask("Question \(turn)?")
+            try answer(text(600, "a"))
+        }
+        ask(text(60_000, "log"))
+        ask("Without the log: what was the first thing I asked?")
+        try answer("Question 0.")
+        XCTAssertEqual(engine.refusals, 0)
+        XCTAssertEqual(leftOut, 1)
+        XCTAssertEqual(engine.requests.last?.count, 21)
+    }
+
     // MARK: Chats and engines that change
 
     func testASavedChatFromBeforeIsSentWholeAgain() throws {
@@ -375,9 +389,16 @@ final class ChatWindowTests: XCTestCase {
         XCTAssertGreaterThan(viewModel.visibleMessages.filter { $0.leftOut != nil }.count, 0)
         XCTAssertEqual(viewModel.visibleMessages.filter { $0.role == .assistant }.count, 4, "no half answer is left behind")
 
-        // A question that is too long by itself: the engine's own words, no request without end.
+        // A question that is too long by itself: the engine's own words, no
+        // request without end, and nothing more is left out for its sake.
+        let leftOut = viewModel.visibleMessages.filter { $0.leftOut != nil }.map(\.id)
         viewModel.send(String(repeating: "long ", count: 5_000))
         try await pollUntil("the refusal shows") { !viewModel.isStreaming && viewModel.lastError != nil }
         XCTAssertEqual(viewModel.lastError, .server("This model's maximum context length is 4096 tokens."))
+        XCTAssertEqual(viewModel.visibleMessages.filter { $0.leftOut != nil }.map(\.id), leftOut)
+        // The chat goes on without it.
+        viewModel.send("Shorter, then")
+        try await pollUntil("the next answer") { !viewModel.isStreaming && viewModel.visibleMessages.last?.role == .assistant }
+        XCTAssertNil(viewModel.lastError)
     }
 }

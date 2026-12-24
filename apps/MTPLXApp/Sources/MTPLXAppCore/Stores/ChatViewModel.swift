@@ -834,9 +834,13 @@ public final class ChatViewModel: ObservableObject {
             flushStreamingBuffers(of: stream)
 
             if let streamError {
-                if case MTPLXChatClientError.tooLong = streamError, fitToWindow(messages, refused: true) {
-                    round -= 1
-                    continue loop
+                if case MTPLXChatClientError.tooLong = streamError {
+                    if fitToWindow(messages, refused: true) {
+                        round -= 1
+                        continue loop
+                    }
+                    ChatWindow.takeBack(messages, since: stream.startedAt)
+                    saveContext()
                 }
                 handleStreamError(streamError, stream: stream)
                 return
