@@ -21,12 +21,14 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 from mtplx.cache_state import snapshot_untrimmable_cache
 from mtplx.models.inkling.cache import WindowCache
 from mtplx.models.inkling.runtime import InklingRuntime
+from mtplx.mtp_patch import MTPContract
 from mtplx.one_copy import (
     one_copy_runtime,
     one_copy_store,
     one_copy_store_cache,
     prompt_lease_fields,
 )
+from mtplx.runtime import MTPLXRuntime
 from mtplx.session_bank import SessionBank
 
 WINDOW, HEADS, DIM = 8, 2, 16
@@ -125,6 +127,16 @@ def test_inkling_caches_and_runtime_are_kept_by_the_one_copy_store(monkeypatch):
     monkeypatch.setenv("MTPLX_ONE_COPY", "0")
     assert not one_copy_store_cache(RUNTIME.make_cache())
     assert not one_copy_store(InklingRuntime)
+
+
+def test_the_runtime_keeps_the_backend_its_class_names(tmp_path):
+    """``generate_mtpk`` sends Inkling to its own loop by this name. A field of the base class hid it from
+    19 to 24 December, and every answer ended in an error after its first word."""
+
+    runtime = object.__new__(InklingRuntime)
+    MTPLXRuntime.__init__(runtime, None, None, tmp_path, True, MTPContract())
+    assert runtime.backend_id == "inkling2_loop"
+    assert MTPLXRuntime(None, None, tmp_path, True, MTPContract()).backend_id is None
 
 
 def test_the_answer_is_banked_as_a_lease_and_the_next_write_is_in_place(monkeypatch):
