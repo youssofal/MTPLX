@@ -44,8 +44,6 @@ AGENTS = (2, 4, 1, 3, 5, 6, 8, 7)
 PLAIN = tuple(n for n in qwen4_mtp.AR_BATCH_BUCKETS if PLAIN_FROM_STREAMS <= n <= 32)
 #: Rounds a step may take to be proved: two recordings, a check, and spares for a held buffer.
 ROUNDS = 8
-#: (chat, agents) of the groups people form first.
-FIRST = tuple((chat, agents) for chat in CHATS[:2] for agents in (1, 2, 3, 4))
 #: Kernels that were new to macOS during a start, from which it counts as this version's first.
 NEW_KERNELS = 8
 _PROMPT = 300  # one full page to name again, and a tail to write in
@@ -188,16 +186,15 @@ def before_first_start(state: Any) -> None:
     if lane is None or not _first_start(lane[1]):
         return
     driver, runner, lanes, window, sampler = lane
-    drafts, agent = int(getattr(state.args, "depth", None) or 3), _agent(driver)
-    first = [(chat, n, driver.mtp_planner.choose_depth(n, min(drafts, most_drafts(n)), min_depth=1, mode_key="sampled"))
-             for chat, n in FIRST if n <= lanes and chat <= window]
-    for chat, agents, depth in first:
+    agent = _agent(driver)
+    first = [s for s in steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
+             if s[0] in CHATS[:2] and s[0] <= window and s[1] <= min(4, lanes) and not s[3]]
+    for chat, agents, drafts, _ in first:
         with rehearsal.rehearsing(chat):
-            qwen4_mtp.name(*_group(driver, agent, agents, chat, sampler), depth)
-    for chat, agents, depth in first:
-        if agents == 1:
-            with rehearsal.rehearsing(chat):
-                _prove(*_group(driver, agent, agents, chat, sampler), depth, lambda: False)
+            qwen4_mtp.name(*_group(driver, agent, agents, chat, sampler), drafts)
+    for chat, agents, drafts, _ in [s for s in first if s[1] == 1][:2]:  # what it picks at either length
+        with rehearsal.rehearsing(chat):
+            _prove(*_group(driver, agent, agents, chat, sampler), drafts, lambda: False)
     runner.programs.clear()
 
 
