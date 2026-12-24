@@ -34,8 +34,8 @@ from mtplx.quant_hadamard import fwht32_pair, fwht_block
 
 logger = logging.getLogger(__name__)
 
-#: Rows where one read beat MLX on an M5 Max, by the bits of a weight: MLX reads the weights again every four rows.
-FASTER = {4: (3, 4, 5, 6), 8: (3, 6)}
+#: Rows where one read beat MLX on an M5 Max, by the bits of a weight: MLX reads the weights again every five rows.
+FASTER = {4: (3, 4, 5, 6), 8: (3, 6), "fp8": (3, 4, 5, 6)}
 BYTE_ROWS = 16
 _BYTE_CHECKS = (3, 8, BYTE_ROWS)  # both tiles, one of them partly filled
 BYTES = "nemochonk_bytes"
@@ -257,6 +257,49 @@ if (stream == 0) EACH(r, 8 * HALVES) {
 }
 """
 
+# Optimized-Quality keeps its shared experts and dense layers in 8-bit float, one power of two per 32 weights.
+# MLX adds up a whole group before it applies the scale, four products at a time, and gives a column sixteen lanes.
+_FP8 = r"""
+const uint K = x_shape[2], N = w_shape[0];
+const uint tid = thread_position_in_grid.x, col = tid >> 4, stream = tid & 15;
+const device uint4* codes = (const device uint4*)w;
+const device uint4* activations = (const device uint4*)x;
+float y[ROWS] = {};
+#pragma clang loop unroll(disable)
+for (uint g = stream; g < K / 32; g += 16) {
+    const uint p = col * (K / 32) + g;
+    float part[ROWS] = {};
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 2; ++i) {
+        const uint4 packed = codes[2 * p + i];
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j) {
+            // FP16 holds every 8-bit float at 1/256 of its value: same sign and mantissa, wider exponent.
+            const ushort4 a = ushort4(as_type<uchar4>(packed[2 * j])), b = ushort4(as_type<uchar4>(packed[2 * j + 1]));
+            const float4 lo = float4(as_type<half4>(ushort4((a & 0x80) << 8 | (a & 0x7f) << 7)));
+            const float4 hi = float4(as_type<half4>(ushort4((b & 0x80) << 8 | (b & 0x7f) << 7)));
+            #pragma unroll
+            for (uint r = 0; r < ROWS; ++r) {
+                const uint4 v = activations[r * (K / 8) + 4 * g + 2 * i + j];
+                part[r] += dot(lo, float4(as_type<vec<T, 4>>(v.xy)));
+                part[r] += dot(hi, float4(as_type<vec<T, 4>>(v.zw)));
+            }
+        }
+    }
+    const float scale = as_type<float>((uint(scales[p]) + 8) << 23);
+    #pragma unroll
+    for (uint r = 0; r < ROWS; ++r) y[r] += scale * part[r];
+}
+#pragma unroll
+for (ushort d = 8; d; d >>= 1) {
+    #pragma unroll
+    for (uint r = 0; r < ROWS; ++r) y[r] += simd_shuffle_down(y[r], d);
+}
+if (stream == 0)
+    for (uint r = 0; r < ROWS; ++r) out[N * r + col] = T(y[r]);
+"""
+
+
 @cache
 def _affine_kernel(gated):
     return mx.fast.metal_kernel(
@@ -283,6 +326,11 @@ def _bytes_kernel():
         name="nc_trunk_bytes", input_names=["planes", "units", "sums", "w", "scales", "biases"], output_names=["out"],
         header=_TENSOR_HEADER, source=_BYTES,
     )
+
+
+@cache
+def _fp8_kernel():
+    return mx.fast.metal_kernel(name="nc_trunk_fp8", input_names=["x", "w", "scales"], output_names=["out"], source=_FP8)
 
 
 def affine(x, w, scales, biases, bits, gates=None):
@@ -318,11 +366,26 @@ def times(x, w, scales, biases, bits):
     )[0]
 
 
+def fp8(x, w, scales):
+    rows, n = x.shape[1], w.shape[0]
+    return _fp8_kernel()(
+        inputs=[x, w, scales], template=[("T", x.dtype), ("ROWS", rows)],
+        grid=(16 * n, 1, 1), threadgroup=(32, 1, 1), output_shapes=[(1, rows, n)], output_dtypes=[x.dtype],
+    )[0]
+
+
 def _error(kind, dtype, bits, rows, k=3072):
     """Largest error against 64-bit arithmetic on small fixed weights, relative to each output's size plus the rms."""
     n, rng = 64, np.random.default_rng(rows)
     exact = lambda a: np.array(a.astype(mx.float32), np.float64)
     off = lambda got, want: float((np.abs(exact(got) - want) / (np.abs(want) + want.std())).max())
+    if bits == "fp8":
+        code, power = rng.integers(0, 127, (n, k)) | rng.integers(0, 2, (n, k)) << 7, rng.integers(112, 124, (n, k // 32))
+        mantissa, exponent = code & 7, code >> 3 & 15
+        value = np.where(exponent > 0, (8 + mantissa) * 2.0 ** (exponent - 10.0), mantissa * 2.0**-9)
+        x = mx.array(rng.standard_normal((1, rows, k)).astype(np.float32)).astype(dtype)
+        out = fp8(x, mx.array(code.astype(np.uint8)).view(mx.uint32), mx.array(power.astype(np.uint8)))
+        return off(out[0], exact(x[0]) @ (np.where(code >> 7, -value, value) * np.repeat(2.0 ** (power - 127.0), 32, 1)).T)
     q = rng.integers(0, 1 << bits, (n, k))
     packed = (q[:, ::2] | q[:, 1::2] << 4 if bits == 4 else q).astype(np.uint8)
     scales = rng.uniform(0.018, 0.095, (n, k // 64)) * rng.choice((-1, 1), (n, k // 64)) / (1 << bits)
@@ -347,7 +410,7 @@ def _error(kind, dtype, bits, rows, k=3072):
 
 @cache
 def prove(dtype, bits):
-    """Check each kernel once at load for a format of this pack (4 or 8 bits) and return what failed. Later loads read the stored verdict."""
+    """Check each kernel once at load for a format of this pack (4, 8 or "fp8") and return what failed. Later loads read the stored verdict."""
     from mtplx.engine.selfcheck_cache import run_cached_selfcheck
 
     if bits not in FASTER:
@@ -371,12 +434,13 @@ def prove(dtype, bits):
         return not bad
 
     whole = False
-    if launch_cuts.requested(BYTES):
+    if bits != "fp8" and launch_cuts.requested(BYTES):
         whole = nax_available() and check("bytes", _BYTE_CHECKS)
         launch_cuts.model_verdict(BYTES, None if whole else "; ".join(failed) or "this Mac has no tensor units")
     if not whole and (_generation() or 0) >= 15:  # M1 and M2: MLX's product has other bits there, and one_read_rows serves it
         check("affine", FASTER[bits])
-        check("gates", [rows for rows in FASTER[bits] if rows < 6])  # from six rows on MLX adds the gates up in another order
+        if bits != "fp8":
+            check("gates", [rows for rows in FASTER[bits] if rows < 6])  # from six rows on MLX adds the gates up in another order
     if failed:
         logger.warning("[mtplx] Nano multiplies that failed their load check and stay off: %s", ", ".join(failed))
     return tuple(failed)
@@ -388,10 +452,13 @@ def in_bytes(dtype, bits):
 
 
 def supported(x, w, scales, biases, group_size, bits, mode):
-    """True when this module serves the product: :func:`rotate`, then :func:`project`."""
+    """True when this module serves the product: :func:`rotate` and :func:`project`, or :func:`fp8` for 8-bit float weights."""
+    if mode == "mxfp8":
+        bits, fits = "fp8", group_size == 32 and biases is None
+    else:
+        fits = mode == "affine" and group_size == 64 and biases is not None and x.dtype == scales.dtype == biases.dtype
     if not (
-        mode == "affine" and group_size == 64 and biases is not None and x.dtype == scales.dtype == biases.dtype
-        and x.ndim == 3 and x.shape[0] == 1 and w.ndim == 2 and w.shape[0] % 32 == 0
+        fits and x.ndim == 3 and x.shape[0] == 1 and w.ndim == 2 and w.shape[0] % 32 == 0
         and x.shape[2] % 64 == 0 and mx.default_device() == mx.gpu
     ):
         return False

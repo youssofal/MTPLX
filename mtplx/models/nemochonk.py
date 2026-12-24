@@ -46,6 +46,7 @@ from typing import Any, Literal, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_flatten
 from mlx_lm.models.base import BaseModelArgs
 
 from mtplx import moe_sorted_gather
@@ -1220,16 +1221,7 @@ def _run_packed_linear(
         _, packed_w, packed_s, gs, bits, mode, dyn_act = spec
         on_cpu = mx.default_device() == mx.cpu
         x_in = _mxfp8_prepare_act(x, group_size=gs, dynamic_act=dyn_act, on_cpu=on_cpu)
-        out = mx.quantized_matmul(
-            x_in,
-            packed_w,
-            scales=packed_s,
-            biases=None,
-            transpose=True,
-            group_size=gs,
-            bits=bits,
-            mode=mode,
-        )
+        out = _mxfp8_matmul(x_in, packed_w, packed_s, gs, bits, mode)
         return out.astype(x.dtype) if out.dtype != x.dtype else out
     if kind == "qlinear":
         _, packed_w, packed_s, packed_b, gs, bits, mode = spec
@@ -1293,6 +1285,12 @@ def _run_packed_linear(
     raise ValueError(f"Unsupported packed linear kind: {kind!r}")
 
 
+def _mxfp8_matmul(x: mx.array, w: mx.array, scales: mx.array, group_size: int, bits: int, mode: str) -> mx.array:
+    if not _NEMOCHONK_REFERENCE_MODE and nemochonk_trunk.supported(x, w, scales, None, group_size, bits, mode):
+        return nemochonk_trunk.fp8(x, w, scales)
+    return mx.quantized_matmul(x, w, scales, None, transpose=True, group_size=group_size, bits=bits, mode=mode)
+
+
 def _trunk_packed(
     x: mx.array, spec: tuple[Any, ...], gates: Optional[tuple[Any, ...]] = None, *, rotated: Any = None,
 ) -> tuple[mx.array, Optional[mx.array]]:
@@ -1351,16 +1349,7 @@ class NemoChonkMXFP8Linear(nn.Module):
         x_in = _mxfp8_prepare_act(
             x, group_size=self.group_size, dynamic_act=self.dynamic_act, on_cpu=on_cpu
         )
-        out = mx.quantized_matmul(
-            x_in,
-            self.weight,
-            scales=self.scales,
-            biases=None,
-            transpose=True,
-            group_size=self.group_size,
-            bits=self.bits,
-            mode=self.mode,
-        )
+        out = _mxfp8_matmul(x_in, self.weight, self.scales, self.group_size, self.bits, self.mode)
         return out.astype(x.dtype) if out.dtype != x.dtype else out
 
 
@@ -4906,11 +4895,14 @@ class Model(nn.Module):
     def _prove_trunk_kernels(self) -> None:
         if _NEMOCHONK_REFERENCE_MODE or not _gpu_metal_active():
             return
+        layers = [layer for _, layer in self.named_modules()]
         formats = {
-            (layer.scales.dtype, layer.bits) for _, layer in self.named_modules()
+            (layer.scales.dtype, layer.bits) for layer in layers
             if type(layer) is HadamardRotatedQuantizedLinear and _signed_h32(layer)
             and layer.mode == "affine" and layer.group_size == 64
         }
+        if any(type(layer) is NemoChonkMXFP8Linear for layer in layers):
+            formats |= {(v.dtype, "fp8") for _, v in tree_flatten(self.parameters()) if v.dtype in (mx.bfloat16, mx.float16)}
         for dtype, bits in sorted(formats, key=str):
             if nemochonk_trunk.prove(dtype, bits):
                 _record_native_decline("nemochonk_trunk", "One-pass verify multiplies failed their load check")

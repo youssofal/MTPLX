@@ -1769,6 +1769,26 @@ def test_tensor_units_round_like_the_ordinary_cores_at_every_width(dtype: mx.Dty
     assert mx.isnan(broken).all(axis=-1).tolist() == [[r == 2 for r in range(8)]]
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_eight_bit_float_layers_read_their_weights_once(dtype: mx.Dtype) -> None:
+    """Optimized-Quality's shared experts and dense layers, with MLX's bits at two to eight rows."""
+    from mtplx.kernels import nemochonk_trunk as trunk
+    from mtplx.models.nemochonk import NemoChonkMXFP8Linear
+
+    assert trunk.prove(dtype, "fp8") == ()
+    rng = np.random.default_rng(88)
+    layer = NemoChonkMXFP8Linear(3072, 512, dynamic_act=False)
+    codes = rng.integers(0, 127, (512, 3072)) | rng.integers(0, 2, (512, 3072)) << 7
+    layer.weight = mx.array(codes.astype(np.uint8)).view(mx.uint32)
+    layer.scales = mx.array(rng.integers(112, 120, (512, 96)).astype(np.uint8))
+    for rows in range(1, 9):
+        x = _rng_mx(rng, (1, rows, 3072), dtype)
+        assert trunk.supported(x, layer.weight, layer.scales, None, 32, 8, "mxfp8") == (rows in trunk.FASTER["fp8"] and not OLDER_GPU)
+        stock = mx.quantized_matmul(x, layer.weight, layer.scales, None, transpose=True, group_size=32, bits=8, mode="mxfp8")
+        assert _same_bits(layer(x), stock), rows
+        assert OLDER_GPU or rows == 1 or _same_bits(trunk.fp8(x, layer.weight, layer.scales), stock), rows
+
+
 @pytest.mark.parametrize("wrong", [("affine", 6), ("bytes", 16)])
 def test_a_multiply_that_fails_its_load_check_is_never_used(wrong: tuple[str, int], monkeypatch: pytest.MonkeyPatch, nano_bytes) -> None:
     trunk = nano_bytes
@@ -1797,7 +1817,7 @@ def test_m1_and_m2_keep_their_own_multiply(monkeypatch: pytest.MonkeyPatch, nano
     for generation in (13, 14, None):
         monkeypatch.setattr(nano_bytes, "_generation", lambda: generation)
         nano_bytes.prove.cache_clear()
-        assert nano_bytes.prove(mx.float16, 4) == nano_bytes.prove(mx.float16, 8) == () and not nano_bytes._PROVEN
+        assert nano_bytes.prove(mx.float16, 4) == nano_bytes.prove(mx.float16, "fp8") == () and not nano_bytes._PROVEN
 
 
 def test_a_pack_checks_every_number_format_it_holds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1810,13 +1830,13 @@ def test_a_pack_checks_every_number_format_it_holds(monkeypatch: pytest.MonkeyPa
             q = nc.nn.QuantizedLinear(64, 32, bias=False, group_size=64, bits=4)
             q.scales, q.biases = q.scales.astype(mx.float16), q.biases.astype(mx.float16)
             self.head = nc.HadamardRotatedQuantizedLinear(q, signs=mx.ones((64,), mx.int8))
-            self.indexer = nc.NemoChonkMXFP8Linear(64, 32)  # its 8-bit floats stay with MLX
+            self.indexer = nc.NemoChonkMXFP8Linear(64, 32)
 
     seen = []
     monkeypatch.setattr(nc, "_gpu_metal_active", lambda: True)
     monkeypatch.setattr(nemochonk_trunk, "prove", lambda dtype, bits: seen.append((dtype, bits)) or ())
     nc.Model._prove_trunk_kernels(Pack())
-    assert seen == [(mx.float16, 4)]
+    assert len(seen) == 2 and set(seen) == {(mx.float16, 4), (mx.float16, "fp8")}
 
 
 def test_nano_compiled_verify_reads_the_rotated_head_once(monkeypatch: pytest.MonkeyPatch) -> None:
