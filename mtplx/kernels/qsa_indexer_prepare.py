@@ -572,11 +572,11 @@ def qsa_indexer_pool_keys_metal(
 def _float32_out_probe() -> str | None:
     """The float32 store against the element-type store and its cast, bit for bit."""
 
-    from mtplx.kernels import launch_cuts
+    from mtplx.kernels import gdn_conv_norm, launch_cuts
 
     heads, dim = 4, 128
     inv_freq = 1.0 / (10_000_000.0 ** (mx.arange(0, 64, 2, dtype=mx.float32) / 64))
-    for dtype in (mx.bfloat16, mx.float16):
+    for dtype in gdn_conv_norm.gdn_probe_dtypes():
         weight = (1.0 + 0.1 * mx.random.normal((dim,), key=mx.random.key(3))).astype(dtype)
         for rows in (1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 25):
             for start in (0, 131_071):

@@ -347,11 +347,12 @@ def test_generate_mtpk_masks_and_clamps_to_grammar(monkeypatch):
     assert out.stats.constraint_masked_steps >= 1
 
 
-def test_generate_mtpk_stops_at_grammar_terminal(monkeypatch):
+@pytest.mark.parametrize("words", [1, 3])
+def test_generate_mtpk_stops_at_grammar_terminal(monkeypatch, words):
     monkeypatch.delenv("MTPLX_CONTEXT_COPY", raising=False)
-    constraint = _EvensOnlyConstraint(limit=3)
+    constraint = _EvensOnlyConstraint(limit=words)
     out = _mtpk_constrained(constraint, max_tokens=20)
-    assert len(out.tokens) == 3, out.tokens
+    assert len(out.tokens) == words, out.tokens
     assert out.finish_reason == "stop"
     assert out.stats.constraint_completed is True
 

@@ -448,7 +448,7 @@ def _pending_probe(
     """None when the pending form equals the write followed by the read, bit for bit, here."""
 
     from mtplx.attention_context import attention_phase
-    from mtplx.kernels import launch_cuts
+    from mtplx.kernels import gdn_conv_norm, launch_cuts
     from mtplx.models.qwen4_exp import _hyper_residual_write
 
     if hc is None and hidden is None and lowrank is None:
@@ -466,7 +466,7 @@ def _pending_probe(
             return f"the one-row read itself is off on this GPU for ({hc_i}, {hidden_i}, {lowrank_i})"
         width = hc_i * hidden_i
         n_total = lowrank_i + hc_i
-        for dtype in (mx.bfloat16, mx.float16):
+        for dtype in gdn_conv_norm.gdn_probe_dtypes():
             for seed in (1, 2, 3):
                 keys = mx.random.split(mx.random.key(4400 + seed), 6)
                 x = (mx.random.normal((1, 1, width), key=keys[0]) * (3.0 if seed != 3 else 40.0)).astype(dtype)

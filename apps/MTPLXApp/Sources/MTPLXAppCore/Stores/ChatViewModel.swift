@@ -2275,7 +2275,9 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private static func fullUserContent(for message: ChatMessage) -> String {
-        let attachmentText = buildAttachmentContext(attachments: message.attachments)
+        // The store keeps no order; the strip they were sent from is oldest first.
+        let attachmentText = buildAttachmentContext(
+            attachments: message.attachments.sorted { $0.createdAt < $1.createdAt })
         guard !attachmentText.isEmpty else { return message.visibleContent }
         let text = message.visibleContent.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? attachmentText : "\(message.visibleContent)\n\n\(attachmentText)"
@@ -2390,11 +2392,11 @@ public final class ChatViewModel: ObservableObject {
         for (index, message) in persisted.enumerated() {
             switch message.role {
             case .user:
+                // Every turn sends what the first one sent, attachments included: a
+                // follow-up asks about the same document, and the server goes on from
+                // the chat it kept only while the words before are the same.
                 let isLast = (index == persisted.count - 1)
-                let content =
-                    (isLast && overrideLastUserContent != nil)
-                    ? overrideLastUserContent
-                    : message.visibleContent
+                let content = (isLast ? overrideLastUserContent : nil) ?? fullUserContent(for: message)
                 output.append(
                     ChatRequestMessage(
                         role: "user",

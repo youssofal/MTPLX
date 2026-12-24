@@ -1374,7 +1374,31 @@ def _near_prefix_candidate_len(
         return None
     if candidate_len < 2 or candidate_len > matched:
         return None
+    if candidate_len == len(tokens) and _end_checkpoint_without_logits(
+        entry, candidate_len
+    ):
+        candidate_len -= 1
     return int(candidate_len)
+
+
+def _end_checkpoint_without_logits(entry: Any, prompt_len: int) -> bool:
+    """Whether the checkpoint at a repeated prompt's own end has no logits to
+    start an answer from while an older one could serve.
+
+    The recurrent state there has read the last token already, so nothing can
+    be read again to get them. The newest checkpoint at or below the match was
+    the only one asked, and 28,000 of 28,000 tokens were read again (23
+    December 2026).
+    """
+
+    if not entry.has_recurrent or _has_valid_boundary_logits(entry, prompt_len):
+        return False
+    record = _recurrent_boundary_record(entry, prompt_len)
+    return (
+        record is not None
+        and int(record[0]) == int(prompt_len)
+        and _recurrent_boundary_record(entry, prompt_len - 1) is not None
+    )
 
 
 def _a_prefill_ended_at(entry: Any, length: int) -> bool:
@@ -10152,6 +10176,9 @@ class SessionBank:
         for entry in chat:
             size = entry.prefix_len
             if entry is head or size >= head.prefix_len or entry.rows is head.rows:
+                continue
+            # A prompt being answered keeps its buffers: its next step writes into them.
+            if not entry.at_rest:
                 continue
             # Two states on one buffer are prefixes of one history, so the
             # longer one's comparison answers for the shorter.

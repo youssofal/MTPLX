@@ -192,6 +192,21 @@ def test_the_lease_of_a_prompt_being_answered_is_not_read_by_others():
     assert _address(answering) not in {_address(entry) for entry in older}
 
 
+def test_a_prompt_sent_again_keeps_the_buffers_its_answer_is_written_into():
+    """Regenerate, two turns back: the longer states of the chat are at rest,
+    the repeated prompt is being answered. It read its rows from theirs, and
+    its first answer step then copied the whole chat, 3.9 GB at 150,000 tokens."""
+
+    agents = Agents()
+    states = agents.turns(3)
+    answering = agents.put(states[2], lease=True, resumed_at=len(states[2]) - 1)
+    others = [entry for entry in agents.held() if entry is not answering]
+    assert max(entry.prefix_len for entry in others) > answering.prefix_len
+    assert _address(answering) not in {_address(entry) for entry in others}
+    assert len({_address(entry) for entry in others}) == 1  # they still share theirs
+    assert answering.rows_nbytes == answering.rows.nbytes  # and it is charged for its own
+
+
 def test_a_chat_that_left_its_rows_in_a_groups_pages_is_never_copied_out_for_this():
     class InPages(QSACache):
         """A chat's layer in the page pool of the group it left: reading it copies the rows out."""

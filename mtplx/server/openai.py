@@ -16,6 +16,14 @@ does not host web search, tool search, MCP, code interpreter, or similar tools.
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__":
+    # Beside the imports below, which take seconds: a first start has hundreds of kernels to build.
+    from mtplx import kernel_prebuild
+
+    kernel_prebuild.begin(kernel_prebuild.model_of(sys.argv), say=lambda line: print(f"[4/6] {line}", flush=True))
+
 import argparse
 import base64
 import asyncio
@@ -37,7 +45,6 @@ import secrets
 import socket
 import subprocess
 import struct
-import sys
 import time
 import urllib.parse
 import uuid
@@ -3575,23 +3582,46 @@ def _state_model_ref(state: Any) -> str:
     )
 
 
-def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
+def _kept_for_served_model(state: Any, name: str, resolve: Callable[[], Any]) -> Any:
+    """``resolve()``, kept on ``state`` for as long as it serves the same model.
+
+    One request asks for the model's family, contract and Qwen4 spelling some
+    sixty times, and the answers read the pack's files: sixteen parses of a
+    200 KB config.json, more work than everything else before the engine.
+    """
     descriptor = getattr(state, "backend_descriptor", None)
     if descriptor is None:
-        descriptor = descriptor_from_runtime(
-            getattr(state, "runtime", None),
-            getattr(state, "args", None),
+        return resolve()  # nothing is loaded
+    key = (
+        id(getattr(state, "runtime", None)),  # an id: this must not keep a model alive
+        descriptor,
+        _state_model_ref(state),
+        getattr(state, "model_context_window_max", None),
+    )
+    kept = getattr(state, name, None)
+    if not isinstance(kept, tuple) or kept[0] != key:
+        kept = (key, resolve())
+        setattr(state, name, kept)
+    return kept[1]
+
+
+def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
+    args = getattr(state, "args", None)
+
+    def contract() -> BackendDescriptor:
+        descriptor = getattr(state, "backend_descriptor", None)
+        if descriptor is None:
+            descriptor = descriptor_from_runtime(getattr(state, "runtime", None), args)
+        return descriptor_for_model(
+            descriptor,
+            model_ref=_state_model_ref(state),
+            inspection=_state_inspection_hints(state),
         )
-    model_ref = _state_model_ref(state)
+
     # The family's contract for the model, then the lane's own depth ceiling
     # on top of it (the 35B-A3B lane drafts deeper than its family's 3).
     return with_lane_depth_ceiling(
-        descriptor_for_model(
-            descriptor,
-            model_ref=model_ref,
-            inspection=_state_inspection_hints(state),
-        ),
-        getattr(state, "args", None),
+        _kept_for_served_model(state, "_served_contract", contract), args
     )
 
 
@@ -3618,10 +3648,14 @@ def _model_family_for_state(state: "ServerState") -> str:
     same way the parent CLI's _apply_backend_serve_defaults does.
     """
     try:
-        return model_family_from_inspection(
-            _state_inspection_hints(state),
-            model_ref=_state_model_ref(state),
-            descriptor=_backend_descriptor(state),
+        return _kept_for_served_model(
+            state,
+            "_served_family",
+            lambda: model_family_from_inspection(
+                _state_inspection_hints(state),
+                model_ref=_state_model_ref(state),
+                descriptor=_backend_descriptor(state),
+            ),
         )
     except Exception:
         return "unknown"
@@ -3758,6 +3792,12 @@ def _released_qwen4_model_type_for_state(state: Any) -> str | None:
     """
     if state is None:
         return None
+    return _kept_for_served_model(
+        state, "_served_qwen4_type", lambda: _find_released_qwen4_model_type(state)
+    )
+
+
+def _find_released_qwen4_model_type(state: Any) -> str | None:
     runtime = getattr(state, "runtime", None)
     candidates: list[Any] = []
     if runtime is not None:
@@ -37791,6 +37831,14 @@ def _gpu_batched_speculative_verify(
     return out_n_acc, out_fin
 
 
+class _NoRoomToJoin(RuntimeError):
+    """Memory ran out for ``slot_ids``, which were about to join a group. Nobody's rows were touched, and the group writes on."""
+
+    def __init__(self, slot_ids: Sequence[int], cause: BaseException):
+        super().__init__(f"no memory left to join the group: {cause}")
+        self.slot_ids = frozenset(slot_ids)
+
+
 class _Qwen4BatchedExecutionDriver:
     """Live ``B = 1..16`` shared-weight prefill + ragged batched decode driver for Qwen4/Flash-Next.
 
@@ -38910,8 +38958,18 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.batching.admission import HeldPools
 
         (group, drafts, streams), (beside, _, plain) = self._groups()
-        pages = (max((int(getattr(e, "pool_cap", 0) or 0) for e in cache or ()), default=0) for cache in (group, beside, drafts))
-        return HeldPools(*pages, streams, plain)
+        banks = [[(at, e) for at, e in enumerate(cache or ()) if getattr(e, "is_paged", False)] for cache in (group, beside, drafts)]
+
+        def room(which: int, pages: int) -> tuple[int, bool]:
+            paused = self._slot_single_mtp_caches if which == 2 else self._slot_single_caches
+            for at, pool in banks[which][:1]:  # its layers are alike
+                return pool.room_price(pages, [row[at] for row in paused.values() if row])
+            return 0, False
+
+        return HeldPools(
+            *(max((pool.pool_cap for _, pool in bank), default=0) for bank in banks), streams, plain,
+            room if any(pool._held for bank in banks for _, pool in bank[:1]) else None,
+        )
 
     def draft_base(self, slot: Any) -> int:
         """Tokens at the start of ``slot``'s conversation that its draft head does not hold.
@@ -39051,8 +39109,14 @@ class _Qwen4BatchedExecutionDriver:
                     return res_toks * bpr
         return 0
 
-    def growth_fits(self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0) -> bool:
-        """Owner only, at admission and page boundaries. Never charge held KV twice."""
+    def growth_fits(
+        self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0, saved_room: Callable[[], int] = lambda: 0
+    ) -> bool:
+        """Owner only, at admission and page boundaries. Never charge held KV twice.
+
+        ``saved_room`` is what chats that left cost a group whose pools they live in. It is asked again whenever
+        the store dropped some, because the pages of those are free.
+        """
         state = self.state
         if getattr(state, "allow_swap", False):
             return True
@@ -39097,9 +39161,10 @@ class _Qwen4BatchedExecutionDriver:
             live, _ = _footprint_floor(
                 state, limit=limit, allocator_bytes=int(stats["active_memory_bytes"]) + cache
             )
+            growth = need + saved_room()
             return max(
-                live - cache + need - line,
-                _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=need, floor="abort"),
+                live - cache + growth - line,
+                _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=growth, floor="abort"),
             )
 
         try:
@@ -41570,7 +41635,12 @@ class _Qwen4BatchedExecutionDriver:
 
         group, ids = self._active_cache, self._active_slot_ids
         self._active_cache, self._active_slot_ids = None, ()
-        made = regroup_by_layer(change, group, *rows)
+        try:
+            made = regroup_by_layer(change, group, *rows)
+        except Exception:
+            drafts, self._active_mtp_cache = self._active_mtp_cache, None
+            self._resting_drafts = self._rest(drafts)
+            raise
         self._active_slot_ids = ids
         return made
 
@@ -41703,6 +41773,7 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.models.qwen4_exp import (
             HeldQSACache,
             append_qwen4_slot_caches,
+            make_room_for,
             merge_qwen4_caches,
             regroup_by_layer,
             start_cache_copies,
@@ -41770,6 +41841,20 @@ class _Qwen4BatchedExecutionDriver:
                 ahead, drafts_ahead = self._pool_pages_ahead()
                 prefers_ar = self._cohort_prefers_ar_locked(req_ids)
                 seats = ar_batch_bucket(len(req_ids)) if prefers_ar else 0
+                draft_on = (
+                    not prefers_ar
+                    and self._active_mtp_cache is not None
+                    and self._has_mtp()
+                    and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
+                    and all(draft_fits.values())
+                )
+                try:
+                    make_room_for(self._active_cache, [self._slot_single_caches[sid] for sid in joining], ahead)
+                    if draft_on:
+                        make_room_for(
+                            self._active_mtp_cache, [self._slot_single_mtp_caches[sid] for sid in joining], drafts_ahead)
+                except Exception as exc:
+                    raise _NoRoomToJoin(joining, exc) from exc
                 [self._active_cache] = self._regroup(
                     lambda group, *new: append_qwen4_slot_caches(
                         group, new, agents=len(old_ids), seats=seats, paged=True, pages_ahead=ahead, **limits),
@@ -41779,11 +41864,7 @@ class _Qwen4BatchedExecutionDriver:
                 if prefers_ar:
                     self._active_mtp_cache = None
                 elif self._active_mtp_cache is not None:
-                    if (
-                        self._has_mtp()
-                        and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
-                        and all(draft_fits.values())
-                    ):
+                    if draft_on:
                         head, self._active_mtp_cache = self._active_mtp_cache, None
                         [self._active_mtp_cache] = regroup_by_layer(
                             lambda group, *new: append_qwen4_slot_caches(
@@ -42814,13 +42895,12 @@ class _Qwen4BatchedExecutionDriver:
             grammar = slot_state.extra["grammar"] = grammar.build(
                 self.state.runtime.tokenizer, prompt_ids=[int(t) for t in slot.prompt_ids]
             )
-        tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
-        if grammar is not None:
-            grammar.advance(tok0)
-        slot_state.extra["pending_token"] = tok0
-        slot_state.extra["pending_token_emitted"] = True
+        # Before the first draw: what follows this list is what the penalties count as written.
         slot_state.extra["committed_tokens"] = [int(t) for t in slot.prompt_ids]
         slot_state.extra["slot_ref"] = slot
+        tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
+        slot_state.extra["pending_token"] = tok0
+        slot_state.extra["pending_token_emitted"] = True
 
         if widened_last is not None:
             pw = mx.contiguous(widened_last.reshape(1, 1, -1))
@@ -42865,6 +42945,10 @@ class _Qwen4BatchedExecutionDriver:
                 else:
                     finished = False
                     stop_reason = StopReason.NONE
+        if grammar is not None:
+            finished, stop_reason = self._after_grammar(
+                slot_state, slot, (tok0,) if first_emitted else (), finished, stop_reason
+            )
 
         extra_leaves: list[Any] = []
         if pw is not None:
@@ -45502,23 +45586,30 @@ class _Qwen4BatchedExecutionDriver:
             results: list[Any] = [None] * len(order)
             for i, result in zip(order, done, strict=True):
                 slot = microbatch.slots[i]
-                results[i] = (
-                    self._after_grammar(slot_states[i], slot, result) if getattr(slot, "has_grammar", False) else result
-                )
+                if getattr(slot, "has_grammar", False):
+                    finished, stop_reason = self._after_grammar(
+                        slot_states[i], slot, result.emitted_token_ids, result.finished, result.stop_reason
+                    )
+                    if finished:
+                        result = replace(result, finished=True, stop_reason=stop_reason)
+                results[i] = result
             return results
 
     @staticmethod
-    def _after_grammar(st: Any, slot: Any, result: Any) -> Any:
-        """Tell a stream's grammar what it wrote. An answer whose grammar has nothing left to say ends here."""
+    def _after_grammar(
+        st: Any, slot: Any, said: Sequence[int], finished: bool, stop_reason: Any
+    ) -> tuple[bool, Any]:
+        """Tell a stream's grammar what it wrote, its first word or a round's.
+        An answer whose grammar has nothing left to say ends here, whole, also on the last word it may write."""
         from mtplx.engine.contracts import StopReason
 
         grammar = st.extra["grammar"]
-        grammar.advance_many(list(result.emitted_token_ids))
-        if grammar.stopped and not result.finished:
-            result = replace(result, finished=True, stop_reason=StopReason.EOS)
-        if result.finished:
+        grammar.advance_many(list(said))
+        if grammar.stopped and stop_reason != StopReason.CANCELLED:
+            finished, stop_reason = True, StopReason.EOS
+        if finished:
             slot.metadata["constraint_completed"] = grammar.completed
-        return result
+        return finished, stop_reason
 
     def free_slot_state_fn(self, slot_state: Any) -> None:
         import mlx.core as mx
@@ -59477,6 +59568,10 @@ class _BackgroundWarmup:
         self._rows_of: Callable[[int], int] | None = None
         if (rehearsed := _rehearsal_sizes(state)) is not None:
             self._rows_of, sizes = rehearsed
+            # After a fresh chat, the ones last used before this start: each opens on its own size.
+            kept = getattr(getattr(state, "session_bank_cold_tier", None), "last_lengths", None)
+            lengths = kept(model_path=str(state.runtime.model_path)) if kept is not None else ()
+            sizes = dict.fromkeys((sizes[0], *map(self._rows_of, lengths), *sizes[1:]))
             self.steps += _rehearsal_steps(state, sizes)
             if self.steps and _server_vision_spec(state) is not None:
                 # Its rounds run the same programs. What is new to it is the picture tower.
@@ -59928,10 +60023,10 @@ def _prewarm_gqa_packed_pipelines() -> bool:
         return False
 
 
-#: Enough to prove what a first answer runs on, so that a message sent the moment the
-#: server is ready finds it (1.0 s for the 35B, 1.6 s for Nano on an M5 Max). The first start
-#: after an update builds its kernels too: it stops here and goes on while idle.
-START_REHEARSAL_S = 3.0
+#: The rehearsal before ready ends when every round a first answer can take is proved, so that a
+#: message sent at that moment finds them: 1.0 s for the 35B, 1.6 s for Nano on an M5 Max. This
+#: is its limit on a Mac several times slower; what is left then is proved while idle.
+START_REHEARSAL_S = 8.0
 
 
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:

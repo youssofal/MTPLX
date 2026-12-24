@@ -14398,6 +14398,10 @@ _PREFILL_CUSTOM_KERNEL_COUNTERS: tuple[
         ("fallbacks",),
     ),
     ("mtplx.kernels.prefill_sparse_groups", ("served",), ()),  # Optional grouping, not a backend.
+    # The prompt kernels of every Mac. On M1 to M4 they are the only ones here that run.
+    ("mtplx.kernels.hc_prefill", ("calls",), ()),
+    ("mtplx.kernels.gdn_prefill_prework", ("calls",), ()),
+    ("mtplx.kernels.qwen4_moe_prefill_combine", ("calls",), ()),
 )
 
 
