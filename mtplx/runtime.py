@@ -450,6 +450,7 @@ def _install_qwen4_moe_grouped_verify(
             mtp_moe_layers_m,
             rows=(1, 2, 3, 4, 5, 6),
             down_mode=mtp_down_mode,
+            **({"proofs": proofs} if proofs is not None else {}),
         )
         runtime.qwen4_mtp_moe_coalesced_report = mtp_coalesced_report
         mtp_bound = int(mtp_coalesced_report.get("bound") or 0)
