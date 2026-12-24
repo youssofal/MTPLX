@@ -4,6 +4,7 @@ import Foundation
 import ImageIO
 import QuartzCore
 import SwiftData
+import UniformTypeIdentifiers
 
 // MARK: - StreamingPhase
 
@@ -113,6 +114,10 @@ public final class ChatViewModel: ObservableObject {
     @Published public private(set) var conversations: [ChatConversation] = []
     @Published public private(set) var current: ChatConversation?
     @Published public private(set) var visibleMessages: [ChatMessage] = []
+    /// The chats whose answer is being written, the open one or not: the
+    /// list of chats says so. Changes when an answer starts or ends, never
+    /// with its words.
+    @Published public private(set) var writingConversationIDs: Set<UUID> = []
     @Published public var pendingAttachments: [ChatAttachment] = []
     @Published public var lastError: ChatError?
 
@@ -218,7 +223,11 @@ public final class ChatViewModel: ObservableObject {
     /// as it owns its conversation's live surface; cancel/replace
     /// detaches the entry first, so a still-draining task's late
     /// events resolve to nothing and are dropped.
-    private var turnStreams: [UUID: ChatTurnStream] = [:]
+    private var turnStreams: [UUID: ChatTurnStream] = [:] {
+        didSet {
+            if turnStreams.keys != oldValue.keys { writingConversationIDs = Set(turnStreams.keys) }
+        }
+    }
     private var currentTurnStream: ChatTurnStream? {
         guard let current else { return nil }
         return turnStreams[current.id]
@@ -454,16 +463,17 @@ public final class ChatViewModel: ObservableObject {
         attachmentStates[attachment.id]
     }
 
-    nonisolated private static let imageAttachmentExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "webp",
-    ]
+    /// The picture formats the server reads. Any other one macOS can open goes out as PNG.
+    nonisolated private static let serverImageTypes: Set<UTType> = [.png, .jpeg, .webP]
     nonisolated private static let imageAttachmentMaxBytes = 20 * 1024 * 1024
     nonisolated private static let imageAttachmentMaxDimension = 2048
 
     /// Whether `url` would attach as an image (and so needs a model that
-    /// can see). One answer for the extractor and the vision gate.
+    /// can see). One answer for the extractor and the vision gate. An SVG
+    /// is a picture to macOS, but its text is what a model can use.
     nonisolated private static func isImageAttachment(_ url: URL) -> Bool {
-        imageAttachmentExtensions.contains(url.pathExtension.lowercased())
+        guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
+        return type.conforms(to: .image) && type != .svg
     }
 
     /// Why an image stays off the message when the served model has no
@@ -525,7 +535,7 @@ public final class ChatViewModel: ObservableObject {
         attachmentStates[placeholder.id] = .extracting
         await settle([
             PendingExtraction(attachment: placeholder) {
-                try Self.imageAttachment(data: data, filename: filename, originalMimeType: "image/png")
+                try Self.imageAttachment(data: data, filename: filename)
             },
         ])
     }
@@ -2290,21 +2300,16 @@ public final class ChatViewModel: ObservableObject {
                 reason: error.localizedDescription
             )
         }
-        return try imageAttachment(
-            data: data,
-            filename: url.lastPathComponent,
-            originalMimeType: FileExtractor.mimeType(for: url.pathExtension)
-        )
+        return try imageAttachment(data: data, filename: url.lastPathComponent)
     }
 
     /// One implementation for an image file and for pasted image bytes:
-    /// the size cap, the decodability check and the downscale live here
-    /// only. `originalMimeType` describes `data` as given and is reported
-    /// when the original bytes are kept; a downscaled image is always PNG.
+    /// the size cap, the decodability check and the redraw live here only.
+    /// The bytes say what the picture is, not the file's name: a photo
+    /// from an iPhone is HEIC, also when something called it .jpg.
     nonisolated private static func imageAttachment(
         data: Data,
-        filename: String,
-        originalMimeType: String
+        filename: String
     ) throws -> ExtractedAttachment {
         guard data.count <= imageAttachmentMaxBytes else {
             throw FileExtractorError.unreadable(
@@ -2312,34 +2317,34 @@ public final class ChatViewModel: ObservableObject {
                 reason: tr("image exceeds the 20MB attachment limit")
             )
         }
-        guard CGImageSourceCreateWithData(data as CFData, nil).map({ CGImageSourceGetCount($0) > 0 }) == true else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+            CGImageSourceGetCount(source) > 0,
+            let type = (CGImageSourceGetType(source) as String?).flatMap({ UTType($0) }),
+            case let png = redrawnImageData(source, evenIfItFits: !serverImageTypes.contains(type)),
+            png != nil || serverImageTypes.contains(type)
+        else {
             throw FileExtractorError.unreadable(
                 filename: filename,
                 reason: tr("not a readable image")
             )
         }
-        let downscaled = downscaledImageData(data)
         return ExtractedAttachment(
             filename: filename,
-            mimeType: downscaled != nil ? "image/png" : originalMimeType,
-            sizeBytes: (downscaled ?? data).count,
+            mimeType: png != nil ? "image/png" : type.preferredMIMEType ?? "image/png",
+            sizeBytes: (png ?? data).count,
             extractedText: "",
-            imageData: downscaled ?? data
+            imageData: png ?? data
         )
     }
 
-    /// Returns PNG bytes capped at the max dimension, or nil when the
-    /// original already fits (keep the original bytes and format).
-    nonisolated private static func downscaledImageData(_ data: Data) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
-                as? [CFString: Any]
-        else {
-            return nil
-        }
-        let width = (properties[kCGImagePropertyPixelWidth] as? Int) ?? 0
-        let height = (properties[kCGImagePropertyPixelHeight] as? Int) ?? 0
-        guard max(width, height) > imageAttachmentMaxDimension else { return nil }
+    /// The picture as PNG, at most the max dimension on a side and turned
+    /// the way it was taken. Nil when it already fits (keep the original
+    /// bytes and format), unless `evenIfItFits`.
+    nonisolated private static func redrawnImageData(_ source: CGImageSource, evenIfItFits: Bool) -> Data? {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = (properties?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let height = (properties?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        guard evenIfItFits || max(width, height) > imageAttachmentMaxDimension else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: imageAttachmentMaxDimension,

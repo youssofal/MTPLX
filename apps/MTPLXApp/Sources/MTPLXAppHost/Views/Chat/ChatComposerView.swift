@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
 import MTPLXAppCore
 
 // MARK: - ChatComposerView
@@ -153,7 +152,7 @@ struct ChatComposerView: View {
         .buttonStyle(.plain)
         .help(
             visionEnabled
-                ? "Attach a file or image (PDF, docx, md, txt, PNG, JPEG, WebP)"
+                ? "Attach a file or image (PDF, docx, md, txt, PNG, JPEG, HEIC, WebP)"
                 : tr("Attach a file (PDF, docx, md, txt)")
         )
         .accessibilityLabel(tr("Attach file"))
@@ -277,29 +276,16 @@ struct ChatComposerView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = Self.allowedContentTypes(
-            includeImages: visionEnabled
-        )
+        // Every file, as for a drop: most code files (.ts, .rs, .go) are not text to
+        // macOS, and a file that cannot be used says so on its card.
         panel.prompt = tr("Attach")
         panel.message = visionEnabled
-            ? "Attach documents (PDF, docx, md, txt) or images (PNG, JPEG, WebP)."
+            ? "Attach documents (PDF, docx, md, txt) or images (PNG, JPEG, HEIC, WebP)."
             : tr("Attach files (PDF, docx, md, txt) to include their text in your message.")
         if panel.runModal() == .OK {
             let urls = panel.urls
             Task { await viewModel.attach(urls, visionEnabled: visionEnabled) }
         }
-    }
-
-    private static func allowedContentTypes(includeImages: Bool) -> [UTType] {
-        var types: [UTType] = []
-        if let pdf = UTType(filenameExtension: "pdf") { types.append(pdf) }
-        if let docx = UTType(filenameExtension: "docx") { types.append(docx) }
-        if let md = UTType(filenameExtension: "md") { types.append(md) }
-        if let txt = UTType(filenameExtension: "txt") { types.append(txt) }
-        if includeImages {
-            types.append(contentsOf: [.png, .jpeg, .webP])
-        }
-        return types
     }
 
     private func extensionOf(_ filename: String) -> String {

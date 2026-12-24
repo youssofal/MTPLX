@@ -303,6 +303,9 @@ def _kernel_gdp_gated_norm():
     )
 
 
+VERIFY_ROWS = 8  # kVerifyRows in the shader: 25 KB of threadgroup memory
+
+
 @lru_cache(maxsize=2)
 def _kernel_gdp_verify(rotate: bool = False):
     return mx.fast.metal_kernel(
@@ -313,7 +316,7 @@ def _kernel_gdp_verify(rotate: bool = False):
         output_names=["out", "conv_out", "s_out", "history", "snapshots"],
         header=_load_gdp_header(),
         source=f"""
-          threadgroup nemochonk_gdp::GdpVerifyRow rows[6];
+          threadgroup nemochonk_gdp::GdpVerifyRow rows[nemochonk_gdp::kVerifyRows];
           nemochonk_gdp::gdp_verify_impl(
               proj, gates, a_log, dt_bias, weights, conv_in, norm, s_in, params,
               out, conv_out, s_out, history, snapshots, rows, IO_BF16, CAPTURE,
@@ -871,7 +874,7 @@ def gdp_fused_step(
 
     B, T, _ = packed_proj.shape
     if (
-        1 <= T <= 6
+        1 <= T <= VERIFY_ROWS
         and not boundary_rows
         and (n_qk_heads, n_v_heads, qk_head_dim, v_head_dim, num_householder) == (24, 24, 128, 64, 3)
         and conv_weight.shape == (c_qkv, 4)
