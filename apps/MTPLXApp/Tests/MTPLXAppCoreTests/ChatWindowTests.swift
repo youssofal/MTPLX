@@ -303,6 +303,18 @@ final class ChatWindowTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(engine.read.last), 100)
     }
 
+    /// Versions 2.0 to 2.9 lost the group when another chat was opened during
+    /// a search: the call has one, its result and the answer do not.
+    func testASearchSavedByAnOlderVersionKeepsItsCallAndItsResult() {
+        let call = #"[{"id":"call_1","name":"web_search","arguments":"{}"}]"#
+        ask("What is new?")
+        chat.append(ChatMessage(role: .assistant, visibleContent: "", toolCallsJSON: call, finishReason: "tool_calls", turnGroupID: UUID(), createdAt: now()))
+        chat.append(ChatMessage(role: .tool, visibleContent: "Results", toolCallId: "call_1", createdAt: now()))
+        chat.append(ChatMessage(role: .assistant, visibleContent: "This is new.", finishReason: "stop", createdAt: now()))
+        ask("And else?")
+        XCTAssertEqual(ChatViewModel.buildRequestMessages(from: chat).map(\.role), ["user", "assistant", "tool", "assistant", "user"])
+    }
+
     func testABiggerWindowStartsOverWithTheWholeChatAndTheSameOneNever() throws {
         engine.window = 16_384
         for turn in 0..<60 {
