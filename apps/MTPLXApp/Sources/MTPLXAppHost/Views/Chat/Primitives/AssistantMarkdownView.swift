@@ -52,8 +52,8 @@ private struct SettledAssistantMarkdownView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                case .code(let language, let code, let lineCount):
-                    AssistantCodeBlockView(language: language, code: code, lineCount: lineCount)
+                case .code(let language, let code):
+                    AssistantCodeBlockView(language: language, code: code)
                         .padding(.vertical, 4)
                 }
             }
@@ -94,46 +94,60 @@ private struct AssistantProseMarkdownView: View {
                 .padding(.bottom, 1)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-        case .bullet(let text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        case .rule:
+            Rectangle()
+                .fill(Brand.separatorStrong)
+                .frame(height: 1)
+                .padding(.vertical, 6)
+                .accessibilityHidden(true)
+        case .bullet(let depth, let text):
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text("•")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(Brand.typeSecondary)
-                    .frame(width: 12, alignment: .trailing)
+                    .frame(width: StreamingProseMarkdownFormatter.bulletMarkerWidth, alignment: .leading)
                 Text(Self.inlineAttributed(text))
                     .font(.system(size: 14))
                     .foregroundStyle(Brand.typeHi)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        case .ordered(let marker, let text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            .padding(.leading, CGFloat(depth) * StreamingProseMarkdownFormatter.listIndent)
+        case .ordered(let depth, let marker, let text):
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text(marker)
                     .font(.system(size: 14, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Brand.typeSecondary)
-                    .frame(width: 28, alignment: .trailing)
+                    .frame(width: StreamingProseMarkdownFormatter.orderedMarkerWidth(marker), alignment: .leading)
                 Text(Self.inlineAttributed(text))
                     .font(.system(size: 14))
                     .foregroundStyle(Brand.typeHi)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        case .quote(let text):
+            .padding(.leading, CGFloat(depth) * StreamingProseMarkdownFormatter.listIndent)
+        case .quote(let depth, let text):
             Text(Self.inlineAttributed(text))
                 .font(.system(size: 14))
                 .foregroundStyle(Brand.typeSecondary)
-                .padding(.leading, 12)
+                .padding(.leading, CGFloat(depth) * 12)
                 .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(Brand.separatorStrong)
-                        .frame(width: 2)
+                    HStack(spacing: 10) {
+                        ForEach(0..<depth, id: \.self) { _ in
+                            Rectangle()
+                                .fill(Brand.separatorStrong)
+                                .frame(width: 2)
+                        }
+                    }
+                    .padding(.leading, 2)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-        case .paragraph(let text):
+        case .paragraph(let depth, let text):
             Text(Self.inlineAttributed(text))
                 .font(.system(size: 14))
                 .foregroundStyle(Brand.typeHi)
+                .padding(.leading, CGFloat(depth) * StreamingProseMarkdownFormatter.listIndent)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         case .math(let latex):
@@ -160,14 +174,24 @@ private struct AssistantProseMarkdownView: View {
         }
     }
 
-    private static func inlineAttributed(_ text: String) -> AttributedString {
+    static func inlineAttributed(_ text: String) -> AttributedString {
         let readable = Self.withReadableInlineMath(text)
-        return (try? AttributedString(
+        guard var line = try? AttributedString(
             markdown: readable,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
-        )) ?? AttributedString(readable)
+        ) else { return AttributedString(readable) }
+        // As the live text has them: a link that shows it is one, code on
+        // its own ground.
+        for run in line.runs {
+            if run.link != nil { line[run.range].underlineStyle = .single }
+            if run.inlinePresentationIntent?.contains(.code) == true {
+                line[run.range].font = .system(size: 13, design: .monospaced)
+                line[run.range].backgroundColor = Brand.wash.opacity(0.06)
+            }
+        }
+        return line
     }
 
     /// Replaces inline LaTeX spans (`$...$`, `\(...\)`, and any `$$...$$`
@@ -186,14 +210,16 @@ private struct AssistantProseMarkdownView: View {
     }
 }
 
-private struct AssistantProseLine: Identifiable, Equatable {
+struct AssistantProseLine: Identifiable, Equatable {
     enum Kind: Equatable {
         case blank
+        case rule
         case heading(level: Int, text: String)
-        case bullet(String)
-        case ordered(marker: String, text: String)
-        case quote(String)
-        case paragraph(String)
+        case bullet(depth: Int, text: String)
+        case ordered(depth: Int, marker: String, text: String)
+        /// Lines of one quotation, joined: its bar is one line, not dashes.
+        case quote(depth: Int, text: String)
+        case paragraph(depth: Int, text: String)
         case math(String)
         case table(rows: [[String]], hasHeader: Bool)
     }
@@ -255,9 +281,14 @@ private struct AssistantProseLine: Identifiable, Equatable {
                     continue
                 }
             }
-            lines.append(AssistantProseLine(id: index, kind: Self.kind(for: rawLines[cursor])))
-            index += 1
+            let kind = Self.kind(for: rawLines[cursor])
             cursor += 1
+            if case .quote(let depth, let text) = kind, let last = lines.last, case .quote(depth, let before) = last.kind {
+                lines[lines.count - 1] = AssistantProseLine(id: last.id, kind: .quote(depth: depth, text: before + "\n" + text))
+                continue
+            }
+            lines.append(AssistantProseLine(id: index, kind: kind))
+            index += 1
         }
         return lines
     }
@@ -265,6 +296,8 @@ private struct AssistantProseLine: Identifiable, Equatable {
     private static func kind(for rawLine: String) -> Kind {
         let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return .blank }
+        if StreamingProseMarkdownFormatter.isHorizontalRule(trimmed) { return .rule }
+        let depth = StreamingProseMarkdownFormatter.indentDepth(of: rawLine)
         if let math = displayMath(in: trimmed) {
             return .math(math)
         }
@@ -272,18 +305,15 @@ private struct AssistantProseLine: Identifiable, Equatable {
             return heading
         }
         if let bullet = bullet(in: trimmed) {
-            return .bullet(bullet)
+            return .bullet(depth: depth, text: bullet)
         }
         if let ordered = ordered(in: trimmed) {
-            return ordered
+            return .ordered(depth: depth, marker: ordered.marker, text: ordered.text)
         }
-        if trimmed.hasPrefix(">") {
-            let quote = trimmed
-                .dropFirst()
-                .trimmingCharacters(in: .whitespaces)
-            return .quote(quote)
+        if let quote = StreamingProseMarkdownFormatter.parseBlockquote(trimmed) {
+            return .quote(depth: quote.depth, text: quote.text)
         }
-        return .paragraph(trimmed)
+        return .paragraph(depth: depth, text: trimmed)
     }
 
     /// Single-line display math: `$$...$$` or `\[...\]` filling the
@@ -330,7 +360,7 @@ private struct AssistantProseLine: Identifiable, Equatable {
         return text.isEmpty ? nil : text
     }
 
-    private static func ordered(in line: String) -> Kind? {
+    private static func ordered(in line: String) -> (marker: String, text: String)? {
         var cursor = line.startIndex
         while cursor < line.endIndex, line[cursor].isNumber {
             cursor = line.index(after: cursor)
@@ -343,7 +373,7 @@ private struct AssistantProseLine: Identifiable, Equatable {
         guard markerEnd < line.endIndex, line[markerEnd].isWhitespace else { return nil }
         let marker = String(line[line.startIndex...cursor])
         let text = line[markerEnd...].trimmingCharacters(in: .whitespaces)
-        return text.isEmpty ? nil : .ordered(marker: marker, text: text)
+        return text.isEmpty ? nil : (marker, text)
     }
 
     /// `| a | b |` lines → rows of trimmed cells. The `|---|---|`
@@ -533,19 +563,14 @@ private struct AssistantTableView: View {
             with: "\n",
             options: [.regularExpression, .caseInsensitive]
         )
-        return (try? AttributedString(
-            markdown: readable,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        )) ?? AttributedString(readable)
+        return AssistantProseMarkdownView.inlineAttributed(readable)
     }
 }
 
 private struct SettledMarkdownBlock: Identifiable, Equatable {
     enum Kind: Equatable {
         case prose(String)
-        case code(language: String?, code: String, lineCount: Int)
+        case code(language: String?, code: String)
     }
 
     let id: Int
@@ -620,11 +645,7 @@ private enum CachedSettledMarkdownBlocks {
                 blocks.append(
                     SettledMarkdownBlock(
                         id: blocks.count,
-                        kind: .code(
-                            language: rawLanguage.isEmpty ? nil : rawLanguage,
-                            code: "",
-                            lineCount: 1
-                        )
+                        kind: .code(language: rawLanguage.isEmpty ? nil : rawLanguage, code: "")
                     )
                 )
                 cursor = source.endIndex
@@ -636,11 +657,7 @@ private enum CachedSettledMarkdownBlocks {
                 blocks.append(
                     SettledMarkdownBlock(
                         id: blocks.count,
-                        kind: .code(
-                            language: language,
-                            code: code,
-                            lineCount: AssistantCodeMetrics.lineCount(in: code)
-                        )
+                        kind: .code(language: language, code: code)
                     )
                 )
                 cursor = closingFence.upperBound
@@ -649,11 +666,7 @@ private enum CachedSettledMarkdownBlocks {
                 blocks.append(
                     SettledMarkdownBlock(
                         id: blocks.count,
-                        kind: .code(
-                            language: language,
-                            code: code,
-                            lineCount: AssistantCodeMetrics.lineCount(in: code)
-                        )
+                        kind: .code(language: language, code: code)
                     )
                 )
                 cursor = source.endIndex
@@ -675,14 +688,6 @@ extension ChatRenderCaches {
 
     static func clearSettledMarkdownBlocks() {
         CachedSettledMarkdownBlocks.removeAllObjects()
-    }
-}
-
-private enum AssistantCodeMetrics {
-    static func lineCount(in code: String) -> Int {
-        max(1, code.reduce(1) { count, character in
-            character == "\n" ? count + 1 : count
-        })
     }
 }
 
@@ -1717,8 +1722,8 @@ private struct StreamingOpenCodeCardView: View, Equatable {
         // stays bounded (the old per-line ramp re-laid the transcript on
         // each of the first 24 lines; the interim fixed-420 slot showed a
         // huge blank box for the fence's first seconds - 2026-08-19 field
-        // report). Same formula as the settled card's codeViewportHeight,
-        // so the open -> closed handoff doesn't jump. Content top-anchors
+        // report). The closed card measures its text once, up to the same
+        // cap, so the open -> closed handoff barely moves. Content top-anchors
         // inside the slot (LiveTailTextSurface.anchorsTopWhenShort), and
         // past the cap the slot is fixed again - zero per-line transcript
         // relayout for long fences.
@@ -2251,15 +2256,8 @@ extension Theme {
 private struct AssistantCodeBlockView: View {
     let language: String?
     let code: String
-    let lineCount: Int
 
     @State private var showCopied = false
-
-    init(language: String?, code: String, lineCount: Int? = nil) {
-        self.language = language
-        self.code = code
-        self.lineCount = lineCount ?? AssistantCodeMetrics.lineCount(in: code)
-    }
 
     private var languageLabel: String? {
         let trimmed = language?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2287,11 +2285,10 @@ private struct AssistantCodeBlockView: View {
             .background(Brand.wash.opacity(0.035))
 
             CodeTextViewport(
-                code: code,
+                code: code.hasSuffix("\n") ? String(code.dropLast()) : code,
                 language: language,
                 highlighted: !ChatRenderPreferences.plainTextOnly
             )
-                .frame(height: codeViewportHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(codeAccessibilitySummary)
@@ -2312,11 +2309,6 @@ private struct AssistantCodeBlockView: View {
     private var codeAccessibilitySummary: String {
         let label = languageLabel ?? tr("Plain text")
         return tr("%@ code block, %lld characters", label, code.count)
-    }
-
-    private var codeViewportHeight: CGFloat {
-        let unclamped = CGFloat(lineCount) * 17 + 22
-        return min(420, max(78, unclamped))
     }
 
     private var copyButton: some View {
@@ -2389,9 +2381,33 @@ private struct CodeTextViewport: NSViewRepresentable {
     final class Coordinator {
         var appliedCode: String?
         var appliedHighlighted: Bool?
+        var measured: (width: CGFloat, height: CGFloat)?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
+
+    /// As high as the code is once its long lines are wrapped, up to a
+    /// 420-point window on it. Counting the lines alone cut the end off
+    /// every block with a wrapped line in it, and nothing showed that
+    /// there was more.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 48,
+            let textView = nsView.documentView as? NSTextView
+        else { return nil }
+        if let known = context.coordinator.measured, known.width == width {
+            return CGSize(width: width, height: known.height)
+        }
+        let inset = textView.textContainerInset
+        let text = textView.textStorage ?? NSTextStorage()
+        // 27 lines fill the window whatever their width.
+        let full = text.mutableString.components(separatedBy: "\n").count > 27
+        let height = full ? 420 : min(420, ceil(text.boundingRect(
+            with: NSSize(width: width - 2 * inset.width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        ).height) + 2 * inset.height)
+        context.coordinator.measured = (width, height)
+        return CGSize(width: width, height: height)
+    }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NSTextView else { return }
@@ -2407,6 +2423,7 @@ private struct CodeTextViewport: NSViewRepresentable {
             apply(to: textView)
             context.coordinator.appliedCode = code
             context.coordinator.appliedHighlighted = highlighted
+            context.coordinator.measured = nil
         }
     }
 

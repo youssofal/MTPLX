@@ -107,11 +107,11 @@ enum StreamingProseMarkdownFormatter {
     ]
 
     private static let cachedBulletListStyles: [NSParagraphStyle] = (0...4).map {
-        makeListStyle(indentDepth: $0, markerWidth: 16)
+        makeListStyle(indentDepth: $0, markerWidth: bulletMarkerWidth)
     }
 
     private static let cachedShortOrderedListStyles: [NSParagraphStyle] = (0...4).map {
-        makeListStyle(indentDepth: $0, markerWidth: 26)
+        makeListStyle(indentDepth: $0, markerWidth: orderedMarkerWidth("1."))
     }
 
     private static let cachedQuoteStyles: [NSParagraphStyle] = (1...3).map {
@@ -136,8 +136,16 @@ enum StreamingProseMarkdownFormatter {
         return style
     }
 
+    /// Where a list's words start, here and in the finished answer, so
+    /// that nothing moves when an answer ends.
+    nonisolated static let listIndent: CGFloat = 14
+    nonisolated static let bulletMarkerWidth: CGFloat = 16
+    nonisolated static func orderedMarkerWidth(_ marker: String) -> CGFloat {
+        marker.count <= 2 ? 26 : CGFloat(marker.count * 9 + 10)
+    }
+
     private static func makeListStyle(indentDepth: Int, markerWidth: CGFloat) -> NSParagraphStyle {
-        let baseIndent = CGFloat(indentDepth) * 14
+        let baseIndent = CGFloat(indentDepth) * listIndent
         let head = baseIndent + markerWidth
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 3
@@ -469,8 +477,7 @@ enum StreamingProseMarkdownFormatter {
             )
         }
 
-        let leadingSpaces = countLeadingSpaces(in: rawLine)
-        let indentDepth = min(leadingSpaces / 2, 4)
+        let indentDepth = indentDepth(of: rawLine)
 
         if let bulletText = parseBullet(leadingTrimmed) {
             let style = cachedBulletListStyles[indentDepth]
@@ -502,8 +509,7 @@ enum StreamingProseMarkdownFormatter {
             if ordered.marker.count <= 2 {
                 style = cachedShortOrderedListStyles[indentDepth]
             } else {
-                let markerWidth = CGFloat(ordered.marker.count * 9 + 10)
-                style = makeListStyle(indentDepth: indentDepth, markerWidth: markerWidth)
+                style = makeListStyle(indentDepth: indentDepth, markerWidth: orderedMarkerWidth(ordered.marker))
             }
             let output = NSMutableAttributedString(
                 string: "\(ordered.marker)\t",
@@ -541,18 +547,21 @@ enum StreamingProseMarkdownFormatter {
     }
 
     // MARK: Block-level line parsers
+    //
+    // The finished answer (`AssistantProseLine`) asks the first three as
+    // well, so it looks like the one that was being written.
 
-    private static func countLeadingSpaces(in line: String) -> Int {
+    nonisolated static func indentDepth(of line: String) -> Int {
         var count = 0
         for ch in line {
             if ch == " " { count += 1 }
             else if ch == "\t" { count += 2 }
             else { break }
         }
-        return count
+        return min(count / 2, 4)
     }
 
-    private static func isHorizontalRule(_ trimmed: String) -> Bool {
+    nonisolated static func isHorizontalRule(_ trimmed: String) -> Bool {
         guard trimmed.count >= 3 else { return false }
         var marker: Character?
         var markerCount = 0
@@ -587,7 +596,7 @@ enum StreamingProseMarkdownFormatter {
         return body.isEmpty ? nil : (level, body)
     }
 
-    private static func parseBlockquote(_ trimmed: String) -> (depth: Int, text: String)? {
+    nonisolated static func parseBlockquote(_ trimmed: String) -> (depth: Int, text: String)? {
         guard trimmed.hasPrefix(">") else { return nil }
         var cursor = trimmed.startIndex
         var depth = 0
