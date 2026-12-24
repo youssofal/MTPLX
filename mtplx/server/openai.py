@@ -59614,6 +59614,7 @@ class _BackgroundWarmup:
         self.resubmits = 0
         self.started_at_s: float | None = None
         self.finished_at_s: float | None = None
+        self._ready_at = time.time()
         self._draft_prewarm_done = False
         self._publish()
 
@@ -59730,9 +59731,13 @@ class _BackgroundWarmup:
         if index >= len(self.steps):
             self._finish()
             return
-        grace = self._idle_grace_s(str(self.steps[index].get("kind")))
+        kind = str(self.steps[index].get("kind"))
+        grace = self._idle_grace_s(kind)
         busy = self._foreground_busy()
         quiet = 0.0 if busy else self._foreground_quiet_for_s()
+        if kind != "ladder":
+            # Who has just seen "ready" is about to write, and a message must not wait for a rehearsal's prompt.
+            quiet = min(quiet, time.time() - self._ready_at)
         if busy or quiet < grace:
             # Live or recently-served traffic: hold the plan without burning
             # GPU or the resubmit budget, and re-check when the grace can be

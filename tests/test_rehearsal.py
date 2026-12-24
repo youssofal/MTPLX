@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -16,6 +17,17 @@ from test_background_warmup import FakeScheduler, make_state
 @pytest.fixture(autouse=True)
 def _no_lane_steps_from_other_tests(monkeypatch):
     monkeypatch.setattr(rehearsal, "STEPS", [])
+
+
+@pytest.fixture(autouse=True)
+def _ready_long_ago(monkeypatch):
+    plan = server._BackgroundWarmup.__init__
+
+    def begin(self, *args):
+        plan(self, *args)
+        self._ready_at = 0.0
+
+    monkeypatch.setattr(server._BackgroundWarmup, "__init__", begin)
 
 
 def _walk(widths, compiled_after=4, **kw):
@@ -168,6 +180,27 @@ def test_the_idle_server_rehearses_first_and_right_after_a_turn(monkeypatch):
     assert [s["state"] for s in status["background"]["steps"][:2]] == ["ok", "ok"]
     # A second after a turn a rehearsal may run; the prompt ladder waits its minute and a half.
     assert warming._idle_grace_s("rehearsal") <= 5.0 < warming._idle_grace_s("ladder")
+
+
+@pytest.mark.parametrize("sizes, ladder, waits", [((2048,), [], True), ((), [512], False)])
+def test_the_first_message_after_ready_meets_no_rehearsal(sizes, ladder, waits, monkeypatch):
+    ran, deferred = [], []
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, sizes) if sizes else None)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: ladder)
+    monkeypatch.setattr(server, "_run_generation", lambda state, prompt_ids, **kwargs: ran.append(1) or {"stats": {}})
+    monkeypatch.setattr(server._BackgroundWarmup, "_defer_step", lambda self, index, wait_s: deferred.append(wait_s))
+    scheduler = FakeScheduler()
+    warming = server._BackgroundWarmup(make_state(scheduler), {}, [1])
+    warming._ready_at = time.time()
+    warming.submit(0)
+    scheduler.drain()
+    assert bool(deferred) == waits and bool(ran) != waits
+    if waits:
+        assert 2.0 < deferred[0] <= warming._idle_grace_s("rehearsal")
+        warming._ready_at -= 5.0
+        warming.submit(0)
+        scheduler.drain()
+        assert ran
 
 
 def test_a_rehearsal_that_met_a_request_goes_on_later(monkeypatch):
