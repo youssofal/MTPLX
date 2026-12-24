@@ -37,8 +37,9 @@ def _pools(driver) -> list:
     return [*driver._active_cache, *driver._active_mtp_cache]
 
 
-def _long_chat_left(long: int = 128_000):
-    """Two short agents write on. A long one has ended, and the store keeps its context and its draft history."""
+def _long_chat_left(long: int = 128_000, older: int = 0):
+    """Two short agents write on. A long one has ended, and the store keeps its context and its draft history, and
+    ``older`` states of the same chat that hold the first of its pages."""
     driver, slots = _streams([long, 510, 510])
     driver._sync_active_cohort((1, 2, 3))
     for pool in _pools(driver):
@@ -46,6 +47,9 @@ def _long_chat_left(long: int = 128_000):
     driver._retain_cohort((2, 3), park=True)
     saved = [*driver._slot_single_caches.pop(1), *driver._slot_single_mtp_caches.pop(1)]
     del driver._live_slots[1]
+    driver.older = [layer.lend() for layer in saved for _ in range(older)]
+    for turn, state in enumerate(driver.older):
+        state.trim(400 * (1 + turn % max(1, older)))
     return driver, slots[1:], saved
 
 
@@ -81,31 +85,34 @@ def _asked(capacity, writers, group) -> int:
     return asked[0]
 
 
+@pytest.mark.parametrize("older", [0, 5], ids=["one state", "six states"])
 @pytest.mark.parametrize("long, rows", [
     (None, 4_096), (None, 100_000), (None, 128_000), (40_000, 4_096), (40_000, 100_000), (128_000, 4_096), (128_000, 100_000),
 ])
-def test_a_newcomer_takes_what_was_asked_for_and_leaves_a_long_saved_chat_where_it_is(long, rows) -> None:
-    driver, writers, saved = _long_chat_left(long or 300)
+def test_a_newcomer_takes_what_was_asked_for_and_leaves_a_long_saved_chat_where_it_is(long, rows, older) -> None:
+    driver, writers, saved = _long_chat_left(long or 300, older)
     if long is None:
         saved.clear()
+        driver.older.clear()
     newcomer = _arrives(driver, 4, rows)
     capacity = _capacity(driver, draft_base=driver.draft_base)
     asked = _in_rows(capacity, _asked(capacity, writers, [*writers, newcomer]))
     joined = _rows_at_peak(driver, lambda: driver._sync_active_cohort((2, 3, 4)))
     # A pool grows a layer at a time, and the newcomer's own rows go as it does: never all of both.
     assert joined <= 1.02 * asked and (long is None or asked <= 1.2 * joined)
-    assert all(isinstance(layer, q4.HeldQSACache) for layer in saved)
+    assert all(isinstance(layer, q4.HeldQSACache) for layer in (*saved, *driver.older))
     assert len({pool.pool_cap for pool in _pools(driver)}) == 1 and _writes(driver, (2, 3, 4))
 
 
-def test_a_short_saved_chat_makes_room_and_costs_only_its_own_rows() -> None:
-    driver, writers, saved = _long_chat_left(9_000)
+@pytest.mark.parametrize("older", [0, 5])
+def test_a_short_saved_chat_makes_room_and_costs_only_its_own_rows(older) -> None:
+    driver, writers, saved = _long_chat_left(9_000, older)
     newcomer = _arrives(driver, 4, 6_000)
     capacity = _capacity(driver, draft_base=driver.draft_base)
     asked = capacity.saved_room([*writers, newcomer])
     driver._sync_active_cohort((2, 3, 4))
     assert [pool.pool_cap for pool in _pools(driver)] == [64] * (TRUNK + 1)
-    assert all(type(layer) is q4.QSACache for layer in saved)
+    assert all(type(layer) is q4.QSACache for layer in (*saved, *driver.older))
     assert sum(layer.nbytes for layer in saved) == asked * 37 * capacity.layers // capacity.bytes_per_row
 
 
