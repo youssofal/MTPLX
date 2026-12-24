@@ -59886,8 +59886,8 @@ class _BackgroundWarmup:
         if (rehearsed := _rehearsal_sizes(state)) is not None:
             self._rows_of, sizes = rehearsed
             rows = max(sizes)
-            while rows < (rows := self._rows_of(rows)) <= self.LONGEST_REHEARSAL:
-                longer.append(rows)
+            while rows + 16384 == (rows := self._rows_of(rows)) <= self.LONGEST_REHEARSAL:
+                longer.append(rows)  # a lane that grows by less has too many of them
             # After a fresh chat, the ones last used before this start: each opens on its own size.
             kept = getattr(getattr(state, "session_bank_cold_tier", None), "last_lengths", None)
             lengths = kept(model_path=str(state.runtime.model_path)) if kept is not None else ()
