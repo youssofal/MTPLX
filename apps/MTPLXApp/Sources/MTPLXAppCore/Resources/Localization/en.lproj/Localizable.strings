@@ -1422,7 +1422,6 @@
 "Stopping" = "Stopping";
 "STOPPING" = "STOPPING";
 "Stopping MTPLX" = "Stopping MTPLX";
-"Stopping MTPLX…" = "Stopping MTPLX…";
 "Stopping problem %lld..." = "Stopping problem %lld...";
 "Stopping…" = "Stopping…";
 "STOPPING…" = "STOPPING…";
@@ -1454,7 +1453,6 @@
 "That folder doesn't exist on this Mac." = "That folder doesn't exist on this Mac.";
 "That folder is not a complete MTPLX model yet." = "That folder is not a complete MTPLX model yet.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues.";
-"The app is closing the model server and restoring fans." = "The app is closing the model server and restoring fans.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "The change could not be applied, so MTPLX is still running the previous settings: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "The download could not reach Hugging Face. Check the network connection and try again.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans.";
 "Set up fan control" = "Set up fan control";
+"Saving your chats" = "Saving your chats";
+"Saving your chats…" = "Saving your chats…";

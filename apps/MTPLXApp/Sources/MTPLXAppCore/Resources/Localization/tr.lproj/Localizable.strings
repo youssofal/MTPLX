@@ -1422,7 +1422,6 @@
 "Stopping" = "Durduruluyor";
 "STOPPING" = "DURDURULUYOR";
 "Stopping MTPLX" = "MTPLX durduruluyor";
-"Stopping MTPLX…" = "MTPLX durduruluyor…";
 "Stopping problem %lld..." = "%lld. problem durduruluyor...";
 "Stopping…" = "Durduruluyor…";
 "STOPPING…" = "DURDURULUYOR…";
@@ -1454,7 +1453,6 @@
 "That folder doesn't exist on this Mac." = "Bu klasör bu Mac'te yok.";
 "That folder is not a complete MTPLX model yet." = "Bu klasör henüz eksiksiz bir MTPLX modeli değil.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Bellek daraldı. Hız düşebilir ve baskı sürerse bellek önbellekleri temizlenebilir.";
-"The app is closing the model server and restoring fans." = "Uygulama model sunucusunu kapatıyor ve fanları eski durumuna getiriyor.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "Derleme, modeli indirir ve dönüştürülmüş bir kopyasını yazar. Disk alanı açın ya da daha küçük bir model seçin.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "Değişiklik uygulanamadı, bu yüzden MTPLX önceki ayarlarla çalışmaya devam ediyor: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "İndirme Hugging Face'e ulaşamadı. Ağ bağlantısını kontrol edip yeniden deneyin.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Yalnızca yerel bir dosyada (%@) model bütünlük doğrulaması başarısız oldu. Yerel dosyayı el ile düzeltin veya kaldırın ya da model paketini yeniden indirin.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max kayıtlı, ancak MTPLX şu anda fanları tutamıyor: fan yardımcısı eksik veya iznini kaybetmiş. Model çalışıyor ve fanları macOS yönetiyor.";
 "Set up fan control" = "Fan denetimini kur";
+"Saving your chats" = "Sohbetleriniz kaydediliyor";
+"Saving your chats…" = "Sohbetleriniz kaydediliyor…";

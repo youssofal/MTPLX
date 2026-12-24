@@ -1422,7 +1422,6 @@
 "Stopping" = "Остановка";
 "STOPPING" = "ОСТАНОВКА";
 "Stopping MTPLX" = "Остановка MTPLX";
-"Stopping MTPLX…" = "Остановка MTPLX…";
 "Stopping problem %lld..." = "Остановка задачи %lld...";
 "Stopping…" = "Остановка…";
 "STOPPING…" = "ОСТАНОВКА…";
@@ -1454,7 +1453,6 @@
 "That folder doesn't exist on this Mac." = "Эта папка не существует на этом Mac.";
 "That folder is not a complete MTPLX model yet." = "Эта папка ещё не является полной моделью MTPLX.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Памяти мало. Скорость может снизиться, а кэши в памяти могут быть очищены, если нагрузка сохранится.";
-"The app is closing the model server and restoring fans." = "Приложение закрывает сервер модели и возвращает вентиляторы в исходный режим.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "Сборка скачивает модель и записывает преобразованную копию. Освободите место на диске или выберите меньшую модель.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "Не удалось применить изменение, поэтому MTPLX продолжает работать с прежними настройками: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "При загрузке не удалось связаться с Hugging Face. Проверьте сетевое подключение и повторите попытку.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Проверка целостности модели не пройдена для локального файла (%@). Исправьте или удалите локальный файл вручную либо загрузите пакет модели заново.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max сохранён, но MTPLX сейчас не может удерживать вентиляторы: помощник управления вентиляторами отсутствует или потерял разрешение. Модель работает, вентиляторами управляет macOS.";
 "Set up fan control" = "Настроить управление вентиляторами";
+"Saving your chats" = "Сохранение чатов";
+"Saving your chats…" = "Сохранение чатов…";

@@ -1422,7 +1422,6 @@
 "Stopping" = "جارٍ الإيقاف";
 "STOPPING" = "جارٍ الإيقاف";
 "Stopping MTPLX" = "جارٍ إيقاف MTPLX";
-"Stopping MTPLX…" = "جارٍ إيقاف MTPLX…";
 "Stopping problem %lld..." = "جارٍ إيقاف المسألة %lld...";
 "Stopping…" = "جارٍ الإيقاف…";
 "STOPPING…" = "جارٍ الإيقاف…";
@@ -1454,7 +1453,6 @@
 "That folder doesn't exist on this Mac." = "هذا المجلد غير موجود على هذا الـ Mac.";
 "That folder is not a complete MTPLX model yet." = "هذا المجلد ليس نموذج MTPLX مكتملاً بعد.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "الذاكرة ضيقة. قد تنخفض السرعة، وقد يتم مسح ذاكرات التخزين المؤقت في الذاكرة إذا استمر الضغط.";
-"The app is closing the model server and restoring fans." = "يقوم التطبيق بإغلاق خادم النموذج واستعادة الوضع الطبيعي للمراوح.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "يقوم البناء بتنزيل النموذج وكتابة نسخة محولة. قم بتحرير مساحة على القرص أو اختر نموذجاً أصغر.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "تعذر تطبيق التغيير، لذا لا يزال MTPLX يعمل بالإعدادات السابقة: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "تعذر على التنزيل الوصول إلى Hugging Face. تحقق من اتصال الشبكة وحاول مرة أخرى.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "فشل التحقق من سلامة النموذج بسبب ملف محلي فقط (%@). أصلح الملف المحلي أو احذفه يدوياً، أو أعد تنزيل حزمة النموذج.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "تم حفظ Max، لكن MTPLX لا يستطيع التحكم في المراوح الآن: مساعد المراوح مفقود أو فقد إذنه. النموذج يعمل، و macOS يدير المراوح.";
 "Set up fan control" = "إعداد التحكم في المروحة";
+"Saving your chats" = "جارٍ حفظ محادثاتك";
+"Saving your chats…" = "جارٍ حفظ محادثاتك…";

@@ -1422,7 +1422,6 @@
 "Stopping" = "Arrêt en cours";
 "STOPPING" = "ARRÊT EN COURS";
 "Stopping MTPLX" = "Arrêt de MTPLX";
-"Stopping MTPLX…" = "Arrêt de MTPLX…";
 "Stopping problem %lld..." = "Arrêt du problème %lld...";
 "Stopping…" = "Arrêt en cours…";
 "STOPPING…" = "ARRÊT EN COURS…";
@@ -1454,7 +1453,6 @@
 "That folder doesn't exist on this Mac." = "Ce dossier n'existe pas sur ce Mac.";
 "That folder is not a complete MTPLX model yet." = "Ce dossier n'est pas encore un modèle MTPLX complet.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "La mémoire est limitée. La vitesse peut baisser et les caches mémoire peuvent être vidés si la pression persiste.";
-"The app is closing the model server and restoring fans." = "L'application ferme le serveur de modèle et rétablit les ventilateurs.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "La construction télécharge le modèle et écrit une copie convertie. Libérez de l'espace disque ou choisissez un modèle plus petit.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "La modification n'a pas pu être appliquée ; MTPLX fonctionne toujours avec les réglages précédents : %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "Le téléchargement n'a pas pu joindre Hugging Face. Vérifiez la connexion réseau et réessayez.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "La vérification d'intégrité du modèle a échoué sur un fichier uniquement local (%@). Corrigez ou supprimez le fichier local manuellement, ou retéléchargez le pack du modèle.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max est enregistré, mais MTPLX ne peut pas tenir les ventilateurs pour l'instant : son assistant de ventilation est absent ou a perdu son autorisation. Le modèle fonctionne et macOS gère les ventilateurs.";
 "Set up fan control" = "Configurer le contrôle des ventilateurs";
+"Saving your chats" = "Enregistrement de vos discussions";
+"Saving your chats…" = "Enregistrement de vos discussions…";

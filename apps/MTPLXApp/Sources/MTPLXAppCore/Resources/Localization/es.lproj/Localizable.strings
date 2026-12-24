@@ -1422,7 +1422,6 @@
 "Stopping" = "Deteniendo";
 "STOPPING" = "DETENIENDO";
 "Stopping MTPLX" = "Deteniendo MTPLX";
-"Stopping MTPLX…" = "Deteniendo MTPLX…";
 "Stopping problem %lld..." = "Deteniendo problema %lld...";
 "Stopping…" = "Deteniendo…";
 "STOPPING…" = "DETENIENDO…";
@@ -1454,7 +1453,6 @@
 "That folder doesn't exist on this Mac." = "Esa carpeta no existe en este Mac.";
 "That folder is not a complete MTPLX model yet." = "Esa carpeta aún no es un modelo MTPLX completo.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Queda poca memoria. La velocidad puede bajar y, si la presión continúa, pueden vaciarse cachés en memoria.";
-"The app is closing the model server and restoring fans." = "La app está cerrando el servidor de modelos y restableciendo los ventiladores.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "La construcción descarga el modelo y escribe una copia convertida. Libera espacio en disco o elige un modelo más pequeño.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "No se pudo aplicar el cambio, así que MTPLX sigue funcionando con la configuración anterior: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "La descarga no pudo conectar con Hugging Face. Comprueba la conexión de red e inténtalo de nuevo.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "La verificación de integridad del modelo falló en un archivo solo local (%@). Corrige o elimina el archivo local manualmente, o vuelve a descargar el paquete del modelo.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max está guardado, pero MTPLX no puede mantener los ventiladores ahora: falta su ayudante de ventiladores o perdió su permiso. El modelo funciona y macOS controla los ventiladores.";
 "Set up fan control" = "Configurar el control de ventiladores";
+"Saving your chats" = "Guardando tus chats";
+"Saving your chats…" = "Guardando tus chats…";

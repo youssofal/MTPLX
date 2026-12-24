@@ -1422,7 +1422,6 @@
 "Stopping" = "Parando";
 "STOPPING" = "PARANDO";
 "Stopping MTPLX" = "Parando o MTPLX";
-"Stopping MTPLX…" = "Parando o MTPLX…";
 "Stopping problem %lld..." = "Parando o problema %lld...";
 "Stopping…" = "Parando…";
 "STOPPING…" = "PARANDO…";
@@ -1454,7 +1453,6 @@
 "That folder doesn't exist on this Mac." = "Essa pasta não existe neste Mac.";
 "That folder is not a complete MTPLX model yet." = "Essa pasta ainda não é um modelo MTPLX completo.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Pouca memória. A velocidade pode cair, e caches em memória podem ser limpos se a pressão continuar.";
-"The app is closing the model server and restoring fans." = "O app está encerrando o servidor do modelo e restaurando as ventoinhas.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "O build baixa o modelo e grava uma cópia convertida. Libere espaço em disco ou escolha um modelo menor.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "Não foi possível aplicar a alteração, então o MTPLX continua rodando com as configurações anteriores: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "O download não conseguiu acessar o Hugging Face. Verifique a conexão de rede e tente novamente.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "A verificação de integridade do modelo falhou em um arquivo apenas local (%@). Corrija ou remova o arquivo local manualmente, ou baixe novamente o pacote do modelo.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max está salvo, mas o MTPLX não consegue manter as ventoinhas agora: o auxiliar de ventoinhas está ausente ou perdeu a permissão. O modelo funciona, e o macOS controla as ventoinhas.";
 "Set up fan control" = "Configurar o controle de ventoinhas";
+"Saving your chats" = "Salvando seus chats";
+"Saving your chats…" = "Salvando seus chats…";

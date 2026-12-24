@@ -892,4 +892,20 @@ final class ModelPickerOverlayTests: XCTestCase {
         try "{}".write(to: folder.appendingPathComponent("tokenizer.json"), atomically: true, encoding: .utf8)
         try Data([2, 0, 0, 0, 0, 0, 0, 0, 0x7b, 0x7d]).write(to: folder.appendingPathComponent("model.safetensors"))
     }
+
+    /// A model picked in the menu while another runs: the menu stays open for
+    /// the whole switch, and its line under "Model" used to read "Wait for
+    /// startup or shutdown to finish." It now says what the wait is.
+    @MainActor
+    func testTheMenuSaysWhatItsOwnSwitchIsWaitingFor() {
+        let model = "/Volumes/Packs/Qwen4-35B-Bare-Speed"
+        func hint(_ applying: Bool, _ state: DaemonStateKind) -> String? {
+            ModelPickerOverlay.ownSwitchHint(applying: applying, daemonState: state, model: model)
+        }
+        XCTAssertEqual(hint(true, .stopping), "Saving your chats…")
+        XCTAssertEqual(hint(true, .starting), "Loading \(MTPLXModelOption.displayName(for: model))…")
+        XCTAssertEqual(hint(true, .warming), hint(true, .starting))
+        XCTAssertNil(hint(true, .running), "before the old server is told to stop it still serves")
+        XCTAssertNil(hint(false, .stopping), "a stop the menu did not ask for keeps the old line")
+    }
 }

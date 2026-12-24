@@ -97,7 +97,10 @@ final class DaemonStatusBadgeTests: XCTestCase {
         XCTAssertEqual(badge(.starting, .idle).label, "Starting")
         XCTAssertEqual(badge(.starting, .idle).help, "Starting up…")
         XCTAssertEqual(badge(.warming, .idle).label, "Warming")
-        XCTAssertEqual(badge(.stopping, .open).label, "Stopping")
+        // The wait after Stop is the server saving its chats: the header says so.
+        XCTAssertEqual(badge(.stopping, .open).label, "Saving your chats")
+        XCTAssertEqual(badge(.stopping, .open).help, "Saving your chats…")
+        XCTAssertEqual(badge(.stopping, .open).tone, .pending)
         XCTAssertEqual(badge(.stopped, .idle).label, "Stopped")
         XCTAssertEqual(badge(.stopped, .idle).tone, .idle)
         XCTAssertEqual(badge(.crashed(9), .idle).label, "Crashed")

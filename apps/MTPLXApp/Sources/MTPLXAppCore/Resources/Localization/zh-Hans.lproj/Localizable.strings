@@ -1422,7 +1422,6 @@
 "Stopping" = "正在停止";
 "STOPPING" = "正在停止";
 "Stopping MTPLX" = "正在停止 MTPLX";
-"Stopping MTPLX…" = "正在停止 MTPLX…";
 "Stopping problem %lld..." = "正在停止题目 %lld...";
 "Stopping…" = "正在停止…";
 "STOPPING…" = "正在停止…";
@@ -1454,7 +1453,6 @@
 "That folder doesn't exist on this Mac." = "该文件夹在这台 Mac 上不存在。";
 "That folder is not a complete MTPLX model yet." = "该文件夹尚不是完整的 MTPLX 模型。";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "内存紧张。速度可能下降；如果压力持续，可能会清除内存缓存。";
-"The app is closing the model server and restoring fans." = "应用正在关闭模型服务器并恢复风扇转速。";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "构建过程会下载模型并写入转换后的副本。请释放磁盘空间或选择较小的模型。";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "无法应用此更改，因此 MTPLX 仍在使用之前的设置运行：%@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "下载无法连接 Hugging Face。请检查网络连接并重试。";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "仅本地文件（%@）的模型完整性校验失败。请手动修复或删除该本地文件，或重新下载模型包。";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "已保存 Max，但 MTPLX 目前无法控制风扇：风扇辅助程序缺失或失去了权限。模型照常运行，风扇由 macOS 控制。";
 "Set up fan control" = "设置风扇控制";
+"Saving your chats" = "正在保存聊天";
+"Saving your chats…" = "正在保存聊天…";

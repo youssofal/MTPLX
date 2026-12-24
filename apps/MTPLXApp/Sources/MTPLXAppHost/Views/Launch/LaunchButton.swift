@@ -11,7 +11,7 @@ import MTPLXAppCore
 //   starting                       →  circle.dotted   click → stop
 //   warming                        →  hourglass       click → stop
 //   running                        →  stop.fill       click → stop
-//   stopping                       →  spinner         click → no-op
+//   stopping, or Stop just pressed →  spinner         click → no-op
 //
 // "Premium puck" treatment (Jet Chrome pass): the polished chrome
 // chassis is a `ButtonStyle` (`PremiumPuckStyle`) so press / hover
@@ -31,7 +31,7 @@ struct LaunchButton: View {
     var body: some View {
         Button(action: handlePress) {
             Group {
-                if case .stopping = daemonState {
+                if showsStopping {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.7)
@@ -52,7 +52,15 @@ struct LaunchButton: View {
         .animation(.smooth(duration: 0.25), value: stateKey)
     }
 
-    private var stateKey: String { daemonState.kind.rawValue }
+    /// A stop is under way from the press on, before the store says so: with
+    /// a chat being written, Stop first ends that turn, and until then the
+    /// engine's state still reads running.
+    private var showsStopping: Bool {
+        if case .stopping = daemonState { return true }
+        return stopCoordinator.isStoppingEverything
+    }
+
+    private var stateKey: String { showsStopping ? DaemonStateKind.stopping.rawValue : daemonState.kind.rawValue }
 
     private var glyphName: String {
         switch daemonState.kind {
@@ -71,6 +79,7 @@ struct LaunchButton: View {
     }
 
     private var helpText: String {
+        if showsStopping { return tr("Stopping…") }
         switch daemonState.kind {
         case .stopped, .crashed, .degraded:
             return tr("Pick how you want to use it, then start")
@@ -82,6 +91,7 @@ struct LaunchButton: View {
     }
 
     private var accessibilityLabel: String {
+        if showsStopping { return tr("Stopping") }
         switch daemonState.kind {
         case .stopped, .crashed, .degraded: return tr("Start MTPLX")
         case .starting: return tr("Starting, tap to stop")
