@@ -6,6 +6,8 @@ import json
 import lzma
 import os
 import runpy
+import subprocess
+import sys
 import time
 from importlib.metadata import version
 from pathlib import Path
@@ -130,3 +132,25 @@ def test_the_recorder_writes_what_the_start_reads(tmp_path, monkeypatch) -> None
     monkeypatch.setattr(kp, "texts_file", lambda _model: tmp_path / "kernels" / "tiny.xz")
     path = recorder["pack"]("a pack", [str(tmp_path / "notes.jsonl")])
     assert list(kp.read(path)) == [[0, ["vn_copyfloat32float32"], None], [math_mode, names, text], [math_mode, names, wider]]
+
+
+def test_a_program_made_for_given_constants_is_noted_and_made_again(tmp_path, monkeypatch) -> None:
+    plain = "steel_gemm_fused_nn_float32_float32_bm32_bn32_bk16_wm2_wn2"
+    special = [f"{plain}_as_this_test_wants_it", plain, [[53, index, "00"] for index in (10, 100, 110, 200, 201, 202)]]
+    notes = tmp_path / "notes.jsonl"
+    made = subprocess.run([sys.executable, "-c", """
+import json, runpy, sys
+from pathlib import Path
+kept = runpy.run_path(sys.argv[1])["install"](sys.argv[2])
+import mlx.core as mx
+from mtplx.kernel_prebuild import _Metal
+metal, special = _Metal(), json.loads(sys.argv[3])
+shipped = metal.library(Path(mx.__file__).parent / "lib" / "mlx.metallib")
+print(metal.build(None, 0, [special], shipped), metal.build(None, 0, [special[0]], shipped))
+""", str(RECORDER), str(notes), json.dumps(special)], capture_output=True, text=True)
+    assert made.stdout.split() == ["True", "False"], made.stderr
+    assert [json.loads(line) for line in notes.open()][:2] == [
+        {"program": special[0], "of": plain, "constants": special[2]}, {"program": special[0]}]
+    monkeypatch.setattr(kp, "texts_file", lambda _model: tmp_path / "kernels" / "tiny.xz")
+    path = runpy.run_path(str(RECORDER))["pack"]("a pack", [str(notes)])
+    assert list(kp.read(path))[0] == [0, [special], None]

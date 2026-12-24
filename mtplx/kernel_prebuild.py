@@ -95,7 +95,23 @@ class _Metal:
         finally:
             self._objc.objc_autoreleasePoolPop(pool)
 
-    def build(self, text: bytes | None, math_mode: int, names: Sequence[str], library: int | None = None) -> bool:
+    def _function(self, library: int, name: str | Sequence) -> int | None:
+        """A function by its name, or made for given constants the way MLX has it made."""
+
+        send = self._send
+        if isinstance(name, str):
+            return send(library, b"newFunctionWithName:", self._string(name.encode()), takes=(c_void_p,))
+        special, plain, constants = name
+        values = send(send(self._objc.objc_getClass(b"MTLFunctionConstantValues"), b"new"), b"autorelease")
+        for kind, index, value in constants:
+            send(values, b"setConstantValue:type:atIndex:", bytes.fromhex(value), kind, index, takes=(c_char_p, c_ulong, c_ulong), gives=None)
+        wanted = send(self._objc.objc_getClass(b"MTLFunctionDescriptor"), b"functionDescriptor")
+        for message, value in ((b"setName:", self._string(plain.encode())), (b"setSpecializedName:", self._string(special.encode())),
+                               (b"setConstantValues:", values)):
+            send(wanted, message, value, takes=(c_void_p,), gives=None)
+        return send(library, b"newFunctionWithDescriptor:error:", wanted, None, takes=(c_void_p, c_void_p))
+
+    def build(self, text: bytes | None, math_mode: int, names: Sequence[str | Sequence], library: int | None = None) -> bool:
         """What MLX does with a kernel's text, up to the point where its programs could run."""
 
         send, pool, error, done = self._send, self._objc.objc_autoreleasePoolPush(), c_void_p(), True
@@ -112,7 +128,7 @@ class _Metal:
                     return False
                 send(library, b"autorelease")
             for name in names:
-                function = send(library, b"newFunctionWithName:", self._string(name.encode()), takes=(c_void_p,))
+                function = self._function(library, name)
                 program = function and send(
                     self.device, b"newComputePipelineStateWithFunction:error:", send(function, b"autorelease"), byref(error),
                     takes=(c_void_p, POINTER(c_void_p)), method=self._program,

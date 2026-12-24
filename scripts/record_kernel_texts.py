@@ -33,13 +33,14 @@ def install(notes: str) -> list:
 
     objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
     metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
-    for name, takes in (("sel_registerName", [c_char_p]), ("object_getClass", [c_void_p]),
+    for name, takes in (("sel_registerName", [c_char_p]), ("objc_getClass", [c_char_p]), ("object_getClass", [c_void_p]),
                         ("class_getInstanceMethod", [c_void_p, c_void_p]), ("method_getImplementation", [c_void_p]),
                         ("method_getTypeEncoding", [c_void_p]), ("class_replaceMethod", [c_void_p, c_void_p, c_void_p, c_void_p])):
         function = getattr(objc, name)
         function.restype, function.argtypes = c_void_p, takes
     metal.MTLCreateSystemDefaultDevice.restype = c_void_p
-    kind = objc.object_getClass(metal.MTLCreateSystemDefaultDevice())
+    device = metal.MTLCreateSystemDefaultDevice()
+    kind = objc.object_getClass(device)
     out, lock, address = open(notes, "a"), threading.Lock(), ctypes.cast(objc.objc_msgSend, c_void_p).value
 
     def ask(to, message, gives=c_void_p):
@@ -62,15 +63,33 @@ def install(notes: str) -> list:
     def described(_device, _message, descriptor, *_rest) -> None:
         program(None, None, ask(descriptor, b"computeFunction"))
 
-    error, kept = POINTER(c_void_p), []
-    for message, takes, note in (
-        (b"newLibraryWithSource:options:error:", [c_void_p, c_void_p, error], text),
-        (b"newComputePipelineStateWithFunction:error:", [c_void_p, error], program),
-        (b"newComputePipelineStateWithFunction:options:reflection:error:", [c_void_p, c_ulong, c_void_p, error], program),
-        (b"newComputePipelineStateWithDescriptor:options:reflection:error:", [c_void_p, c_ulong, c_void_p, error], described),
+    def constant(_values, _message, value, data_type, index) -> None:
+        # Only the plain types MLX hands over have a known size: bool, float, int, uint, short, ushort.
+        size = {53: 1, 3: 4, 29: 4, 33: 4, 37: 2, 41: 2}.get(data_type, 0)
+        given.__dict__.setdefault("constants", []).append([data_type, index, ctypes.string_at(value, size).hex()])
+
+    def special(_library, _message, descriptor, _error) -> None:
+        # MLX sets the constants of one function, then asks for it, all on one thread.
+        constants, given.constants = given.__dict__.get("constants", []), []
+        if constants and all(value for _, _, value in constants):
+            write({"program": words(ask(descriptor, b"specializedName")), "of": words(ask(descriptor, b"name")), "constants": constants})
+
+    given, error, kept = threading.local(), POINTER(c_void_p), []
+    empty = CFUNCTYPE(c_void_p, c_void_p, c_void_p, c_char_p)(address)(
+        objc.objc_getClass(b"NSString"), objc.sel_registerName(b"stringWithUTF8String:"), b"kernel void nothing() {}")
+    library = CFUNCTYPE(c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p)(address)(
+        device, objc.sel_registerName(b"newLibraryWithSource:options:error:"), empty, None, None)
+    values = objc.object_getClass(ask(objc.objc_getClass(b"MTLFunctionConstantValues"), b"new"))
+    for owner, message, takes, note in (
+        (kind, b"newLibraryWithSource:options:error:", [c_void_p, c_void_p, error], text),
+        (kind, b"newComputePipelineStateWithFunction:error:", [c_void_p, error], program),
+        (kind, b"newComputePipelineStateWithFunction:options:reflection:error:", [c_void_p, c_ulong, c_void_p, error], program),
+        (kind, b"newComputePipelineStateWithDescriptor:options:reflection:error:", [c_void_p, c_ulong, c_void_p, error], described),
+        (values, b"setConstantValue:type:atIndex:", [c_void_p, c_ulong, c_ulong], constant),
+        (objc.object_getClass(library), b"newFunctionWithDescriptor:error:", [c_void_p, error], special),
     ):
         shape = CFUNCTYPE(c_void_p, c_void_p, c_void_p, *takes)
-        method = objc.class_getInstanceMethod(kind, objc.sel_registerName(message))
+        method = objc.class_getInstanceMethod(owner, objc.sel_registerName(message))
         before = shape(objc.method_getImplementation(method))
 
         def noted(*call, before=before, note=note):
@@ -80,7 +99,7 @@ def install(notes: str) -> list:
 
         instead = shape(noted)
         kept.append(instead)
-        objc.class_replaceMethod(kind, objc.sel_registerName(message), ctypes.cast(instead, c_void_p), objc.method_getTypeEncoding(method))
+        objc.class_replaceMethod(owner, objc.sel_registerName(message), ctypes.cast(instead, c_void_p), objc.method_getTypeEncoding(method))
     return kept
 
 
@@ -103,13 +122,15 @@ def pack(model: str, notes: list[str]) -> Path:
 
     from mtplx.kernel_prebuild import read, texts_file
 
-    texts, programs = {}, {}  # each with the place in the notes where it first came
+    texts, programs, special = {}, {}, {}  # the first two with the place in the notes where each first came
     for at, line in enumerate(line for name in notes for line in open(name)):
         row = json.loads(line)
         if "text" in row:
             texts.setdefault((row["math"], row["text"]), at)
         else:
             programs.setdefault(row["program"], at)
+            if "of" in row:
+                special[row["program"]] = [row["program"], row["of"], row["constants"]]
     lines, left = [], dict(programs)
     for (math_mode, text), at in texts.items():
         # A name is a word of the text it was made from: the function's own, or the one it is exported under.
@@ -119,8 +140,8 @@ def pack(model: str, notes: list[str]) -> Path:
             left.pop(name, None)
         if found:
             lines.append((at, [math_mode, found, text]))
-    # What is left comes from the library that ships with MLX. Ones that are made for given constants refuse, cheaply.
-    lines += [(at, [0, [name], None]) for name, at in left.items()]
+    # What is left comes from the library that ships with MLX, some of it made for given constants.
+    lines += [(at, [0, [special.get(name, name)], None]) for name, at in left.items()]
     path = texts_file(model)
     had = {text for _, _, text in read(path)} if path.exists() else set()
     path.parent.mkdir(exist_ok=True)
