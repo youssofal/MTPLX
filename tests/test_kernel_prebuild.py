@@ -84,6 +84,17 @@ def test_every_kernel_is_built_and_the_next_start_asks_for_a_few(start, monkeypa
     assert {name for name, _ in made} == {k[1][0] for k in kernels} | {"nothing", "no_program_of_mlx"}
 
 
+def test_a_program_mlx_makes_from_given_answers_is_made_by_its_name() -> None:
+    import mlx.core as mx
+
+    metal = kp._Metal()
+    library = metal.library(Path(mx.__file__).parent / "lib" / "mlx.metallib")
+    plain = "steel_gemm_fused_nt_float32_float32_bm32_bn32_bk16_wm2_wn2"
+    answers = "_has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_n"
+    assert metal.build(None, 0, [plain + answers], library)
+    assert not metal.build(None, 0, ["no_such_function" + answers], library)
+
+
 def test_texts_of_another_mlx_are_left_alone(start, monkeypatch) -> None:
     _file(start.file, [_unseen(0)], mlx="0.0.1")
     monkeypatch.setattr(kp._Metal, "build", lambda *_: pytest.fail("built a text MLX will not ask for"))
