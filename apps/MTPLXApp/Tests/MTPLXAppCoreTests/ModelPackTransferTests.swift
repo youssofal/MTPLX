@@ -66,7 +66,9 @@ final class ModelPackTransferTests: XCTestCase {
     @MainActor
     private func waitUntilIdle(_ store: MTPLXBackendStore) async throws {
         let deadline = ContinuousClock.now + .seconds(20)
-        while store.modelPackUpdatingRepoID != nil, ContinuousClock.now < deadline {
+        // The pack is checked after its download, before the transfer has an outcome.
+        while store.modelPackUpdatingRepoID != nil || store.modelPackTransfer?.isRunning == true,
+              ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertNil(store.modelPackUpdatingRepoID, "the pack transfer did not finish")
