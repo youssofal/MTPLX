@@ -25,6 +25,7 @@ import threading
 import time
 from ctypes import CFUNCTYPE, POINTER, byref, c_bool, c_char_p, c_long, c_ulong, c_void_p
 from importlib.metadata import version
+from itertools import chain
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
@@ -142,9 +143,14 @@ def build(metal: _Metal, kernels: Iterator[Sequence], threads: int = THREADS, se
     def report(known: bool) -> dict:
         return {"known": known, "built": count[0], "refused": count[1], "seconds": round(time.perf_counter() - began, 2)}
 
-    # The very first also opens macOS's store, which takes its time.
-    if seen and all([one(kernel) < KNOWN_S or i == 0 for i, kernel in zip(range(PROBES), kernels)]):
-        return report(True)
+    if seen:
+        # Only a text can say whether macOS knows it. The very first also opens its store, which takes its time.
+        first = []
+        while sum(text is not None for _, _, text in first) < PROBES and (kernel := next(kernels, None)):
+            first.append(kernel)
+        if all([one(kernel) < KNOWN_S or i == 0 for i, kernel in enumerate(k for k in first if k[2] is not None)]):
+            return report(True)
+        kernels = chain(first, kernels)
 
     broken: list[Exception] = []
 

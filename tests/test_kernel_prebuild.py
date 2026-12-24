@@ -60,7 +60,8 @@ def start(tmp_path, monkeypatch):
 
 def test_every_kernel_is_built_and_the_next_start_asks_for_a_few(start, monkeypatch) -> None:
     kernels = [_unseen(i) for i in range(12)]
-    _file(start.file, kernels + [[0, ["nothing"], "this is no kernel"], [0, ["no_program_of_mlx"], None]])
+    # The first programs a model makes are of the library that ships with MLX: they say nothing about the texts.
+    _file(start.file, [[0, ["no_program_of_mlx"], None]] * 6 + kernels + [[0, ["nothing"], "this is no kernel"]])
     made = []
     build = kp._Metal.build
 
@@ -71,16 +72,16 @@ def test_every_kernel_is_built_and_the_next_start_asks_for_a_few(start, monkeypa
 
     monkeypatch.setattr(kp._Metal, "build", watched)
     assert [line.split(" ")[0] for line in start()] == ["Building", "Metal"]
-    assert sorted(made) == sorted([(k[1][0], True) for k in kernels] + [("nothing", False), ("no_program_of_mlx", False)])
+    assert sorted(made) == sorted([(k[1][0], True) for k in kernels] + [("nothing", False)] + [("no_program_of_mlx", False)] * 6)
     made.clear()
     monkeypatch.setattr(kp, "KNOWN_S", 60.0)
     assert start() == []
-    assert len(made) == kp.PROBES
+    assert [name for name, _ in made] == [k[1][0] for k in kernels[:kp.PROBES]]
     # macOS has thrown its kernels away: they are built again.
     made.clear()
     monkeypatch.setattr(kp, "KNOWN_S", 0.0)
     start()
-    assert len(made) == len(kernels) + 2
+    assert {name for name, _ in made} == {k[1][0] for k in kernels} | {"nothing", "no_program_of_mlx"}
 
 
 def test_texts_of_another_mlx_are_left_alone(start, monkeypatch) -> None:
