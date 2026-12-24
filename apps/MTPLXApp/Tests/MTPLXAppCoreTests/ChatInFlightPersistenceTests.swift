@@ -159,11 +159,13 @@ final class ChatInFlightPersistenceTests: XCTestCase {
         let conversationB = viewModel.createNewConversation()
         viewModel.send("prompt-b")
         XCTAssertTrue(viewModel.isStreaming, "B's own turn starts while A's is still in flight")
+        XCTAssertEqual(viewModel.writingConversationIDs, [conversationA.id, conversationB.id], "the list of chats shows both")
 
         try await poll("B's turn settles into B") {
             viewModel.visibleMessages.last?.role == .assistant
                 && viewModel.visibleMessages.last?.visibleContent == "Beta reply."
         }
+        try await poll("only A is still written") { viewModel.writingConversationIDs == [conversationA.id] }
         // A is still generating server-side the whole time.
         XCTAssertTrue(try Self.assistantMessages(in: container, conversationID: conversationA.id).isEmpty)
 
@@ -172,6 +174,7 @@ final class ChatInFlightPersistenceTests: XCTestCase {
             let persisted = try Self.assistantMessages(in: container, conversationID: conversationA.id)
             return persisted.contains { $0.visibleContent == "Alpha part one. Alpha part two." }
         }
+        try await poll("no chat is written any more") { viewModel.writingConversationIDs.isEmpty }
 
         let inA = try Self.assistantMessages(in: container, conversationID: conversationA.id)
         let inB = try Self.assistantMessages(in: container, conversationID: conversationB.id)
