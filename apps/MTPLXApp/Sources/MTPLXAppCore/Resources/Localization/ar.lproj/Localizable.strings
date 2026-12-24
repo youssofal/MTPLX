@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "جارٍ تحديث بيئة التشغيل";
 "Updating runtime" = "جارٍ تحديث بيئة التشغيل";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "جارٍ تثبيت محرك هذا الإصدار. يحدث هذا مرة واحدة بعد التحديث وقد يستغرق بضع دقائق.";
+"Getting this version ready for your Mac while the model loads. This happens once." = "جارٍ تجهيز هذا الإصدار لجهاز Mac أثناء تحميل النموذج. يحدث هذا مرة واحدة.";
 "Installing faster drafter" = "جارٍ تثبيت المُصيغ الأسرع";
 "Installing faster drafter..." = "جارٍ تثبيت المُصيغ الأسرع...";
 "INSTALLING DRAFTER" = "جارٍ تثبيت المُصيغ";

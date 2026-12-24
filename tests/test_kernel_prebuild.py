@@ -71,7 +71,9 @@ def test_every_kernel_is_built_and_the_next_start_asks_for_a_few(start, monkeypa
         return done
 
     monkeypatch.setattr(kp._Metal, "build", watched)
-    assert [line.split(" ")[0] for line in start()] == ["Building", "Metal"]
+    first, last = start()
+    # The app shows "Getting this version ready for your Mac" from this line: DaemonSupervisor looks for these words.
+    assert "kernels beside the load, once per Mac" in first and last.startswith("Metal kernels built in")
     assert sorted(made) == sorted([(k[1][0], True) for k in kernels] + [("nothing", False)] + [("no_program_of_mlx", False)] * 6)
     made.clear()
     monkeypatch.setattr(kp, "KNOWN_S", 60.0)

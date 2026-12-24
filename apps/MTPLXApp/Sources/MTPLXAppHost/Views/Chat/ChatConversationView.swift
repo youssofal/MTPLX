@@ -608,7 +608,7 @@ struct ChatConversationEmptyStateView: View {
             return tr("Installing faster drafter")
         case .launching:
             return tr("Starting %@", modelName)
-        case .waitingForOwnedHealth:
+        case .waitingForOwnedHealth, .preparingForThisMac:
             return tr("Loading %@", modelName)
         case .rampingFans:
             return tr("Preparing cooling")
@@ -633,6 +633,8 @@ struct ChatConversationEmptyStateView: View {
             return tr("Starting the local model…")
         case .waitingForOwnedHealth:
             return tr("Loading the model. Large models can take a minute or two.")
+        case .preparingForThisMac:
+            return tr("Getting this version ready for your Mac while the model loads. This happens once.")
         case .rampingFans:
             return tr("Waiting for the requested fan profile.")
         case .warming:

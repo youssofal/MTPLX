@@ -5974,7 +5974,7 @@ public final class MTPLXBackendStore: ObservableObject {
     private func shouldRestoreFansAfterFailedStartup(phase: DaemonStartupPhase) -> Bool {
         guard requiresStartupFanRamp(configuration) else { return false }
         switch phase {
-        case .waitingForOwnedHealth, .rampingFans, .warming:
+        case .waitingForOwnedHealth, .preparingForThisMac, .rampingFans, .warming:
             return true
         case .idle, .updatingRuntime, .installingDrafter, .launching, .ready, .failed:
             return fanRestoreRequiredOnStop || modeRequiresFanRestore(currentFanMode)

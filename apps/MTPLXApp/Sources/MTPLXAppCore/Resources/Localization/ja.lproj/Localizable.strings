@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "ランタイムを更新中";
 "Updating runtime" = "ランタイムを更新中";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "このバージョンのエンジンをインストールしています。アップデート後に一度だけ行われ、数分かかることがあります。";
+"Getting this version ready for your Mac while the model loads. This happens once." = "モデルを読み込みながら、このバージョンをお使いのMac向けに準備しています。一度だけ行われます。";
 "Installing faster drafter" = "高速ドラフターをインストール中";
 "Installing faster drafter..." = "高速ドラフターをインストール中...";
 "INSTALLING DRAFTER" = "ドラフターをインストール中";
