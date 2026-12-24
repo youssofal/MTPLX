@@ -121,11 +121,15 @@ def test_a_stretched_cache_holds_the_whole_chat():
     from mtplx.models.nemochonk import NemoChonkDSACache
     from mtplx.models.qwen4_exp import QSACache
 
-    with mx.stream(mx.cpu):
+    def layer_of_24():
         entry = QSACache(4)
         entry.kv.keys = entry.kv.values = mx.random.normal((1, 2, 256, 8))
         entry.kv.offset, entry.raw_keys = 24, mx.random.normal((1, 256, 16))
         entry.pooled, entry.pooled_len = mx.random.normal((1, 64, 16)), 6
+        return entry
+
+    with mx.stream(mx.cpu):
+        entry = layer_of_24()
         first = mx.array(entry.kv.keys[:, :, :24])
         recurrent = SimpleNamespace(cache=[None, None])
         assert rehearsal.stretch([entry, recurrent], 5001) == 5000
@@ -137,6 +141,15 @@ def test_a_stretched_cache_holds_the_whole_chat():
         assert entry.offset == 5000 and entry.pooled_len == 1250
         assert entry.kv.keys.shape[2] == entry.raw_keys.shape[1] == 5000
         assert mx.array_equal(entry.kv.keys[:, :, 24:48], first)
+        # With room for what comes next, and a message that arrives after the first layer.
+        layers = [layer_of_24(), layer_of_24(), layer_of_24()]
+        asked = iter([False, True])
+        assert rehearsal.stretch(layers, 5001, 8192, lambda: next(asked)) == 0
+        assert [layer.offset for layer in layers] == [5000, 24, 24]
+        assert rehearsal.stretch(layers[1:], 5001, 8192) == 5000
+        for layer in layers:
+            assert layer.kv.keys.shape[2] == layer.kv.values.shape[2] == layer.raw_keys.shape[1] == 8192
+            assert layer.pooled.shape[1] == 2048 and layer.pooled_len == 1250
         # A layer it does not know: nothing is touched.
         assert rehearsal.stretch([SimpleNamespace(offset=3)], 5000) == 0
 

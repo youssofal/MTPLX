@@ -175,12 +175,16 @@ def small_picture(side: int = 64) -> bytes:
             + chunk(b"IDAT", zlib.compress(row * side)) + chunk(b"IEND", b""))
 
 
-def stretch(cache: Sequence[Any], context: int) -> int:
+def stretch(
+    cache: Sequence[Any], context: int, room: int = 0, stop: Callable[[], bool] | None = None
+) -> int:
     """Lay ``cache``, filled by a few real tokens, out like a chat of ``context`` tokens.
 
-    The rows added repeat the rows there, so every value is one the model made. Returns
-    the tokens the cache now holds, 0 when a layer keeps its history in a form this does
-    not know (nothing is changed then).
+    The rows added repeat the rows there, so every value is one the model made. Attention
+    layers of the 35B get arrays of ``room`` rows at once, the size the chat's bank opens on,
+    so that nothing is copied when the chat goes on. ``stop`` is asked before each layer.
+    Returns the tokens the cache now holds: 0 when it was stopped, or, with nothing changed,
+    when a layer keeps its history in a form this does not know.
     """
 
     import mlx.core as mx
@@ -202,13 +206,16 @@ def stretch(cache: Sequence[Any], context: int) -> int:
     want = int(context) // 4 * 4  # whole blocks of the attention index
     if have <= 0 or want <= have or not all(known(entry) for entry in growing):
         return 0
+    room = max(want, int(room))
     for entry in growing:
+        if stop is not None and stop():
+            return 0
         if isinstance(entry, QSACache):
-            blocks = want // int(entry.ratio)
-            entry.kv.keys, entry.kv.values = (rows(a, 2, have, want) for a in (entry.kv.keys, entry.kv.values))
-            entry.raw_keys = rows(entry.raw_keys, 1, have, want)
-            entry.pooled = rows(entry.pooled, 1, int(entry.pooled_len), blocks)
-            entry.pooled_len, entry.pooled_f32_t, entry.kv.offset = blocks, None, want
+            ratio = int(entry.ratio)
+            entry.kv.keys, entry.kv.values = (rows(a, 2, have, room) for a in (entry.kv.keys, entry.kv.values))
+            entry.raw_keys = rows(entry.raw_keys, 1, have, room)
+            entry.pooled = rows(entry.pooled, 1, int(entry.pooled_len), room // ratio)
+            entry.pooled_len, entry.pooled_f32_t, entry.kv.offset = want // ratio, None, want
             mx.eval(entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
         elif isinstance(entry, NemoChonkDSACache):
             entry.kv_cache = rows(entry.kv_cache, 1, have, want)

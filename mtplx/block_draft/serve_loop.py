@@ -12108,7 +12108,7 @@ def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsa
 
 
 def lay_out_rehearsal(
-    rt: Any, rehearsal: Rehearsal, opening: Sequence[int]
+    rt: Any, rehearsal: Rehearsal, opening: Sequence[int], stop: Callable[[], bool] | None = None
 ) -> tuple[list[int], list[Any] | None, int]:
     """The invented chat of a rehearsal that starts with ``opening`` (a picture's rows stay
     in place there): its tokens, its cache and how many tokens that holds."""
@@ -12122,7 +12122,7 @@ def lay_out_rehearsal(
     model = _text_model_of(rt)
     cache = _make_prefill_cache(rt, model, rehearsal.context)
     mx.eval(model(mx.array([invented_tokens(24)]), cache=cache))
-    held = rehearsal.held = stretch(cache, rehearsal.context)
+    held = rehearsal.held = stretch(cache, rehearsal.context, bank_rows(rehearsal.context), stop)
     if not held:
         return prompt, None, 0
     return [*opening, *invented_tokens(held + ending - len(opening))], cache, held

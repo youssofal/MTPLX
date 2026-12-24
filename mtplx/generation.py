@@ -19812,10 +19812,14 @@ def _maybe_generate_block_draft(
     _bd_pf_custom_before = _snapshot_prefill_custom_kernels()
     _bd_nemochonk_declines_before = _snapshot_nemochonk_declines()
     _bd_host_dense_before = host_dense_distribution_fallback_count()
+    _puts_away = want_final_state
     if (_rehearsing := _rehearsal.active()) is not None:
         prompt_ids, restored_cache, restored_length = lay_out_rehearsal(
-            rt, _rehearsing, prompt_ids if vision_splice is not None else ()
+            rt, _rehearsing, prompt_ids if vision_splice is not None else (), abort_check
         )
+        # It ends as an answer does, with the step that puts the chat away. That step is the
+        # same at every size, so the longest, whose copy is gigabytes, go without it.
+        _puts_away = _rehearsing.context <= 32768
         effective_stops = frozenset()  # the walk ends the answer, no stop word and no guard does
         _bd_boundary_kwargs = {"walk": start_walk(rt, drafter_rt, _rehearsing)}
     try:
@@ -19835,9 +19839,8 @@ def _maybe_generate_block_draft(
             restored_logits=restored_logits,
             restored_ring=restored_ring,
             abort_check=abort_check,
-            # A rehearsal ends as an answer does, with the step that puts the chat away.
-            capture_final_state=want_final_state or _rehearsing is not None,
-            final_state_out=final_state_sink if want_final_state or _rehearsing is not None else None,
+            capture_final_state=_puts_away,
+            final_state_out=final_state_sink if _puts_away else None,
             on_prompt_prefilled=_on_prompt_prefilled if want_prompt_prefill_hook else None,
             on_prompt_ring_ready=(
                 _on_prompt_ring_ready
