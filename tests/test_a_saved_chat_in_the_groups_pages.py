@@ -81,8 +81,9 @@ def _asked(capacity, writers, group) -> int:
     return asked[0]
 
 
-@pytest.mark.parametrize("long", [None, 40_000, 128_000], ids=["nobody left", "a chat left", "a long chat left"])
-@pytest.mark.parametrize("rows", [4_096, 100_000])
+@pytest.mark.parametrize("long, rows", [
+    (None, 4_096), (None, 100_000), (None, 128_000), (40_000, 4_096), (40_000, 100_000), (128_000, 4_096), (128_000, 100_000),
+])
 def test_a_newcomer_takes_what_was_asked_for_and_leaves_a_long_saved_chat_where_it_is(long, rows) -> None:
     driver, writers, saved = _long_chat_left(long or 300)
     if long is None:
@@ -158,8 +159,10 @@ def asks(monkeypatch):
         driver.state = SimpleNamespace(allow_swap=False, session_bank=bank, metal_memory_caps={
             "memory_limit_bytes": int((used + peak - held + room) / server._PREFILL_ADMISSION_PRESSURE_FRACTION) + 1})
         monkeypatch.setattr(driver, "_resolve_session_bank", lambda _slot: bank)
+        kept = [*driver._pools()]
+        whole = sum(pool.nbytes for pool in kept)
         monkeypatch.setattr(server, "_mlx_memory_stats_live", lambda: {
-            "ok": True, "active_memory_bytes": used, "cache_memory_bytes": 0})
+            "ok": True, "active_memory_bytes": used - whole + sum(pool.nbytes for pool in kept), "cache_memory_bytes": 0})
         monkeypatch.setattr(server, "phys_footprint_bytes", lambda: 0)
         monkeypatch.setattr(server, "_read_system_memory", lambda: None)
         monkeypatch.setattr(server, "_release_allocator_pool", lambda: None)
@@ -199,6 +202,27 @@ def test_a_saved_chat_the_store_can_drop_pays_for_the_newcomer(asks) -> None:
 
     assert asks(driver, writers, newcomer, 0, Store())
     assert len(dropped) == 1 and _writes(driver, (2, 3))
+
+
+@pytest.mark.parametrize("short", (0, 1_000))
+def test_the_pages_a_finished_group_gives_back_pay_for_a_newcomer_once(asks, short) -> None:
+    """They are no part of what the group that writes now holds or is quoted."""
+    driver, _ = _streams([30_000, 30_000])
+    driver._sync_active_cohort((1, 2))
+    driver._retain_cohort((), park=True)
+    saved = [*driver._slot_single_caches.pop(1), *driver._slot_single_mtp_caches.pop(1)]
+    del driver._slot_single_caches[2], driver._slot_single_mtp_caches[2]  # the store let this one go
+    driver._live_slots.clear()
+    driver._resting_pools = driver._resting_drafts = ()  # somebody has written on rows of his own since
+    writers = [_arrives(driver, sid, 510) for sid in (3, 4)]
+    driver._sync_active_cohort((3, 4))
+    newcomer = _arrives(driver, 5, 40_000)
+    del driver._slot_single_caches[5], driver._slot_single_mtp_caches[5]
+    spare = driver.spare_page_bytes()
+    assert spare > 29_000 * (TRUNK + 1) * ROW_BYTES
+    assert asks(driver, writers, newcomer, -spare - short) is not bool(short)
+    assert driver.spare_page_bytes() == 0 and _writes(driver, (3, 4))
+    assert all(isinstance(layer, q4.HeldQSACache) for layer in saved)
 
 
 def _join_that_fails(driver, ids, at, monkeypatch):

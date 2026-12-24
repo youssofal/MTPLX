@@ -121,6 +121,25 @@ def test_a_plain_stream_beside_drafting_ones_never_runs_in_python(drafting: int)
     assert {sid: group.said[sid] for sid in apart.said} == apart.said
 
 
+def test_agents_whose_draft_histories_are_a_few_tokens_long_draft_compiled() -> None:
+    """Nine write plainly and keep no histories. Eight start them over, and split up before anybody has an index block."""
+    group = _Group()
+    for sid in range(1, 10):
+        group.join(sid)
+    group.rounds(1)
+    group.leave(9)
+    group.rounds(1)
+    driver = group.driver
+    driver._retain_cohort((), park=True)
+    histories = list(driver._slot_single_mtp_caches.values())
+    qwen4_exp.bring_chats_home(*histories)
+    driver._resting_drafts = ()
+    assert len(histories) == 8 and all(0 < history[0].offset < 4 for history in histories)
+    group.rounds(3)
+    assert group.python_passes == 0 and driver.mtp_batched_steps == 4
+    assert {sid: group.said[sid] for sid in (1, 8)} == {sid: _alone(sid, 9)[: len(group.said[sid])] for sid in (1, 8)}
+
+
 def test_plain_streams_join_late_leave_first_and_are_cancelled() -> None:
     group = _Group()
     for sid in (1, 2, 3):

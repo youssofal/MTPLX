@@ -37896,10 +37896,11 @@ class _Qwen4BatchedExecutionDriver:
     _SSD_PREFETCH_UNSET = object()
     _ssd_prefetch_timeout_s: float = 10.0
     ssd_prefetch_timeouts: int = 0
-    # The page pools of the last group, layer by layer, for as long as chats that left still live in
-    # them, and those of its draft histories.
+    # The page pools of the last group, layer by layer, and those of its draft histories: the next one goes on in them.
     _resting_pools: tuple[Callable[[], Any], ...] = ()
     _resting_drafts: tuple[Callable[[], Any], ...] = ()
+    # Every pool that nobody writes in but chats that left still live in, whoever has written since.
+    _homes: tuple[Callable[[], Any], ...] = ()
     #: Pages nobody uses wait this long for the next agent before they go back to the Mac.
     SPARE_PAGES_WAIT_S = 2.0
     _spare_since: float | None = None
@@ -39005,8 +39006,8 @@ class _Qwen4BatchedExecutionDriver:
     def _pool_banks(self) -> tuple[list[Any], ...]:
         """The caches whose layers may be page pools: context and draft history of the group and of the one beside
         it, and the pools that only chats that left still live in."""
-        resting = ([pool for ref in refs if (pool := ref()) is not None] for refs in (self._resting_pools, self._resting_drafts))
-        return tuple(bank for bank in (self._active_cache, self._active_mtp_cache, *self._beside[:2], *resting) if bank)
+        homes = [pool for ref in self._homes if (pool := ref()) is not None]
+        return tuple(bank for bank in (self._active_cache, self._active_mtp_cache, *self._beside[:2], homes) if bank)
 
     def _pools(self) -> list[Any]:
         return [entry for bank in self._pool_banks() for entry in list(bank) if getattr(entry, "is_paged", False)]
@@ -39131,11 +39132,10 @@ class _Qwen4BatchedExecutionDriver:
             owners = {id(o): o for bank in banks if bank for entry in bank for o in (getattr(entry, "_pool", entry),)}
             return sum(int(getattr(owner, "nbytes", 0)) for owner in owners.values())
 
-        held = _held_bytes()
         min_newcomer = 0 if checkpoint_bytes else self._newcomer_private_prefill_floor_bytes(slot)
         # Retained free pages inside an active PagedBatchedQSACache cannot fund
         # a newcomer's separate private prefill allocation before merge.
-        need = max(0, peak_bytes - held, min_newcomer) + checkpoint_bytes
+        need = max(0, peak_bytes - _held_bytes(), min_newcomer) + checkpoint_bytes
         # MLX already counts private copies. Only the matrix views still
         # shared with a prefilled slot or queued final state need extra space on first write.
         need += self._pending_shared_first_write_bytes()
@@ -39176,7 +39176,7 @@ class _Qwen4BatchedExecutionDriver:
                 deficit = shortfall()
 
             def _pool_gave_room() -> None:
-                nonlocal held, need, deficit
+                nonlocal deficit
                 reclaimable_pool, max_layer_compact = self._reclaimable_paged_pool_bytes()
                 if (
                     reclaimable_pool > 0
@@ -39187,16 +39187,11 @@ class _Qwen4BatchedExecutionDriver:
                         floor="abort",
                     )
                     == 0
+                    and self.compact_active_paged_pool() > 0
                 ):
-                    reclaimed = self.compact_active_paged_pool()
-                    if reclaimed > 0:
-                        held = _held_bytes()
-                        adjusted_peak = max(0, peak_bytes - reclaimed)
-                        need = (
-                            max(0, adjusted_peak - held, min_newcomer)
-                            + self._pending_shared_first_write_bytes()
-                        )
-                        deficit = shortfall()
+                    # The need stays: a group's own pool shrinks in ``peak_bytes`` and in ``held`` alike, and one
+                    # that only saved chats live in is part of neither.
+                    deficit = shortfall()
 
             if deficit > 0:
                 _pool_gave_room()
@@ -41519,14 +41514,15 @@ class _Qwen4BatchedExecutionDriver:
         )
         return head
 
-    @staticmethod
-    def _rest(group: Sequence[Any] | None) -> tuple[Callable[[], Any], ...]:
+    def _rest(self, group: Sequence[Any] | None) -> tuple[Callable[[], Any], ...]:
         """Nobody writes in ``group`` any more. The chats that left keep its pools alive, not the driver, and stay
         in them until they are read or memory is needed."""
         pools = [entry if getattr(entry, "is_paged", False) else None for entry in group or ()]
         for pool in filter(None, pools):
             pool.retire()
-        return tuple(weakref.ref(pool) if pool is not None else (lambda: None) for pool in pools)
+        resting = tuple(weakref.ref(pool) if pool is not None else (lambda: None) for pool in pools)
+        self._homes = tuple(ref for ref in (*self._homes, *resting) if ref() is not None)
+        return resting
 
     @staticmethod
     def _wake(resting: tuple[Callable[[], Any], ...], rows: Sequence[Any]) -> list[Any]:

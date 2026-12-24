@@ -468,6 +468,61 @@ def test_chats_that_are_let_go_make_the_pool_smaller(driver) -> None:
     assert driver._resting_pools[0]() is kept._pool and kept._pool.pool_cap == 4 and _same(kept, _bank(1000, 10))
 
 
+@pytest.mark.parametrize("start", ("its own", "shared", "shared, only its tail in memory"))
+def test_a_newcomer_the_pool_grows_for_keeps_every_row(driver, start) -> None:
+    for sid, rows in ((1, 3000), (2, 3000), (3, 14_000)):
+        driver.arrive(sid, rows)
+    for layer in (0, 2) if start != "its own" else ():
+        prefix = _bank(600, 500 + layer)
+        pages = q4.pack_qsa_cow_pages(prefix, checkpoint_id=9, prefix_tokens=512)
+        for sid in (1, 2, 3):
+            mine = driver._slot_single_caches[sid][layer]
+            mine.kv.keys[:, :, :512], mine.kv.values[:, :, :512] = prefix.kv.keys[:, :, :512], prefix.kv.values[:, :, :512]
+            mine.raw_keys[:, :512], mine.pooled[:, :128] = prefix.raw_keys[:, :512], prefix.pooled[:, :128]
+            mine._cow_prefix_pages = pages
+    chats = {sid: (*driver._slot_single_caches[sid][::2], *driver._slot_single_mtp_caches[sid]) for sid in (1, 2, 3)}
+    want = {sid: [[a + 0 for a in _rows(layer)] for layer in chat] for sid, chat in chats.items()}
+    if start.endswith("memory"):
+        assert all(layer.compact_to_parked_tail() for layer in chats[3][:2])
+    driver._sync_active_cohort((1, 2))
+    before = driver.held_pools()
+    driver._sync_active_cohort((1, 2, 3))
+    assert driver.held_pools().group > before.group and driver.held_pools().draft > before.draft
+    for at, sid in enumerate((1, 2, 3)):
+        for pool, rows in zip((*driver._active_cache[::2], *driver._active_mtp_cache), want[sid], strict=True):
+            assert all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(pool.extract_slot(at)), rows, strict=True))
+    shared = 0 if start == "its own" else 2
+    assert [pool.total_live_pages for pool in driver._active_cache[::2]] == [shared + 2 * (12 - shared) + 55 - shared] * 2
+
+
+def test_saved_chats_give_their_memory_back_whoever_has_written_since(driver) -> None:
+    for sid in (1, 2, 3):
+        driver.arrive(sid, 20_000)
+    driver._sync_active_cohort((1, 2, 3))
+    driver._retain_cohort((), park=True)
+    driver._live_slots.clear()
+    first, second, third = (
+        (driver._slot_single_caches.pop(sid), driver._slot_single_mtp_caches.pop(sid)) for sid in (1, 2, 3))
+    home = [first[0][0]._pool, first[0][2]._pool, first[1][0]._pool]
+    held = sum(pool.nbytes for pool in home)
+    # Somebody else writes alone, on rows of his own, and the store lets a chat of the old group go.
+    driver.arrive(4, 20_000)
+    driver._sync_active_cohort((4,))
+    assert not driver._active_cache_is_paged()
+    del second
+    gc.collect()
+    assert driver.spare_page_bytes() > 0.3 * held
+    # He ends too, so the last group is another one now.
+    driver._retain_cohort((), park=True)
+    del third
+    gc.collect()
+    assert driver.spare_page_bytes() > 0.6 * held
+    assert driver.compact_active_paged_pool() > 0.6 * held and driver.spare_page_bytes() == 0
+    assert [pool.pool_cap for pool in home] == [79] * 3
+    assert _same(first[0][0], _bank(20_000, 10)) and _same(first[0][2], _bank(20_000, 11))
+    assert _same(first[1][0], _bank(19_999, 101))
+
+
 def test_shared_pages_stay_shared_while_a_chat_is_away_and_when_it_comes_back(driver) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 1000)

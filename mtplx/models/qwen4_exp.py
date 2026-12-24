@@ -8399,11 +8399,12 @@ class PagedBatchedQSACache(BatchedQSACache):
         return self.page_table_array(min_pages=min_p, pad_batch=pad_batch, pad_pids=pad_pids)
 
     def open_like(self, other: "PagedBatchedQSACache") -> None:
-        """Give a pool none of whose streams has a row yet its arrays, shaped like ``other``'s."""
+        """Give a pool the arrays that its streams have no rows for yet, shaped like ``other``'s."""
 
         for name in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
-            like = getattr(other, name)
-            setattr(self, name, mx.zeros((self._pool_cap, *like.shape[1:]), dtype=like.dtype))
+            if getattr(self, name) is None:
+                like = getattr(other, name)
+                setattr(self, name, mx.zeros((self._pool_cap, *like.shape[1:]), dtype=like.dtype))
 
     def repeat_first_page(self, times: int) -> None:
         """Make every slot ``times`` pages longer by naming its first page again: the page table
