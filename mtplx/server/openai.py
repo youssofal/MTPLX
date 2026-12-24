@@ -59531,6 +59531,7 @@ def _idle_generation(
         seed=int(seed),
         request_observability={"warmup": True, "warmup_background": True},
         cancel_event=_ForegroundYield(state),
+        token_callback=getattr(_rehearsal.active(), "wrote", None),
         prefill_chunk_tokens=chunk,
         vision_splice=vision_splice,
     )
@@ -60063,6 +60064,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     seed=0,
                     request_observability={"warmup": True},
                     cancel_event=guard,
+                    token_callback=guard.wrote if rehearse else None,
                     prefill_chunk_tokens=256 if rehearse else None,
                 )
 
