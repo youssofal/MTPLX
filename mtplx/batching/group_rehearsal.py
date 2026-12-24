@@ -173,9 +173,9 @@ def _lane(state: Any) -> tuple[Any, Any, int, int, SamplerConfig] | None:
 
 
 def _first_start(runner: Any) -> bool:
-    """Whether macOS had to build this version's kernels at this start. It keeps them for the next one."""
+    """Whether macOS had to build this version's kernels at this start, whoever asked. It keeps them for the next one."""
 
-    return rehearsal.first_start or runner.native.side_by_side_count()["new_to_mac"] >= NEW_KERNELS
+    return runner.native.side_by_side_count()["new_to_mac"] >= NEW_KERNELS
 
 
 def before_first_start(state: Any) -> None:
