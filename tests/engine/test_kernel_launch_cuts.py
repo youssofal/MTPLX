@@ -66,6 +66,7 @@ DEFAULT_SET = {
     "moe_prefill_combine",
     "moe_one_row",
     "moe_shared",
+    "one_read_group",
     "qsa_block_topk",
     "qsa_epilogue",
     "qsa_epilogue_row",

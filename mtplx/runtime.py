@@ -2041,9 +2041,12 @@ def load(
         if qwen4_qproduct_enabled():
             runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
-            # The whole-model comparison of these kernels ran on 4-bit experts.
-            if moe_layers and getattr(moe_layers[0].mlp.switch_mlp, "bits", None) == 4:
-                runtime.qwen4_group_kernels_report = install_group_kernels(moe_layers[0].mlp.gate.scales.dtype, proofs)
+            if moe_layers:
+                runtime.qwen4_group_kernels_report = install_group_kernels(
+                    moe_layers[0].mlp.gate.scales.dtype, proofs,
+                    # The whole-model comparison of the kernels that round differently ran on 4-bit experts.
+                    scored=getattr(moe_layers[0].mlp.switch_mlp, "bits", None) == 4,
+                )
                 for kernel, verdict in runtime.qwen4_group_kernels_report.items():
                     if "refused" in verdict:
                         logger.warning("[qwen4-group] rounds of several streams keep a slower kernel, %s: %s", kernel, verdict["refused"])

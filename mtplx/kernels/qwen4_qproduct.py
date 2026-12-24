@@ -1131,19 +1131,20 @@ def in_group_round() -> bool:
     return _GROUP_ROUND.get()
 
 
-def install_group_kernels(dtype: Any, proofs: Any) -> dict[str, dict[str, Any]]:
-    """Let the rounds several streams share use the matrix units for dense products and attention.
+def install_group_kernels(dtype: Any, proofs: Any, *, scored: bool = True) -> dict[str, dict[str, Any]]:
+    """Give the rounds several streams share their own kernels for dense products and attention.
 
-    They round differently from the kernels they replace, so each serves only when
-    ``launch_cuts`` has its name (``+group_products``, ``+group_attention``). Each is
+    ``one_read_group`` has the library's bits and is on. The two on the matrix units round
+    differently: each serves only when ``launch_cuts`` has its name (``+group_products``,
+    ``+group_attention``) and on the packs whose answers were ``scored`` with it. Each kernel is
     checked once for this build, pack and Mac (``ProofCache``). One that is refused is
     named in the health report, and those rounds keep the slower kernel.
     """
 
-    from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
+    from mtplx.kernels import launch_cuts, nax_codes, one_read_group, qsa_group_attend
 
     report: dict[str, dict[str, Any]] = {}
-    for kernel in (nax_codes, qsa_group_attend):
+    for kernel in (one_read_group, *((nax_codes, qsa_group_attend) if scored else ())):
         if not (launch_cuts.requested(kernel.CUT) and kernel.available()):
             continue
         error, refused = proofs.verdict(kernel.CUT, [str(dtype)], lambda: kernel.check(dtype))
@@ -1158,18 +1159,18 @@ def install_group_kernels(dtype: Any, proofs: Any) -> dict[str, dict[str, Any]]:
 def group_product(
     x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array | None, *, bits: int, group_size: int, mode: str = "affine"
 ) -> mx.array | None:
-    """The product on the matrix units when it belongs to a round several streams share, else None."""
+    """The product of a round several streams share: on the matrix units, else from one read of the weights, else None."""
 
-    from mtplx.kernels import nax_codes
+    from mtplx.kernels import nax_codes, one_read_group
 
+    if not in_group_round() or biases is None or scales.dtype != x.dtype:
+        return None
     k = int(x.shape[-1])
     rows = int(x.size) // k
-    if (
-        not in_group_round() or biases is None or scales.dtype != x.dtype
-        or not nax_codes.serves(rows, k, int(weight.shape[0]), x.dtype, bits=bits, group_size=group_size, mode=mode)
-    ):
-        return None
-    return nax_codes.product(mx.contiguous(x).reshape(rows, k), weight, scales, biases).reshape(*x.shape[:-1], -1)
+    for kernel in (nax_codes, one_read_group):
+        if kernel.serves(rows, k, int(weight.shape[0]), x.dtype, bits=bits, group_size=group_size, mode=mode):
+            return kernel.product(mx.contiguous(x).reshape(rows, k), weight, scales, biases).reshape(*x.shape[:-1], -1)
+    return None
 
 
 def _maybe_nax_tile(
@@ -1185,9 +1186,9 @@ def _maybe_nax_tile(
     group_size: int,
     mode: str,
 ) -> mx.array | None:
-    """The 8-bit product on the GPU's matrix units, or None where the kernels below it serve.
+    """The 8-bit product of a shared round or of an S-Mode check, or None where the kernels below it serve.
 
-    Rounds that several streams share take ``nax_codes``, S-Mode checks the
+    Rounds that several streams share have ``group_product``, S-Mode checks the
     unpacking tile. One lossless stream keeps the rows kernel, bit for bit.
     """
     grouped = group_product(x, weight, scales, biases, bits=bits, group_size=group_size, mode=mode)
