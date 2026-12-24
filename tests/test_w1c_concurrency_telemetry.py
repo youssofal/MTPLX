@@ -517,6 +517,9 @@ def test_mtp_group_planner_mode_isolation_and_untried_depths() -> None:
     # Few kept drafts make shallow rounds the better guess, many make deep ones.
     low, high = MtpGroupPlanner(), MtpGroupPlanner()
     low.observe(3, batch_size=2, drafted=6, accepted=1, wall_ms=20.0, completion_tokens=3)
+    assert low.choose_depth(2, max_depth=3) == 3  # one unlucky round: not worth a step that everybody waits for
+    for _ in range(7):
+        low.observe(3, batch_size=2, drafted=6, accepted=1, wall_ms=20.0, completion_tokens=3)
     assert low.choose_depth(2, max_depth=3) == 1
     for _ in range(8):
         high.observe(2, batch_size=4, drafted=8, accepted=8, wall_ms=34.0, completion_tokens=3)

@@ -509,18 +509,19 @@ class MtpGroupPlanner:
 
         One that has not run yet is not tried out, since a new depth is recorded while every stream waits.
         It is worked out from the depth with the most rounds: the same drafts kept, the same pace of this Mac.
+        Until that one has run a few times nobody moves: a first draft refused is luck, not a reason.
         """
 
-        keep, pace = 1.0, 1.0
+        keep, pace, enough = 1.0, 1.0, max(1, self.prior_trials)
         known = max(candidates, key=lambda k: table[k].trials if k else 0.0)
-        if known and (st := table[known]).trials >= 1.0:
+        if known and (st := table[known]).trials >= enough:
             got = st.slot_emitted / st.trials
             keep = next((f / 10 for f in range(16, 0, -1) if expected_round(known, streams, f / 10)[0] <= got), 0.0)
             pace = st.wall_ms / st.trials / expected_round(known, streams)[1]
         speed, trials = {}, {}
         for k in candidates:
             speed[k], trials[k] = table[k].tokens_per_second, table[k].trials
-            if trials[k] < 1.0:
+            if trials[k] < enough:
                 tokens, ms = expected_round(k, streams, keep)
                 speed[k], trials[k] = 1000.0 * tokens / (ms * pace), float(self.prior_trials)
         return speed, trials
