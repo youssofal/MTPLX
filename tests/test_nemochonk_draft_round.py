@@ -27,7 +27,16 @@ SAMPLER = SamplerConfig(*(NATIVE_SAMPLER[0], NATIVE_SAMPLER[1], NATIVE_SAMPLER[3
 
 
 @pytest.fixture
-def on_cpu():
+def on_cpu(monkeypatch):
+    """The processor alone. A custom kernel runs on the GPU here too, so the one a round calls is worked out instead."""
+    from mtplx import nemochonk_draft_program as ndp
+
+    def proposal64(tokens, ids, probs):
+        rows = probs.astype(mx.float64)
+        rows = (rows / mx.sum(rows, axis=-1, keepdims=True)).astype(mx.float32)
+        return rows, mx.sum(mx.where(ids == tokens[:, None], rows, 0.0), axis=-1)
+
+    monkeypatch.setattr(ndp, "proposal64", proposal64)
     before = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield
