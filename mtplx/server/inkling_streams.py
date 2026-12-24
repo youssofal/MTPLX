@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
 from mtplx.batching.layer_slices import LayerCosts
+from mtplx.model_scheduler import PRIORITY_NORMAL
 
 #: The most streams one shared round carries on any Mac (the hub never opens more at once).
 STREAM_CEILING = 16
@@ -489,9 +490,11 @@ class StreamHub:
         return resume
 
     def _other_owner_work_queued(self) -> bool:
+        """Work that runs once the pump hands the owner thread back. Low priority does not: the pump goes first again."""
+
         pending = getattr(self.scheduler, "foreground_pending", None)
         try:
-            return bool(callable(pending) and int(pending()) > 0)
+            return bool(callable(pending) and int(pending(PRIORITY_NORMAL)) > 0)
         except Exception:  # noqa: BLE001
             return False
 

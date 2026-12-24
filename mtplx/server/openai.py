@@ -56367,12 +56367,13 @@ def _kv_scoped_steps(steps: Any) -> Any:
 
 def _stream_route_for(state: Any, kwargs: Mapping[str, Any], effective_mode: str) -> Any | None:
     """The hub that serves this request, or None when it runs alone as in 2.13.0 (no hub on this server, an AR
-    request, or a background request, which must never wait in line with foreground streams)."""
+    request, a background request, which must never wait in line with foreground streams, or one with a priority of
+    its own: the owner thread's queue puts those in order, and the hub is one normal item in it)."""
 
     hub = getattr(state, "inkling_streams", None)
     if hub is None or effective_mode != "mtp" or kwargs.get("background_request"):
         return None
-    return hub
+    return None if (kwargs.get("request_observability") or {}).get("request_priority") else hub
 
 
 def _stream_own_growth_bytes(state: Any, *, prompt_tokens: int, max_new_tokens: int) -> int:

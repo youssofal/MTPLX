@@ -164,7 +164,7 @@ def served(monkeypatch):
     scheduler.shutdown(wait=False, cancel_futures=True)
 
 
-def request(state, seed, *, max_tokens=12, prompt=None, cancel_event=None, background=False):
+def request(state, seed, *, max_tokens=12, prompt=None, cancel_event=None, background=False, priority=0):
     prompt_ids = list(prompt or [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     return openai._run_generation_dispatched(
         state,
@@ -177,7 +177,7 @@ def request(state, seed, *, max_tokens=12, prompt=None, cancel_event=None, backg
         top_k=0,
         seed=seed,
         generation_mode="mtp",
-        request_observability={"request_id": f"chatcmpl-test-{seed}"},
+        request_observability={"request_id": f"chatcmpl-test-{seed}", **({"request_priority": priority} if priority else {})},
         streaming_response=True,
         token_callback=lambda tokens: None,
         cancel_event=cancel_event,

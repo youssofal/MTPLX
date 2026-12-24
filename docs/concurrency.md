@@ -115,8 +115,18 @@ Several chats write in turns: each writes one round, then the next one does.
 A new prompt is read in short stretches with a round for the writing chats in
 between, so nobody waits for somebody else's whole answer. The total speed is
 that of one chat. The memory plan decides how many chats are open at once, and
-the server says the number when it starts. A request with `logit_bias` or
-`repetition_penalty` is still answered in one go while the others wait.
+the server says the number when it starts.
+
+One after the other, as before:
+
+- On a Mac that reads the experts from the SSD (less memory than the whole
+  model needs) chats do not take turns. Each turn would push the other chats'
+  experts out of memory, and all of them would get slower.
+- A request with `logit_bias`, `repetition_penalty` or an
+  [`X-MTPLX-Priority`](server.md#request-priority-x-mtplx-priority) of `high`
+  or `low` is answered in one go. `high` goes ahead of every other chat, also
+  between two steps of a prompt being read; `low` starts when no other chat is
+  open.
 
 ## Backend implementations
 

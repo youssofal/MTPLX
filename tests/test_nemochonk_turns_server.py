@@ -12,7 +12,7 @@ from mtplx import generation
 from mtplx.model_scheduler import ModelWorkScheduler
 from mtplx.server import openai
 from mtplx.server.inkling_streams import StreamHub
-from tests.test_inkling_streams_server import _install, _install_state, concurrently, request, token_for, wait_for
+from tests.test_inkling_streams_server import _install, _install_state, concurrently, hold_owner, request, token_for, wait_for
 from tests.test_server_openai import _fake_streaming_session_state
 
 
@@ -24,11 +24,14 @@ def nano(monkeypatch):
     state.runtime.backend_id = "nemochonk"
     state.model_scheduler = ModelWorkScheduler(name="test-turns", idle_grace_s=0.0)
     log = []  # who wrote a round, in order; "read" steps carry their chat too
+    state.on_read = lambda chat: None
 
-    def in_turns(runtime, prompt_ids, *, others_wait, **kwargs):
+    def in_turns(runtime, prompt_ids, *, others_wait=lambda: False, **kwargs):
         chat, tokens = int(kwargs["seed"]), []
         for start in range(0, len(prompt_ids), 4):
             log.append(("read", chat))
+            state.on_read(chat)
+            generation._yield_prefill_chunk_to_higher_priority()
             generation._prefill_boundary()
         while len(tokens) < kwargs["max_tokens"]:
             if not tokens or others_wait():
@@ -45,6 +48,7 @@ def nano(monkeypatch):
                                stats=SimpleNamespace(to_dict=lambda: dict(stats)))
 
     monkeypatch.setattr(generation, "generate_mtpk_in_turns", in_turns)
+    monkeypatch.setattr(openai, "generate_mtpk", generation._in_one_go(in_turns))
     state.inkling_streams = StreamHub(
         scheduler=state.model_scheduler, run_round=openai._nano_turn, cap=8, lock=state.lock, batch_key="nano.turns",
         module_slots=(openai._stream_module_slots_get, openai._stream_module_slots_set), read_share=None,
@@ -105,30 +109,41 @@ def test_a_chat_that_fails_or_leaves_takes_nobody_with_it(nano):
     assert not state.lock.locked()
 
 
-def test_a_request_of_higher_priority_gets_the_lock_during_a_read(nano):
-    """It runs inside the reader's prompt; the hub lets the lock go for it and takes it back."""
+def test_a_priority_keeps_its_place_in_the_queue(nano):
+    """high before everybody, low once nobody else writes: the header means what it meant before there were turns."""
     state, log = nano
-    seen = []
+    release, done, threads = hold_owner(state.model_scheduler), {}, []
+    waiting = lambda: state.model_scheduler.foreground_pending() + state.inkling_streams.snapshot()["submitted"]
+    for chat, priority, queued in ((8, -1, 1), (1, 0, 3), (2, 0, 4), (9, 1, 5)):  # the hub is one item and counts its chats
+        threads.append(threading.Thread(target=lambda c=chat, p=priority: done.update({c: request(state, c, max_tokens=24, priority=p)})))
+        threads[-1].start()
+        wait_for(lambda: waiting() == queued)
+    release.set()
+    for thread in threads:
+        thread.join(90)
+    assert {chat: out["tokens"] for chat, out in done.items()} == {chat: words(chat, 24) for chat in (1, 2, 8, 9)}
+    order = [chat for _, chat in log]
+    assert order[:15] == [9] * 15 and order[-15:] == [8] * 15 and set(order[15:-15]) == {1, 2}, order
+    assert state.inkling_streams.snapshot()["handbacks"] == 0, "a waiting low request took the thread from the others"
 
-    def urgent():
-        with state.lock:
-            seen.append(len(log))
 
-    submit = state.model_scheduler.submit_foreground
-    read = generation._prefill_boundary
+def test_a_request_of_high_priority_goes_between_two_steps_of_a_read(nano):
+    """It runs inside the reader's prompt: the hub lets the lock go for it and takes it back."""
+    state, log = nano
+    done = {}
+    urgent = threading.Thread(target=lambda: done.update(high=request(state, 9, max_tokens=8, priority=1)))
 
-    def boundary(elapsed_s=0.0):
-        if not seen and len(log) == 2:
-            submit(urgent, batch_key="test.urgent", priority=1)
-            state.model_scheduler.yield_to_higher_priority()
-        read(elapsed_s)
+    def on_read(chat):
+        if log == [("read", 4)] * 2:
+            urgent.start()
+            wait_for(lambda: state.model_scheduler.foreground_pending(1))
 
-    generation._prefill_boundary = boundary
-    try:
-        assert request(state, 4, max_tokens=8)["tokens"] == words(4, 8)
-    finally:
-        generation._prefill_boundary = read
-    assert seen == [2] and not state.lock.locked()
+    state.on_read = on_read
+    done["reader"] = request(state, 4, max_tokens=8)
+    urgent.join(90)
+    assert done["reader"]["tokens"] == words(4, 8) and done["high"]["tokens"] == words(9, 8)
+    assert [chat for _, chat in log] == [4] * 2 + [9] * 7 + [4] * 5
+    assert not state.lock.locked()
 
 
 @pytest.mark.parametrize("plan, says", [("big", "up to 16 write in turns"), ("small", "up to 2 write in turns")])

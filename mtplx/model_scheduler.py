@@ -509,9 +509,11 @@ class ModelWorkScheduler:
     def is_owner_thread(self) -> bool:
         return self._owner_thread_id == get_ident()
 
-    def foreground_pending(self) -> int:
+    def foreground_pending(self, at_least: int = _MIN_INTERNAL_PRIORITY) -> int:
+        """How many foreground items of priority ``at_least`` or higher wait."""
+
         with self._condition:
-            return len(self._foreground)
+            return sum(item.priority >= at_least for item in self._foreground)
 
     def active_item_receipt(self) -> dict[str, Any] | None:
         """The running item's queue wait and what it was submitted behind.
