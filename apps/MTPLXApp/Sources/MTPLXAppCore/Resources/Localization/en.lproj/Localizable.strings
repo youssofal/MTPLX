@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "UPDATING RUNTIME";
 "Updating runtime" = "Updating runtime";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "Installing this version's engine. This happens once after an update and can take a few minutes.";
+"Getting this version ready for your Mac while the model loads. This happens once." = "Getting this version ready for your Mac while the model loads. This happens once.";
 "Installing faster drafter" = "Installing faster drafter";
 "Installing faster drafter..." = "Installing faster drafter...";
 "INSTALLING DRAFTER" = "INSTALLING DRAFTER";

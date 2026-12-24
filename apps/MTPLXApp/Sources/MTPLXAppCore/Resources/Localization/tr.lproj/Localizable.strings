@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "ÇALIŞMA ORTAMI GÜNCELLENİYOR";
 "Updating runtime" = "Çalışma ortamı güncelleniyor";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "Bu sürümün motoru kuruluyor. Bu, bir güncellemeden sonra bir kez olur ve birkaç dakika sürebilir.";
+"Getting this version ready for your Mac while the model loads. This happens once." = "Model yüklenirken bu sürüm Mac'iniz için hazırlanıyor. Bu yalnızca bir kez olur.";
 "Installing faster drafter" = "Daha hızlı taslakçı kuruluyor";
 "Installing faster drafter..." = "Daha hızlı taslakçı kuruluyor...";
 "INSTALLING DRAFTER" = "TASLAKÇI KURULUYOR";

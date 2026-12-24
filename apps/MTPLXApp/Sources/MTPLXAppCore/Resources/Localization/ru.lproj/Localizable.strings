@@ -2054,6 +2054,7 @@
 "UPDATING RUNTIME" = "ОБНОВЛЕНИЕ СРЕДЫ ВЫПОЛНЕНИЯ";
 "Updating runtime" = "Обновление среды выполнения";
 "Installing this version's engine. This happens once after an update and can take a few minutes." = "Устанавливается движок этой версии. Это происходит один раз после обновления и может занять несколько минут.";
+"Getting this version ready for your Mac while the model loads. This happens once." = "Пока загружается модель, эта версия подготавливается для вашего Mac. Это происходит один раз.";
 "Installing faster drafter" = "Установка ускоренного драфтера";
 "Installing faster drafter..." = "Установка ускоренного драфтера...";
 "INSTALLING DRAFTER" = "УСТАНОВКА ДРАФТЕРА";

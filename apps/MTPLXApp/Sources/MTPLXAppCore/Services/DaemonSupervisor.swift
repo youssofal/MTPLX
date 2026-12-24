@@ -52,6 +52,9 @@ public enum DaemonStartupPhase: Equatable, Sendable {
     case installingDrafter
     case launching
     case waitingForOwnedHealth
+    /// The same wait, on the one start of a version that also builds its
+    /// Metal kernels.
+    case preparingForThisMac
     case rampingFans
     case warming
     case ready
@@ -1921,6 +1924,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         var sawHealthyWithUnverifiedFan = false
         var healthyUnverifiedFanSince: Date?
+        var preparesThisMac = false
         onPhase?(.waitingForOwnedHealth)
         while Date() < deadline {
             // A cancelled automatic-restart Task must relinquish the Process
@@ -1946,6 +1950,12 @@ public final class DaemonSupervisor: @unchecked Sendable {
                     )
                 }
                 throw DaemonSupervisorError.launchFailed(detail)
+            }
+            if !preparesThisMac {
+                let start = lock.withLock { activeLaunchLogStartSequence }
+                preparesThisMac = await logStore.currentSessionSnapshot(sinceSequence: start)
+                    .contains { $0.message.contains("kernels beside the load, once per Mac") }
+                if preparesThisMac { onPhase?(.preparingForThisMac) }
             }
             if let health = await healthWaitProbe(baseURL, apiKey), health.ok {
                 try checkLaunchCancellation(generation: generation, lifecycleEpoch: lifecycleEpoch)

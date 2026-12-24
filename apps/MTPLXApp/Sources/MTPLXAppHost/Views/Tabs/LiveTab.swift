@@ -409,7 +409,7 @@ struct LiveHero: View {
         case .updatingRuntime: return .updatingRuntime
         case .installingDrafter: return .installingDrafter
         case .launching: return .starting
-        case .waitingForOwnedHealth: return .waitingForServer
+        case .waitingForOwnedHealth, .preparingForThisMac: return .waitingForServer
         case .rampingFans: return .rampingFans
         case .warming: return .warming
         default: return .starting
