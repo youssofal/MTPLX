@@ -3008,7 +3008,8 @@ class V3ContinuousScheduler:
     ) -> int:
         return self.qwen4_capacity.detach_peak(slots, merged) + self._retained_extra_dense_cow_bytes_locked(merged)
 
-    def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot) -> bool:
+    def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot, *, apart: bool = False) -> bool:
+        """``apart``: the group splits up, so none of its pools grows."""
         capacity = self.qwen4_capacity
         if peak > capacity.budget_bytes:
             return False
@@ -3023,6 +3024,8 @@ class V3ContinuousScheduler:
                 + self._retained_extra_dense_cow_bytes_locked(slots)
             )
             peak = base_serial + pending * capacity.bytes_per_row
+        if not apart and capacity.saved_room(slots):
+            return capacity.growth_guard(peak, slot, saved_room=lambda: capacity.saved_room(slots))
         return capacity.growth_guard(peak, slot)
 
     def _refresh_qwen4_reservation_locked(self) -> None:
@@ -4933,7 +4936,7 @@ class V3ContinuousScheduler:
                 if need_peak > capacity.budget_bytes or (failed_live_peak is not None and need_peak >= failed_live_peak):
                     cand.reserved_tokens = old_rows
                     continue
-                if self._qwen4_growth_fits(slots, need_peak, cand):
+                if self._qwen4_growth_fits(slots, need_peak, cand, apart=True):
                     self._set_drain_owner_locked(cand, checked_epoch=self._release_epoch)
                     cand.reserved_bytes = capacity.slot_reserved_bytes(cand)
                     cand.metadata["v3_capacity_drain"] = True
@@ -5015,7 +5018,7 @@ class V3ContinuousScheduler:
         if owner is None and join_cohort is not None:
             _, _, join_peak = self._qwen4_pre_merge_join_peak_locked(join_cohort)
             peak = max(peak, join_peak)
-        if self._qwen4_growth_fits(slots, max(detach, peak), owner or growing[0]):
+        if self._qwen4_growth_fits(slots, max(detach, peak), owner or growing[0], apart=owner is not None):
             self._reserved_bytes = peak
             self._retained_extra_dense_bytes = cur_extra
             for s in growing:
@@ -5241,7 +5244,7 @@ class V3ContinuousScheduler:
                     if len(merged) <= 1:
                         break
                     detach -= victim.reserved_bytes
-                    if self._qwen4_growth_fits(slots, detach, victim):
+                    if self._qwen4_growth_fits(slots, detach, victim, apart=True):
                         break
                 return []
             self._set_drain_owner_locked(owner, resume=False, checked_epoch=self._release_epoch)
@@ -5327,6 +5330,8 @@ class V3ContinuousScheduler:
                         for s in uncancelled_in_mb:
                             s.phase = RequestPhase.DECODE_READY
                     else:
+                        # A round that stopped before anybody's rows were touched ends only whom it names.
+                        ends = getattr(exc, "slot_ids", None)
                         for s in mb.slots:
                             if s.is_terminal:
                                 self._remove_from_phase_queues_locked(s)
@@ -5343,6 +5348,9 @@ class V3ContinuousScheduler:
                                     stop_reason=StopReason.CANCELLED,
                                     now=mb_end,
                                 )
+                            elif ends is not None and s.slot_id not in ends:
+                                s.phase = RequestPhase.DECODE_READY
+                                continue
                             else:
                                 s.error = exc
                                 self._release_active_slot_locked(

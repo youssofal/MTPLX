@@ -163,6 +163,10 @@ def qwen4_paged_pool_cap(needed_pages: int, *, min_bucket: int = QWEN4_PAGED_POO
     return ((n + step - 1) // step) * step
 
 
+def _pool_cap(pages: int) -> int:
+    return qwen4_paged_pool_cap(pages) if pages else 0
+
+
 def qwen4_capacity_rows(needed: int) -> int:
     step = QWEN4_GROWTH_ROWS
     return ((needed + step - 1) // step) * step
@@ -244,6 +248,10 @@ class Qwen4BatchCapacity:
     def reserve_rows(self, needed: int) -> int:
         return qwen4_capacity_rows(max(1, int(needed)))
 
+    def saved_room(self, slots: list[Any]) -> int:
+        """Only page pools have chats in them that left."""
+        return 0
+
     def slot_reserved_bytes(self, slot: Any) -> int:
         return self.fixed_bytes + self.bytes_per_row * int(getattr(slot, "reserved_tokens", 0) or 0)
 
@@ -321,6 +329,9 @@ class HeldPools(NamedTuple):
     draft: int = 0
     streams: tuple[int, ...] = ()
     plain: tuple[int, ...] = ()
+    # Only while chats that left live in them: what the first, second or third pool takes for its streams to have
+    # so many pages, and whether it grows for them. For the thread that owns the pools.
+    room: Callable[[int, int], tuple[int, bool]] | None = None
 
 
 @dataclass(frozen=True)
@@ -421,14 +432,18 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
             seen |= keys
         return True, shared
 
-    def _paged_pool_cap(self, slots: list[Any]) -> int:
-        """Pages of a pool that holds ``slots``, rounded as ``PagedBatchedQSACache`` rounds them."""
+    def _pages(self, slots: list[Any]) -> int:
+        """Pages that ``slots`` take in one pool."""
         if not slots:
             return 0
         _, shared_pages, private_pages = self._dedup_rows(slots)
         bpp = max(1, max(4, int(self.page_size_tokens)) // 4)
         n_pad = max(0, self._effective_batch_lanes(slots) - len(slots))
-        return qwen4_paged_pool_cap(shared_pages + private_pages + -(-n_pad // bpp))
+        return shared_pages + private_pages + -(-n_pad // bpp)
+
+    def _paged_pool_cap(self, slots: list[Any]) -> int:
+        """Pages of a pool that holds ``slots``, rounded as ``PagedBatchedQSACache`` rounds them."""
+        return _pool_cap(self._pages(slots))
 
     @property
     def pool_page_bytes(self) -> int:
@@ -447,7 +462,11 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         return rows[:most], rows[most:]
 
     def pool_needs(self, slots: list[Any]) -> tuple[int, int, int]:
-        """Pages ``slots`` need: in the pool the group writes in, in the one beside it, and in the draft head's.
+        """The pools ``slots`` need: the one the group writes in, the one beside it, and the draft head's."""
+        return tuple(map(_pool_cap, self.pool_pages(slots)))
+
+    def pool_pages(self, slots: list[Any]) -> tuple[int, int, int]:
+        """Pages ``slots`` take in each of those pools.
 
         Plain streams write beside drafting ones, in a pool of their own, while at least as many draft.
         """
@@ -461,12 +480,30 @@ class Qwen4PagedCapacity(Qwen4BatchCapacity):
         if not there and (together or 2 * len(plain) > len(merging)):
             plain = set()
         pg = max(4, int(self.page_size_tokens))
-        drafts = sum(-(-rows // pg) for rows in self._drafts(merging)[0])
         return (
-            self._paged_pool_cap([s for s in merging if id(s) not in plain]),
-            self._paged_pool_cap([s for s in merging if id(s) in plain]),
-            qwen4_paged_pool_cap(drafts) if drafts else 0,
+            self._pages([s for s in merging if id(s) not in plain]),
+            self._pages([s for s in merging if id(s) in plain]),
+            sum(-(-rows // pg) for rows in self._drafts(merging)[0]),
         )
+
+    def saved_room(self, slots: list[Any]) -> int:
+        """Bytes a group of ``slots`` takes on top of ``peak``, because chats that left still live in its pools.
+
+        They are no part of ``peak``: each may be dropped, and costs nothing until a stream needs its pages. Then the
+        pool grows or they take rows of their own, whichever is less, so ask again once one of them was dropped.
+        """
+        held = self.held_pools()
+        if held.room is None:
+            return 0
+        pages = self.pool_pages(slots)
+        caps, trunk = tuple(map(_pool_cap, pages)), self.layers - self.draft_layers
+        lasting = twice = 0
+        for at, (now, cap, layers) in enumerate(zip(held, caps, (trunk, trunk, self.draft_layers))):
+            more, grows = held.room(at, pages[at])
+            lasting += layers * max(0, more - max(0, cap - now))
+            if grows:
+                twice = max(twice, now - max(caps))  # one layer of the old pool; ``peak`` has one of the new
+        return (lasting + twice) * max(4, int(self.page_size_tokens)) * self.bytes_per_row // self.layers
 
     def _own_rows(self, slots: list[Any]) -> int:
         """Rows of ``slots`` in banks of their own."""

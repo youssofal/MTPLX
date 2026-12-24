@@ -33,7 +33,7 @@ import time
 import zlib
 from pathlib import Path
 
-STEPS = ("chat", "second-turn", "tool", "tool-loop", "picture", "long-8k", "long-30k", "copy", "agents", "stop")
+STEPS = ("chat", "second-turn", "tool", "tool-loop", "picture", "long-8k", "long-30k", "keep", "kept", "copy", "agents", "stop")
 
 # What the app's command builder sets for its chat and coding clients.
 APP_ENV = {
@@ -184,6 +184,12 @@ def session(client: Client, args: argparse.Namespace, picked: tuple[str, ...], s
     for step, lines in (("long-8k", 227), ("long-30k", 850)):
         if step in picked:
             ask(step, step, [user(ledger(lines, lines * 10) + "\n\nWho sold the most crates in the first ten lines? Think briefly.")], 256)
+    kept = [user(ledger(1130, 120000) + "\n\nWho sold the most crates in the first ten lines? Think briefly.")]
+    if "keep" in picked:  # a long chat the server puts on the SSD
+        ask("keep", "kept", kept, 120)
+        time.sleep(6)
+    if "kept" in picked:  # it goes on; in a run of its own, on a server that was started since
+        ask("kept", "kept", kept + [{"role": "assistant", "content": "Ada did."}, user("And who sold the fewest?")], 200)
     if "copy" in picked:
         ask("copy", "copy", [user("Repeat this list exactly, but write Bruno as Bram.\n\n" + ledger(24, 77000))], 700)
     if "agents" in picked:

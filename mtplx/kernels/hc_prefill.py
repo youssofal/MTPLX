@@ -252,6 +252,14 @@ def _mix(up, normed, *, hc=_HC, hidden=_HIDDEN):
     )[0]
 
 
+#: Prompt forwards ask this what ran (``generation._PREFILL_CUSTOM_KERNEL_COUNTERS``).
+_STATS = {"calls": 0}
+
+
+def stats() -> dict[str, int]:
+    return dict(_STATS)
+
+
 def hc_prefill_read(owner, hyper_input):
     """Return the HC read result, or None to retain the existing eager chain.
 
@@ -306,6 +314,7 @@ def hc_prefill_read(owner, hyper_input):
     mix = nn.silu(owner.input_mix_weight_down(normed) / owner.hc_count)
     up = owner.input_mix_weight_up(mix)
     mixed_input = _mix(up, normed, hc=hc, hidden=hidden)
+    _STATS["calls"] += 1
     if not combine:
         return mixed_input
     inject = 2.0 * mx.sigmoid(owner.block_inject_weight(normed) / owner.hc_count)

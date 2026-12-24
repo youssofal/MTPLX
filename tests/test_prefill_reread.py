@@ -738,7 +738,7 @@ def _server_miss_codes() -> set[str]:
     root = Path(__file__).resolve().parents[1] / "mtplx"
     codes = {reason.value for reason in CacheMissReason}
     cold = (root / "cache_bank" / "cold_tier.py").read_text()
-    codes |= set(re.findall(r'_set_last_miss\(\s*f?"([a-z_]+)', cold))
+    codes |= set(re.findall(r'_set_last_miss\(\s*(?:\w+ or )?f?"([a-z_]+)', cold))
     codes |= set(re.findall(r'_stats\["last_miss_reason"\] = "([a-z_]+)"', cold))
     bank = (root / "session_bank.py").read_text()
     codes |= set(re.findall(r'last_miss_reason = "([a-z_]+)"', bank))
