@@ -9585,7 +9585,7 @@ def test_agent_transcript_canonicalization_drops_orphan_chitchat_assistant(legac
     assert stats.to_metrics()["transcript_canonicalized"] is True
 
 
-def test_agent_transcript_canonicalization_drops_old_history_for_simple_chitchat():
+def test_agent_transcript_canonicalization_drops_old_history_for_simple_chitchat(legacy_rewrites):
     tool_call = {
         "id": "call_read",
         "type": "function",
@@ -9620,6 +9620,39 @@ def test_agent_transcript_canonicalization_drops_old_history_for_simple_chitchat
     assert metrics["transcript_canonicalized"] is True
     assert metrics["transcript_canonical_message_chars"] < 64
     assert metrics["transcript_dropped_simple_chitchat_history_chars"] > 1_000
+
+
+@pytest.mark.parametrize("greeting", ["hello?", "Hey, how are you?", "What's up"])
+def test_a_greeting_in_a_chat_reaches_the_model_with_the_chat_before_it(monkeypatch, greeting):
+    state = _fake_state()
+    state.runtime.tokenizer = CaptureTokenizer()
+
+    def fake_run_generation(_state, _prompt_ids, **kwargs):
+        return {
+            "text": "Your cat is called Ada.",
+            "tokens": [4],
+            "stats": {**kwargs["request_observability"], "completion_tokens": 1},
+            "prompt_tokens": 3,
+            "completion_tokens": 1,
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr(openai, "_run_generation", fake_run_generation)
+    chat = [
+        {"role": "user", "content": "My cat is called Ada. Remember that."},
+        {"role": "assistant", "content": "I will."},
+        {"role": "user", "content": greeting},
+    ]
+    response = TestClient(create_app(state)).post(
+        "/v1/chat/completions",
+        headers={"x-mtplx-client": "mtplx_app", "x-mtplx-cache-mode": "bypass"},
+        json={"messages": chat, "max_tokens": 16, "stream": False},
+    )
+
+    assert response.status_code == 200
+    rendered, _ = state.runtime.tokenizer.calls[0]
+    assert [message["role"] for message in rendered][-3:] == ["user", "assistant", "user"]
+    assert "called Ada" in json.dumps(rendered)
 
 
 def test_agent_transcript_canonicalization_collapses_repeated_user_text_part():

@@ -18918,7 +18918,9 @@ def _canonicalize_agent_transcript(
             stats,
             replacement=initial_client_system_prompt,
         )
-    if not tools_active:
+    if not tools_active and _agent_steering_enabled():
+        # A greeting in the middle of a chat keeps the chat: dropping it is a
+        # legacy rewrite (#282) like the content-heuristic drops below.
         canonical = _canonicalize_simple_chitchat_history(
             canonical,
             stats,
