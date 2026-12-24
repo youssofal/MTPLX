@@ -146,9 +146,6 @@ class Step:
 
 STEPS: list[Step] = []
 
-#: Set by whoever finds macOS building this version's kernels during a start: it has kept none from an earlier one.
-first_start = False
-
 
 def add(
     name: str, order: int, run: Callable[[Any, Callable[[], bool]], bool],
