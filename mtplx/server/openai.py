@@ -45799,7 +45799,7 @@ def _build_qwen4_concurrent_coordinator(
             free_slot_state_fn=driver.free_slot_state_fn,
         )
         # The idle server proves a group's steps before there is a group.
-        _rehearsal.add(group_rehearsal.NAME, group_rehearsal.ORDER, group_rehearsal.run, group_rehearsal.name_first_steps)
+        _rehearsal.add(group_rehearsal.NAME, group_rehearsal.ORDER, group_rehearsal.run, group_rehearsal.before_first_start)
         return coord, driver
     except Exception:
         return None, None

@@ -9,8 +9,9 @@ with invented agents (``mtplx/rehearsal.py``), so a real group finds its steps r
 
 A server that is never idle proves nothing. Its first group learns its steps while it writes, which
 nobody notices, unless macOS has yet to build their kernels: on a version's first start those took
-seconds, with everybody waiting. So before that start is ready, the first groups' steps are traced for
-the kernels they need (``name_first_steps``), and macOS builds them beside the running server.
+seconds, with everybody waiting. So before that start is ready (``before_first_start``), the first
+groups' steps are traced for the kernels they need, macOS builds them beside the running server, and
+the steps of one agent are proved: a second chat beside a writing one is a group of one.
 
 The agents share one short invented prompt. A long chat is laid out by naming the same
 page of it again and again, so a rehearsal holds one small page pool, whatever length it
@@ -179,22 +180,25 @@ def _first_start(runner: Any) -> bool:
     return rehearsal.first_start or runner.native.side_by_side_count()["new_to_mac"] >= NEW_KERNELS
 
 
-def name_first_steps(state: Any) -> None:
+def before_first_start(state: Any) -> None:
     """On a version's first start, before it is ready: macOS builds the first groups' kernels from here on,
-    beside the running server. This traces eight steps and computes one short prompt."""
+    beside the running server, and the steps of one agent run, which brings the kernels a trace cannot name."""
 
     lane = _lane(state)
     if lane is None or not _first_start(lane[1]):
         return
     driver, runner, lanes, window, sampler = lane
     drafts, agent = int(getattr(state.args, "depth", None) or 3), _agent(driver)
-    for chat, agents in FIRST:
-        if agents <= lanes and chat <= window:
-            depth = driver.mtp_planner.choose_depth(agents, min(drafts, most_drafts(agents)), min_depth=1, mode_key="sampled")
+    first = [(chat, n, driver.mtp_planner.choose_depth(n, min(drafts, most_drafts(n)), min_depth=1, mode_key="sampled"))
+             for chat, n in FIRST if n <= lanes and chat <= window]
+    for chat, agents, depth in first:
+        with rehearsal.rehearsing(chat):
+            qwen4_mtp.name(*_group(driver, agent, agents, chat, sampler), depth)
+    for chat, agents, depth in first:
+        if agents == 1:
             with rehearsal.rehearsing(chat):
-                qwen4_mtp.name(*_group(driver, agent, agents, chat, sampler), depth)
-            if (chat, agents) == FIRST[0] and runner.native.side_by_side_done(0.05):
-                return  # macOS has these, so it has the others
+                _prove(*_group(driver, agent, agents, chat, sampler), depth, lambda: False)
+    runner.programs.clear()
 
 
 def _build_kernels(runner: Any, group: tuple, drafts: int, should_stop: Callable[[], bool]) -> bool:

@@ -86,20 +86,16 @@ def named(monkeypatch):
     return steps
 
 
-def test_the_first_groups_kernels_are_named_before_a_versions_first_start_is_ready(fake_engine, named) -> None:
+def test_a_versions_first_start_prepares_the_second_chat_before_it_is_ready(fake_engine, named) -> None:
     state, driver = _server(_build_mini_qwen4_lm())
-    macos = qwen4_mtp.runner_of(driver).native.macos
-    gr.name_first_steps(state)
-    assert named == []  # macOS has the kernels from an earlier start: this one is not made longer
-    macos.new_to_mac = 600
-    gr.name_first_steps(state)
-    assert len(named) == 1  # nothing to build in the first step: somebody has built them all
-    named.clear()
-    macos.busy = 100
-    gr.name_first_steps(state)
+    gr.before_first_start(state)
+    assert named == fake_engine == []  # macOS has the kernels from an earlier start: this one is not made longer
+    qwen4_mtp.runner_of(driver).native.macos.new_to_mac = 600
+    gr.before_first_start(state)
     first = {n: driver.mtp_planner.choose_depth(n, min(2, most_drafts(n)), min_depth=1, mode_key="sampled") for n in (1, 2, 3, 4)}
     assert named == [(64, rows, n, first[n]) for rows in (16_172, 300) for n in (1, 2, 3, 4)]
-    assert fake_engine == []  # traced, not run
+    # Beside a chat that writes on its own the second one is a group of one: its steps are live by now.
+    assert fake_engine == [(64, 16_172, 1, first[1])] * 3 + [(64, 300, 1, first[1])] * 3
 
 
 def test_a_request_does_not_wait_while_macos_builds_a_steps_kernels(fake_engine, named) -> None:
