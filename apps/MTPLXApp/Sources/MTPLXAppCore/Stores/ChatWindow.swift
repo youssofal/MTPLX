@@ -36,9 +36,12 @@ extension ChatMessage {
 enum ChatWindow {
     /// The messages the engine is sent. Of a question that was asked again
     /// (Retry) only the last answer goes: it was written without the others.
+    /// Older versions saved some messages without their answer's group; those
+    /// always go.
     static func sent(_ messages: [ChatMessage]) -> [ChatMessage] {
         turns(messages).filter { $0[0].leftOut == nil }.flatMap { turn in
-            turn.filter { $0.role == .user || $0.turnGroupID == turn.last?.turnGroupID }
+            let last = turn.last?.turnGroupID
+            return turn.filter { last == nil || $0.turnGroupID == nil || $0.turnGroupID == last }
         }
     }
 
