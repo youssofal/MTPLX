@@ -135,14 +135,14 @@ class TestWiring:
 
     def test_nonstream_507_records_error_receipt(self):
         src = inspect.getsource(srv)
-        # Earlier successful stop-sequence responses also use nonstream mode.
-        refusal = src.index("== 507:")
-        handler = src.rindex("except HTTPException as exc:", 0, refusal)
-        block = src[handler : src.index("finally:", refusal)]
-        assert "== 507:" in block
-        assert "_record_stream_error_metric(" in block
-        assert 'mode="nonstream"' in block
-        assert "error=exc," in block
+        handlers = (part.split("finally:")[0] for part in src.split("except HTTPException as exc:")[1:])
+        assert any(
+            "== 507:" in block
+            and "_record_stream_error_metric(" in block
+            and 'mode="nonstream"' in block
+            and "error=exc," in block
+            for block in handlers
+        )
 
 
 class TestRefusalFieldsOnRow:

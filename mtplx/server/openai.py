@@ -3575,23 +3575,46 @@ def _state_model_ref(state: Any) -> str:
     )
 
 
-def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
+def _kept_for_served_model(state: Any, name: str, resolve: Callable[[], Any]) -> Any:
+    """``resolve()``, kept on ``state`` for as long as it serves the same model.
+
+    One request asks for the model's family, contract and Qwen4 spelling some
+    sixty times, and the answers read the pack's files: sixteen parses of a
+    200 KB config.json, more work than everything else before the engine.
+    """
     descriptor = getattr(state, "backend_descriptor", None)
     if descriptor is None:
-        descriptor = descriptor_from_runtime(
-            getattr(state, "runtime", None),
-            getattr(state, "args", None),
+        return resolve()  # nothing is loaded
+    key = (
+        id(getattr(state, "runtime", None)),  # an id: this must not keep a model alive
+        descriptor,
+        _state_model_ref(state),
+        getattr(state, "model_context_window_max", None),
+    )
+    kept = getattr(state, name, None)
+    if not isinstance(kept, tuple) or kept[0] != key:
+        kept = (key, resolve())
+        setattr(state, name, kept)
+    return kept[1]
+
+
+def _backend_descriptor(state: "ServerState") -> BackendDescriptor:
+    args = getattr(state, "args", None)
+
+    def contract() -> BackendDescriptor:
+        descriptor = getattr(state, "backend_descriptor", None)
+        if descriptor is None:
+            descriptor = descriptor_from_runtime(getattr(state, "runtime", None), args)
+        return descriptor_for_model(
+            descriptor,
+            model_ref=_state_model_ref(state),
+            inspection=_state_inspection_hints(state),
         )
-    model_ref = _state_model_ref(state)
+
     # The family's contract for the model, then the lane's own depth ceiling
     # on top of it (the 35B-A3B lane drafts deeper than its family's 3).
     return with_lane_depth_ceiling(
-        descriptor_for_model(
-            descriptor,
-            model_ref=model_ref,
-            inspection=_state_inspection_hints(state),
-        ),
-        getattr(state, "args", None),
+        _kept_for_served_model(state, "_served_contract", contract), args
     )
 
 
@@ -3618,10 +3641,14 @@ def _model_family_for_state(state: "ServerState") -> str:
     same way the parent CLI's _apply_backend_serve_defaults does.
     """
     try:
-        return model_family_from_inspection(
-            _state_inspection_hints(state),
-            model_ref=_state_model_ref(state),
-            descriptor=_backend_descriptor(state),
+        return _kept_for_served_model(
+            state,
+            "_served_family",
+            lambda: model_family_from_inspection(
+                _state_inspection_hints(state),
+                model_ref=_state_model_ref(state),
+                descriptor=_backend_descriptor(state),
+            ),
         )
     except Exception:
         return "unknown"
@@ -3758,6 +3785,12 @@ def _released_qwen4_model_type_for_state(state: Any) -> str | None:
     """
     if state is None:
         return None
+    return _kept_for_served_model(
+        state, "_served_qwen4_type", lambda: _find_released_qwen4_model_type(state)
+    )
+
+
+def _find_released_qwen4_model_type(state: Any) -> str | None:
     runtime = getattr(state, "runtime", None)
     candidates: list[Any] = []
     if runtime is not None:
@@ -42851,13 +42884,12 @@ class _Qwen4BatchedExecutionDriver:
             grammar = slot_state.extra["grammar"] = grammar.build(
                 self.state.runtime.tokenizer, prompt_ids=[int(t) for t in slot.prompt_ids]
             )
-        tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
-        if grammar is not None:
-            grammar.advance(tok0)
-        slot_state.extra["pending_token"] = tok0
-        slot_state.extra["pending_token_emitted"] = True
+        # Before the first draw: what follows this list is what the penalties count as written.
         slot_state.extra["committed_tokens"] = [int(t) for t in slot.prompt_ids]
         slot_state.extra["slot_ref"] = slot
+        tok0 = int(self._sample_from_row(logits_row, slot, slot_state))
+        slot_state.extra["pending_token"] = tok0
+        slot_state.extra["pending_token_emitted"] = True
 
         if widened_last is not None:
             pw = mx.contiguous(widened_last.reshape(1, 1, -1))
@@ -42902,6 +42934,10 @@ class _Qwen4BatchedExecutionDriver:
                 else:
                     finished = False
                     stop_reason = StopReason.NONE
+        if grammar is not None:
+            finished, stop_reason = self._after_grammar(
+                slot_state, slot, (tok0,) if first_emitted else (), finished, stop_reason
+            )
 
         extra_leaves: list[Any] = []
         if pw is not None:
@@ -45539,23 +45575,30 @@ class _Qwen4BatchedExecutionDriver:
             results: list[Any] = [None] * len(order)
             for i, result in zip(order, done, strict=True):
                 slot = microbatch.slots[i]
-                results[i] = (
-                    self._after_grammar(slot_states[i], slot, result) if getattr(slot, "has_grammar", False) else result
-                )
+                if getattr(slot, "has_grammar", False):
+                    finished, stop_reason = self._after_grammar(
+                        slot_states[i], slot, result.emitted_token_ids, result.finished, result.stop_reason
+                    )
+                    if finished:
+                        result = replace(result, finished=True, stop_reason=stop_reason)
+                results[i] = result
             return results
 
     @staticmethod
-    def _after_grammar(st: Any, slot: Any, result: Any) -> Any:
-        """Tell a stream's grammar what it wrote. An answer whose grammar has nothing left to say ends here."""
+    def _after_grammar(
+        st: Any, slot: Any, said: Sequence[int], finished: bool, stop_reason: Any
+    ) -> tuple[bool, Any]:
+        """Tell a stream's grammar what it wrote, its first word or a round's.
+        An answer whose grammar has nothing left to say ends here, whole, also on the last word it may write."""
         from mtplx.engine.contracts import StopReason
 
         grammar = st.extra["grammar"]
-        grammar.advance_many(list(result.emitted_token_ids))
-        if grammar.stopped and not result.finished:
-            result = replace(result, finished=True, stop_reason=StopReason.EOS)
-        if result.finished:
+        grammar.advance_many(list(said))
+        if grammar.stopped and stop_reason != StopReason.CANCELLED:
+            finished, stop_reason = True, StopReason.EOS
+        if finished:
             slot.metadata["constraint_completed"] = grammar.completed
-        return result
+        return finished, stop_reason
 
     def free_slot_state_fn(self, slot_state: Any) -> None:
         import mlx.core as mx
@@ -59514,6 +59557,10 @@ class _BackgroundWarmup:
         self._rows_of: Callable[[int], int] | None = None
         if (rehearsed := _rehearsal_sizes(state)) is not None:
             self._rows_of, sizes = rehearsed
+            # After a fresh chat, the ones last used before this start: each opens on its own size.
+            kept = getattr(getattr(state, "session_bank_cold_tier", None), "last_lengths", None)
+            lengths = kept(model_path=str(state.runtime.model_path)) if kept is not None else ()
+            sizes = dict.fromkeys((sizes[0], *map(self._rows_of, lengths), *sizes[1:]))
             self.steps += _rehearsal_steps(state, sizes)
             if self.steps and _server_vision_spec(state) is not None:
                 # Its rounds run the same programs. What is new to it is the picture tower.

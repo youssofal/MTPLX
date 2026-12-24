@@ -611,10 +611,12 @@ def test_w1_8_session_bank_consolidation_charges_cloned_boundary_aux_bytes() -> 
         nbytes_override=200,
     )
     assert long_entry is not None
-    # Consolidated survivor retains the boundary ring AND charges its 512 bytes honestly!
+    # Consolidated survivor retains the boundary ring AND charges its 512 bytes honestly,
+    # and the 4 bytes of logits a repeat of the shorter prompt starts its answer from.
     assert 4 in long_entry.boundary_aux_state
-    assert long_entry.nbytes == 200 + 512
-    assert bank.total_nbytes == 200 + 512
+    assert long_entry.boundary_logits[0] == 4
+    assert long_entry.nbytes == 200 + 512 + 4
+    assert bank.total_nbytes == 200 + 512 + 4
 
     # When budget cannot fit the transferred ring, optional aux is omitted instead of leaking RAM!
     tight_bank = SessionBank(max_bytes=700, max_entries=8)
@@ -641,7 +643,7 @@ def test_w1_8_session_bank_consolidation_charges_cloned_boundary_aux_bytes() -> 
     )
     assert s_long is not None
     assert 4 not in s_long.boundary_aux_state
-    assert s_long.nbytes == 250
+    assert s_long.nbytes == 250 + 4  # the shorter prompt's logits fit
     assert tight_bank.total_nbytes <= 700
 
 

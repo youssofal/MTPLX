@@ -191,6 +191,22 @@ def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
     assert [bank_rows(c) for c in contexts[3:]] == [49152]
 
 
+def test_a_chat_kept_on_the_ssd_finds_its_size_ready(monkeypatch):
+    """Right after a fresh chat, before the sizes a new coding session may open on."""
+
+    from mtplx.block_draft.serve_loop import bank_rows
+
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 16384, 32768)))
+    state = make_state(FakeScheduler())
+    state.runtime.model_path = "the pack"
+    asked = []
+    state.session_bank_cold_tier = SimpleNamespace(
+        last_lengths=lambda *, model_path: asked.append(model_path) or [40_000, 900, 12_000])
+    steps = server._BackgroundWarmup(state, {}, [1]).steps
+    assert [s["rows"] for s in steps if s["kind"] == "rehearsal"] == [2048, 49152, 16384, 32768]
+    assert asked == ["the pack"]
+
+
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):
     monkeypatch.setattr(rehearsal, "STEPS", [])
     rehearsal.add("later", 20, lambda state, stop: True)
@@ -300,3 +316,21 @@ def test_a_prompt_of_any_short_length_asks_for_the_same_kernels(monkeypatch):
         assert ask(4) != ask(8) and "ROWS = 8u" in ask(8)[0][1]  # a round keeps its own
     finally:
         qsa_rows_attend._scores_kernel.cache_clear(), qsa_rows_attend._values_kernel.cache_clear()
+
+
+def test_a_prompt_step_without_tensor_units_counts_what_ran(monkeypatch):
+    """On M1 to M4 the prompt runs the kernels every Mac has. Each request was marked a fallback there."""
+
+    from mtplx import generation
+    from mtplx.kernels import gdn_prefill_prework as prework
+
+    monkeypatch.setattr(prework, "_kernel", lambda: lambda **call: [mx.zeros(s) for s in call["output_shapes"]])
+    coverage = generation._PrefillCoverage()
+    with mx.stream(mx.cpu), coverage.forward():
+        pass
+    assert (coverage.native_steps, coverage.total_steps) == (0, 1)
+    with mx.stream(mx.cpu), coverage.forward():
+        prework.gdn_prefill_prework(
+            mx.zeros((1, 32, 8192), mx.bfloat16), mx.zeros((1, 3, 8192), mx.bfloat16), mx.zeros((8192, 4), mx.bfloat16), 1.0)
+    assert (coverage.native_steps, coverage.total_steps) == (1, 2)
+    assert coverage.routes["custom_kernel_chunks"]["gdn_prefill_prework"] == 1

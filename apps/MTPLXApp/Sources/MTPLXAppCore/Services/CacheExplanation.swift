@@ -211,7 +211,7 @@ public enum CacheExplanation {
             // A conversation on the SSD shares the start, but its checkpoint
             // lies before the point the saved state already reaches.
             return tr("The copy in memory was as good as the one on the SSD")
-        case "ssd_prefix_no_recurrent_boundary":
+        case "ssd_prefix_no_recurrent_boundary", "ssd_rejected_exact_no_interior_boundary":
             // An older conversation on the SSD shares the start, but has no
             // saved checkpoint inside the shared part to resume from.
             return bankSentence("no_snapshot_coverage")

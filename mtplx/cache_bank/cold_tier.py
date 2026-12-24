@@ -3202,6 +3202,23 @@ class SessionBankColdTier:
         )
         return int(meta["prefix_len"]) if meta is not None else 0
 
+    def last_lengths(self, *, model_path: str, limit: int = 3) -> list[int]:
+        """Tokens in the conversations last used with this model, the newest first, each
+        once, from the manifest alone; [] when there is none or it cannot be read."""
+        if self.mode in {"off", "write-only"}:
+            return []
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT MAX(prefix_len) FROM entries WHERE model_path = ? AND format_version = ? "
+                    "GROUP BY COALESCE(session_id, entry_id) ORDER BY MAX(last_access_s) DESC LIMIT ?",
+                    (str(model_path), COLD_TIER_FORMAT_VERSION, int(limit)),
+                ).fetchall()
+            return [int(row[0]) for row in rows]
+        except Exception as exc:
+            logger.warning("SessionBank SSD length probe failed: %s: %s", type(exc).__name__, exc)
+            return []
+
     def session_streams(
         self,
         session_id: str,

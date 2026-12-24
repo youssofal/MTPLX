@@ -378,6 +378,23 @@ def test_a_chat_is_written_to_the_ssd_from_its_pages_one_layer_at_a_time(driver)
     assert group.total_live_pages == 12
 
 
+def test_a_chat_that_waits_for_its_write_is_written_though_the_group_took_the_pages(driver) -> None:
+    from mtplx import session_bank
+    from mtplx.cache_bank.codec import TreeCodec
+
+    for sid in (1, 2):
+        driver.arrive(sid, 3000)
+    driver._sync_active_cohort((1, 2))
+    driver._retain_cohort((1,), park=True)
+    view = session_bank._held_for_writing(driver._slot_single_caches.pop(2))
+    pool = driver._active_cache[0]
+    pool._make_room(pool.free_pages + 1)
+    assert type(view.states[0]) is q4.QSACache
+    ours, plain = TreeCodec(block_size=256), TreeCodec(block_size=256)
+    want = session_bank.snapshot_cache_lazy_hybrid(_context(3000, 2))
+    assert ours.encode(view.states) == plain.encode(want.states) and dict(ours.tensors) == dict(plain.tensors)
+
+
 def test_a_cancelled_or_forgotten_chat_frees_its_pages_at_once(driver) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 1000)
@@ -620,3 +637,37 @@ def test_joins_and_leaves_of_a_wide_group_take_no_new_memory(driver) -> None:
         driver._live_slots[sid].verify_width = 4
     driver._sync_active_cohort(ids[:8])
     assert bank()[:, 0].tolist() == list(ids[:8])
+
+
+def test_a_full_free_list_keeps_the_memory_the_next_round_needs() -> None:
+    """Every round writes the group's state into new arrays and frees the old ones. MLX hands them back to
+    macOS while its free list is full, so each round would wait for new memory."""
+
+    mb = 1 << 20
+
+    def from_the_list(room: bool) -> list[int]:
+        mx.clear_cache()
+        old = [mx.zeros((n, mb), dtype=mx.uint8) for n in (3, 5, 6, 7, 9, 10)]  # sizes nobody asks for again
+        mx.eval(old)
+        del old
+        state, taken = [mx.zeros((4, mb), dtype=mx.uint8) for _ in range(4)], []
+        mx.eval(state)
+        for _ in range(4):
+            if room:
+                q4.free_list_room(16 * mb)
+            before = mx.get_cache_memory()
+            new = [a + 1 for a in state]
+            mx.eval(new)
+            taken.append((before - mx.get_cache_memory()) // mb)
+            state = new
+        return taken
+
+    limit = mx.set_cache_limit(40 * mb)
+    try:
+        assert from_the_list(room=False)[-1] < 16
+        assert from_the_list(room=True)[1:] == [16, 16, 16]
+        q4.free_list_room(400 * mb)  # more than the list may hold: it stays as it is
+        assert mx.get_cache_memory() >= 16 * mb and mx.set_cache_limit(40 * mb) == 40 * mb
+    finally:
+        mx.set_cache_limit(limit)
+        mx.clear_cache()
