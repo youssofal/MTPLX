@@ -52,8 +52,11 @@ from mtplx.kernels import (
     nemochonk_lm_head as nc_lm,
     nemochonk_moe as nc_moe,
 )
+from mtplx.kernels.one_read_rows import _generation
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+#: M1 and M2 keep MLX's product, whose bits differ there.
+OLDER_GPU = (_generation() or 0) < 15
 V3_KERNEL_DIR = REPO_ROOT / "native" / "kernels" / "v3"
 GPU_LOCK_PATH = Path.home() / ".mtplx" / "locks" / "gpu-model.lock"
 
@@ -479,6 +482,18 @@ def test_gdp_householder_h3_order_rollback_prefill_and_fused_step(dtype: mx.Dtyp
     assert res["state_snapshots"].shape == (1, 5, 24, 64, 128)
     assert res["conv_history"].shape == (1, 7, c_qkv_full)
     assert not bool(mx.any(mx.isnan(res["out"])))
+
+    # A wide copy round is one launch and equals the same rows taken four at a time.
+    wide = _rng_mx(rng, (1, nc_gdp.VERIFY_ROWS, c_tot_full), dtype, scale=0.4)
+    rest = (conv_w_full, a_log_full, dt_b_full, nw_full)
+    before = nc_gdp.route_counters()["gdp_verify"]
+    one = nc_gdp.gdp_fused_step(wide, conv_st_full, s0_full, *rest, capture_rollback=True)
+    assert nc_gdp.route_counters()["gdp_verify"] == before + 1
+    first = nc_gdp.gdp_fused_step(wide[:, :4], conv_st_full, s0_full, *rest)
+    second = nc_gdp.gdp_fused_step(wide[:, 4:], first["conv_state_out"], first["s_out"], *rest)
+    parts = mx.concatenate([first["out"], second["out"]], axis=1)
+    assert mx.array_equal(one["out"].view(mx.uint16), parts.view(mx.uint16)).item()
+    assert mx.array_equal(one["s_out"], second["s_out"]).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
@@ -1638,6 +1653,7 @@ def test_verify_ffn_matches_rotated_split_projections(dtype: mx.Dtype, bits: int
     from mtplx.models.nemochonk import NemoChonkDenseFFN, clamped_relu2
     from mtplx.quant_hadamard import HadamardRotatedQuantizedLinear
 
+    assert nemochonk_trunk.prove(dtype, bits) == ()
     mx.random.seed(393)
     ffn = NemoChonkDenseFFN(3072, 4096)
     for attr in ("w1", "w2"):
@@ -1646,31 +1662,192 @@ def test_verify_ffn_matches_rotated_split_projections(dtype: mx.Dtype, bits: int
         q = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=bits)
         signs = mx.where(mx.arange(linear.weight.shape[1]) % 3 == 0, -1, 1).astype(mx.int8)
         setattr(ffn, attr, HadamardRotatedQuantizedLinear(q, signs=signs))
-    for rows in (1, 3, 4, 6, 16):
+    layer = ffn.w1
+    for rows in (*range(1, 9), 16):
         x = mx.random.normal((1, rows, 3072)).astype(dtype)
-        if rows == 3:
-            layer = ffn.w1
-            with row_stable_verify(True):
-                assert not nemochonk_trunk.supported(
+        for greedy in (False, True):
+            with row_stable_verify(greedy):
+                assert nemochonk_trunk.supported(
                     x, layer.weight, layer.scales, layer.biases, layer.group_size, bits, layer.mode
-                )
-        expected = ffn.w2(clamped_relu2(ffn.w1(x)))
+                ) == (rows in nemochonk_trunk.FASTER[bits] and not greedy and not OLDER_GPU)
         before = nc_moe.route_counters()["clamped_relu2_h32"]
         result = ffn(x)
-        mx.eval(result, expected)
         assert nc_moe.route_counters()["clamped_relu2_h32"] == before + 1
-        assert mx.array_equal(result.view(mx.uint16), expected.view(mx.uint16)).item()
+        expected = ffn.w2(clamped_relu2(ffn.w1(x)))
+        assert mx.array_equal(result.view(mx.uint16), expected.view(mx.uint16)).item(), rows
 
 
-def test_nano_smode_compiled_verify_keeps_rotated_bare_head(monkeypatch: pytest.MonkeyPatch) -> None:
+def _same_bits(a: mx.array, b: mx.array) -> bool:
+    return mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+
+
+def _largest_gap(a: mx.array, b: mx.array) -> float:
+    """Largest difference relative to the rms. Half a BF16 step of a value of three rms is 0.008."""
+    a, b = a.astype(mx.float32), b.astype(mx.float32)
+    return (mx.abs(a - b).max() / mx.sqrt(mx.mean(b**2))).item()
+
+
+@pytest.fixture
+def nano_bytes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """The dense module as a process sees it that was started with the byte path switched on."""
+    from mtplx.kernels import launch_cuts, nemochonk_trunk
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+nemochonk_bytes")
+    monkeypatch.setenv("MTPLX_KERNEL_SELFCHECK_CACHE_PATH", str(tmp_path / "checks.json"))
+    monkeypatch.setattr(nemochonk_trunk, "_PROVEN", set())
+    monkeypatch.setattr(nemochonk_trunk, "_generation", lambda: 17)
+    nemochonk_trunk.prove.cache_clear()
+    yield nemochonk_trunk
+    nemochonk_trunk.prove.cache_clear()
+
+
+@pytest.mark.skipif(OLDER_GPU, reason="M1 and M2 never run it")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_one_pass_multiplies_match_stock_at_every_width(dtype: mx.Dtype, bits: int) -> None:
+    """Ordinary cores: MLX's bits for two to eight rows, and the same bits for a row on its own."""
+    from mtplx.kernels import nemochonk_trunk as trunk
+
+    assert trunk.prove(dtype, bits) == ()
+    rng = np.random.default_rng(bits)
+    gate = _rng_mx(rng, (96, 3072), dtype)
+    for k, n in ((3072, 18432), (3072, 768), (768, 3072), (12288, 3072)):
+        w, s, b = mx.quantize(_rng_mx(rng, (n, k), dtype), group_size=64, bits=bits)
+        x8 = _rng_mx(rng, (1, 8, k), dtype)
+        product = lambda x: trunk.affine(x, w, s, b, bits, (x, gate) if n == 18432 else None)
+        alone = [mx.concatenate(outs, axis=1) for outs in zip(*(product(x8[:, r : r + 1]) for r in range(8)))]
+        for rows in range(1, 9):
+            x = x8[:, :rows]
+            out = product(x)
+            assert all(_same_bits(got, one[:, :rows]) for got, one in zip(out, alone)), (k, n, rows)
+            stock = mx.quantized_matmul(x, w, s, b, transpose=True, group_size=64, bits=bits)
+            assert rows == 1 or _same_bits(out[0], stock), (k, n, rows)
+            assert len(out) == 1 or not 2 <= rows <= 5 or _same_bits(out[1], x @ gate.T), rows
+
+
+@pytest.mark.skipif(not nax_detect.nax_available(), reason="M1 to M4 have no tensor units")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_tensor_units_round_like_the_ordinary_cores_at_every_width(dtype: mx.Dtype, bits: int, nano_bytes) -> None:
+    """One read of the weights in whole numbers: the ordinary answer within a rounding step, a row's bits the same alone or in company."""
+    from mtplx.attention_context import row_stable_verify
+    from mtplx.kernels import launch_cuts
+    from mtplx.quant_hadamard import fwht_block
+
+    trunk = nano_bytes
+    assert trunk.prove(dtype, 4) == trunk.prove(dtype, 8) == ()
+    assert launch_cuts.report()[trunk.BYTES]["proven"] is True
+    rng = np.random.default_rng(40 + bits)
+    for k, n in ((3072, 18432), (3072, 768), (768, 3072), (12288, 3072)):
+        w, s, b = mx.quantize(_rng_mx(rng, (n, k), dtype), group_size=64, bits=bits)
+        signs = mx.array(rng.choice((-1, 1), k).astype(np.int8))
+        x16 = _rng_mx(rng, (1, 16, k), dtype) * mx.array([1, 40, 0.02, 1, 1, 0, 1, 1] * 2, dtype).reshape(1, 16, 1)
+        x16[0, 3, 5] = 900  # one value far above the rest of its group
+        x8 = x16[:, :8]
+        alone = mx.concatenate([trunk.project(trunk.rotate(x16[:, r : r + 1], signs, bits), w, s, b, bits)[0] for r in range(16)], axis=1)
+        for rows in (*range(1, 9), 9, 12, 16, 17):
+            for greedy in (False, True):  # one row is cheaper in MLX; temperature 0 must repeat the bits of one-word steps
+                with row_stable_verify(greedy):
+                    assert trunk.supported(mx.zeros((1, rows, k), dtype), w, s, b, 64, bits, "affine") == (1 < rows <= 16 and not greedy)
+            if rows <= 16:
+                out = trunk.project(trunk.rotate(x16[:, :rows], signs, bits), w, s, b, bits)[0]
+                assert _same_bits(out, alone[:, :rows]), (k, n, rows)
+        halves = [trunk.affine(fwht_block(x, 32, signs), w, s, b, bits)[0] for x in (x8, x16[:, 8:])]
+        ordinary = mx.concatenate(halves, axis=1)
+        assert max(_largest_gap(alone[:, r], ordinary[:, r]) for r in range(16) if r % 8 != 5) < 0.03, (k, n)
+        assert not alone[:, 5::8].any().item()
+        # Two inputs in one launch, and the feed-forward activation on the way in.
+        pair = trunk.rotate_pair((x8, signs, bits), (x8[:, ::-1], signs, 12 - bits))
+        single = trunk.rotate(x8, signs, bits), trunk.rotate(x8[:, ::-1], signs, 12 - bits)
+        assert all(mx.array_equal(a, b).item() for two, one in zip(pair, single) for a, b in zip(two, one))
+        squared, = trunk.turn((x8, signs, bits), square=True)
+        ordinary = trunk.affine(nc_moe.clamped_relu2_h32(x8, signs), w, s, b, bits)[0]
+        out = trunk.project(squared, w, s, b, bits)[0]
+        assert max(_largest_gap(out[:, r], ordinary[:, r]) for r in range(8) if r != 5) < 0.03, (k, n)
+    x8[0, 2, 7] = mx.nan
+    broken = trunk.project(trunk.rotate(x8, signs, bits), w, s, b, bits)[0]
+    assert mx.isnan(broken).all(axis=-1).tolist() == [[r == 2 for r in range(8)]]
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_eight_bit_float_layers_read_their_weights_once(dtype: mx.Dtype) -> None:
+    """Optimized-Quality's shared experts and dense layers, with MLX's bits at two to eight rows."""
+    from mtplx.kernels import nemochonk_trunk as trunk
+    from mtplx.models.nemochonk import NemoChonkMXFP8Linear
+
+    assert trunk.prove(dtype, "fp8") == ()
+    rng = np.random.default_rng(88)
+    layer = NemoChonkMXFP8Linear(3072, 512, dynamic_act=False)
+    codes = rng.integers(0, 127, (512, 3072)) | rng.integers(0, 2, (512, 3072)) << 7
+    layer.weight = mx.array(codes.astype(np.uint8)).view(mx.uint32)
+    layer.scales = mx.array(rng.integers(112, 120, (512, 96)).astype(np.uint8))
+    for rows in range(1, 9):
+        x = _rng_mx(rng, (1, rows, 3072), dtype)
+        assert trunk.supported(x, layer.weight, layer.scales, None, 32, 8, "mxfp8") == (rows in trunk.FASTER["fp8"] and not OLDER_GPU)
+        stock = mx.quantized_matmul(x, layer.weight, layer.scales, None, transpose=True, group_size=32, bits=8, mode="mxfp8")
+        assert _same_bits(layer(x), stock), rows
+        assert OLDER_GPU or rows == 1 or _same_bits(trunk.fp8(x, layer.weight, layer.scales), stock), rows
+
+
+@pytest.mark.parametrize("wrong", [("affine", 6), ("bytes", 16)])
+def test_a_multiply_that_fails_its_load_check_is_never_used(wrong: tuple[str, int], monkeypatch: pytest.MonkeyPatch, nano_bytes) -> None:
+    trunk = nano_bytes
+    monkeypatch.setattr(trunk, "nax_available", lambda: wrong[0] == "bytes")
+    monkeypatch.setattr(trunk, "_error", lambda kind, dtype, bits, rows, k: float((kind, rows) == wrong))
+    failed = trunk.prove(mx.float16, 4)
+    assert len(failed) == 1 and failed[0].startswith("%s at %d rows" % wrong)
+    assert not trunk.in_bytes(mx.float16, 4) and ("affine", mx.float16, 4, 5) in trunk._PROVEN
+    assert (("affine", mx.float16, 4, 6) in trunk._PROVEN) == (wrong[0] == "bytes")
+
+
+def test_tensor_units_wait_for_their_switch(monkeypatch: pytest.MonkeyPatch, nano_bytes) -> None:
+    from mtplx.kernels import launch_cuts
+
+    monkeypatch.setattr(nano_bytes, "_error", lambda *of: 0.0)
+    monkeypatch.delenv(launch_cuts.ENV)
+    assert nano_bytes.prove(mx.bfloat16, 4) == ()
+    assert not any(kind == "bytes" for kind, *_ in nano_bytes._PROVEN)
+    assert launch_cuts.report()[nano_bytes.BYTES]["default"] is False
+
+
+def test_m1_and_m2_keep_their_own_multiply(monkeypatch: pytest.MonkeyPatch, nano_bytes) -> None:
+    """MLX adds up in another order there, so the one-read kernels would change an answer; nothing else may switch them on."""
+    monkeypatch.setenv("MTPLX_OLDER_GPU_KERNELS", "0")
+    monkeypatch.setattr(nano_bytes, "nax_available", lambda: False)
+    for generation in (13, 14, None):
+        monkeypatch.setattr(nano_bytes, "_generation", lambda: generation)
+        nano_bytes.prove.cache_clear()
+        assert nano_bytes.prove(mx.float16, 4) == nano_bytes.prove(mx.float16, "fp8") == () and not nano_bytes._PROVEN
+
+
+def test_a_pack_checks_every_number_format_it_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mtplx.kernels import nemochonk_trunk
+    from mtplx.models import nemochonk as nc
+
+    class Pack(nc.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            q = nc.nn.QuantizedLinear(64, 32, bias=False, group_size=64, bits=4)
+            q.scales, q.biases = q.scales.astype(mx.float16), q.biases.astype(mx.float16)
+            self.head = nc.HadamardRotatedQuantizedLinear(q, signs=mx.ones((64,), mx.int8))
+            self.indexer = nc.NemoChonkMXFP8Linear(64, 32)
+
+    seen = []
+    monkeypatch.setattr(nc, "_gpu_metal_active", lambda: True)
+    monkeypatch.setattr(nemochonk_trunk, "prove", lambda dtype, bits: seen.append((dtype, bits)) or ())
+    nc.Model._prove_trunk_kernels(Pack())
+    assert len(seen) == 2 and set(seen) == {(mx.float16, 4), (mx.float16, "fp8")}
+
+
+def test_nano_compiled_verify_reads_the_rotated_head_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the target call with the shipping H32 Q4 head and no model load."""
     from types import SimpleNamespace
-    from mtplx.attention_context import attention_phase, row_stable_verify
     from mtplx.kernels import nemochonk_trunk
     from mtplx.models import nemochonk as nc
 
     rng = np.random.default_rng(381)
     dtype = mx.bfloat16 if nax_detect.nax_available() else mx.float16
+    assert nemochonk_trunk.prove(dtype, 4) == ()
     w, s, b = mx.quantize(_rng_mx(rng, (64, 3072), dtype), group_size=64, bits=4)
     q = SimpleNamespace(weight=mx.tile(w, (4096, 1)), scales=mx.tile(s, (4096, 1)),
                         biases=mx.tile(b, (4096, 1)), bits=4, mode="affine", group_size=64)
@@ -1678,8 +1855,7 @@ def test_nano_smode_compiled_verify_keeps_rotated_bare_head(monkeypatch: pytest.
     head = nc.HadamardRotatedQuantizedLinear(q, signs=signs)
     mx.eval(head.parameters())
     model = SimpleNamespace(model=lambda x, **kw: x, lm_head=head,
-                            args=SimpleNamespace(unemb_logits_in_fp32=True),
-                            _smode_config=nc.NemoChonkSModeConfig(verify_affine_head=True))
+                            args=SimpleNamespace(unemb_logits_in_fp32=True))
     x = _rng_mx(rng, (1, 3, 3072), dtype)
     seen = []
     project = nemochonk_trunk.project
@@ -1689,15 +1865,6 @@ def test_nano_smode_compiled_verify_keeps_rotated_bare_head(monkeypatch: pytest.
         return project(*args, **kw)
 
     monkeypatch.setattr(nemochonk_trunk, "project", record)
-    with attention_phase("decode_verify"):
-        assert nc._smode_verify_head(head, mx.zeros((1, 5, 3072), dtype)) is None
-        with row_stable_verify(True):
-            assert nc._smode_verify_head(head, x) is None
-        expected = head(x).astype(mx.float32)
-        verify = mx.compile(lambda h: nc.Model.__call__(model, h, capture_rollback=True))
-        actual = verify(x)
-        assert mx.array_equal(actual, expected).item()
-        if nax_detect.nax_available() and nemochonk_trunk._tested_gpu():
-            assert seen == [(262144, 384)]
-    with attention_phase("prefill"):
-        assert nc._smode_verify_head(head, x) is None
+    verify = mx.compile(lambda h: nc.Model.__call__(model, h, capture_rollback=True))
+    assert mx.array_equal(verify(x), head(x).astype(mx.float32)).item()
+    assert seen == ([] if OLDER_GPU else [(262144, 384)])
