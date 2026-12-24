@@ -145,3 +145,23 @@ def test_the_recorder_writes_what_the_start_reads(tmp_path, monkeypatch) -> None
     monkeypatch.setattr(kp, "texts_file", lambda _model: tmp_path / "kernels" / "tiny.xz")
     path = recorder["pack"]("a pack", [str(tmp_path / "notes.jsonl")])
     assert list(kp.read(path)) == [[0, ["vn_copyfloat32float32"], None], [math_mode, names, text], [math_mode, names, wider]]
+
+
+def test_a_download_builds_the_kernels_of_the_pack_it_fetches(monkeypatch, capsys, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    import mtplx.hf_loader as hf_loader
+    from mtplx.commands import public
+
+    asked = []
+    monkeypatch.setattr(kp, "begin", lambda path, threads: asked.append((path, threads)))
+
+    def pull(model, *, progress_callback, **_):
+        progress_callback({"event": "start", "path": str(tmp_path)})
+        progress_callback({"event": "complete", "path": str(tmp_path)})
+        return {"repo_id": model, "path": str(tmp_path), "size_bytes": 1, "validation": {"ok": True}}
+
+    monkeypatch.setattr(hf_loader, "pull_model", pull)
+    public.cmd_pull_public(SimpleNamespace(model="somebody/a-pack", progress_json=True, json=False))
+    assert asked == [(str(tmp_path), 2)] * 2
+    assert [json.loads(line)["event"] for line in capsys.readouterr().out.splitlines()][:3] == ["resolving", "start", "complete"]

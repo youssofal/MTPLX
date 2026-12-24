@@ -262,7 +262,8 @@ def model_of(argv: Sequence[str]) -> str | None:
     return None
 
 
-def begin(model_path: Path | str | None, say: Callable[[str], None] = lambda line: None) -> threading.Thread | None:
+def begin(model_path: Path | str | None, say: Callable[[str], None] = lambda line: None,
+          threads: int = THREADS) -> threading.Thread | None:
     """Start building, once a process and before the engine starts to watch what is made. Returns at
     once and never raises: a kernel that is not ready in time is built where it is needed, as ever."""
 
@@ -284,7 +285,7 @@ def begin(model_path: Path | str | None, say: Callable[[str], None] = lambda lin
             seen = note.exists()
             if not seen:
                 say("Building this version's Metal kernels beside the load, once per Mac")
-            made = build(metal, read(path), seen=seen)
+            made = build(metal, read(path), threads, seen)
             if not made["known"]:
                 say(f"Metal kernels built in {made['seconds']:.0f} s")
                 note.parent.mkdir(parents=True, exist_ok=True)
