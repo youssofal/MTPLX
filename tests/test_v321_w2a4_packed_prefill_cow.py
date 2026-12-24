@@ -1420,9 +1420,10 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
 
     emitted_logits: dict[int, mx.array] = {}
 
-    def _fake_emit_first_token(**kw: Any) -> V3PrefillStepResult:
+    def _fake_prompt_end(**kw: Any):
         sid = int(kw["slot"].slot_id)
         emitted_logits[sid] = kw["logits_last"]
+        yield
         return V3PrefillStepResult(
             tokens_consumed=int(kw["tokens_consumed"]),
             done_prefill=True,
@@ -1430,7 +1431,7 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
             finished=False,
         )
 
-    drv._emit_prefill_first_token = _fake_emit_first_token
+    drv._prompt_end = _fake_prompt_end
 
     slots = [_make_dummy_slot(i, prompts[i]) for i in range(4)]
     states = [

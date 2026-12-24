@@ -42784,7 +42784,13 @@ class _Qwen4BatchedExecutionDriver:
         if callable(record_fn):
             record_fn(tokens)
 
-    def _emit_prefill_first_token(
+    def _emit_prefill_first_token(self, **end: Any) -> Any:
+        """The end of one prompt: its first word, then its save."""
+        from mtplx.batching.layer_slices import run_to_end
+
+        return run_to_end(self._prompt_end(**end))
+
+    def _prompt_end(
         self,
         *,
         slot: Any,
@@ -42799,6 +42805,7 @@ class _Qwen4BatchedExecutionDriver:
         compute_start_s: float | None = None,
         non_compute_elapsed_s: float = 0.0,
     ) -> Any:
+        """Yields once when the first word is out. What follows saves the prompt and takes longer."""
         import mlx.core as mx
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.engine.contracts import StopReason
@@ -42860,6 +42867,7 @@ class _Qwen4BatchedExecutionDriver:
                 else:
                     finished = False
                     stop_reason = StopReason.NONE
+        yield
 
         extra_leaves: list[Any] = []
         if pw is not None:
@@ -44073,7 +44081,7 @@ class _Qwen4BatchedExecutionDriver:
         """One forward for the next tokens of these prompts. A single one is read like a lone prompt."""
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
-        from mtplx.batching.layer_slices import sliced_by
+        from mtplx.batching.layer_slices import run_to_end, sliced_by
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.models.qwen4_exp import PackedPrefillSpan
 
@@ -44213,6 +44221,7 @@ class _Qwen4BatchedExecutionDriver:
         if packed_eval_leaves:
             mx.eval(*packed_eval_leaves)
 
+        ends: dict[int, Any] = {}
         for idx_i, item in enumerate(compute_items):
             sid = item["sid"]
             slot = item["slot"]
@@ -44246,7 +44255,7 @@ class _Qwen4BatchedExecutionDriver:
                                     0, max(0, int(slot.prompt_len) - 1) - int(final_mtp_off)
                                 )
                             self._set_slot_mtp_position_base(sid, mtp_cache, final_base)
-                    results[sid] = self._emit_prefill_first_token(
+                    end_of_prompt = self._prompt_end(
                         slot=slot,
                         slot_state=slot_state,
                         logits_row=logits_i[0, -1, :],
@@ -44259,6 +44268,8 @@ class _Qwen4BatchedExecutionDriver:
                         compute_start_s=compute_start_s,
                         non_compute_elapsed_s=item["restore_s"],
                     )
+                    next(end_of_prompt)
+                    ends[sid] = end_of_prompt
                     continue
                 mid_bank = slot_state.extra.get("session_bank")
                 mid_extra_eval: list[Any] = []
@@ -44296,6 +44307,11 @@ class _Qwen4BatchedExecutionDriver:
                 )
             except Exception as exc:
                 # The shared part is over. This prompt's sampler, checkpoint, client or save is its own.
+                results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
+        for sid, end_of_prompt in ends.items():  # Everybody has a first word. Now the saves.
+            try:
+                results[sid] = run_to_end(end_of_prompt)
+            except Exception as exc:
                 results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
         return results
 

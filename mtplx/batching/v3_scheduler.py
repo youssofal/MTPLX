@@ -4325,9 +4325,12 @@ class V3ContinuousScheduler:
         slot.warm_followup_hint = warm
 
     def _eff_rem_locked(self, slot: V3Slot) -> int:
+        """Tokens ``slot`` has yet to read. A chunk under way counts as half read, so only a much shorter prompt goes in between."""
+        left = slot.remaining_prefill_tokens
         if not slot.prefill_chunks_run and slot.known_uncached_tokens is not None:
-            return slot.known_uncached_tokens
-        return slot.remaining_prefill_tokens
+            left = slot.known_uncached_tokens
+        read = self._read_of_locked(slot)
+        return left if read is None else left - min(left, read.tokens) // 2
 
     def _eff_prio_locked(self, slot: V3Slot) -> int:
         return (
