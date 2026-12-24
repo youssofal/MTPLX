@@ -109,6 +109,7 @@ DEFAULT_ON = frozenset(
         "moe_prefill_combine",
         "moe_one_row",
         "moe_shared",
+        "one_read_group",
         "one_read_rows",
         "recurrent_projections",
         "qsa_block_topk",
@@ -485,6 +486,7 @@ HOMES = (
     "mtplx.kernels.moe_grouped_verify",
     "mtplx.kernels.moe_wide",
     "mtplx.kernels.nax_codes",
+    "mtplx.kernels.one_read_group",
     "mtplx.kernels.qsa_group_attend",
     "mtplx.kernels.kv_int8_nax_attend",
 )

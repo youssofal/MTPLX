@@ -9,8 +9,14 @@ import numpy as np
 import pytest
 
 from mtplx.engine.site import ReplaySite
-from mtplx.kernels import qsa_rows_attend, qwen4_qproduct
+from mtplx.kernels import one_read_group, qsa_rows_attend, qwen4_qproduct
 from mtplx.models import qwen4_exp as q4
+
+
+@pytest.fixture(autouse=True)
+def _only_the_kernels_under_test(monkeypatch):
+    """``one_read_group`` is on by default and has tests of its own (``test_one_read_group.py``)."""
+    monkeypatch.setattr(one_read_group, "available", lambda: False)
 
 
 def _plans(site: ReplaySite, monkeypatch) -> None:
