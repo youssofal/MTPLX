@@ -59866,6 +59866,8 @@ class _BackgroundWarmup:
     """
 
     MAX_RESUBMITS = 8
+    #: Rows of the longest chat it proves unasked; follow() goes on from there with a chat that does.
+    LONGEST_REHEARSAL = 131072
 
     def __init__(
         self,
@@ -59880,8 +59882,12 @@ class _BackgroundWarmup:
         # a compile here could not yield to the first request.
         self.steps: list[dict[str, Any]] = []
         self._rows_of: Callable[[int], int] | None = None
+        longer: list[int] = []
         if (rehearsed := _rehearsal_sizes(state)) is not None:
             self._rows_of, sizes = rehearsed
+            rows = max(sizes)
+            while rows < (rows := self._rows_of(rows)) <= self.LONGEST_REHEARSAL:
+                longer.append(rows)
             # After a fresh chat, the ones last used before this start: each opens on its own size.
             kept = getattr(getattr(state, "session_bank_cold_tier", None), "last_lengths", None)
             lengths = kept(model_path=str(state.runtime.model_path)) if kept is not None else ()
@@ -59894,6 +59900,8 @@ class _BackgroundWarmup:
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
         ]
+        # Few chats open this long, and each size takes gigabytes for a moment: after all the rest.
+        self.steps += _rehearsal_steps(state, [rows for rows in longer if rows not in sizes])
         for ctx in _warmup_ladder_contexts(state):
             self.steps.append(
                 {
@@ -60164,6 +60172,9 @@ class _BackgroundWarmup:
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
             return bool(lane.run(self.state, stop.is_set))
         rows, splice = int(step["rows"]), None
+        if not _rehearsal_steps(self.state, [rows]):  # the plan is as old as the start
+            step["error"] = "the Mac has no room for a chat of this size now"
+            return False
         # Nano reads this prompt itself, in pieces of up to 256: a short and a long one, and
         # past 2,048 tokens in the other kind of attention. The 35B lays out its own.
         prompt = _rehearsal.invented_tokens(300 if rows <= 2048 else 2048 + 300)
@@ -60179,6 +60190,8 @@ class _BackgroundWarmup:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
             )
+        if rows > 32768:  # gigabytes the next message has no use for
+            _release_allocator_pool()
         step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
         if rehearsal.context and not rehearsal.held:
             step["error"] = "this model's memory cannot be laid out for a longer chat"

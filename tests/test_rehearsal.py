@@ -230,6 +230,7 @@ def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
     from mtplx.block_draft.serve_loop import bank_rows
 
     contexts = []
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
     monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 16384, 32768)))
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
 
@@ -264,9 +265,41 @@ def test_a_chat_kept_on_the_ssd_finds_its_size_ready(monkeypatch):
     asked = []
     state.session_bank_cold_tier = SimpleNamespace(
         last_lengths=lambda *, model_path: asked.append(model_path) or [40_000, 900, 12_000])
-    steps = server._BackgroundWarmup(state, {}, [1]).steps
-    assert [s["rows"] for s in steps if s["kind"] == "rehearsal"] == [2048, 49152, 16384, 32768]
+    rows = [s["rows"] for s in server._BackgroundWarmup(state, {}, [1]).steps if s["kind"] == "rehearsal"]
+    assert rows[:4] == [2048, 49152, 16384, 32768] and len(set(rows)) == len(rows)
     assert asked == ["the pack"]
+
+
+def test_the_idle_server_goes_on_to_long_chats_where_memory_is_plentiful(monkeypatch):
+    from mtplx import system_memory
+    from mtplx.block_draft.serve_loop import bank_rows
+
+    mac, ran, released = SimpleNamespace(available_bytes=1 << 40), [], []
+    monkeypatch.setattr(system_memory, "read_system_memory", lambda: mac)
+    monkeypatch.setattr(server, "_release_allocator_pool", lambda: released.append(ran[-1]))
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 32768, 4096)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step("a group", 1, lambda state, stop: True)])
+
+    def generate(state, prompt_ids, **kwargs):
+        now = rehearsal.active()
+        now.walk, now.held = SimpleNamespace(proved=True), now.context
+        ran.append(bank_rows(now.context))
+        if ran[-1] == 65536:
+            mac.available_bytes = 30 << 30  # another program took the rest
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    status = {}
+    warming = server._BackgroundWarmup(make_state(scheduler), status, [1])
+    usual, long = [2048, 32768, 4096, None], [49152, 65536, 81920, 98304, 114688, 131072]
+    assert [s.get("rows") for s in warming.steps] == usual + long
+    warming.submit(0)
+    scheduler.drain()
+    assert ran == [2048, 32768, 4096, 49152, 65536] and released == [49152, 65536]
+    assert [s["state"] for s in status["background"]["steps"]] == ["ok"] * 6 + ["incomplete"] * 4
+    assert [s.get("rows") for s in server._BackgroundWarmup(make_state(scheduler), {}, [1]).steps] == usual
 
 
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):
