@@ -20,6 +20,7 @@ import logging
 import lzma
 import os
 import platform
+import re
 import subprocess
 import threading
 import time
@@ -37,6 +38,10 @@ KNOWN_S = 0.004  # a text macOS knows takes 0.3 ms, one it has to build 10 ms an
 #: macOS builds all of a program's kernels in one compiler process. On an M5 Max 8 at a time took
 #: 16 s for the 35B's, 12 or 18 at a time 27 s.
 THREADS = 8
+#: What some functions of MLX's library leave open, each a yes or a no, and the number it goes by there. The
+#: answers end the program's name: ``..._has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_n``.
+OPEN = {"has_batch": 10, "use_out_source": 100, "do_axpby": 110, "align_M": 200, "align_N": 201, "align_K": 202}
+_ANSWER = f"_({'|'.join(OPEN)})_([tn])"
 _begun = False
 
 
@@ -95,6 +100,20 @@ class _Metal:
         finally:
             self._objc.objc_autoreleasePoolPop(pool)
 
+    def _answered(self, library: int, name: str) -> int:
+        """The function ``name`` of MLX's library, made as MLX makes it: from the plain one and the answers."""
+
+        send, error, plain = self._send, c_void_p(), re.sub(f"({_ANSWER})+$", "", name)
+        answers = send(send(self._objc.objc_getClass(b"MTLFunctionConstantValues"), b"new"), b"autorelease")
+        for question, answer in re.findall(_ANSWER, name[len(plain):]):
+            send(answers, b"setConstantValue:type:atIndex:", byref(c_bool(answer == "t")), 53, OPEN[question],  # 53: a bool
+                 takes=(c_void_p, c_ulong, c_ulong), gives=None)
+        wanted = send(self._objc.objc_getClass(b"MTLFunctionDescriptor"), b"functionDescriptor")
+        for message, value in ((b"setName:", self._string(plain.encode())), (b"setSpecializedName:", self._string(name.encode())),
+                               (b"setConstantValues:", answers)):
+            send(wanted, message, value, takes=(c_void_p,), gives=None)
+        return send(library, b"newFunctionWithDescriptor:error:", wanted, byref(error), takes=(c_void_p, POINTER(c_void_p)))
+
     def build(self, text: bytes | None, math_mode: int, names: Sequence[str], library: int | None = None) -> bool:
         """What MLX does with a kernel's text, up to the point where its programs could run."""
 
@@ -112,7 +131,10 @@ class _Metal:
                     return False
                 send(library, b"autorelease")
             for name in names:
-                function = send(library, b"newFunctionWithName:", self._string(name.encode()), takes=(c_void_p,))
+                if text is None and re.search(f"{_ANSWER}$", name):
+                    function = self._answered(library, name)
+                else:
+                    function = send(library, b"newFunctionWithName:", self._string(name.encode()), takes=(c_void_p,))
                 program = function and send(
                     self.device, b"newComputePipelineStateWithFunction:error:", send(function, b"autorelease"), byref(error),
                     takes=(c_void_p, POINTER(c_void_p)), method=self._program,
