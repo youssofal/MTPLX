@@ -82,6 +82,7 @@ nanobind_add_module(
   ${CMAKE_CURRENT_LIST_DIR}/engine/history_rows.cpp
   ${CMAKE_CURRENT_LIST_DIR}/engine/kernels.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/recorder.mm
+  ${CMAKE_CURRENT_LIST_DIR}/engine/side_by_side.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/executor.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/limits.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/ple_ssd.mm

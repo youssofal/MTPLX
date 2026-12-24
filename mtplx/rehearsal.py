@@ -139,18 +139,23 @@ def rehearsing(context: int = 0, seconds: float | None = None) -> Iterator[Rehea
 
 @dataclass(frozen=True)
 class Step:
-    """A lane's own rehearsal. ``run(state, should_stop)`` returns True once all it wants is live."""
+    """A lane's own rehearsal. ``run(state, should_stop)`` returns True once all it wants is live.
+    ``before_ready(state)`` runs once on the model's thread before the server takes its first request."""
 
     name: str
     order: int
     run: Callable[[Any, Callable[[], bool]], bool]
+    before_ready: Callable[[Any], None] | None = None
 
 
 STEPS: list[Step] = []
 
 
-def add(name: str, order: int, run: Callable[[Any, Callable[[], bool]], bool]) -> None:
-    STEPS[:] = sorted([s for s in STEPS if s.name != name] + [Step(name, order, run)], key=lambda s: s.order)
+def add(
+    name: str, order: int, run: Callable[[Any, Callable[[], bool]], bool],
+    before_ready: Callable[[Any], None] | None = None,
+) -> None:
+    STEPS[:] = sorted([s for s in STEPS if s.name != name] + [Step(name, order, run, before_ready)], key=lambda s: s.order)
 
 
 def invented_tokens(count: int) -> list[int]:
