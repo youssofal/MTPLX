@@ -318,10 +318,13 @@ public final class ChatViewModel: ObservableObject {
         conversations = (try? context.fetch(descriptor)) ?? []
     }
 
+    /// A new chat, or the one nobody has written in yet: pressing New Chat again
+    /// used to leave one more empty row in the list each time.
     @discardableResult
     public func createNewConversation() -> ChatConversation {
-        let convo = ChatConversation(title: ChatConversationTitle.placeholder)
-        context.insert(convo)
+        let blank = conversations.first { $0.titleIsPlaceholder && !$0.webSearchEnabled && $0.messages.isEmpty }
+        let convo = blank ?? ChatConversation(title: ChatConversationTitle.placeholder)
+        if blank == nil { context.insert(convo) } else { convo.updatedAt = Date() }
         saveContext()
         refreshConversations()
         select(convo)
