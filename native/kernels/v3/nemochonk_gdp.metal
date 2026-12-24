@@ -726,6 +726,7 @@ inline void gdp_gated_norm_impl(
 // Nano decode/verify. One threadgroup per (batch, head), 16 SIMD groups
 // with four value rows each. Only the convolution inputs and FP32 states
 // cross the dispatch boundary for rollback. Scratch is private to the head.
+constant constexpr uint kVerifyRows = 8;
 struct GdpVerifyRow {
   float qkv[704];  // Q[128], K[3,128], V[3,64]
   float y[64];
@@ -1565,7 +1566,7 @@ kernel void nemochonk_gdp_verify(
     uint2 group [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup nemochonk_gdp::GdpVerifyRow rows[6];
+  threadgroup nemochonk_gdp::GdpVerifyRow rows[nemochonk_gdp::kVerifyRows];
   nemochonk_gdp::gdp_verify_impl(
       proj, gates, a_log, dt_bias, weights, conv_in, norm, s_in, params,
       out, conv_out, s_out, history, snapshots, rows, params[9], params[10], group, sg, lane);

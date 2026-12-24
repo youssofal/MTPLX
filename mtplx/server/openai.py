@@ -33961,6 +33961,12 @@ async def _idle_persistence_pump_loop(
             raise
 
 
+# How long a stopping server waits for open streams before it closes them.
+# With the flush below this is what whoever stops a server has to wait for:
+# daemon_client.DEFAULT_STOP_GRACE_S, and the app's own stop.
+SHUTDOWN_STREAMS_CLOSE_S = 5
+
+
 def _shutdown_flush_timeout_s() -> float:
     """Bounded best-effort window for the shutdown cold-write flush.
 
@@ -37832,10 +37838,10 @@ def _gpu_batched_speculative_verify(
 
 
 class _NoRoomToJoin(RuntimeError):
-    """Memory ran out for ``slot_ids``, which were about to join a group. Nobody's rows were touched, and the group writes on."""
+    """``slot_ids`` could not join a group, for want of memory above all. The group is what it was, and writes on."""
 
     def __init__(self, slot_ids: Sequence[int], cause: BaseException):
-        super().__init__(f"no memory left to join the group: {cause}")
+        super().__init__(f"could not join the other agents: {cause}")
         self.slot_ids = frozenset(slot_ids)
 
 
@@ -37897,10 +37903,11 @@ class _Qwen4BatchedExecutionDriver:
     _SSD_PREFETCH_UNSET = object()
     _ssd_prefetch_timeout_s: float = 10.0
     ssd_prefetch_timeouts: int = 0
-    # The page pools of the last group, layer by layer, for as long as chats that left still live in
-    # them, and those of its draft histories.
+    # The page pools of the last group, layer by layer, and those of its draft histories: the next one goes on in them.
     _resting_pools: tuple[Callable[[], Any], ...] = ()
     _resting_drafts: tuple[Callable[[], Any], ...] = ()
+    # Every pool that nobody writes in but chats that left still live in, whoever has written since.
+    _homes: tuple[Callable[[], Any], ...] = ()
     #: Pages nobody uses wait this long for the next agent before they go back to the Mac.
     SPARE_PAGES_WAIT_S = 2.0
     _spare_since: float | None = None
@@ -39006,8 +39013,8 @@ class _Qwen4BatchedExecutionDriver:
     def _pool_banks(self) -> tuple[list[Any], ...]:
         """The caches whose layers may be page pools: context and draft history of the group and of the one beside
         it, and the pools that only chats that left still live in."""
-        resting = ([pool for ref in refs if (pool := ref()) is not None] for refs in (self._resting_pools, self._resting_drafts))
-        return tuple(bank for bank in (self._active_cache, self._active_mtp_cache, *self._beside[:2], *resting) if bank)
+        homes = [pool for ref in self._homes if (pool := ref()) is not None]
+        return tuple(bank for bank in (self._active_cache, self._active_mtp_cache, *self._beside[:2], homes) if bank)
 
     def _pools(self) -> list[Any]:
         return [entry for bank in self._pool_banks() for entry in list(bank) if getattr(entry, "is_paged", False)]
@@ -39132,11 +39139,10 @@ class _Qwen4BatchedExecutionDriver:
             owners = {id(o): o for bank in banks if bank for entry in bank for o in (getattr(entry, "_pool", entry),)}
             return sum(int(getattr(owner, "nbytes", 0)) for owner in owners.values())
 
-        held = _held_bytes()
         min_newcomer = 0 if checkpoint_bytes else self._newcomer_private_prefill_floor_bytes(slot)
         # Retained free pages inside an active PagedBatchedQSACache cannot fund
         # a newcomer's separate private prefill allocation before merge.
-        need = max(0, peak_bytes - held, min_newcomer) + checkpoint_bytes
+        need = max(0, peak_bytes - _held_bytes(), min_newcomer) + checkpoint_bytes
         # MLX already counts private copies. Only the matrix views still
         # shared with a prefilled slot or queued final state need extra space on first write.
         need += self._pending_shared_first_write_bytes()
@@ -39177,7 +39183,7 @@ class _Qwen4BatchedExecutionDriver:
                 deficit = shortfall()
 
             def _pool_gave_room() -> None:
-                nonlocal held, need, deficit
+                nonlocal deficit
                 reclaimable_pool, max_layer_compact = self._reclaimable_paged_pool_bytes()
                 if (
                     reclaimable_pool > 0
@@ -39188,16 +39194,11 @@ class _Qwen4BatchedExecutionDriver:
                         floor="abort",
                     )
                     == 0
+                    and self.compact_active_paged_pool() > 0
                 ):
-                    reclaimed = self.compact_active_paged_pool()
-                    if reclaimed > 0:
-                        held = _held_bytes()
-                        adjusted_peak = max(0, peak_bytes - reclaimed)
-                        need = (
-                            max(0, adjusted_peak - held, min_newcomer)
-                            + self._pending_shared_first_write_bytes()
-                        )
-                        deficit = shortfall()
+                    # The need stays: a group's own pool shrinks in ``peak_bytes`` and in ``held`` alike, and one
+                    # that only saved chats live in is part of neither.
+                    deficit = shortfall()
 
             if deficit > 0:
                 _pool_gave_room()
@@ -41520,14 +41521,15 @@ class _Qwen4BatchedExecutionDriver:
         )
         return head
 
-    @staticmethod
-    def _rest(group: Sequence[Any] | None) -> tuple[Callable[[], Any], ...]:
+    def _rest(self, group: Sequence[Any] | None) -> tuple[Callable[[], Any], ...]:
         """Nobody writes in ``group`` any more. The chats that left keep its pools alive, not the driver, and stay
         in them until they are read or memory is needed."""
         pools = [entry if getattr(entry, "is_paged", False) else None for entry in group or ()]
         for pool in filter(None, pools):
             pool.retire()
-        return tuple(weakref.ref(pool) if pool is not None else (lambda: None) for pool in pools)
+        resting = tuple(weakref.ref(pool) if pool is not None else (lambda: None) for pool in pools)
+        self._homes = tuple(ref for ref in (*self._homes, *resting) if ref() is not None)
+        return resting
 
     @staticmethod
     def _wake(resting: tuple[Callable[[], Any], ...], rows: Sequence[Any]) -> list[Any]:
@@ -41629,20 +41631,56 @@ class _Qwen4BatchedExecutionDriver:
             return False
         return save
 
-    def _regroup(self, change: Callable[..., list[Any]], *rows: list[Any]) -> list[list[Any]]:
-        """Rebuild the group's cache layer by layer. A failure leaves no half-changed group behind."""
-        from mtplx.models.qwen4_exp import regroup_by_layer
+    def _join(self, joining: Sequence[int], *, drafting: bool, seats: int, **limits: int) -> None:
+        """Take ``joining`` into the group, one layer of contexts and then of draft histories at a time.
 
-        group, ids = self._active_cache, self._active_slot_ids
-        self._active_cache, self._active_slot_ids = None, ()
+        If a layer finds no memory nobody comes in: the layers before it let the new rows go, the group is what it
+        was, and ``_NoRoomToJoin`` says who has to end.
+        """
+        import mlx.core as mx
+        from mtplx.batching.v3_scheduler import _detach_exception_traceback
+        from mtplx.models.qwen4_exp import (
+            append_qwen4_slot_caches,
+            drop_qwen4_batch_slots,
+            qwen4_cache_arrays,
+            regroup_by_layer,
+        )
+
+        ids, paged, ahead = self._active_slot_ids, self._active_cache_is_paged(), self._pool_pages_ahead()
+        group, drafts, contexts = self._active_cache, self._active_mtp_cache, len(self._active_cache)
+        self._active_cache, self._active_mtp_cache, self._active_slot_ids = None, None, ()
+        rows = [self._slot_single_caches.pop(sid) for sid in joining]
+        if drafting:
+            # The layers move over, so that each one is gone as soon as its rows are in the pool.
+            for layers, more in zip((group, *rows), (drafts, *(self._slot_single_mtp_caches.pop(sid) for sid in joining))):
+                layers.extend(more)
+                more.clear()
+        made: list[list[Any]] = []
+
+        def change(layer: list[Any], *new: list[Any]) -> list[Any]:
+            pages_ahead = ahead[0] if len(made) < contexts else ahead[1]
+            made.append(append_qwen4_slot_caches(
+                layer, new, agents=len(ids), seats=seats, paged=True, pages_ahead=pages_ahead, **limits))
+            return made[-1]
+
+        failed = None
         try:
-            made = regroup_by_layer(change, group, *rows)
-        except Exception:
-            drafts, self._active_mtp_cache = self._active_mtp_cache, None
-            self._resting_drafts = self._rest(drafts)
-            raise
-        self._active_slot_ids = ids
-        return made
+            [group] = regroup_by_layer(change, group, *rows)
+        except Exception as exc:
+            failed = _detach_exception_traceback(exc)  # its frames hold the layers
+            rows.clear()
+            for at in range(len(made)):
+                # A chat that wrote alone gets rows of its own again.
+                [group[at]], made[at] = drop_qwen4_batch_slots(made[at], range(len(ids)), paged=paged, **limits), None
+                if not paged:
+                    mx.eval(qwen4_cache_arrays(group[at]))
+            for entry in group:
+                if getattr(entry, "is_paged", False):
+                    entry._take_over_held(entry)
+        self._active_cache, self._active_slot_ids = group[:contexts], ids
+        self._active_mtp_cache = group[contexts:] if drafting else drafts
+        if failed is not None:
+            raise _NoRoomToJoin(joining, failed) from failed
 
     @contextmanager
     def _beside_locked(self):
@@ -41772,8 +41810,6 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.batching.qwen4_mtp import ar_batch_bucket
         from mtplx.models.qwen4_exp import (
             HeldQSACache,
-            append_qwen4_slot_caches,
-            make_room_for,
             merge_qwen4_caches,
             regroup_by_layer,
             start_cache_copies,
@@ -41838,40 +41874,20 @@ class _Qwen4BatchedExecutionDriver:
                     sid: self._private_mtp_aligned_for_slot(sid, trunk_cache=self._slot_single_caches[sid])
                     for sid in joining
                 }
-                ahead, drafts_ahead = self._pool_pages_ahead()
                 prefers_ar = self._cohort_prefers_ar_locked(req_ids)
-                seats = ar_batch_bucket(len(req_ids)) if prefers_ar else 0
-                draft_on = (
+                drafting = (
                     not prefers_ar
                     and self._active_mtp_cache is not None
                     and self._has_mtp()
                     and all(self._slot_live_for_mtp(old_sid) for old_sid in old_ids)
                     and all(draft_fits.values())
                 )
-                try:
-                    make_room_for(self._active_cache, [self._slot_single_caches[sid] for sid in joining], ahead)
-                    if draft_on:
-                        make_room_for(
-                            self._active_mtp_cache, [self._slot_single_mtp_caches[sid] for sid in joining], drafts_ahead)
-                except Exception as exc:
-                    raise _NoRoomToJoin(joining, exc) from exc
-                [self._active_cache] = self._regroup(
-                    lambda group, *new: append_qwen4_slot_caches(
-                        group, new, agents=len(old_ids), seats=seats, paged=True, pages_ahead=ahead, **limits),
-                    *(self._slot_single_caches.pop(sid) for sid in joining),
-                )
+                self._join(joining, drafting=drafting, seats=ar_batch_bucket(len(req_ids)) if prefers_ar else 0, **limits)
                 self._sync_scheduler_layout_state(req_ids, is_paged=self._active_cache_is_paged())
                 if prefers_ar:
                     self._active_mtp_cache = None
                 elif self._active_mtp_cache is not None:
-                    if draft_on:
-                        head, self._active_mtp_cache = self._active_mtp_cache, None
-                        [self._active_mtp_cache] = regroup_by_layer(
-                            lambda group, *new: append_qwen4_slot_caches(
-                                group, new, paged=True, pages_ahead=drafts_ahead, **limits),
-                            head, *(self._slot_single_mtp_caches.pop(sid) for sid in joining),
-                        )
-                    else:
+                    if not drafting:
                         # The histories go on with their streams until everyone can draft.
                         self._detach_draft_bank_locked([i for i in old_ids if self._slot_live_for_mtp(i)])
                         self._prune_unaligned_private_mtp(req_ids)
@@ -41879,7 +41895,6 @@ class _Qwen4BatchedExecutionDriver:
                     self._active_mtp_cache = self._merged_draft_head(req_ids, limits)
                 else:
                     self._prune_unaligned_private_mtp(req_ids)
-                start_cache_copies(self._active_mtp_cache)
                 self._active_slot_ids = req_ids
                 return
 
@@ -77353,7 +77368,7 @@ def main(argv: list[str] | None = None) -> None:
         port=args.port,
         log_level="warning",
         access_log=False,
-        timeout_graceful_shutdown=5,
+        timeout_graceful_shutdown=SHUTDOWN_STREAMS_CLOSE_S,
     )
 
 

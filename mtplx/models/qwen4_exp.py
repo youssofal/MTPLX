@@ -8214,37 +8214,6 @@ class PagedBatchedQSACache(BatchedQSACache):
             return sum(len(c._pids) for c in moving), False
         return _bucket_pool_cap(pages + saved) - self._pool_cap, True
 
-    def make_room_for(self, caches: Sequence[QSACache], pages_ahead: int = 0) -> None:
-        """Everything that can fail for want of memory when ``caches`` join, before the group is taken apart."""
-
-        if sum(max(1, -(-int(c.offset) // self.page_size)) for c in caches if c not in self._held) <= self.free_pages:
-            return
-        pages = self._new_pages(caches, set(self._shared_key_to_pid))
-        self._make_room(pages, caches)
-        if pages > self.free_pages:
-            needed = self._pool_used - len(self._free_pages) + pages
-            self._native_bucketed = True
-            self._grow_pool(_bucket_pool_cap(max(needed, min(int(pages_ahead), needed + _POOL_AHEAD_PAGES))), exact=True)
-
-    def _new_pages(self, caches: Sequence[QSACache], seen: set[tuple[int, int]]) -> int:
-        """Pages ``caches`` take here. A shared prefix page counts once, and not at all if it is in ``seen``."""
-
-        pg, pages = self.page_size, 0
-        for src in caches:
-            if src in self._held:
-                continue
-            off = int(src.offset)
-            blocks = min(int(src.pooled_len), off // self.ratio)
-            shared = 0
-            for p in getattr(src, "_cow_prefix_pages", None) or ():
-                if p.page_size != pg or p.valid_tokens != pg or (shared + 1) * pg > off or (shared + 1) * self.bpp > blocks:
-                    break
-                pages += p.key not in seen
-                seen.add(p.key)
-                shared += 1
-            pages += max(0, max(1, -(-off // pg)) - shared)
-        return pages
-
     def retire(self) -> None:
         """Nobody writes here any more. The pool stays the home of the chats that left it, and the next group
         that one of them joins gets it back."""
@@ -8430,11 +8399,12 @@ class PagedBatchedQSACache(BatchedQSACache):
         return self.page_table_array(min_pages=min_p, pad_batch=pad_batch, pad_pids=pad_pids)
 
     def open_like(self, other: "PagedBatchedQSACache") -> None:
-        """Give a pool none of whose streams has a row yet its arrays, shaped like ``other``'s."""
+        """Give a pool the arrays that its streams have no rows for yet, shaped like ``other``'s."""
 
         for name in ("k_pages", "v_pages", "raw_pages", "pooled_pages"):
-            like = getattr(other, name)
-            setattr(self, name, mx.zeros((self._pool_cap, *like.shape[1:]), dtype=like.dtype))
+            if getattr(self, name) is None:
+                like = getattr(other, name)
+                setattr(self, name, mx.zeros((self._pool_cap, *like.shape[1:]), dtype=like.dtype))
 
     def repeat_first_page(self, times: int) -> None:
         """Make every slot ``times`` pages longer by naming its first page again: the page table
@@ -8872,7 +8842,29 @@ class PagedBatchedQSACache(BatchedQSACache):
                     total_p = (off_p + pg - 1) // pg if off_p > 0 else 1
                     needed_pages += max(0, total_p - n_shared_p)
 
-        needed_pages += out._new_pages(caches, seen_shared)
+        bpp = out.bpp
+        for src in caches:
+            if src in out._held:
+                continue
+            off_s = int(src.offset)
+            nb_s = min(int(src.pooled_len), off_s // ratio)
+            shared_raw = getattr(src, "_cow_prefix_pages", None) or ()
+            n_shared = 0
+            for p in shared_raw:
+                if (
+                    p.page_size == pg
+                    and p.valid_tokens == pg
+                    and (n_shared + 1) * pg <= off_s
+                    and (n_shared + 1) * bpp <= nb_s
+                ):
+                    if p.key not in seen_shared:
+                        seen_shared.add(p.key)
+                        needed_pages += 1
+                    n_shared += 1
+                else:
+                    break
+            total_s = (off_s + pg - 1) // pg if off_s > 0 else 1
+            needed_pages += max(0, total_s - n_shared)
         if needed_pages > out._pool_cap and out._held:
             live = out._pool_used - len(out._free_pages)
             out._make_room(needed_pages - live, caches)
@@ -9525,14 +9517,6 @@ def append_qwen4_slot_caches(
         else:
             raise TypeError(f"Unsupported batched cache entry type: {type(entry).__name__}")
     return out
-
-
-def make_room_for(group: Sequence[Any], rows: Sequence[Sequence[Any]], pages_ahead: int = 0) -> None:
-    """Give every page pool of ``group`` room for ``rows``, which join it next (``PagedBatchedQSACache.make_room_for``)."""
-
-    for pool, *new in zip(group, *rows):
-        if isinstance(pool, PagedBatchedQSACache):
-            pool.make_room_for(new, pages_ahead)
 
 
 def snapshot_qwen4_batch_states(batched_cache: list[Any]) -> list[Any]:

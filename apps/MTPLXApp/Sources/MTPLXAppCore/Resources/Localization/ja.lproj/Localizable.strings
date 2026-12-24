@@ -1334,6 +1334,7 @@
 "Show less" = "折りたたむ";
 "Show more" = "もっと見る";
 "Show older messages" = "過去のメッセージを表示";
+"Earlier messages are no longer sent to the model: this chat is longer than its context window." = "以前のメッセージはモデルに送信されなくなりました。このチャットはモデルのコンテキストウインドウより長くなっています。";
 "Show Sidebar" = "サイドバーを表示";
 "Show sidebar" = "サイドバーを表示";
 "Show the unfinished forges with per-build actions" = "ビルドごとのアクションを伴う未完了のForgeを表示";

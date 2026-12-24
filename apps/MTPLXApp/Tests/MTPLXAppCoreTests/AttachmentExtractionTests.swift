@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -283,6 +284,70 @@ final class AttachmentExtractionTests: XCTestCase {
         XCTAssertTrue(message.contains("broken.png"), message)
     }
 
+    /// A photo from an iPhone is HEIC, which the server cannot read. It used to
+    /// say "Could not read", like every picture but PNG, JPEG and WebP. macOS
+    /// opens them all: they go out as PNG, turned the way they were taken.
+    @MainActor
+    func testPicturesTheServerCannotReadGoOutAsPNG() async throws {
+        let directory = try scratchDirectory()
+        let named: [(String, UTType)] = [
+            ("scan.tiff", .tiff), ("drawing.bmp", .bmp), ("IMG_0042.HEIC", .heic), ("really-heic.jpg", .heic),
+        ]
+        // A virtual Mac may lack the HEIC encoder; reading one needs no such thing.
+        let files = named.map { (directory.appendingPathComponent($0.0), $0.1) }
+            .filter { Self.writePicture(width: 96, height: 64, as: $0.1, to: $0.0) }
+        XCTAssertGreaterThanOrEqual(files.count, 2)
+
+        let viewModel = try makeViewModel(extractor: ChatViewModel.extractAttachment)
+        await viewModel.attach(files.map(\.0), visionEnabled: true)
+
+        XCTAssertEqual(viewModel.pendingAttachments.count, files.count)
+        for (attachment, (url, _)) in zip(viewModel.pendingAttachments, files) {
+            let sent = try XCTUnwrap(attachment.imageData, "\(url.lastPathComponent) was not read")
+            XCTAssertEqual(attachment.mimeType, "image/png")
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(sent as CFData, nil))
+            XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.png.identifier)
+            let drawn = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertEqual([drawn.width, drawn.height], [64, 96], "\(url.lastPathComponent) lies on its side")
+        }
+    }
+
+    @MainActor
+    func testPicturesTheServerReadsKeepTheirBytesAndAnSVGStaysText() async throws {
+        let directory = try scratchDirectory()
+        let jpeg = directory.appendingPathComponent("photo.jpeg"), png = directory.appendingPathComponent("shot.png")
+        XCTAssertTrue(Self.writePicture(width: 96, height: 64, as: .jpeg, to: jpeg))
+        XCTAssertTrue(Self.writePicture(width: 96, height: 64, as: .png, to: png))
+        let svg = directory.appendingPathComponent("logo.svg")
+        try "<svg xmlns=\"http://www.w3.org/2000/svg\"/>".write(to: svg, atomically: true, encoding: .utf8)
+
+        let viewModel = try makeViewModel(extractor: ChatViewModel.extractAttachment)
+        await viewModel.attach([jpeg, png, svg], visionEnabled: true)
+
+        let sent = viewModel.pendingAttachments
+        XCTAssertEqual(sent.map(\.imageData), [try Data(contentsOf: jpeg), try Data(contentsOf: png), nil])
+        XCTAssertEqual(sent.map(\.mimeType).prefix(2), ["image/jpeg", "image/png"])
+        XCTAssertEqual(sent.last?.extractedText, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+    }
+
+    /// Whatever file is picked: code is read as it stands, a TextEdit document as
+    /// its words and not its markup, and what is neither says so on its card.
+    @MainActor
+    func testAnyFileIsReadAsItsTextOrSaysThatItCannotBe() async throws {
+        let directory = try scratchDirectory()
+        let code = directory.appendingPathComponent("main.ts"), letter = directory.appendingPathComponent("letter.rtf"), film = directory.appendingPathComponent("film.mov")
+        try "const answer: number = 42".write(to: code, atomically: true, encoding: .utf8)
+        let words = NSAttributedString(string: "Dear Ines, see you on Friday.", attributes: [.font: NSFont.boldSystemFont(ofSize: 14)])
+        try XCTUnwrap(words.rtf(from: NSRange(location: 0, length: words.length))).write(to: letter)
+        try Data([0x00, 0xFF, 0xFE, 0x9C]).write(to: film)
+
+        let viewModel = try makeViewModel(extractor: ChatViewModel.extractAttachment)
+        await viewModel.attach([code, letter, film], visionEnabled: true)
+
+        XCTAssertEqual(viewModel.pendingAttachments.map(\.extractedText), ["const answer: number = 42", "Dear Ines, see you on Friday.", ""])
+        XCTAssertTrue(viewModel.hasSendablePendingAttachments)
+    }
+
     // MARK: Caps
 
     func testCharacterCapTruncatesWithANoteForTheUserAndAMarkerForTheModel() throws {
@@ -368,6 +433,21 @@ final class AttachmentExtractionTests: XCTestCase {
         guard CGImageDestinationFinalize(destination) else {
             throw NSError(domain: "AttachmentExtractionTests", code: 3)
         }
+    }
+
+    /// One picture in any format this Mac can write, marked as taken with the camera upright.
+    private static func writePicture(width: Int, height: Int, as type: UTType, to url: URL) -> Bool {
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return false }
+        context.setFillColor(CGColor(red: 0.8, green: 0.4, blue: 0.2, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = context.makeImage(),
+            let destination = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil)
+        else { return false }
+        CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        return CGImageDestinationFinalize(destination)
     }
 
     private static func writePDF(pages: Int, linesPerPage: Int = 1, to url: URL) throws {

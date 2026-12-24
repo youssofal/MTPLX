@@ -120,6 +120,7 @@ struct ChatSidebarView: View {
 
     private func row(for conversation: ChatConversation) -> some View {
         let isSelected = viewModel.current?.id == conversation.id
+        let isWriting = viewModel.writingConversationIDs.contains(conversation.id)
         return Button {
             viewModel.select(conversation)
         } label: {
@@ -129,9 +130,9 @@ struct ChatSidebarView: View {
                     .foregroundStyle(isSelected ? Brand.typeHi : Brand.typeSecondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Text(Self.relativeDate(conversation.updatedAt))
+                Text(isWriting ? tr("Generating") : Self.relativeDate(conversation.updatedAt))
                     .font(.system(size: 10))
-                    .foregroundStyle(Brand.typeTertiary)
+                    .foregroundStyle(isWriting ? Brand.accentChrome : Brand.typeTertiary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 8)

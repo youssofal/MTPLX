@@ -708,7 +708,7 @@ final class ModelPackIntegrityTests: XCTestCase {
 
         store.installFasterDrafter(for: row)
         let deadline = Date().addingTimeInterval(5)
-        while store.modelPackUpdatingRepoID != nil && Date() < deadline {
+        while store.modelPackTransfer?.isRunning == true && Date() < deadline {  // the pack is checked after its download
             try await Task.sleep(nanoseconds: 25_000_000)
         }
 
@@ -905,7 +905,7 @@ final class ModelPackIntegrityTests: XCTestCase {
         store.updateModelPack(row)
         XCTAssertEqual(store.modelPackTransfer, ModelPackTransfer(packID: row.id, kind: .repair))
         let deadline = Date().addingTimeInterval(5)
-        while store.modelPackUpdatingRepoID != nil && Date() < deadline {
+        while store.modelPackTransfer?.isRunning == true && Date() < deadline {  // the pack is checked after its download
             try await Task.sleep(nanoseconds: 25_000_000)
         }
 
@@ -1019,7 +1019,7 @@ final class ModelPackIntegrityTests: XCTestCase {
             await store.refreshModelUpdates(force: true)
             store.installFasterDrafter(for: row)
             let deadline = Date().addingTimeInterval(5)
-            while store.modelPackUpdatingRepoID != nil && Date() < deadline {
+            while store.modelPackTransfer?.isRunning == true && Date() < deadline {  // the pack is checked after its download
                 try await Task.sleep(nanoseconds: 25_000_000)
             }
             return store

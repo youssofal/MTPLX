@@ -2924,7 +2924,7 @@ public final class MTPLXBackendStore: ObservableObject {
             await stopCodexDesktopInstances(codexDesktopInstancesToStop, after: "")
             await stopDeepSeekHarnessServers(deepSeekHarnessServersToStop, after: "")
             let additionalPIDs = startupPID.map { [$0] } ?? []
-            await supervisor.stop(graceSeconds: 1.5, additionalProcessIDs: additionalPIDs)
+            await supervisor.stop(additionalProcessIDs: additionalPIDs)
             // The fans were handed back before the daemon stopped. A second
             // `auto` here used to run on every Stop and wrote a second,
             // false "Reset to Apple defaults" line to the fan log. It runs

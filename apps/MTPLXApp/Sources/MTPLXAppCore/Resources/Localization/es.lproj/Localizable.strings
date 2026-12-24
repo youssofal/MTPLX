@@ -1334,6 +1334,7 @@
 "Show less" = "Mostrar menos";
 "Show more" = "Mostrar más";
 "Show older messages" = "Mostrar mensajes anteriores";
+"Earlier messages are no longer sent to the model: this chat is longer than its context window." = "Los mensajes anteriores ya no se envían al modelo: este chat es más largo que su ventana de contexto.";
 "Show Sidebar" = "Mostrar barra lateral";
 "Show sidebar" = "Mostrar barra lateral";
 "Show the unfinished forges with per-build actions" = "Mostrar las forjas sin terminar con acciones por construcción";

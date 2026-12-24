@@ -20,6 +20,9 @@ import XCTest
 // (the framing a real ASGI server uses); the handler then writes
 // `self.frame(payload)` per event, `self.done()` for a proper end, and
 // `self.drop()` to cut the connection without the terminating chunk.
+//
+// `refusal` is a Python expression over `body` and `count`: an OpenAI error
+// object answers the request with HTTP 400 before any stream, None lets it on.
 
 struct ChatFakeDaemon {
     let process: Process
@@ -35,7 +38,9 @@ struct ChatFakeDaemon {
     }
 
     /// Starts the daemon and waits until it answers on its port.
-    static func start(chatHandler: String, chunked: Bool = false) async throws -> ChatFakeDaemon {
+    static func start(
+        chatHandler: String, chunked: Bool = false, refusal: String = "None"
+    ) async throws -> ChatFakeDaemon {
         let port = try freeTCPPort()
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("mtplx-chat-fake-daemon-\(UUID().uuidString)", isDirectory: true)
@@ -114,6 +119,15 @@ struct ChatFakeDaemon {
                     self.end_headers()
                     return
                 Handler.count += 1
+                count = Handler.count
+                refusal = \(refusal)
+                if refusal is not None:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": refusal}).encode("utf-8"))
+                    self.close_connection = True
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 if CHUNKED:

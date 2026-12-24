@@ -51,10 +51,12 @@ MODEL_ROUTED_PATHS = frozenset(
 # uses before its first token.
 KEEPALIVE_INTERVAL_S = 5.0
 CHILD_READY_TIMEOUT_S = 900.0
-# Keep child SIGTERM grace + SIGKILL reap comfortably under `mtplx stop`'s 10s
-# default shutdown deadline so the router always reaps its worker process group
-# before `mtplx stop` escalates to SIGKILL on the router.
-CHILD_STOP_GRACE_S = 6.0
+# A model that is switched out has no open request left, so its longest clean
+# exit is the 10 s it may take to write unsaved chats to the SSD. With the
+# SIGKILL reap on top this stays under the shortest wait of `mtplx stop` for a
+# router, so the router always reaps its worker process group before `mtplx stop`
+# escalates to SIGKILL on the router.
+CHILD_STOP_GRACE_S = 12.0
 _CHILD_SIGKILL_WAIT_S = 2.0
 _CATALOG_TTL_S = 10.0
 # Idle unload stays opt-in / OFF by default so users never hit unexpected cold

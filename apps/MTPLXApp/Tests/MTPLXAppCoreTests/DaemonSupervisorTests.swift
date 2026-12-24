@@ -2158,6 +2158,39 @@ final class DaemonSupervisorTests: XCTestCase {
         XCTAssertFalse(supervisor.isRunning())
     }
 
+    /// The server writes its unsaved chats after the stop signal. Neither a
+    /// change of model or settings nor Stop may kill it in the middle of that.
+    func testRestartAndStopLetTheServerSaveItsChatsFirst() async throws {
+        let folder = try temporaryReleaseFile().deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let supervisor = DaemonSupervisor()
+        func server(_ name: String) -> (command: DaemonCommand, pid: URL, saved: URL) {
+            let pid = folder.appendingPathComponent("\(name).pid")
+            let saved = folder.appendingPathComponent("\(name).saved")
+            let script = """
+            trap 'sleep 3; touch \(shellQuoted(saved.path)); exit 0' TERM
+            echo $$ > \(shellQuoted(pid.path))
+            while :; do sleep 0.05; done
+            """
+            let command = DaemonCommand(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script]
+            )
+            return (command, pid, saved)
+        }
+        let first = server("first")
+        let second = server("second")
+        let url = URL(string: "http://127.0.0.1:9")!
+
+        _ = try await supervisor.start(command: first.command, healthBaseURL: url, probeHealth: false)
+        _ = await waitForPID(in: first.pid)
+        _ = try await supervisor.restart(command: second.command, healthBaseURL: url, probeHealth: false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.saved.path))
+        _ = await waitForPID(in: second.pid)
+        await supervisor.stop()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.saved.path))
+    }
+
     func testExplicitStopCancelsScheduledRestartBeforeSleeperReleases() async throws {
         let release = try temporaryReleaseFile()
         defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }

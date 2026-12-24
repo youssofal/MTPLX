@@ -691,7 +691,7 @@ class _Runner:
             if head_paged:
                 # The draft and the repair after the check write rows d to d + depth.
                 idx = self.lm.mtp.layers[0].self_attn.indexer
-                if head.k_pages is None:  # everybody starts the draft history over, as after plain rounds
+                if head.pooled_pages is None:  # nobody's draft history has an index block yet, as after plain rounds
                     head.open_like(lead)
                 head.indexer_budget = idx.ratio * idx.block_topk
                 if any(p != o // idx.ratio for o, p in zip(head.offsets, head.pooled_lens)):

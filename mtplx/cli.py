@@ -4020,7 +4020,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--grace-seconds",
         type=float,
         default=None,
-        help="Seconds to wait after SIGTERM before escalating to SIGKILL (default: 10s, or 15s for a JIT router).",
+        help="Seconds to wait after SIGTERM before escalating to SIGKILL (default: 16s, long enough to save open chats).",
     )
     stop_p.add_argument(
         "--json", action="store_true", help="Emit machine-readable JSON"

@@ -62,7 +62,6 @@ final class ChatSystemPromptTests: XCTestCase {
         for candidate in [nil, "", "   ", "\n\t  \n"] {
             let messages = ChatViewModel.buildRequestMessages(
                 from: [user],
-                overrideLastUserContent: nil,
                 systemPrompt: candidate
             )
             XCTAssertEqual(messages.map(\.role), ["user"])
@@ -90,7 +89,6 @@ final class ChatSystemPromptTests: XCTestCase {
 
         let messages = ChatViewModel.buildRequestMessages(
             from: [user],
-            overrideLastUserContent: "What is in this screenshot?\n\n```text\nextra\n```",
             systemPrompt: "  \nYou are a precise Mac assistant.\nKeep answers short.  \n"
         )
 
@@ -101,14 +99,14 @@ final class ChatSystemPromptTests: XCTestCase {
         )
         XCTAssertEqual(
             messages[1].content,
-            "What is in this screenshot?\n\n```text\nextra\n```"
+            "What is in this screenshot?\n\n[Attached file: shot.png]\n\n[End of attachment]"
         )
         XCTAssertEqual(messages[1].imageDataURLs?.count, 1)
         XCTAssertEqual(user.visibleContent, "What is in this screenshot?")
     }
 
     @MainActor
-    func testBuildRetryRequestMessagesPrependsTrimmedSystemPrompt() {
+    func testARetriedAnswerIsSentWithoutTheFailedOneAndAfterTheSystemPrompt() {
         let conversation = ChatConversation(title: "Retry with system prompt")
         let user = ChatMessage(
             role: .user,
@@ -120,24 +118,30 @@ final class ChatSystemPromptTests: XCTestCase {
             role: .assistant,
             visibleContent: "partial error",
             finishReason: "error",
+            turnGroupID: UUID(),
             createdAt: Date(timeIntervalSince1970: 301),
             conversation: conversation
         )
+        let retried = ChatMessage(
+            role: .assistant,
+            visibleContent: "- whole answer",
+            finishReason: "stop",
+            turnGroupID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 302),
+            conversation: conversation
+        )
 
-        let messages = ChatViewModel.buildRetryRequestMessages(
-            from: [user, failed],
-            retrying: user,
-            fullUserContent: "Try again",
+        let messages = ChatViewModel.buildRequestMessages(
+            from: [user, failed, retried],
             systemPrompt: "  Answer in bullet points.  "
         )
 
-        XCTAssertEqual(messages.map(\.role), ["system", "user"])
-        XCTAssertEqual(messages[0].content, "Answer in bullet points.")
-        XCTAssertEqual(messages[1].content, "Try again")
+        XCTAssertEqual(messages.map(\.role), ["system", "user", "assistant"])
+        XCTAssertEqual(messages.map(\.content), ["Answer in bullet points.", "Try again", "- whole answer"])
     }
 
     @MainActor
-    func testLongHistoryCompactionPreservesLeadingSystemPromptAtIndexZero() {
+    func testAShortenedChatKeepsTheWholeSystemPromptFirst() {
         let conversation = ChatConversation(title: "Long history")
         let longSystemPrompt = String(repeating: "SYSTEM_RULE ", count: 200)
         var persisted: [ChatMessage] = []
@@ -160,17 +164,18 @@ final class ChatSystemPromptTests: XCTestCase {
             )
         )
 
+        XCTAssertTrue(ChatWindow.fit(persisted, into: 16_384))
         let messages = ChatViewModel.buildRequestMessages(
             from: persisted,
-            overrideLastUserContent: nil,
             systemPrompt: longSystemPrompt
         )
+        XCTAssertLessThan(messages.count, persisted.count)
 
         XCTAssertEqual(messages.first?.role, "system")
         XCTAssertEqual(
             messages.first?.content,
             longSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
-            "system prompt must stay at index 0 without historical truncation"
+            "system prompt must stay at index 0, whole"
         )
         XCTAssertEqual(messages.last?.content, "Final question")
     }
