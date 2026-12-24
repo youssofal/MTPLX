@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 @testable import MTPLXAppCore
@@ -48,6 +49,23 @@ final class AssistantBubbleFailureLabelTests: XCTestCase {
         XCTAssertNil(AssistantBubbleView.failure(finishReason: "error", statsJSON: statsOnly))
         XCTAssertNil(AssistantBubbleView.failure(finishReason: "error", statsJSON: nil))
         XCTAssertEqual(AssistantBubbleView.interruptedReplyTitle(failure: nil), "Interrupted reply")
+    }
+
+    /// After Stop the words a person was reading were gone: a box named
+    /// "Interrupted reply" took their place, and its preview drew nothing.
+    /// The reply now takes the room it takes when it is finished, and one
+    /// line more that says it was stopped.
+    @MainActor
+    func testAStoppedReplyStaysOnScreenAsItWas() {
+        func height(_ finishReason: String) -> CGFloat {
+            let text = (1...60).map { "Paragraph \($0) of what the model had written." }.joined(separator: "\n\n")
+            let bubble = AssistantBubbleView(message: ChatMessage(role: .assistant, visibleContent: text, finishReason: finishReason))
+            return NSHostingView(rootView: bubble.frame(width: 800)).fittingSize.height
+        }
+        let finished = height("stop"), stopped = height("cancelled")
+        XCTAssertGreaterThan(finished, 1_000)
+        XCTAssertGreaterThan(stopped, finished)
+        XCTAssertLessThan(stopped, finished + 40)
     }
 
     func testStreamLostTurnsReadAsInterruptedAndCompletionsDoNot() {

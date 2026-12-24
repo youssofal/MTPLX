@@ -642,7 +642,7 @@ final class W1F2StreamingAndParityTests: XCTestCase {
         XCTAssertEqual(coordinator.applied.map(\.highlighted), [true, true])
     }
 
-    // MARK: - Interrupted reply header
+    // MARK: - Under an interrupted reply
 
     override func setUp() {
         super.setUp()
@@ -654,19 +654,13 @@ final class W1F2StreamingAndParityTests: XCTestCase {
         super.tearDown()
     }
 
-    /// The 538 s watchdog message of 7 December, which the preview card set
-    /// in heavy monospace as its header.
+    /// The 538 s watchdog message of 7 December, once set in heavy
+    /// monospace above the reply.
     private static let watchdogMessage =
         "model owner made no progress for 538s; request aborted by the stream stall watchdog (MTPLX_STREAM_STALL_DEADLINE_S)"
 
-    func testAPartialReplysHeaderIsOneShortLineWhateverTheDaemonSaid() {
+    func testAPartialReplysLabelIsShortWhateverTheDaemonSaid() {
         let failure = ChatTurnFailure(errorMessage: Self.watchdogMessage)
-        let header = AssistantBubbleView.interruptedReplyHeader()
-        XCTAssertEqual(header, "Interrupted reply")
-        XCTAssertFalse(header.contains("\n"))
-        XCTAssertFalse(header.contains("watchdog"))
-        XCTAssertLessThanOrEqual(header.count, 24)
-
         XCTAssertEqual(
             AssistantBubbleView.interruptedReplyStatus(finishReason: "error", failure: failure), .failed
         )
@@ -682,16 +676,10 @@ final class W1F2StreamingAndParityTests: XCTestCase {
             ),
             .interrupted
         )
-        // The status is one word, never the daemon's sentence.
-        for status in [AssistantBubbleView.InterruptedReplyStatus.failed, .stopped, .interrupted] {
-            if let label = status.label {
-                XCTAssertFalse(label.contains(" "), label)
-                XCTAssertLessThanOrEqual(label.count, 12, label)
-            }
-        }
+        // A word or two, never the daemon's sentence.
         XCTAssertEqual(AssistantBubbleView.InterruptedReplyStatus.failed.label, "Error")
         XCTAssertEqual(AssistantBubbleView.InterruptedReplyStatus.stopped.label, "Stopped")
-        XCTAssertNil(AssistantBubbleView.InterruptedReplyStatus.interrupted.label)
+        XCTAssertEqual(AssistantBubbleView.InterruptedReplyStatus.interrupted.label, "Interrupted reply")
     }
 
     @MainActor
