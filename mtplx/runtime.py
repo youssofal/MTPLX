@@ -450,6 +450,7 @@ def _install_qwen4_moe_grouped_verify(
             mtp_moe_layers_m,
             rows=(1, 2, 3, 4, 5, 6),
             down_mode=mtp_down_mode,
+            **({"proofs": proofs} if proofs is not None else {}),
         )
         runtime.qwen4_mtp_moe_coalesced_report = mtp_coalesced_report
         mtp_bound = int(mtp_coalesced_report.get("bound") or 0)
@@ -1369,8 +1370,10 @@ def load(
     # moment MLX compiles it, so its module has to be in the process before
     # the first kernel of this load is built. Never raises; with
     # MTPLX_NATIVE_ENGINE=0 nothing is loaded.
+    from . import kernel_prebuild
     from .engine.site import load_early as _load_native_engine_early
 
+    kernel_prebuild.begin(path)
     _load_native_engine_early()
     # M1 and M2 only: a check of several rows reads the weights once, not once per row.
     from .kernels.one_read_rows import install as _install_one_read_rows

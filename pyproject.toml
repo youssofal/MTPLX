@@ -144,6 +144,7 @@ include = ["mtplx*", "vllm_metal*"]
 mtplx = [
   "templates/**/*.jinja",
   "data/*.npy",
+  "data/kernels/*.xz",
   "data/deepseek-harness-lock.json",
   "native/kernels/v3/*.metal",
   "native/kernels/v3/nemochonk_*.metal",

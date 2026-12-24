@@ -73,7 +73,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import os
-from typing import Any, NamedTuple, Optional
+from typing import Any, Iterator, NamedTuple, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -9369,6 +9369,41 @@ def _clone_report_snapshot(src: dict[str, Any]) -> dict[str, Any]:
     return snap
 
 
+class _Verdicts(NamedTuple):
+    """What a layer's check said, width by width: the lists ``install`` fills while it runs."""
+
+    passing: list
+    staged: set
+    wide_route: set
+    failures: tuple[dict, dict, dict]
+
+
+def _widths_to_check(rows: list[int], schedule, first: _Verdicts | None, own: _Verdicts) -> Iterator[int]:
+    """The widths at which a layer runs its check.
+
+    A width is the kernel's: every layer of one packing and shape runs the same code at it. The
+    weights are the layer's. So the first layer of a kind is checked at every width. Each one
+    after it shows at one width of every schedule that its own weights are read right, and is
+    checked wherever the first one was refused. If all it shows passes, it takes the first one's
+    word for the widths left; if anything does not, it is checked at every one of them.
+    """
+
+    if first is None:
+        yield from rows
+        return
+    refused = {m for failures in first.failures for m in failures}
+    asked = {schedule(m): m for m in reversed(rows) if m not in refused}.values()
+    asked = [m for m in rows if m in refused or m in asked]
+    yield from asked
+    left = [m for m in rows if m not in asked]
+    if any(m in failures for failures in own.failures for m in asked if m not in refused):
+        yield from left
+        return
+    own.passing[:] = [m for m in rows if m in own.passing or m in left]
+    own.staged.update(first.staged.intersection(left))
+    own.wide_route.update(first.wide_route.intersection(left))
+
+
 def install(
     layers,
     *,
@@ -9401,6 +9436,7 @@ def install(
         report["declined"]["Metal GPU unavailable"] = len(layers_t)
         return report
 
+    kinds: dict[tuple, _Verdicts] = {}
     common_bound_rows: set[int] | None = None
     common_staged_nax_rows: set[int] | None = None
     for index, layer in enumerate(layers_t):
@@ -9436,7 +9472,13 @@ def install(
                 not bool(packing.has_shared)
                 and getattr(block, "shared_expert", None) is not None
             )
-            for m in contract_ok_rows:
+
+            def schedule(m: int) -> tuple:
+                return can_fold_route(m, geom.num_experts), _resolve_down_mode(down_mode, m, packing, geom, dtype, has_hc)
+
+            kind = (packing, geom, str(dtype), has_hc, has_unfused_shared, str(down_mode), tuple(contract_ok_rows))
+            verdicts = _Verdicts(passing_rows, staged_nax_rows, wide_fused_route_rows, (row_failures, snax_failures, wfr_failures))
+            for m in _widths_to_check(contract_ok_rows, schedule, kinds.get(kind), verdicts):
                 keys = mx.random.split(mx.random.key(6100 + index * 19 + m), 3)
                 x = (mx.random.normal((1, m, geom.hidden), key=keys[0]) * 2.0).astype(dtype)
                 if has_hc:
@@ -9689,6 +9731,7 @@ def install(
                                 staged_nax_rows.add(m)
                     except Exception as exc:  # noqa: BLE001
                         snax_failures[m] = f"staged_nax probe {type(exc).__name__}: {exc}"
+            kinds.setdefault(kind, verdicts)
 
         if passing_rows:
             bound_rows = tuple(passing_rows)

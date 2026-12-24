@@ -989,12 +989,12 @@ def down_projection(normed, w_down, w_inject, sigmoid, *, hc: int, eps: float, s
 def _down_split_probe() -> Optional[str]:
     """The split form against the shipped down kernel, bit for bit, on this GPU."""
 
-    from mtplx.kernels import launch_cuts
+    from mtplx.kernels import gdn_conv_norm, launch_cuts
 
     source, reason = _gemv_split_template()
     if source is None:
         return reason
-    for dtype in _SUPPORTED_DTYPES:
+    for dtype in gdn_conv_norm.gdn_probe_dtypes():
         sigmoid = sigmoid_table(dtype)
         # Flash-Next's stream (10 steps a lane, 5 simdgroups) and a small one (3 steps, 3 simdgroups).
         for hc, width, lowrank in ((4, 2560, 320), (2, 1536, 64)):

@@ -555,13 +555,13 @@ def rope_qk(
 def _head_major_probe() -> Optional[str]:
     """None when the head-major query equals the row-major one, transposed, bit for bit."""
 
-    from mtplx.kernels import launch_cuts
+    from mtplx.kernels import gdn_conv_norm, launch_cuts
 
     if _Q_DST_HEAD_MAJOR not in _SOURCE_QK_HEADS:
         return "the rope kernel's source no longer has the store this cut rewrites"
     heads_q, heads_k, head_dim, rotary = 24, 2, 256, 64
     inv_freq = 1.0 / (10_000_000.0 ** (mx.arange(0, rotary, 2, dtype=mx.float32) / rotary))
-    for dtype in (mx.bfloat16, mx.float16):
+    for dtype in gdn_conv_norm.gdn_probe_dtypes():
         for rows in (1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 17, 25):
             for start in (0, 131_071):
                 keys = mx.random.split(mx.random.key(31 * rows + start % 7), 2)

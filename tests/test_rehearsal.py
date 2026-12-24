@@ -63,6 +63,35 @@ def test_a_walk_ends_when_its_time_is_up():
         assert before_ready.held == 0 and before_ready.start((8, 4)).next() is None
 
 
+def test_a_first_start_that_reads_its_prompt_slowly_keeps_its_rehearsals(monkeypatch):
+    # Nano's first start: the prompt's kernels took longer to build than the stop flag allowed. The
+    # warm-up before ready was thrown away, and with it every idle rehearsal of that session.
+    clock = [100.0]
+    monkeypatch.setattr(rehearsal, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda _state: (lambda tokens: 2048, (2048,)))
+    monkeypatch.setattr(server, "_rehearsal_steps", lambda _state, sizes: [])
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
+    monkeypatch.setenv("MTPLX_WARMUP_LADDER", "16")
+
+    def generation(_state, prompt_ids, *, cancel_event, token_callback=None, **_):
+        clock[0] += 60.0
+        if cancel_event.is_set():
+            raise server._StreamCancelled("during the prompt")
+        token_callback([1])
+        clock[0] += 4.0
+        assert not cancel_event.is_set()
+        clock[0] += 2.0
+        assert cancel_event.is_set()  # nobody started a walk: this lane would write without end
+        rehearsal.active().start((4,))
+        assert not cancel_event.is_set()
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generation)
+    status = server._run_startup_warmup(make_state(FakeScheduler()))
+    assert status["error"] is None and status["ran"] is True
+    assert status["background"]["state"] == "pending"
+
+
 def test_only_the_thread_that_rehearses_sees_the_rehearsal():
     assert rehearsal.active() is None
     with rehearsal.rehearsing(4096) as mine:

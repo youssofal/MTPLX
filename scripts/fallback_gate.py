@@ -21,6 +21,7 @@ import http.client
 import json
 import os
 import re
+import runpy
 import shlex
 import signal
 import socket
@@ -272,14 +273,16 @@ def main() -> int:
     p.add_argument("--python", default=sys.executable, help="the Python whose mtplx is judged")
     p.add_argument("--port", type=int, default=18790)
     p.add_argument("--agents", type=int, default=4)
-    p.add_argument("--only", help="comma list of " + ", ".join(STEPS))
+    p.add_argument("--only", help="comma list of " + ", ".join(STEPS) + "; or none")
     p.add_argument("--flag", action="append", default=[], help="one more server flag, repeat as needed")
     p.add_argument("--env", action="append", default=[], help="NAME=VALUE for the server, repeat as needed")
-    p.add_argument("--settle", type=float, default=0, help="seconds between the ready line and the first request")
+    p.add_argument("--settle", type=float, default=0, help="seconds between the ready line and the first request; "
+                   "below 0: until the idle server has rehearsed all it wants, at most that many seconds")
     p.add_argument("--boot-s", type=float, default=300)
     p.add_argument("--timeout", type=float, default=240)
     p.add_argument("--json", type=Path)
     p.add_argument("--server-log", type=Path)
+    p.add_argument("--note-kernels", type=Path, help="also write down every kernel's text, for record_kernel_texts.py pack")
     p.add_argument("--log", type=Path, help="judge an existing request log instead of starting a server")
     p.add_argument("--since", type=float, default=0)
     args = p.parse_args()
@@ -291,7 +294,7 @@ def main() -> int:
         return 0 if table and not bad else 1
     if not args.model:
         p.error("--model or --log")
-    picked = tuple(args.only.split(",")) if args.only else STEPS
+    picked = () if args.only == "none" else tuple(args.only.split(",")) if args.only else STEPS
     if unknown := set(picked) - set(STEPS):
         p.error(f"unknown step {sorted(unknown)}")
     with socket.socket() as probe:
@@ -301,6 +304,8 @@ def main() -> int:
     env = {k: v for k, v in os.environ.items() if not drop.search(k)}
     env.update(APP_ENV if args.start == "app" else {})
     env.update(dict(pair.split("=", 1) for pair in args.env))
+    if args.note_kernels:
+        env.update(runpy.run_path(str(Path(__file__).resolve().with_name("record_kernel_texts.py")))["environment"](args.note_kernels))
     command = [args.python, "-m", "mtplx.cli", *argv_for(args, os.path.expanduser(args.model)), *args.flag]
     log = Path.home() / f".mtplx/logs/request-log-{args.port}.jsonl"
     offset = log.stat().st_size if log.exists() else 0
@@ -343,7 +348,12 @@ def main() -> int:
         ready = time.time()
         client.model = client.get("/v1/models")["data"][0]["id"]
         print(f"ready after {ready - began:.1f} s: {client.model}, started as {args.start}", flush=True)
-        time.sleep(args.settle)
+        time.sleep(max(args.settle, 0))
+        while time.time() - ready < -args.settle and server.poll() is None:
+            idle = ((client.get("/health").get("warmup") or {}).get("background") or {}).get("state")
+            if idle not in (None, "pending", "running"):
+                break
+            time.sleep(1)
         session(client, args, picked, steps)
         time.sleep(1.5)  # the last row reaches the log
         whole = True

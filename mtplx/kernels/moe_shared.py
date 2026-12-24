@@ -74,7 +74,7 @@ from typing import Any, NamedTuple, Optional
 import mlx.core as mx
 
 from mtplx.kernels import expert_packing as _packing
-from mtplx.kernels import launch_cuts
+from mtplx.kernels import gdn_conv_norm, launch_cuts
 from mtplx.kernels import qwen4_m4_route as _route
 from mtplx.kernels import qwen4_m4_routed_down as _down
 from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
@@ -1057,7 +1057,7 @@ def _probe() -> Optional[str]:
     (``_probe_packing``).
     """
 
-    for dtype in SUPPORTED_STREAM_DTYPES:
+    for dtype in gdn_conv_norm.gdn_probe_dtypes():
         for compiled in (True, False):
             values = _all_values(dtype)
             other = mx.view(((mx.arange(1 << 16, dtype=mx.uint32) * 40503) % (1 << 16)).astype(mx.uint16), dtype)
