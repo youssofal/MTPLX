@@ -7,9 +7,9 @@ All notable user-facing changes to MTPLX. The format is based on
 ## [3.2.0] - Unreleased
 
 - **Mistral 5 Nano.** A new model with pictures and drafting, in Bare Speed, Optimized Speed and Optimized Quality. Writing, reading prompts and checking drafts run in compiled Metal. A Mac with 36, 48 or 64 GB keeps the experts in use in memory and reads the rest from the SSD; a Mac that is too small for a pack hears it before the download.
-- **The first answer is as fast as the next.** The server tries its compiled rounds out while the model loads and whenever it is idle. A message always goes first.
+- **The first answer is as fast as the next.** The server tries its compiled rounds out while the model loads and whenever it is idle. A message always goes first. The first start after an update builds its Metal kernels on all cores.
 - **Several agents share one Mac better.** Agents join and leave a group without copying anybody's text, draft together also with a repetition penalty, keep writing while another one reads, and fail alone. The saved states of one chat share their rows, so more chats stay in memory.
-- **The Mac app opens its menus on the click,** starts a model without freezing the window, says when the fans are not on Max, offers one button that puts the fan helper back, and sends an attached document with every question of its chat, not only the first.
+- **The Mac app opens its menus on the click,** starts a model without freezing the window, says when the fans are not on Max, offers one button that puts the fan helper back, and sends an attached document with every question of its chat, not only the first. iPhone photos and any text file can be attached, and a stopped answer stays on screen.
 - **Claude Code** hears from MTPLX every five seconds while a long file is written, a chat that outgrows the Mac's memory compacts by itself, and an answer cut short by memory goes on from its last word.
 - **M1 and M2** read each weight once per check of two and more words.
 - **Fixed:** the GPU sampler could pick a rare wrong word on a busy Mac (3.0.0 to 3.1.0), and chats saved to the SSD now come back at the first try after a restart.

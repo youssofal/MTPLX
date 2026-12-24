@@ -35,8 +35,8 @@ OFF_ENV = "MTPLX_KERNEL_PREBUILD"
 #: A Mac that has built a file once is asked for this many of its texts only.
 PROBES = 4
 KNOWN_S = 0.004  # a text macOS knows takes 0.3 ms, one it has to build 10 ms and more
-#: macOS builds all of a program's kernels in one compiler process. On an M5 Max 8 at a time took
-#: 16 s for the 35B's, 12 or 18 at a time 27 s.
+#: macOS builds all of a program's kernels in one compiler process. On a busy M5 Max 8 to 18 at a
+#: time took 14 to 28 s for the 35B's in ten runs, whichever it was; 6 took 45 s and 4 took 53 s.
 THREADS = 8
 #: What some functions of MLX's library leave open, each a yes or a no, and the number it goes by there. The
 #: answers end the program's name: ``..._has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_n``.
