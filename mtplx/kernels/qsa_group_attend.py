@@ -148,7 +148,7 @@ def available() -> bool:
     return mx.default_device() == mx.gpu and nax_detect.nax_available()
 
 
-PROVEN: set = set()  # types this Mac attends right, see ``qwen4_qproduct.install_group_kernels``
+PROVEN: set = set()  # types this Mac attends right, see ``qwen4_qproduct.install_exact_kernels``
 
 
 def check(dtype) -> tuple[float | None, Mismatch | None]:

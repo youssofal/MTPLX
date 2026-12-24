@@ -1131,20 +1131,20 @@ def in_group_round() -> bool:
     return _GROUP_ROUND.get()
 
 
-def install_group_kernels(dtype: Any, proofs: Any, *, scored: bool = True) -> dict[str, dict[str, Any]]:
-    """Give the rounds several streams share their own kernels for dense products and attention.
+def install_exact_kernels(dtype: Any, proofs: Any, *, scored: bool = True) -> dict[str, dict[str, Any]]:
+    """Give a check's dense products and the attention of a round several streams share faster kernels.
 
-    ``one_read_group`` has the library's bits and is on. The two on the matrix units round
-    differently: each serves only when ``launch_cuts`` has its name (``+group_products``,
-    ``+group_attention``) and on the packs whose answers were ``scored`` with it. Each kernel is
+    ``packed_products`` (M5) and ``one_read_group`` (M3 and later) keep every bit and are on.
+    ``qsa_group_attend`` rounds differently: it serves only when ``launch_cuts`` has its name
+    (``+group_attention``) and on the packs whose answers were ``scored`` with it. Each kernel is
     checked once for this build, pack and Mac (``ProofCache``). One that is refused is
-    named in the health report, and those rounds keep the slower kernel.
+    named in the health report, and its rounds keep the slower kernel.
     """
 
-    from mtplx.kernels import launch_cuts, nax_codes, one_read_group, qsa_group_attend
+    from mtplx.kernels import launch_cuts, one_read_group, packed_products, qsa_group_attend
 
     report: dict[str, dict[str, Any]] = {}
-    for kernel in (one_read_group, *((nax_codes, qsa_group_attend) if scored else ())):
+    for kernel in (packed_products, one_read_group, *((qsa_group_attend,) if scored else ())):
         if not (launch_cuts.requested(kernel.CUT) and kernel.available()):
             continue
         error, refused = proofs.verdict(kernel.CUT, [str(dtype)], lambda: kernel.check(dtype))
@@ -1156,21 +1156,28 @@ def install_group_kernels(dtype: Any, proofs: Any, *, scored: bool = True) -> di
     return report
 
 
-def group_product(
-    x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array | None, *, bits: int, group_size: int, mode: str = "affine"
+def exact_product(
+    x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array | None, *, bits: int, group_size: int,
+    mode: str = "affine", one_row: bool = False,
 ) -> mx.array | None:
-    """The product of a round several streams share: on the matrix units, else from one read of the weights, else None."""
+    """Several rows' product with the library's bits (those of its one-row product with ``one_row``), or None.
 
-    from mtplx.kernels import nax_codes, one_read_group
+    On the matrix units, else, in a round several streams share, from one read of the weights.
+    """
 
-    if not in_group_round() or biases is None or scales.dtype != x.dtype:
+    from mtplx.kernels import one_read_group, packed_products
+
+    if biases is None or scales.dtype != x.dtype:
         return None
-    k = int(x.shape[-1])
-    rows = int(x.size) // k
-    for kernel in (nax_codes, one_read_group):
-        if kernel.serves(rows, k, int(weight.shape[0]), x.dtype, bits=bits, group_size=group_size, mode=mode):
-            return kernel.product(mx.contiguous(x).reshape(rows, k), weight, scales, biases).reshape(*x.shape[:-1], -1)
-    return None
+    k, n = int(x.shape[-1]), int(weight.shape[0])
+    rows, lead = int(x.size) // k, x.shape[:-1]
+    if packed_products.serves(rows, k, n, x.dtype, bits=bits, group_size=group_size, mode=mode, one_row=one_row):
+        y = packed_products.product(mx.contiguous(x).reshape(rows, k), weight, scales, biases, one_row=one_row)
+    elif in_group_round() and one_read_group.serves(rows, k, n, x.dtype, bits=bits, group_size=group_size, mode=mode):
+        y = one_read_group.product(mx.contiguous(x).reshape(rows, k), weight, scales, biases)
+    else:
+        return None
+    return y.reshape(*lead, n)
 
 
 def _maybe_nax_tile(
@@ -1185,15 +1192,19 @@ def _maybe_nax_tile(
     bits: int,
     group_size: int,
     mode: str,
+    one_row: bool,
 ) -> mx.array | None:
-    """The 8-bit product of a shared round or of an S-Mode check, or None where the kernels below it serve.
+    """The 8-bit product of a check on the matrix units, or None where the kernels below it serve.
 
-    Rounds that several streams share have ``group_product``, S-Mode checks the
-    unpacking tile. One lossless stream keeps the rows kernel, bit for bit.
+    ``one_row``: the kernel below would be the rows kernel, which has the bits of one row. The library's
+    many-row product serves otherwise, except in a greedy check, where every product has one row's bits.
     """
-    grouped = group_product(x, weight, scales, biases, bits=bits, group_size=group_size, mode=mode)
-    if grouped is not None:
-        return grouped
+    from mtplx.attention_context import current_attention_phase, row_stable_verify_required
+
+    greedy = row_stable_verify_required() and current_attention_phase() != "prefill"
+    exact = exact_product(x, weight, scales, biases, bits=bits, group_size=group_size, mode=mode, one_row=one_row or greedy)
+    if exact is not None:
+        return exact
     if (
         bits != 8
         or rows < 2
@@ -1284,6 +1295,7 @@ class QProductQuantizedLinear(nn.QuantizedLinear):
             for dim in shape[:-1]:
                 rows *= dim
 
+        plan = self._qproduct_plans.get((x.dtype, rows))
         nax_out = _maybe_nax_tile(
             x,
             self["weight"],
@@ -1295,12 +1307,12 @@ class QProductQuantizedLinear(nn.QuantizedLinear):
             bits=self.bits,
             group_size=self.group_size,
             mode=self.mode,
+            one_row=plan is not None,
         )
         if nax_out is not None:
             bias = self.get("bias")
             return nax_out + bias if bias is not None else nax_out
 
-        plan = self._qproduct_plans.get((x.dtype, rows))
         if plan is None or shape[-1] != self._qproduct_k:
             _STATS["fallback_calls"] += 1
             out = mx.quantized_matmul(
@@ -1407,6 +1419,7 @@ class QProductFusedProjection(nn.Module):
             for dim in shape[:-1]:
                 rows *= dim
 
+        plan = self._qproduct_plans.get((x.dtype, rows))
         nax_out = _maybe_nax_tile(
             x,
             self.weight,
@@ -1418,11 +1431,11 @@ class QProductFusedProjection(nn.Module):
             bits=self.bits,
             group_size=self.group_size,
             mode=self.mode,
+            one_row=plan is not None,
         )
         if nax_out is not None:
             return nax_out
 
-        plan = self._qproduct_plans.get((x.dtype, rows))
         if plan is None or shape[-1] != self._qproduct_k:
             _STATS["fallback_calls"] += 1
             return mx.quantized_matmul(
