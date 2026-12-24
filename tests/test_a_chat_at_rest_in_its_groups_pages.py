@@ -32,8 +32,11 @@ def at_rest():
     """A chat after three turns beside another agent: the bank, its states, the pools of trunk and draft head."""
 
     agents = Agents()
-    states = agents.turns(2)
-    states.append(states[-1] + [7] * 300)
+    return _third_turn(agents, agents.turns(2))
+
+
+def _third_turn(agents, states):
+    states = [*states, states[-1] + [7] * 300]
     agents.put(states[-1], lease=False)
     states.append(states[-1] + [8] * 200)
     (trunk, row), (head, history) = _ends_beside(OTHER, states[-1]), _ends_beside(OTHER, states[-1][:-1])
@@ -131,3 +134,14 @@ def test_the_next_prompt_gives_all_the_pages_back(at_rest):
         pool._take_back_pages()
         assert not pool._held and pool.total_live_pages == -(-len(OTHER) // 256)
     _every_state_restores(agents, states)
+
+
+def test_the_positions_of_a_picture_stay_with_an_older_answer():
+    agents = Agents()
+    states = agents.turns(2)
+    older = next(entry for entry in agents.held() if entry.live_ref_only)
+    positions = mx.arange(3 * older.prefix_len).reshape(3, -1)
+    older.cache_ref[0].position_ids, older.cache_ref[0]._vision_table_end = positions, 40
+    _third_turn(agents, states)
+    layer = older.cache_ref[0]
+    assert isinstance(layer, q4.HeldQSACache) and layer.position_ids is positions and layer._vision_table_end == 40
