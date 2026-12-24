@@ -120,6 +120,7 @@ final class AppUpgradeHardeningHostTests: XCTestCase {
     func testTheRuntimeInstallHasItsOwnStartupLabel() {
         XCTAssertEqual(LoadingPhase.updatingRuntime.label, "UPDATING RUNTIME")
         XCTAssertNotEqual(LoadingPhase.updatingRuntime.label, LoadingPhase.starting.label)
+        XCTAssertEqual(LoadingPhase.preparingForThisMac.label, "ONE-TIME SETUP")
         XCTAssertNotEqual(DaemonStartupPhase.updatingRuntime, DaemonStartupPhase.launching)
     }
 }

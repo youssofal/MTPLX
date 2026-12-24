@@ -1586,6 +1586,7 @@
 "waiting" = "bekleniyor";
 "Waiting for fan data…" = "Fan verileri bekleniyor…";
 "WAITING FOR MODEL" = "MODEL BEKLENİYOR";
+"ONE-TIME SETUP" = "TEK SEFERLİK HAZIRLIK";
 "Waiting for problem…" = "Problem bekleniyor…";
 "Waiting for the requested fan profile." = "İstenen fan profili bekleniyor.";
 "Waiting on Hugging Face" = "Hugging Face bekleniyor";

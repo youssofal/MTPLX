@@ -255,6 +255,7 @@ public enum LoadingPhase: String, Equatable, Sendable {
     case installingDrafter
     case starting
     case waitingForServer
+    case preparingForThisMac
     case rampingFans
     case warming
     case stopping
@@ -265,6 +266,7 @@ public enum LoadingPhase: String, Equatable, Sendable {
         case .installingDrafter: return tr("INSTALLING DRAFTER")
         case .starting: return tr("STARTING")
         case .waitingForServer: return tr("WAITING FOR MODEL")
+        case .preparingForThisMac: return tr("ONE-TIME SETUP")
         case .rampingFans: return tr("RAMPING FANS")
         case .warming: return tr("LOADING MODEL")
         case .stopping: return tr("STOPPING")

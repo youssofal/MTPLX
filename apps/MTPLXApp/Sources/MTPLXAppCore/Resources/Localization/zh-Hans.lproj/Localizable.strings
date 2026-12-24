@@ -1586,6 +1586,7 @@
 "waiting" = "等待中";
 "Waiting for fan data…" = "正在等待风扇数据…";
 "WAITING FOR MODEL" = "正在等待模型";
+"ONE-TIME SETUP" = "一次性准备";
 "Waiting for problem…" = "正在等待题目…";
 "Waiting for the requested fan profile." = "正在等待所请求的风扇模式。";
 "Waiting on Hugging Face" = "正在等待 Hugging Face";

@@ -1586,6 +1586,7 @@
 "waiting" = "प्रतीक्षा में";
 "Waiting for fan data…" = "फ़ैन डेटा की प्रतीक्षा की जा रही है…";
 "WAITING FOR MODEL" = "मॉडल की प्रतीक्षा की जा रही है";
+"ONE-TIME SETUP" = "एक बार की तैयारी";
 "Waiting for problem…" = "प्रश्न की प्रतीक्षा की जा रही है…";
 "Waiting for the requested fan profile." = "अनुरोधित फ़ैन प्रोफ़ाइल की प्रतीक्षा की जा रही है।";
 "Waiting on Hugging Face" = "Hugging Face की प्रतीक्षा की जा रही है";

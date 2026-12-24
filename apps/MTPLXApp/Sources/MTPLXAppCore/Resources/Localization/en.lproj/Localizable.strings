@@ -1586,6 +1586,7 @@
 "waiting" = "waiting";
 "Waiting for fan data…" = "Waiting for fan data…";
 "WAITING FOR MODEL" = "WAITING FOR MODEL";
+"ONE-TIME SETUP" = "ONE-TIME SETUP";
 "Waiting for problem…" = "Waiting for problem…";
 "Waiting for the requested fan profile." = "Waiting for the requested fan profile.";
 "Waiting on Hugging Face" = "Waiting on Hugging Face";

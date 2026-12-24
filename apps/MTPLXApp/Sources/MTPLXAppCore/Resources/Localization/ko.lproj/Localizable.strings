@@ -1586,6 +1586,7 @@
 "waiting" = "대기 중";
 "Waiting for fan data…" = "팬 데이터 대기 중…";
 "WAITING FOR MODEL" = "모델 대기 중";
+"ONE-TIME SETUP" = "최초 1회 준비 중";
 "Waiting for problem…" = "문제 대기 중…";
 "Waiting for the requested fan profile." = "요청된 팬 프로필을 대기하는 중입니다.";
 "Waiting on Hugging Face" = "Hugging Face 대기 중";
