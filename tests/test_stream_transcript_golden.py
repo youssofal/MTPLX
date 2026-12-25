@@ -113,11 +113,33 @@ def _tool_call_scenario(monkeypatch) -> str:
     )
 
 
+def test_a_stream_cut_by_the_queue_cap_ends_in_an_error(monkeypatch):
+    # The same one-burst fake against a cap it must overrun: a reader that
+    # falls behind loses the stream, and is told so. The cut answer never
+    # ends like a finished one.
+    monkeypatch.setenv("MTPLX_SSE_QUEUE_MAXSIZE", "8")
+    body = _plain_content_scenario(monkeypatch)
+    payloads = tso._stream_payloads(body)
+    content = "".join(
+        choice.get("delta", {}).get("content", "") or ""
+        for payload in payloads
+        for choice in payload.get("choices", [])
+    )
+    assert not content.endswith("Done.")
+    finishes = [
+        choice["finish_reason"]
+        for payload in payloads
+        for choice in payload.get("choices", [])
+        if choice.get("finish_reason")
+    ]
+    assert finishes == ["error"]
+    assert "sse_backpressure_overflow" in payloads[-1]["error"]["message"]
+
+
 def test_stream_transcript_capture(monkeypatch):
-    # The fake generator pushes all ~1,200 single-character tokens synchronously
-    # in one burst, faster than any reader drains them. The 1,024-item SSE queue
-    # cap is covered by its own backpressure tests, so lift it here (matching
-    # test_server_openai.py).
+    # The fake generator pushes all ~1,200 single-character tokens in one burst,
+    # faster than any reader takes them. The cap that cuts such a stream is the
+    # test above; here the whole transcript counts, so it is lifted.
     monkeypatch.setenv("MTPLX_SSE_QUEUE_MAXSIZE", "0")
     sections = {
         "plain": _plain_content_scenario(monkeypatch),
