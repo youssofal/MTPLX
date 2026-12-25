@@ -9,14 +9,15 @@ import numpy as np
 import pytest
 
 from mtplx.engine.site import ReplaySite
-from mtplx.kernels import one_read_group, qsa_rows_attend, qwen4_qproduct
+from mtplx.kernels import one_read_group, packed_products, qsa_rows_attend, qwen4_qproduct
 from mtplx.models import qwen4_exp as q4
 
 
 @pytest.fixture(autouse=True)
 def _only_the_kernels_under_test(monkeypatch):
-    """``one_read_group`` is on by default and has tests of its own (``test_one_read_group.py``)."""
+    """The kernels that keep every bit are on by default and have tests of their own (``test_exact_products.py``)."""
     monkeypatch.setattr(one_read_group, "available", lambda: False)
+    monkeypatch.setattr(packed_products, "available", lambda: False)
 
 
 def _plans(site: ReplaySite, monkeypatch) -> None:
@@ -127,28 +128,6 @@ def test_a_leaving_stream_keeps_room_for_its_tool_result():
         assert mx.array_equal(keys, mx.concatenate([banks[0][0].kv.keys, tail], axis=2))
 
 
-def test_only_shared_rounds_multiply_with_the_packed_codes(monkeypatch) -> None:
-    from mtplx.kernels import nax_codes
-
-    dtype, seen = mx.bfloat16, []
-    monkeypatch.setattr(nax_codes, "product", lambda x, w, s, b: seen.append(x.shape) or mx.zeros((x.shape[0], w.shape[0]), dtype=dtype))
-    monkeypatch.setattr(nax_codes, "PROVEN", {dtype})
-
-    def product(streams: int, rows: int, bits: int = 8, k: int = 2048):
-        side = mx.zeros((4096, k // 64), dtype=dtype)
-        return qwen4_qproduct.group_product(
-            mx.zeros((streams, rows, k), dtype=dtype), mx.zeros((4096, k * bits // 32), dtype=mx.uint32), side, side, bits=bits, group_size=64)
-
-    assert product(4, 4) is None  # one lossless stream keeps its kernels, whatever it checks
-    with qwen4_qproduct.group_round():
-        assert product(4, 4).shape == (4, 4, 4096) and product(2, 4).shape == (2, 4, 4096)
-        assert product(3, 1) is None and product(5, 4) is None  # row counts the check at load does not cover
-        assert product(2, 4, bits=4) is None and product(2, 4, k=2048 + 64) is None
-        monkeypatch.setattr(nax_codes, "PROVEN", set())
-        assert product(4, 4) is None  # the check did not pass on this Mac
-    assert seen == [(16, 2048), (8, 2048)]
-
-
 def test_only_a_shared_round_attends_on_the_matrix_units(monkeypatch) -> None:
     from mtplx.kernels import qsa_group_attend
 
@@ -167,79 +146,60 @@ def test_only_a_shared_round_attends_on_the_matrix_units(monkeypatch) -> None:
         assert attend() == "row by row"  # the check did not pass on this Mac
 
 
-@pytest.mark.parametrize("products, attention, served", [
-    (lambda *_: 0.002, lambda _: 0.002, {"group_products", "group_attention"}),
-    (lambda rows, *_: 0.02 if rows == 12 else 0.002, lambda _: 0.002, {"group_attention"}),
-    (lambda rows, *_: float("nan") if rows == 15 else 0.002, lambda _: float("nan"), set()),
-    (lambda *_: 0.002, lambda _: 1 // 0, {"group_products"}),
-])
-def test_a_group_kernel_that_is_wrong_or_cannot_run_is_named_and_not_used(tmp_path, monkeypatch, products, attention, served) -> None:
-    from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
+@pytest.mark.parametrize("attention, served", [(lambda _: 0.002, True), (lambda _: float("nan"), False), (lambda _: 1 // 0, False)])
+def test_a_group_kernel_that_is_wrong_or_cannot_run_is_named_and_not_used(tmp_path, monkeypatch, attention, served) -> None:
+    from mtplx.kernels import launch_cuts, qsa_group_attend
     from mtplx.kernels.first_use import ProofCache
 
-    for kernel, error in ((nax_codes, products), (qsa_group_attend, attention)):
-        monkeypatch.setattr(kernel, "available", lambda: True)
-        monkeypatch.setattr(kernel, "PROVEN", set())
-        monkeypatch.setattr(kernel, "error", error)
+    monkeypatch.setattr(qsa_group_attend, "available", lambda: True)
+    monkeypatch.setattr(qsa_group_attend, "PROVEN", set())
+    monkeypatch.setattr(qsa_group_attend, "error", attention)
     monkeypatch.setattr(launch_cuts, "_DECLINED", {})
-    monkeypatch.setenv(launch_cuts.ENV, "a,+group_products,+group_attention")
-    proofs = ProofCache({"this": "Mac"}, tmp_path)
-    report = qwen4_qproduct.install_group_kernels(mx.bfloat16, proofs)
-    assert {cut for cut, verdict in report.items() if "refused" not in verdict} == served
-    assert {k.CUT for k in (nax_codes, qsa_group_attend) if k.PROVEN == {mx.bfloat16}} == served
-    assert set(launch_cuts._DECLINED) == {"group_products", "group_attention"} - served  # health names it
-    assert proofs.checks == 2
+    monkeypatch.setenv(launch_cuts.ENV, "a,+group_attention")
+    report = qwen4_qproduct.install_exact_kernels(mx.bfloat16, ProofCache({"this": "Mac"}, tmp_path))
+    assert ("refused" not in report["group_attention"]) == served == (qsa_group_attend.PROVEN == {mx.bfloat16})
+    assert ("group_attention" in launch_cuts._DECLINED) != served  # health names it
 
 
-@pytest.mark.parametrize("switch, served", [
-    (None, set()), ("a,+moe_wide", set()), ("a,+group_products", {"group_products"}),
-    ("a,+moe_wide,+group_products,+group_attention", {"group_products", "group_attention"}),
-])
+@pytest.mark.parametrize("switch, served", [(None, set()), ("a,+moe_wide", set()), ("a,+moe_wide,+group_attention", {"group_attention"})])
 def test_a_group_kernel_serves_only_when_the_switch_has_its_name(tmp_path, monkeypatch, switch, served) -> None:
-    """They round differently, so none is a default before the founder's go (``launch_cuts.ADMITTED_BEYOND_A``)."""
-    from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
+    """It rounds differently, so it is no default before the founder's go (``launch_cuts.ADMITTED_BEYOND_A``)."""
+    from mtplx.kernels import launch_cuts, qsa_group_attend
     from mtplx.kernels.first_use import ProofCache
 
     monkeypatch.delenv(launch_cuts.ENV, raising=False)
     if switch:
         monkeypatch.setenv(launch_cuts.ENV, switch)
-    for kernel in (nax_codes, qsa_group_attend):
-        monkeypatch.setattr(kernel, "available", lambda: True)
-        monkeypatch.setattr(kernel, "check", lambda dtype: (0.002, None))
-        monkeypatch.setattr(kernel, "PROVEN", set())
-    assert set(qwen4_qproduct.install_group_kernels(mx.bfloat16, ProofCache({"this": "Mac"}, tmp_path))) == served
+    monkeypatch.setattr(qsa_group_attend, "available", lambda: True)
+    monkeypatch.setattr(qsa_group_attend, "check", lambda dtype: (0.002, None))
+    monkeypatch.setattr(qsa_group_attend, "PROVEN", set())
+    proofs = ProofCache({"this": "Mac"}, tmp_path)
+    assert set(qwen4_qproduct.install_exact_kernels(mx.bfloat16, proofs)) == served
+    assert not qwen4_qproduct.install_exact_kernels(mx.bfloat16, proofs, scored=False)
 
 
 def test_a_group_kernel_is_checked_once_and_not_at_every_start(tmp_path, monkeypatch) -> None:
-    from mtplx.kernels import launch_cuts, nax_codes, qsa_group_attend
+    from mtplx.kernels import launch_cuts, qsa_group_attend
     from mtplx.kernels.first_use import ProofCache
 
-    monkeypatch.setenv(launch_cuts.ENV, "a,+group_products,+group_attention")
+    monkeypatch.setenv(launch_cuts.ENV, "a,+group_attention")
     checks = []
-    for kernel in (nax_codes, qsa_group_attend):
-        monkeypatch.setattr(kernel, "available", lambda: True)
-        monkeypatch.setattr(kernel, "check", lambda dtype: checks.append(dtype) or (0.002, None))
+    monkeypatch.setattr(qsa_group_attend, "available", lambda: True)
+    monkeypatch.setattr(qsa_group_attend, "check", lambda dtype: checks.append(dtype) or (0.002, None))
     for _start in range(3):
-        for kernel in (nax_codes, qsa_group_attend):
-            monkeypatch.setattr(kernel, "PROVEN", set())
-        report = qwen4_qproduct.install_group_kernels(mx.bfloat16, ProofCache({"this": "Mac"}, tmp_path))
-        assert report == {"group_products": {"error": 0.002}, "group_attention": {"error": 0.002}}
-        assert nax_codes.PROVEN == qsa_group_attend.PROVEN == {mx.bfloat16}
-    assert len(checks) == 2
+        monkeypatch.setattr(qsa_group_attend, "PROVEN", set())
+        report = qwen4_qproduct.install_exact_kernels(mx.bfloat16, ProofCache({"this": "Mac"}, tmp_path))
+        assert report == {"group_attention": {"error": 0.002}} and qsa_group_attend.PROVEN == {mx.bfloat16}
+    assert len(checks) == 1
 
 
-def test_the_group_kernels_are_close_to_exact_arithmetic_on_this_gpu() -> None:
-    from mtplx.kernels import nax_codes, qsa_group_attend
+def test_the_group_attention_is_close_to_exact_arithmetic_on_this_gpu() -> None:
+    from mtplx.kernels import qsa_group_attend
 
-    if not nax_codes.available():
+    if not qsa_group_attend.available():
         pytest.skip("needs a GPU with matrix units")
     for dtype in (mx.bfloat16, mx.float16):
-        assert nax_codes.check(dtype)[1] is None and qsa_group_attend.check(dtype)[1] is None
-    w, s, b = mx.quantize((mx.random.normal((2048, 4096), key=mx.random.key(3)) * 0.02).astype(mx.bfloat16), group_size=64, bits=8)
-    x = mx.random.normal((12, 4096), key=mx.random.key(4)).astype(mx.bfloat16)
-    exact = x.astype(mx.float32) @ mx.dequantize(w, s.astype(mx.float32), b.astype(mx.float32), group_size=64, bits=8).T
-    got = nax_codes.product(x, w, s, b).astype(mx.float32)
-    assert float((mx.linalg.norm(got - exact) / mx.linalg.norm(exact)).item()) < nax_codes.MAX_ERROR
+        assert qsa_group_attend.check(dtype)[1] is None
 
 
 def test_a_group_drafts_from_the_likely_words_and_names_them_in_the_whole_vocabulary(monkeypatch) -> None:

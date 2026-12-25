@@ -2038,20 +2038,20 @@ def load(
         moe_layers = _qwen4_moe_layers(runtime)
         runtime.qwen4_moe_wide_report = moe_wide.install(moe_layers, proofs)
         logger.info("[qwen4-moe-wide] %s", runtime.qwen4_moe_wide_report)
-        from .kernels.qwen4_qproduct import install_group_kernels, install_qwen4_qproduct, qwen4_qproduct_enabled
+        from .kernels.qwen4_qproduct import install_exact_kernels, install_qwen4_qproduct, qwen4_qproduct_enabled
 
         if qwen4_qproduct_enabled():
             runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
             if moe_layers:
-                runtime.qwen4_group_kernels_report = install_group_kernels(
+                runtime.qwen4_group_kernels_report = install_exact_kernels(
                     moe_layers[0].mlp.gate.scales.dtype, proofs,
-                    # The whole-model comparison of the kernels that round differently ran on 4-bit experts.
+                    # The whole-model comparison of the kernel that rounds differently ran on 4-bit experts.
                     scored=getattr(moe_layers[0].mlp.switch_mlp, "bits", None) == 4,
                 )
                 for kernel, verdict in runtime.qwen4_group_kernels_report.items():
                     if "refused" in verdict:
-                        logger.warning("[qwen4-group] rounds of several streams keep a slower kernel, %s: %s", kernel, verdict["refused"])
+                        logger.warning("[qwen4-kernels] checks keep a slower kernel, %s: %s", kernel, verdict["refused"])
         # Decode steps on MLX's graph bind whole weight tensors, so MLX's
         # command-buffer size rule closes a buffer after nearly every launch;
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).

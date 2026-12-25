@@ -111,6 +111,7 @@ DEFAULT_ON = frozenset(
         "moe_shared",
         "one_read_group",
         "one_read_rows",
+        "packed_products",
         "recurrent_projections",
         "qsa_block_topk",
         "qsa_epilogue",
@@ -485,9 +486,9 @@ HOMES = (
     "mtplx.kernels.gdn_deferred_verify",
     "mtplx.kernels.moe_grouped_verify",
     "mtplx.kernels.moe_wide",
-    "mtplx.kernels.nax_codes",
     "mtplx.kernels.nemochonk_trunk",
     "mtplx.kernels.one_read_group",
+    "mtplx.kernels.packed_products",
     "mtplx.kernels.qsa_group_attend",
     "mtplx.kernels.kv_int8_nax_attend",
 )

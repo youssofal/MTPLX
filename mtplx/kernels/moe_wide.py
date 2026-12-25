@@ -108,7 +108,7 @@ def forward(block, x, hyper=None, inject=None):
     packed = dict(group_size=p.shared_group, bits=p.shared_bits)
 
     def dense(x, w):
-        y = qproduct.group_product(x, *w, **packed)
+        y = qproduct.exact_product(x, *w, **packed)
         return mx.quantized_matmul(x, *w, transpose=True, **packed) if y is None else y
 
     # The router alone holds up the experts. The shared expert runs beside them.

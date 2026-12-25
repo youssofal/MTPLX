@@ -12,7 +12,8 @@ On a hot Mac arithmetic sets the pace, not memory. The inputs therefore stay 16 
 multiply, which widens them for nothing, and a thread takes one output column: two columns a thread
 halve the loads and still cost half as many cycles more.
 
-M1 and M2 have ``one_read_rows``: the library sums in another order there.
+M1 and M2 have ``one_read_rows``: the library sums in another order there. An M5 has
+``packed_products`` and comes here only if that is off.
 """
 
 from __future__ import annotations
@@ -100,7 +101,7 @@ def available() -> bool:
     return mx.default_device() == mx.gpu and (one_read_rows._generation() or 0) >= 15
 
 
-PROVEN: set = set()  # types whose products have the library's bits on this Mac, see ``qwen4_qproduct.install_group_kernels``
+PROVEN: set = set()  # types whose products have the library's bits on this Mac, see ``qwen4_qproduct.install_exact_kernels``
 
 
 def check(dtype) -> tuple[int | None, Mismatch | None]:
@@ -124,19 +125,34 @@ def serves(rows: int, k: int, n: int, dtype, *, bits: int, group_size: int, mode
 def differ(product, counts, k: int, n: int, dtype) -> list[int]:
     """The row counts at which ``product`` gives other bits than the library, on rows that show another order of sums."""
 
-    from mtplx.kernels.expert_block import products  # it builds on ``one_read_rows``
-    from mtplx.kernels.expert_block.geometry import Packing, Product
+    w, s, b = matrix(k, n, dtype)
+    x = sharp((w, s, b), dtype, max(counts))
+    library = lambda x: mx.quantized_matmul(x, w, s, b, transpose=True, group_size=GROUP, bits=8)
+    rows = {m: mx.contiguous(x[:m]) for m in counts}
+    return [m for m, x in rows.items() if not launch_cuts.bits_equal(product(x, w, s, b), library(x))]
+
+
+def matrix(k: int, n: int, dtype) -> tuple[mx.array, mx.array, mx.array]:
+    """A packed ``[n, k]`` matrix for a check: codes, scales, biases."""
 
     keys = mx.random.split(mx.random.key(k + n), 3)
     w = mx.random.randint(0, 2**32 - 1, (n, k // 4), dtype=mx.uint32, key=keys[0])
     s = (mx.random.normal((n, k // GROUP), key=keys[1]) * 0.01).astype(dtype)
     b = (mx.random.normal((n, k // GROUP), key=keys[2]) * 0.1).astype(dtype)
-    x = products.sharp_rows((w, s, b), Product(k, n, Packing(GROUP, 8)), dtype, max(counts), seed=k)
+    return w, s, b
+
+
+def sharp(pack, dtype, rows: int, seed: int = 0) -> mx.array:
+    """Rows on which sums taken in another order round differently."""
+
+    from mtplx.kernels.expert_block import products  # it builds on ``one_read_rows``
+    from mtplx.kernels.expert_block.geometry import Packing, Product
+
+    n, k = pack[0].shape[0], pack[0].shape[1] * 4
+    x = products.sharp_rows(pack, Product(k, n, Packing(GROUP, 8)), dtype, rows, seed=k + seed)
     if x is None:
         raise RuntimeError("no sharp row could be made")
-    library = lambda x: mx.quantized_matmul(x, w, s, b, transpose=True, group_size=GROUP, bits=8)
-    rows = {m: mx.contiguous(x[:m]) for m in counts}
-    return [m for m, x in rows.items() if not launch_cuts.bits_equal(product(x, w, s, b), library(x))]
+    return x
 
 
 launch_cuts.register(CUT, "A", "a round several streams share reads each dense weight once for all its rows", None,
