@@ -2,7 +2,8 @@
 
 The founder's limits: while somebody reads, a writing stream's 95th percentile gap stays at or
 under 80 ms and no gap reaches 250 ms. The newcomer gets what the round leaves of 75 ms, so it can
-start within 1.7 times of reading alone only while a round takes less than about 25 ms.
+start within 1.7 times of reading alone only while a round takes less than about 25 ms. Streams of a
+client's agents, which nobody watches, only keep the second limit.
 
 CPU only: the GPU's time is a virtual clock, the scheduler is the real one.
 """
@@ -51,7 +52,7 @@ class Gpu:
     def __init__(self, clock: Clock, *, tokens_per_s: float = 3700.0, fixed_s: float = 0.045) -> None:
         self.clock = clock
         self.tokens_per_s, self.fixed_s = tokens_per_s, fixed_s
-        self.solo_writing = False
+        self.solo_writing = self.suspended_solo_agent = False
         self.reads: dict[int, PausedRead] = {}
         self.runs: list[tuple[str, float]] = []
         self.chunks: list[tuple[str, int]] = []
@@ -138,8 +139,8 @@ def _scheduler(clock: Clock, gpu: Gpu, *, chip: str = "Apple M5 Max", cores: int
     return V3ContinuousScheduler(config=config, hooks=gpu, clock=clock)
 
 
-def _submit(sched, name: str, tokens: int, out: int = 100_000):
-    return sched.submit(V3RequestSpec(request_id=name, prompt_ids=[7] * tokens, max_tokens=out))
+def _submit(sched, name: str, tokens: int, out: int = 100_000, agent: bool = False):
+    return sched.submit(V3RequestSpec(request_id=name, prompt_ids=[7] * tokens, max_tokens=out, agent=agent))
 
 
 def _alone_s(tokens: int, **gpu_kw) -> float:
@@ -190,11 +191,12 @@ def test_a_solo_writer_stays_smooth_and_the_newcomer_starts_within_1_7x(_virtual
     assert first <= 1.7 * alone, (first, alone)
 
 
-def _wait_beside(clock: Clock, gpu: Gpu, writers: int, tokens: int) -> tuple[float, list[float]]:
-    """A newcomer's wait for its first token beside a group that writes, and the writers' gaps meanwhile."""
+def _wait_beside(clock: Clock, gpu: Gpu, writers: int, tokens: int, agents: int = 0) -> tuple[float, list[float]]:
+    """A newcomer's wait for its first token beside a group that writes, and the writers' gaps meanwhile.
+    The last ``agents`` of the writers are a client's agents."""
     layer_slices.time.perf_counter = clock
     sched = _scheduler(clock, gpu)
-    group = [_submit(sched, f"w{i}", 512) for i in range(writers)]
+    group = [_submit(sched, f"w{i}", 512, agent=i >= writers - agents) for i in range(writers)]
     while any(s.tokens_generated < 40 for s in group):
         assert sched.step()
     newcomer = _submit(sched, "new", tokens)
@@ -251,6 +253,43 @@ def test_a_group_stays_smooth_on_a_hot_mac_while_one_reads(_virtual_time, writer
     assert gaps[-1] <= 0.090
     # What the round leaves of 75 ms, a third more for narrower chunks and pauses that do not fill, and the start.
     assert wait <= 1.33 * alone * 0.075 / (0.075 - round_s) + 0.3
+
+
+@pytest.mark.parametrize("tokens", [6_000, 12_000])
+@pytest.mark.parametrize("writers, round_s", [(2, 0.034), (4, 0.056), (5, 0.067)])
+def test_a_prompt_beside_agents_gets_most_of_the_gpu(_virtual_time, writers, round_s, tokens):
+    """Rounds and prompt speed of the 35B Optimized-Quality with a client's agents on a hot Mac (25 December).
+    With the pauses of a watched chat a prompt of 12,000 tokens waited 15 seconds beside four of them."""
+    hot = {"tokens_per_s": 2900.0}
+    alone = _alone_s(tokens, **hot)
+
+    def beside(agents):
+        gpu = Gpu(_virtual_time, **hot)
+        gpu.round_s = lambda _writers: round_s
+        return _wait_beside(_virtual_time, gpu, writers, tokens, agents)
+
+    wait, gaps = beside(agents=writers)
+    assert wait <= 1.55 * alone * 0.180 / (0.180 - round_s) and gaps[-1] <= 0.225
+    watched, gaps = beside(agents=writers - 1)
+    assert wait <= 0.75 * watched
+    assert gaps[-1] <= 1.6 * round_s + 0.060  # one chat somebody watches, and everybody keeps its pauses
+
+
+def test_an_agent_that_writes_alone_leaves_a_prompt_most_of_the_gpu(_virtual_time):
+    def longest_read(agent):
+        gpu = Gpu(_virtual_time)
+        sched = _scheduler(_virtual_time, gpu)
+        gpu.solo_writing, gpu.suspended_solo_agent = True, agent
+        newcomer = _submit(sched, "new", 12_000)
+        while newcomer.first_token_s is None:
+            _virtual_time.advance(0.020)  # the solo turn's own round
+            sched.record_external_decode(0.020)
+            sched.step()
+        assert sched.stats.prefill_stall_overruns == 0
+        return max(seconds for _, seconds in gpu.runs[4:])
+
+    assert longest_read(agent=False) <= 0.060
+    assert 0.120 <= longest_read(agent=True) <= 0.180
 
 
 def test_many_writers_leave_the_reader_a_fixed_share(_virtual_time):

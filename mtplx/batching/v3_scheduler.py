@@ -118,10 +118,14 @@ DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 1024
 #: Longest pause a writing stream may see while someone else reads a prompt. The product limit
 #: is 80 ms at the 95th percentile and never 250 ms; 5 ms are left for the host.
 _WRITER_GAP_S: float = 0.075
+#: The same while only agents write. Nobody watches those streams, and the whole job ends sooner
+#: when prompts that wait are read first: a round for five costs hardly more than one for two. The
+#: 70 ms up to the limit are left for a join, or a layer that takes longer than expected.
+_AGENTS_GAP_S: float = 0.180
 #: With many writers one round alone nears that pause. Reading still gets this much GPU time per
 #: second of writing, so a newcomer never waits for the others to finish.
 _READ_PER_ROUND: float = 0.6
-#: Widest chunk read beside writers.
+#: Widest chunk read beside a chat somebody watches.
 _READ_BESIDE_WRITERS_TOKENS: int = 2048
 #: Beside writers, prompts share one chunk up to here. Past it they lose more by waiting for each
 #: other than they save by reading the expert weights once and joining the group together.
@@ -134,7 +138,7 @@ _READ_RATE_PRIOR: dict[ChipTier, tuple[float, float]] = {
     ChipTier.M1_M2: (1000.0, 16.0),
     ChipTier.UNKNOWN: (1200.0, 16.0),
 }
-#: A stretch of reading longer than this beside a writer counts as a stall overrun.
+#: A stretch of reading beside a writer that takes longer than this, and a quarter longer than it was meant to, counts as a stall overrun.
 DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S: float = 0.080
 #: Bounded decode-round turn before a draining Qwen4 owner rechecks rejoin or yields compactly.
 _QWEN4_DRAIN_TURN_ROUNDS: int = 32
@@ -509,6 +513,7 @@ class RoundContext:
     read_budget_s: Callable[[], float] | None = field(default=None, compare=False, repr=False)
     read_costs: LayerCosts | None = field(default=None, compare=False, repr=False)
     solo_reserved_rows: int | Callable[[], int] = 0
+    solo_agent: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "compute_mode", parse_compute_mode(self.compute_mode))
@@ -801,6 +806,8 @@ class V3RequestSpec:
     logprobs_enabled: bool = False
     steering_enabled: bool = False
     lookup_copy_active: bool = False
+    #: One of a client's agents sent it: somebody waits for the result, nobody watches it write.
+    agent: bool = False
     media_fingerprints: tuple[str, ...] = ()
     shared_prefix_tokens: int | None = None
     cohort_key: V3CohortKey | None = None
@@ -847,6 +854,7 @@ class V3Slot:
     logprobs_enabled: bool = False
     steering_enabled: bool = False
     lookup_copy_active: bool = False
+    agent: bool = False
 
     # Dynamic runtime state
     slot_id: int = 0
@@ -999,6 +1007,7 @@ class V3Slot:
             "generation": self.generation,
             "phase": self.phase.value,
             "priority": int(self.priority),
+            "agent": self.agent,
             "prompt_len": self.prompt_len,
             "prompt_tokens_done": self.prompt_tokens_done,
             "tokens_generated": self.tokens_generated,
@@ -2422,6 +2431,7 @@ class V3ContinuousScheduler:
             logprobs_enabled=bool(spec.logprobs_enabled),
             steering_enabled=bool(spec.steering_enabled),
             lookup_copy_active=bool(spec.lookup_copy_active),
+            agent=bool(spec.agent),
             prefix_key=prefix_key,
             future=future,
         )
@@ -4093,14 +4103,19 @@ class V3ContinuousScheduler:
 
     def _pause_and_round_locked(self) -> tuple[float, float]:
         """How long reading may hold up the writers, and how long their round takes. Zeros when nobody writes."""
-        round_s = 0.0
-        if self._has_runnable_decode_locked():
-            round_s += self._group_round_s
-        elif not self._has_external_decode_locked():
+        writers = self._writers_locked()
+        if not writers:
             return 0.0, 0.0
-        if self._has_external_decode_locked():
-            round_s += self._solo_round_s
-        return max(_WRITER_GAP_S - round_s, _READ_PER_ROUND * round_s), round_s
+        round_s = sum(self._group_round_s if who == "group" else self._solo_round_s for who in writers)
+        gap = _WRITER_GAP_S if self._is_watched_locked() else _AGENTS_GAP_S
+        return max(gap - round_s, _READ_PER_ROUND * round_s), round_s
+
+    def _is_watched_locked(self) -> bool:
+        """Whether somebody watches one of the writers: a chat, not an agent of one."""
+        now = self.clock()
+        return any(not s.agent and self._is_decode_slot_runnable_locked(s, now) for s in self._decode_ready) or (
+            self._has_external_decode_locked() and not getattr(self.hooks, "suspended_solo_agent", False)
+        )
 
     def read_budget_s(self, unread: int = 0) -> float:
         """Seconds of reading left before somebody else has a turn. 0: nobody waits for one.
@@ -4141,7 +4156,7 @@ class V3ContinuousScheduler:
             pause_s=pause_s,
             round_s=round_s,
             narrowest=min(_MIN_READ_TOKENS, full),
-            widest=min(_READ_BESIDE_WRITERS_TOKENS, full),
+            widest=min(_READ_BESIDE_WRITERS_TOKENS, full) if self._is_watched_locked() else full,
         )
 
     def _plan_read_tokens_locked(self, slot: V3Slot, *, writers: bool) -> int:
@@ -4261,7 +4276,7 @@ class V3ContinuousScheduler:
             self._round_due = self._writers_locked()
         self.stats.max_active_decode_prefill_chunk_s = max(self.stats.max_active_decode_prefill_chunk_s, dt)
         threshold = float(self.config.prefill_stall_overrun_threshold_s)
-        if threshold > 0.0 and dt > threshold:
+        if threshold > 0.0 and dt > max(threshold, 1.25 * self._pause_and_round_locked()[0]):
             self.stats.prefill_stall_overruns += 1
             for slot in slots:
                 slot.metadata["v3_prefill_stall_overruns"] = (

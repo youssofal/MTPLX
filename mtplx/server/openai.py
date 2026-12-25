@@ -37342,10 +37342,11 @@ def _maybe_yield_serial_to_v3_step(
     ran = 0
     from mtplx.batching.v3_scheduler import current_round_context
 
-    # pump_step runs in a fresh Context. Preserve only the memory reservation
-    # and the suspended solo owner's session identity.
+    # pump_step runs in a fresh Context. Preserve only the memory reservation, whether
+    # an agent writes here, and the suspended solo owner's session identity.
     rows = getattr(current_round_context(), "solo_reserved_rows", 0)
     _SERIAL_V3_YIELD_TLS.solo_rows = rows() if callable(rows) else rows
+    _SERIAL_V3_YIELD_TLS.solo_agent = getattr(current_round_context(), "solo_agent", False)
     _SERIAL_V3_YIELD_TLS.solo_unread = prefill_remaining
     _SERIAL_V3_YIELD_TLS.solo_session_id = str(solo_session_id) if solo_session_id else None
     _SERIAL_V3_YIELD_TLS.in_yield = True
@@ -37389,6 +37390,7 @@ def _maybe_yield_serial_to_v3_step(
             set_tape_sink(route_tape_sink)
         _SERIAL_V3_YIELD_TLS.in_yield = False
         _SERIAL_V3_YIELD_TLS.solo_rows = 0
+        _SERIAL_V3_YIELD_TLS.solo_agent = False
         _SERIAL_V3_YIELD_TLS.solo_unread = 0
         _SERIAL_V3_YIELD_TLS.solo_session_id = None
     return ran
@@ -46106,6 +46108,11 @@ class _ServerV3SchedulerHooks:
         return getattr(_SERIAL_V3_YIELD_TLS, "solo_rows", 0)
 
     @property
+    def suspended_solo_agent(self) -> bool:
+        """Whether the solo turn is one of a client's agents."""
+        return bool(getattr(_SERIAL_V3_YIELD_TLS, "solo_agent", False))
+
+    @property
     def suspended_solo_unread(self) -> int:
         return getattr(_SERIAL_V3_YIELD_TLS, "solo_unread", 0)
 
@@ -49303,6 +49310,15 @@ def _record_stream_error_metric(
         pass
 
 
+#: What coding agents put on the requests of their sub-agents: Claude Code, OpenCode and Codex.
+_AGENT_HEADERS = ("x-claude-code-agent-id", "x-parent-session-id", "x-openai-subagent")
+
+
+def _is_agent_request(headers: Mapping[str, Any]) -> bool:
+    """Whether one of a client's agents sent this. Somebody waits for its result, but nobody watches it write."""
+    return any(key.lower() in _AGENT_HEADERS and str(value or "").strip() for key, value in headers.items())
+
+
 def _request_observability(
     request: ChatCompletionRequest,
     *,
@@ -49373,6 +49389,7 @@ def _request_observability(
         ),
         "request_session_source": session_source,
         "request_session_candidate_headers": candidate_headers,
+        "request_agent": _is_agent_request(headers),
         "request_generation_mode": request_generation_mode,
         "request_depth": int(request_depth),
         "request_depth_explicit": _request_depth_value(request) is not None,
@@ -57013,6 +57030,7 @@ def _run_v3_scheduler_generation_dispatched(
             kwargs, request_observability, text_only_prefix=text_only_prefix
         ),
         shared_prefix_tokens=shared_prefix,
+        agent=bool(request_observability.get("request_agent")),
         cancel_event=cancel_event,
         metadata={
             "tool_append": bool(
@@ -58732,6 +58750,7 @@ def _run_generation_steps(
                 peer_prefill_yield=_yield_after_read if _adapter and not stream_mode else None,
                 owner_work_pending=_owner_work_waits(state, _adapter),
                 solo_reserved_rows=_solo_rows if _capacity is not None else 0,
+                solo_agent=bool((request_observability or {}).get("request_agent")),
             )
             energy_start = _capture_request_telemetry_baseline(state, _rt_rid)
             _dispatch_start_snap: dict[str, Any] | None = None
