@@ -3015,11 +3015,18 @@ DENSE_CAPACITY_STEP = 4096
 
 def _grows_in_steps(runtime: Any) -> bool:
     """Whether a generic bank on this runtime sizes its dense KV in steps:
-    where the native verify site serves (mtplx/engine/sites_qwen35.py)."""
+    on every hybrid Qwen trunk, routed or dense, whatever its packing. One
+    layer in four keeps keys and values there, so a step is 80 to 256 MiB.
+    (Bonsai's bank, outside the dense lane, had the one grant of 512 rows and
+    then ran the rest of the answer uncompiled.)"""
 
     from .engine import sites_qwen35
 
-    return bool(getattr(runtime, "dense_verify_default", False)) or sites_qwen35.serves(runtime)
+    return (
+        bool(getattr(runtime, "dense_verify_default", False))
+        or sites_qwen35.serves(runtime)
+        or sites_qwen35.serves_dense(getattr(runtime, "model", None))
+    )
 
 
 def _fixed_m4_initial_growth_reserve() -> int:
@@ -5471,7 +5478,11 @@ class CompiledVerifyBank:
             self._generic_site_checked = True
             if sites_qwen35.serves(self.runtime):
                 self._native_site = sites_qwen35.verify_site(self.runtime)
-            elif getattr(self.runtime, "dense_verify_default", False):
+            elif getattr(self.runtime, "dense_verify_default", False) or sites_qwen35.serves_dense(
+                getattr(self.runtime, "model", None)
+            ):
+                # A dense hybrid in any packing (Bonsai's 2 bits too): what is replayed is what
+                # MLX launched for it, and each program is compared bit for bit before it serves.
                 self._native_site = sites_qwen35.verify_site(self.runtime, dense=True)
             elif (
                 getattr(self.runtime, "backend_id", None) == "nemochonk"

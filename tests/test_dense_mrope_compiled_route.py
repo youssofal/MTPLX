@@ -418,24 +418,24 @@ def test_rollback_after_every_rejected_window_stays_exact(rig, monkeypatch):
     assert demotions.snapshot()["total"] == 0
 
 
-def test_a_growth_demotion_mid_request_keeps_the_route_exact(rig, monkeypatch):
-    # A small grant keeps the bank on the stock 256-row buffer; a request that
-    # runs past it grows a granted leaf, and the bank demotes to stock
-    # containers for the rest of the request.
+def test_an_answer_that_outgrows_its_bank_stays_compiled_and_exact(rig, monkeypatch):
+    # The bank grows by a step each time the answer reaches its edge. (It had one grant of 512
+    # rows, and the rest of a longer answer ran uncompiled: every one of Bonsai's.)
+    from mtplx import graphbank
+
     eager = _generate(rig, max_tokens=260)
     assert len(eager.tokens) == 260
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_GROWTH_RESERVE", "4")
+    monkeypatch.setattr(graphbank, "DENSE_CAPACITY_STEP", 64)
     out = _generate(rig, max_tokens=260)
     assert out.tokens == eager.tokens
     bank = _bank(out)
-    assert bank["compiled_calls"] >= 1 and bank["growth_demotions"] >= 1
-    assert "growth_budget_exhausted" in bank["fallback_reasons"]
+    assert bank["compiled_calls"] == bank["calls"] and bank["fallback_calls"] == 0
+    assert bank["dense_capacity_steps"] >= 1 and bank["growth_demotions"] == 0
     assert bank["rope_delta_input"] is True
-    # Demoted containers are stock again: no tensor offset reaches any route
-    # without an origin, and nothing else is counted.
     assert demotions.snapshot()["counts"]["vision_mrope_tensor_offset_call"] == 0
-    assert set(out.stats.demotions) <= {"compiled_verify_growth_demotion"}
+    assert not out.stats.demotions
 
 
 @pytest.mark.parametrize(

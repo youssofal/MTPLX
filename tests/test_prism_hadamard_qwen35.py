@@ -618,3 +618,13 @@ def test_runtime_load_runs_autoregressive_and_with_a_grafted_mtp_head(pack, tmp_
     assert draft_logits.shape == (1, len(IDS[0]) - 1, synth.VOCAB)
     assert draft_logits.dtype == mx.float16
     assert bool(mx.all(mx.isfinite(draft_logits)))
+
+
+def test_a_ternary_trunk_gets_the_stepped_bank_of_the_other_hybrids(pack):
+    # Its answers left the compiled bank after 512 tokens while Qwen's own 27B stayed on it.
+    from types import SimpleNamespace
+
+    from mtplx import graphbank
+
+    model, _report = _load(pack.path)
+    assert graphbank._grows_in_steps(SimpleNamespace(model=model, dense_verify_default=False))
