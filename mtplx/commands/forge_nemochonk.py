@@ -1705,6 +1705,7 @@ def forge_nemochonk_pack(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        del post_vision["target_dir"]  # the pack is published; this names a folder of the Mac that built it
         (staged / "vision-audit.json").write_text(
             json.dumps(post_vision, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",

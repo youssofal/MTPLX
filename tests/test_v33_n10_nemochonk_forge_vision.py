@@ -858,3 +858,7 @@ def test_end_to_end_synthetic_3_tier_and_fp16_forge(tmp_path: Path) -> None:
     exp_shard_f16 = idx_fp16["weight_map"]["layers.2.experts.0.w1.weight"]
     _, exp_hdr_f16 = _read_safetensors_header(out_fp16 / exp_shard_f16)
     assert exp_hdr_f16["layers.2.experts.0.w1.weight"]["dtype"] == "U8"
+
+    # What gets published names no folder of this Mac (out_oq links a local drafter, so only its audit counts)
+    public = [out_oq / "vision-audit.json", *(p for out in (out_os, out_bs, out_fp16) for p in out.glob("*.json"))]
+    assert not [p for p in public if str(tmp_path) in p.read_text(encoding="utf-8")]
