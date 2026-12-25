@@ -5,11 +5,11 @@ type: software
 authors:
   - family-names: Altoukhi
     given-names: Youssof
-repository-code: "https://github.com/youssofal/mtplx"
-url: "https://github.com/youssofal/mtplx"
+repository-code: "https://github.com/youssofal/MTPLX"
+url: "https://github.com/youssofal/MTPLX"
 license: Apache-2.0
-version: 2.11.2
-abstract: "Native MTP speculative decoding for Qwen3-Next on Apple Silicon, using built-in MTP heads with math-correct rejection sampling and an OpenAI/Anthropic-compatible serving surface."
+version: 3.2.0
+abstract: "Native Metal inference engine for local language and vision models on Apple Silicon, with lossless speculative decoding and an OpenAI/Anthropic-compatible serving surface."
 keywords:
   - speculative decoding
   - MTP

@@ -7,7 +7,7 @@ BUILD_SCRIPT="$APP_ROOT/script/build_and_run.sh"
 VERSION="${MTPLX_RELEASE_VERSION:-$(/usr/bin/awk -F'"' '/^version = / { print $2; exit }' "$ROOT/pyproject.toml")}"
 BUILD_NUMBER_TOOL="$APP_ROOT/script/app_build_number.sh"
 RELEASE_TAG="${MTPLX_RELEASE_TAG:-v$VERSION}"
-GITHUB_REPO="${MTPLX_GITHUB_REPO:-youssofal/mtplx}"
+GITHUB_REPO="${MTPLX_GITHUB_REPO:-youssofal/MTPLX}"
 GITHUB_ASSET_BASE="${MTPLX_GITHUB_ASSET_BASE:-https://github.com/$GITHUB_REPO/releases/download/$RELEASE_TAG}"
 OUT_ROOT="${MTPLX_RELEASE_OUT:-$HOME/.mtplx/releases/$VERSION-$(/bin/date -u +%Y%m%dT%H%M%SZ)}"
 APP_BUNDLE="$OUT_ROOT/MTPLX.app"
@@ -185,24 +185,13 @@ submit_notarization() {
   fi
 }
 
-echo "Building Python artifacts for mtplx==$VERSION"
-# A stale mtplx.egg-info/SOURCES.txt resurrects files MANIFEST.in excludes
-# (it once leaked the internal LOG.md into the sdist); always build from a
-# clean manifest.
-rm -rf "$ROOT/mtplx.egg-info"
-python3 -m venv "$PYTOOLS_VENV"
-"$PYTOOLS_VENV/bin/python" -m pip install --upgrade pip build twine markdown
-MTPLX_BUILD_BASE_WHEEL=1 "$PYTOOLS_VENV/bin/python" -m build "$ROOT" --outdir "$PYTHON_DIST"
-"$PYTOOLS_VENV/bin/python" -m twine check "$PYTHON_DIST"/*
-PYTHON_WHEEL="$PYTHON_DIST/mtplx-$VERSION-py3-none-any.whl"
-if [[ ! -f "$PYTHON_WHEEL" ]]; then
-  echo "error: expected runtime wheel missing: $PYTHON_WHEEL" >&2
-  exit 1
-fi
-
 # Bundled Python interpreter: python-build-standalone (Astral), pinned by
 # release tag + sha256 so every build ships the exact same interpreter.
 # This is what removes the "Install Homebrew" wall on pristine Macs.
+# Extract one pristine copy for the signed app bundle and a separate copy
+# for build venvs with PYTHONDONTWRITEBYTECODE=1, so build-path .pyc files
+# never land inside MTPLX.app and host python3 (e.g. 3.15) is never picked.
+export PYTHONDONTWRITEBYTECODE=1
 PBS_RELEASE="${MTPLX_PBS_RELEASE:-20260602}"
 PBS_PYTHON_VERSION="${MTPLX_PBS_PYTHON_VERSION:-3.14.5}"
 PBS_ARTIFACT="cpython-$PBS_PYTHON_VERSION+$PBS_RELEASE-aarch64-apple-darwin-install_only_stripped.tar.gz"
@@ -211,6 +200,7 @@ PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/
 PBS_CACHE_DIR="${MTPLX_PBS_CACHE_DIR:-$HOME/.mtplx/build-cache/python-build-standalone}"
 PBS_TARBALL="$PBS_CACHE_DIR/$PBS_ARTIFACT"
 PBS_EXTRACT_DIR="$OUT_ROOT/python-runtime"
+PBS_BUILD_DIR="$OUT_ROOT/build-python"
 
 echo "Preparing bundled Python runtime ($PBS_ARTIFACT)"
 mkdir -p "$PBS_CACHE_DIR"
@@ -223,11 +213,27 @@ if ! echo "$PBS_SHA256  $PBS_TARBALL" | /usr/bin/shasum -a 256 -c - >/dev/null 2
   echo "expected $PBS_SHA256" >&2
   exit 1
 fi
-rm -rf "$PBS_EXTRACT_DIR"
-mkdir -p "$PBS_EXTRACT_DIR"
+rm -rf "$PBS_EXTRACT_DIR" "$PBS_BUILD_DIR"
+mkdir -p "$PBS_EXTRACT_DIR" "$PBS_BUILD_DIR"
 /usr/bin/tar -xzf "$PBS_TARBALL" -C "$PBS_EXTRACT_DIR" --strip-components 1
-if [[ ! -x "$PBS_EXTRACT_DIR/bin/python3" ]]; then
-  echo "error: bundled Python extraction failed; $PBS_EXTRACT_DIR/bin/python3 missing" >&2
+/usr/bin/tar -xzf "$PBS_TARBALL" -C "$PBS_BUILD_DIR" --strip-components 1
+if [[ ! -x "$PBS_EXTRACT_DIR/bin/python3" || ! -x "$PBS_BUILD_DIR/bin/python3" ]]; then
+  echo "error: bundled Python extraction failed; python3 missing" >&2
+  exit 1
+fi
+
+echo "Building Python artifacts for mtplx==$VERSION"
+# A stale mtplx.egg-info/SOURCES.txt resurrects files MANIFEST.in excludes
+# (it once leaked the internal LOG.md into the sdist); always build from a
+# clean manifest.
+rm -rf "$ROOT/mtplx.egg-info"
+"$PBS_BUILD_DIR/bin/python3" -m venv "$PYTOOLS_VENV"
+"$PYTOOLS_VENV/bin/python" -m pip install --upgrade pip build twine markdown
+MTPLX_BUILD_BASE_WHEEL=1 "$PYTOOLS_VENV/bin/python" -m build "$ROOT" --outdir "$PYTHON_DIST"
+"$PYTOOLS_VENV/bin/python" -m twine check "$PYTHON_DIST"/*
+PYTHON_WHEEL="$PYTHON_DIST/mtplx-$VERSION-py3-none-any.whl"
+if [[ ! -f "$PYTHON_WHEEL" ]]; then
+  echo "error: expected runtime wheel missing: $PYTHON_WHEEL" >&2
   exit 1
 fi
 
@@ -237,7 +243,7 @@ fi
 NATIVE_BUILD_VENV="$OUT_ROOT/native-build-venv"
 NATIVE_DIST="$OUT_ROOT/native-wheels"
 NATIVE_MLX_DIST="$OUT_ROOT/native-mlx-macos15-wheels"
-"$PBS_EXTRACT_DIR/bin/python3" -m venv "$NATIVE_BUILD_VENV"
+"$PBS_BUILD_DIR/bin/python3" -m venv "$NATIVE_BUILD_VENV"
 "$NATIVE_BUILD_VENV/bin/python" -m pip install \
   build wheel setuptools 'cmake>=3.27' 'nanobind==2.15.0'
 # pip otherwise selects the host's macOS 26 MLX library, whose minimum OS

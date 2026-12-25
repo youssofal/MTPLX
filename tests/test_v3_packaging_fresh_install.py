@@ -262,3 +262,15 @@ def test_mac_app_red_v3_badge_gating_and_13_locales():
             assert key in table and table[key].strip(), f"{lang}.lproj missing {key!r}"
             if lang != "en":
                 assert table[key] != key, f"{lang}.lproj left {key!r} untranslated"
+
+
+def test_release_script_keeps_bundled_python_clean_and_versions_aligned():
+    release_script = (REPO_ROOT / "scripts" / "release_macos_v1.sh").read_text(encoding="utf-8")
+    assert 'MTPLX_GITHUB_REPO:-youssofal/MTPLX' in release_script
+    assert "PYTHONDONTWRITEBYTECODE=1" in release_script
+    assert '"$PBS_EXTRACT_DIR/bin/python3" -m venv' not in release_script
+    assert 'PBS_BUILD_DIR="$OUT_ROOT/build-python"' in release_script
+
+    citation = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert f"version: {CURRENT_VERSION}\n" in citation
+
