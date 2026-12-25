@@ -299,7 +299,18 @@ def _parse_sse(response_iter) -> list[dict[str, Any]]:
 def test_start_then_stream_runs_to_completion(tmp_path: Path) -> None:
     """Phase 5 happy path: POST start, GET stream, see every expected event."""
     problems = _make_problems(4)
-    app = _make_app(problems=problems, persist_dir=tmp_path)
+    asked = threading.Event()
+
+    async def held_factory(
+        runner: AIMERunner, problem: AIMEProblem
+    ) -> AsyncIterator[dict[str, Any]]:
+        # Four instant answers can end the run before the test asks which run
+        # is active, so the first question waits for that.
+        while not asked.is_set():
+            await asyncio.sleep(0.005)
+        return await fake_factory(runner, problem)
+
+    app = _make_app(problems=problems, persist_dir=tmp_path, factory=held_factory)
 
     with TestClient(app) as client:
         r = client.post("/v1/mtplx/benchmarks/aime/start", json={"year": 2026})
@@ -313,6 +324,7 @@ def test_start_then_stream_runs_to_completion(tmp_path: Path) -> None:
         assert data["state"] in {"running", "paused"}
 
         active = client.get("/v1/mtplx/benchmarks/aime/active").json()
+        asked.set()
         assert active["active_run_id"] == run_id
 
         with client.stream(
