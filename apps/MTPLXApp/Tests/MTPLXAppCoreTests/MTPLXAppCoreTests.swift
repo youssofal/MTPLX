@@ -764,6 +764,33 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(command.executableURL.path, fake.path)
     }
 
+    /// 25 Dec: the engine in the real app printed "Kernels are built one by
+    /// one on this start: No such file or directory: 'sysctl'" three times.
+    /// Its search path is the one the serve command carries, which the app
+    /// builds from its own list.
+    func testTheEngineFindsTheSystemToolsOfEveryMac() throws {
+        let fake = try makeExecutable(named: "mtplx")
+        let home = temporaryDirectory().path
+        let builder = MTPLXCommandBuilder(environment: [
+            "PATH": fake.deletingLastPathComponent().path,
+            "HOME": home,
+        ])
+        let command = try builder.buildServeCommand(
+            configuration: MTPLXAppConfiguration(model: "/models/qwen", profile: "sustained")
+        )
+        // What the supervisor hands the engine, opened from the Dock.
+        let engine = MTPLXCommandBuilder.appSubprocessEnvironment(
+            environment: command.childEnvironment(inheriting: [
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "HOME": home,
+            ])
+        )
+        let searchPath = try XCTUnwrap(engine["PATH"]).split(separator: ":").map(String.init)
+        for folder in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            XCTAssertTrue(searchPath.contains(folder), "\(folder) is missing from \(searchPath)")
+        }
+    }
+
     func testAppSubprocessEnvironmentStripsDeveloperPythonAndMLXOverrides() throws {
         let fake = try makeExecutable(named: "mtplx")
 

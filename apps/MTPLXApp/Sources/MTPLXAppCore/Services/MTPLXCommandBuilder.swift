@@ -641,6 +641,10 @@ public struct MTPLXCommandBuilder: Sendable {
             "/usr/local/sbin",
             "/usr/bin",
             "/bin",
+            // `sysctl`, `ioreg`, `diskutil`: the engine's own search path is
+            // built from this list, not from the one the app was started with.
+            "/usr/sbin",
+            "/sbin",
         ]
         for extra in extras where !paths.contains(extra) {
             paths.append(extra)
