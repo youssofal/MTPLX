@@ -72107,12 +72107,15 @@ def create_app(state: ServerState) -> FastAPI:
                         )
                     return chunks
 
+                stream_tool_calls_truncated_parallel_disabled = False
+
                 def finish_translated_stream_chunks(
                     *,
                     defer_content_resolution: bool = False,
                 ) -> list[str]:
                     nonlocal streamed_assistant_tool_calls
                     nonlocal streamed_tool_deltas_emitted
+                    nonlocal stream_tool_calls_truncated_parallel_disabled
                     chunks: list[str] = []
                     if early_tool_cancel_used and streamed_assistant_tool_calls:
                         return chunks
@@ -72122,14 +72125,40 @@ def create_app(state: ServerState) -> FastAPI:
                         ):
                             if not delta:
                                 continue
+                            if (
+                                single_tool_call_stream
+                                and "tool_calls" in delta
+                            ):
+                                raw_items = delta.get("tool_calls", [])
+                                filtered_items = [
+                                    item
+                                    for item in raw_items
+                                    if not isinstance(item, dict)
+                                    or int(item.get("index") or 0) == 0
+                                ]
+                                if len(filtered_items) < len(raw_items):
+                                    if request_parallel_tool_calls is False:
+                                        stream_tool_calls_truncated_parallel_disabled = True
+                                if not filtered_items:
+                                    continue
+                                if len(filtered_items) != len(raw_items):
+                                    delta = {**delta, "tool_calls": filtered_items}
                             if "content" in delta or "reasoning_content" in delta:
                                 remember_stream_delta(delta)
                             if "tool_calls" in delta:
                                 streamed_tool_deltas_emitted = True
-                                streamed_assistant_tool_calls = (
+                                parsed_calls = (
                                     content_tool_translator.tool_calls
                                     or streamed_assistant_tool_calls
                                 )
+                                if single_tool_call_stream and parsed_calls:
+                                    if (
+                                        len(parsed_calls) > 1
+                                        and request_parallel_tool_calls is False
+                                    ):
+                                        stream_tool_calls_truncated_parallel_disabled = True
+                                    parsed_calls = parsed_calls[:1]
+                                streamed_assistant_tool_calls = parsed_calls
                             chunks.append(delta_payload_chunk(delta))
                     return chunks
 
@@ -72789,6 +72818,16 @@ def create_app(state: ServerState) -> FastAPI:
                                     if extraction is not None
                                     else None
                                 )
+                                if (
+                                    assistant_tool_calls
+                                    and len(assistant_tool_calls) > 1
+                                    and request_parallel_tool_calls is False
+                                ):
+                                    # Honor parallel_tool_calls=false on the
+                                    # end-of-stream parse path too (#810),
+                                    # matching the non-streamed cap.
+                                    assistant_tool_calls = assistant_tool_calls[:1]
+                                    stream_tool_calls_truncated_parallel_disabled = True
                             if deferred_orphan_stream_remainders:
                                 deferred_remainders = list(
                                     deferred_orphan_stream_remainders
@@ -72819,6 +72858,8 @@ def create_app(state: ServerState) -> FastAPI:
                                     remember_stream_delta(delta)
                                     yield mark_sse_sent(delta_payload_chunk(delta))
                             stats = generated.setdefault("stats", {})
+                            if stream_tool_calls_truncated_parallel_disabled:
+                                stats["tool_calls_truncated_parallel_disabled"] = True
                             stats["openai_bridge_mode"] = _OPENAI_BRIDGE_MODE
                             stats["legacy_bridge_used"] = False
                             stats["hidden_generation_repair_used"] = False
