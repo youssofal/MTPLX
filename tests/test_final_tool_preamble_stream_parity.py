@@ -175,11 +175,83 @@ def test_endpoint_explicit_think_tool_turn_agrees_on_content(monkeypatch):
     # the F40 channel divergence. The CHANNEL parity is what F40 pins:
     # identical visible text on content, interior never leaking into it.
     assert stream["content"].strip() == nonstream_message["content"]
-    # The explicit think interior is reasoning on the stream and absent from
-    # content on both paths.
+    # The explicit think interior belongs to the reasoning field on both paths.
     assert stream["reasoning"].strip() == "I will plan the write here."
+    assert nonstream_message["reasoning_content"] == stream["reasoning"].strip()
+    assert nonstream["usage"]["completion_tokens_details"]["reasoning_tokens"] > 0
+    assert nonstream["mtplx_stats"]["nonstream_reasoning_content_routed"] is True
     assert "plan the write" not in (nonstream_message["content"] or "")
     assert "plan the write" not in stream["content"]
+
+
+@pytest.mark.parametrize("prefix", ["", "Plan: "])
+def test_nonstream_tool_call_in_thinking_filters_markup(monkeypatch, prefix):
+    """A call recovered from the thinking block must only appear in tool_calls."""
+    text = f"<think>{prefix}{TOOL_MARKUP}</think>"
+    _, client, headers = _clients(monkeypatch, text)
+    payload = client.post(
+        "/v1/chat/completions", headers=headers, json=_tool_body(text)
+    ).json()
+    choice = payload["choices"][0]
+    message = choice["message"]
+    assert choice["finish_reason"] == "tool_calls"
+    assert message["content"] is None
+    assert [call["function"]["name"] for call in message["tool_calls"]] == ["write"]
+    if prefix:
+        assert message["reasoning_content"].strip() == prefix.strip()
+        assert payload["usage"]["completion_tokens_details"]["reasoning_tokens"] > 0
+    else:
+        assert "reasoning_content" not in message
+        assert "completion_tokens_details" not in payload["usage"]
+
+
+def test_nonstream_tool_call_respects_thinking_disabled(monkeypatch):
+    """Disabling thinking must not leak <think> text into reasoning_content."""
+    text = "<think>Hidden plan.</think>\n" + TOOL_MARKUP
+    _, client, headers = _clients(monkeypatch, text)
+    body = {**_tool_body(text), "chat_template_kwargs": {"enable_thinking": False}}
+    payload = client.post(
+        "/v1/chat/completions", headers=headers, json=body
+    ).json()
+    choice = payload["choices"][0]
+    message = choice["message"]
+    assert choice["finish_reason"] == "tool_calls"
+    assert [call["function"]["name"] for call in message["tool_calls"]] == ["write"]
+    assert "reasoning_content" not in message
+    assert "completion_tokens_details" not in payload["usage"]
+
+
+def test_anthropic_nonstream_tool_call_keeps_thinking_block(monkeypatch):
+    """Anthropic /v1/messages inherits chat_completions and must keep thinking on tool_use turns."""
+    from test_server_openai import _write_tool_schema
+
+    text = "I will plan the write here.</think>\nLet me write the file.\n" + TOOL_MARKUP
+    _, client, headers = _clients(monkeypatch, text)
+    fn = _write_tool_schema()["function"]
+    resp = client.post(
+        "/v1/messages",
+        headers=headers,
+        json={
+            "model": "default",
+            "max_tokens": 256,
+            "stream": False,
+            "messages": [{"role": "user", "content": "Write the file."}],
+            "tools": [
+                {
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                    "input_schema": fn["parameters"],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert payload["stop_reason"] == "tool_use"
+    blocks = payload["content"]
+    assert blocks[0]["type"] == "thinking"
+    assert blocks[0]["thinking"] == "I will plan the write here."
+    assert any(b["type"] == "tool_use" and b["name"] == "write" for b in blocks)
 
 
 def test_endpoint_auto_preamble_recovery_marks_the_stat(monkeypatch):

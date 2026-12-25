@@ -74013,6 +74013,25 @@ def create_app(state: ServerState) -> FastAPI:
                 if extraction is not None and extraction.cleaned_text
                 else ""
             )
+            # A tool call can itself be recovered from the thinking block.
+            # Return only the text left after the parser removed its markup,
+            # honoring thinking_enabled and suppress_visible_reasoning like the
+            # streaming and non-tool paths.
+            reasoning_text = (
+                extraction.cleaned_thinking
+                if (
+                    extraction is not None
+                    and thinking_enabled
+                    and not suppress_visible_reasoning
+                )
+                else ""
+            )
+            if reasoning_text.strip():
+                generated["stats"]["reasoning_tokens"] = _count_text_tokens(
+                    state.runtime.tokenizer,
+                    reasoning_text,
+                )
+                generated["stats"]["nonstream_reasoning_content_routed"] = True
             if qwen4_mt is not None and raw_reasoning_text:
                 _record_qwen4_stored_reasoning(
                     state,
@@ -74040,6 +74059,8 @@ def create_app(state: ServerState) -> FastAPI:
                 "content": assistant_content or None,
                 "tool_calls": tool_calls,
             }
+            if reasoning_text.strip():
+                message["reasoning_content"] = reasoning_text
         else:
             reasoning_text = ""
             if extraction is not None and extraction.status == "malformed_as_content":
