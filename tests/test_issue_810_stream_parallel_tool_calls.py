@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from tests.test_server_openai import (
     _stream_payloads,
     _tool_history_messages,
     _write_tool_schema,
 )
+from tests.test_w3a_server_e2e import SyntheticQwen4Tokenizer
 from tests.test_wire2_tool_streaming import _named_sse_events, _post_stream, _write_xml
 
 
@@ -126,6 +129,35 @@ def test_stream_live_translator_single_batch_caps_tool_calls_when_parallel_disab
     assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
 
 
+@pytest.mark.parametrize("parallel, kept", [(False, ["a.txt"]), (True, ["a.txt", "b.txt"])])
+def test_stream_caps_a_mistral_batch_that_closes_with_the_answer(monkeypatch, parallel, kept):
+    """Mistral's array form holds every call until the answer ends: the translator's last flush sends them."""
+
+    class MistralCalls(SyntheticQwen4Tokenizer):
+        tool_call_start = "[TOOL_CALLS]"
+
+    batch = [{"name": "write", "arguments": {"filePath": path, "content": "x"}} for path in ("a.txt", "b.txt")]
+    resp, _ = _post_stream(
+        monkeypatch,
+        "Two files.</think>\n[TOOL_CALLS]" + json.dumps(batch),
+        tokenizer=MistralCalls(),
+        body={
+            "stream": True,
+            "messages": [{"role": "user", "content": "Write two files."}],
+            "tools": [_write_tool_schema()],
+            "reasoning_effort": "xhigh",
+            "parallel_tool_calls": parallel,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    frames = _stream_payloads(resp.text)
+    calls = _reassemble_tool_calls(frames)
+    assert [json.loads(c["function"]["arguments"])["filePath"] for c in calls] == kept
+    stats = frames[-1].get("mtplx_stats") or {}
+    assert stats.get("tool_calls_emitted") == len(kept)
+    assert bool(stats.get("tool_calls_truncated_parallel_disabled")) is not parallel
+
+
 def test_messages_stream_disable_parallel_tool_use_caps_end_of_stream_parse(monkeypatch):
     """Anthropic /v1/messages disable_parallel_tool_use=true maps to parallel_tool_calls=false."""
     resp, _ = _post_stream(
@@ -175,4 +207,3 @@ def test_messages_stream_disable_parallel_tool_use_caps_end_of_stream_parse(monk
     ]
     assert len(tool_starts) == 1, f"expected 1 tool_use block, got {len(tool_starts)}"
     assert tool_starts[0]["name"] == "write"
-
