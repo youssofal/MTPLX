@@ -4,6 +4,7 @@ Overdrive safety, SmartFanController fence, and Forge/Catalog parity fixes.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import signal
@@ -2147,6 +2148,48 @@ def test_qwen4_stored_reasoning_64_turns_8_pngs_decodes_once_outside_lock(
     assert found_resolved == {63: "VERIFIED_TURN_31_REASONING"}
     assert decode_calls == 0
     assert decodes_under_lock == 0
+
+
+def test_stored_reasoning_lookup_writes_out_each_message_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Every answer that came back without its thinking is looked up by the hash
+    of the whole chat before it. One pass over the chat gives all of them: the
+    same hashes, and no message is written out again for each later answer."""
+
+    messages: list[dict[str, Any]] = []
+    for turn in range(40):
+        messages.append({"role": "user", "content": f"Größe {turn} " * 40})
+        messages.append({"role": "assistant", "content": f"Reply {turn}"})
+    store = openai._Qwen4StoredReasoningStore()
+    items = store._canonicalize_ordered_messages(messages)
+
+    def written_out(part: list[dict[str, Any]]) -> str:
+        return json.dumps(
+            part, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+
+    assert list(store._prefix_hashes(items)) == [
+        "",
+        *(
+            hashlib.sha256(written_out(items[:count]).encode("utf-8")).hexdigest()
+            for count in range(1, len(items) + 1)
+        ),
+    ]
+
+    whole_chat = len(written_out(items))
+    characters = 0
+    real_dumps = json.dumps
+
+    def counting_dumps(*args: Any, **kwargs: Any) -> str:
+        nonlocal characters
+        text = real_dumps(*args, **kwargs)
+        characters += len(text)
+        return text
+
+    monkeypatch.setattr(json, "dumps", counting_dumps)
+    assert store.lookup_for_messages(messages, session_id="long-chat") == {}
+    assert characters < 2 * whole_chat
 
 
 def test_codex_v1_responses_tracks_active_generation_requests_without_double_count(

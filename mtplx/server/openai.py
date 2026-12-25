@@ -58,7 +58,7 @@ from enum import Enum
 from pathlib import Path
 from queue import Empty
 from threading import Condition, Event, Lock, Thread, Timer
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -4159,16 +4159,21 @@ class _Qwen4StoredReasoningStore:
         return items
 
     @staticmethod
-    def _hash_canonical_items(items: Sequence[Mapping[str, Any]]) -> str:
-        if not items:
-            return ""
-        payload = json.dumps(
-            list(items),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    def _prefix_hashes(items: Sequence[Mapping[str, Any]]) -> Iterator[str]:
+        """The hash of the first 0, 1, 2, ... of ``items`` (each prefix as one
+        JSON list), written out and hashed in a single pass: a lookup needs one
+        for every answer of the conversation."""
+
+        yield ""
+        running = hashlib.sha256(b"[")
+        for index, item in enumerate(items):
+            text = json.dumps(
+                item, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+            running.update((f",{text}" if index else text).encode("utf-8"))
+            prefix = running.copy()
+            prefix.update(b"]")
+            yield prefix.hexdigest()
 
     @classmethod
     def preceding_context_hash(
@@ -4190,7 +4195,8 @@ class _Qwen4StoredReasoningStore:
             resolved_images=resolved_images,
             digest_cache=digest_cache,
         )
-        return cls._hash_canonical_items(items)
+        *_, whole = cls._prefix_hashes(items)
+        return whole
 
     @classmethod
     def turn_signature(
@@ -4316,8 +4322,9 @@ class _Qwen4StoredReasoningStore:
             digest_cache=digest_cache,
         )
         queries: list[tuple[int, str, str | None]] = []
+        prefix_hashes = list(self._prefix_hashes(ordered_items[: target_indices[-1][0]]))
         for idx, content, tool_calls in target_indices:
-            ctx_hash = self._hash_canonical_items(ordered_items[:idx])
+            ctx_hash = prefix_hashes[idx]
             sig = self.turn_signature(
                 content,
                 tool_calls,
