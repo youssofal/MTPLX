@@ -44,6 +44,8 @@ from typing import Any, Iterable, Optional
 import mlx.core as mx
 import numpy as np
 
+from mtplx.kernels.first_use import remembered
+
 ENV = "MTPLX_QWEN4_QSA_VERIFY_SELECT"
 ENV_SINGLE_PASS = "MTPLX_QSA_SINGLE_PASS_SELECT"
 ENV_RADIX_TOPK = "MTPLX_QSA_RADIX_TOPK"
@@ -2393,6 +2395,7 @@ def _infer_indexer_dtype(indexer: Any, dtype: Any = None) -> Any:
     return None
 
 
+@remembered("qsa_select", lambda indexer, *case, dtype=None: [*case, str(dtype)])
 def _probe_case(
     indexer: Any,
     rows: int,

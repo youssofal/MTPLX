@@ -2001,8 +2001,14 @@ def load(
             qwen4_fixed_verify_enabled,
         )
 
+        # The checks of this load are read back where an earlier start of the same build made them on this
+        # Mac. A transformed trunk has no stable on-disk identity to remember them by.
+        from .kernels.first_use import loading
+
+        load_proofs = None if proj_quant or proj_requant or mtp_adapter else ProofCache.for_pack(path)
         if qwen4_fixed_verify_enabled():
-            qwen4_verify_report = install_qwen4_fixed_verify_route(runtime)
+            with loading(load_proofs):
+                qwen4_verify_report = install_qwen4_fixed_verify_route(runtime)
             runtime.qwen4_fixed_verify_report = qwen4_verify_report
             logger.info("[qwen4-fixed-M4-verify] %s", qwen4_verify_report)
         from .qwen4_m4_stage3 import (
@@ -2024,17 +2030,19 @@ def load(
                 routed_glu_enabled=routed_glu_enabled,
             )
             logger.info("[qwen4-M4-stage3] %s", qwen4_m4_stage3_report)
-        # A transformed trunk has no stable on-disk identity for its reference outputs.
         lut4_proofs = None
         quant = config.get("quantization") or {}
-        if not (proj_quant or proj_requant or mtp_adapter) and isinstance(quant, dict) and any(
+        if isinstance(quant, dict) and any(
             isinstance(q, dict) and q.get("mode") == "lut4_lm" for q in quant.values()
         ):
-            lut4_proofs = ProofCache.for_pack(path)
-        _install_qwen4_moe_grouped_verify(runtime, proofs=lut4_proofs)
+            lut4_proofs = load_proofs
+        with loading(load_proofs):
+            _install_qwen4_moe_grouped_verify(runtime, proofs=lut4_proofs)
+        if load_proofs is not None:
+            print(f"[mtplx] load checks: {load_proofs.checks} made, {load_proofs.hits} read back from an earlier start", flush=True)
         from .kernels import moe_wide
 
-        proofs = lut4_proofs or ProofCache.for_pack(path)
+        proofs = load_proofs or ProofCache.for_pack(path)
         moe_layers = _qwen4_moe_layers(runtime)
         runtime.qwen4_moe_wide_report = moe_wide.install(moe_layers, proofs)
         logger.info("[qwen4-moe-wide] %s", runtime.qwen4_moe_wide_report)

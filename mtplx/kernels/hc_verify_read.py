@@ -95,6 +95,7 @@ _COMPILED_WIDE_GEMV_MAX_ROWS = 64
 #: sigmoid (precise ``exp``) in the eager one-row decode forward.  Each
 #: context is proved on its own and keeps its own list of widths.
 from mtplx.kernels import hc_read_older_gpus, one_read_rows  # noqa: E402
+from mtplx.kernels.first_use import remembered  # noqa: E402
 from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants they extend
     COMPILED,
     CONTEXTS,
@@ -1816,6 +1817,7 @@ def _gate_stock(values: mx.array, other: mx.array) -> mx.array:
     return gate * other.reshape(*other.shape[:-1], 4, -1)
 
 
+@remembered("hc_read_tables", lambda dtype: [str(dtype)])
 def _table_check(dtype) -> Optional[str]:
     """Each table row against the lowering its consumers take, at every input."""
 
@@ -1865,6 +1867,11 @@ def _stock_read(module: Any, context: str, x, block, gates, pending: bool):
     return out
 
 
+def _case(module, rows, pending, seed, context=COMPILED, *, fused_down_inject=True):
+    return ["block_inject_weight" in module, rows, pending, seed, context, fused_down_inject]
+
+
+@remembered("hc_read", _case)
 def _probe_case(
     module: Any,
     rows: int,
@@ -1939,6 +1946,7 @@ def _probe_case(
 _Q8_PROBE_REL_RMS_BOUND = 0.025
 
 
+@remembered("hc_read_q8", lambda module, pack, *case: _case(module, *case))
 def _probe_case_q8(
     module: Any,
     pack: tuple,

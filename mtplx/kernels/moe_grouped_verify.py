@@ -81,6 +81,7 @@ import mlx.nn as nn
 from mtplx import nax_detect
 from mtplx.engine import builder as _engine_builder
 from mtplx.kernels import launch_cuts, one_read_rows, rotated_rows
+from mtplx.kernels.first_use import loading, of_this_load
 from mtplx.kernels import moe_persistent_m27 as _m27
 from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
 from mtplx.kernels.qwen4_stream_dtype import (
@@ -9380,8 +9381,39 @@ class _Verdicts(NamedTuple):
     failures: tuple[dict, dict, dict]
 
 
-def _widths_to_check(rows: list[int], schedule, first: _Verdicts | None, own: _Verdicts) -> Iterator[int]:
-    """The widths at which a layer runs its check.
+def _widths_to_check(
+    rows: list[int], schedule, first: _Verdicts | None, own: _Verdicts, layer: list | None = None
+) -> Iterator[int]:
+    """The widths at which a layer runs its check, once per Mac, build and pack (``first_use.loading``).
+
+    A later start still runs the first layer of a kind at one width of every schedule. If that says
+    what it said, every layer keeps the verdicts it got then; if not, all of them are made again.
+    """
+
+    proofs = of_this_load() if layer else None
+    before = None if proofs is None else proofs.recall("moe_rows", layer)
+    if before is not None:
+        passing, staged, wide_route, failures = before
+        before = _Verdicts(passing, set(staged), set(wide_route), tuple({m: why for m, why in kind} for kind in failures))
+        if first is not None and not proofs.forgotten:
+            own.passing[:] = before.passing
+            own.staged.update(before.staged)
+            own.wide_route.update(before.wide_route)
+            for mine, theirs in zip(own.failures, before.failures):
+                mine.update(theirs)
+            return
+    yield from _widths_of_a_kind(rows, schedule, first or before, own)
+    own.passing.sort()
+    if proofs is None:
+        return
+    proofs.forgotten = proofs.forgotten or (first is None and before is not None and own != before)
+    if (before is None or own != before) and all("mismatch" in why for kind in own.failures for why in kind.values()):
+        proofs.keep("moe_rows", layer, [own.passing, sorted(own.staged), sorted(own.wide_route),
+                                        [sorted(kind.items()) for kind in own.failures]])
+
+
+def _widths_of_a_kind(rows: list[int], schedule, first: _Verdicts | None, own: _Verdicts) -> Iterator[int]:
+    """The widths at which a layer runs its check when no start before this one has.
 
     A width is the kernel's: every layer of one packing and shape runs the same code at it. The
     weights are the layer's. So the first layer of a kind is checked at every width. Each one
@@ -9480,7 +9512,8 @@ def install(
 
             kind = (packing, geom, str(dtype), has_hc, has_unfused_shared, str(down_mode), tuple(contract_ok_rows))
             verdicts = _Verdicts(passing_rows, staged_nax_rows, wide_fused_route_rows, (row_failures, snax_failures, wfr_failures))
-            for m in _widths_to_check(contract_ok_rows, schedule, kinds.get(kind), verdicts):
+            name = [len(layers_t), index, *map(str, kind)]
+            for m in _widths_to_check(contract_ok_rows, schedule, kinds.get(kind), verdicts, name):
                 keys = mx.random.split(mx.random.key(6100 + index * 19 + m), 3)
                 x = (mx.random.normal((1, m, geom.hidden), key=keys[0]) * 2.0).astype(dtype)
                 if has_hc:
@@ -9857,7 +9890,8 @@ def extend(
         eff_mode = str(down_mode if down_mode is not None else getattr(block, _DOWN_MODE_ATTR, "auto"))
         if hasattr(block, _STAGED_NAX_ROWS_ATTR):
             setattr(block, _STAGED_NAX_ROWS_ATTR, None)
-        sub = install([layer], rows=missing, down_mode=eff_mode, proofs=proofs)
+        with loading(None):  # one layer at a time carries no name to remember it by
+            sub = install([layer], rows=missing, down_mode=eff_mode, proofs=proofs)
         setattr(block, _CHECKED_ATTR, frozenset(getattr(block, _CHECKED_ATTR, None) or ()) | set(missing))
         added = tuple(getattr(block, _ATTR, None) or ())
         added_snax_rows = _existing_staged_nax_rows(block, added)

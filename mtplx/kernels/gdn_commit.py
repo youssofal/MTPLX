@@ -52,6 +52,7 @@ import mlx.core as mx
 
 from mtplx.kernels import gdn_rows_fused as _rows
 from mtplx.kernels import launch_cuts
+from mtplx.kernels.first_use import remembered
 
 CUT = "gdn_commit"
 
@@ -407,6 +408,29 @@ def _static_reason(module: Any) -> Optional[str]:
     return None
 
 
+@remembered("gdn_commit_layer", lambda module, index: [index, bool(getattr(module, "_mtplx_gdn_rows", None))])
+def _layer_case(module: Any, index: int) -> Optional[str]:
+    """Why the layer's own gate parameters do not give the stock replay's bits, or None."""
+
+    if not getattr(module, "_mtplx_gdn_rows", None):
+        # A layer the rows cut bound has had this check already.
+        why = _rows.decay_check(module.A_log, module.dt_bias)
+        if why is not None:
+            return why
+    case = list(
+        _captured_case(
+            4, module.conv1d.weight.dtype, 9100 + 17 * index, module.A_log.dtype,
+            hv=int(module.num_v_heads), hk=int(module.num_k_heads), hd=int(module.head_v_dim),
+        )
+    )
+    case[8], case[9] = module.A_log, module.dt_bias
+    for keep in DEFAULT_KEEPS:
+        why = check_case(*case, keep)
+        if why is not None:
+            return f"{why} keeping {keep} of 4 rows"
+    return None
+
+
 def install(model: Any) -> dict:
     """Bind every GDN layer whose own gate parameters give the stock replay's bits.  Model build, no trace."""
 
@@ -422,27 +446,9 @@ def install(model: Any) -> dict:
     for index, module in enumerate(modules):
         why = _static_reason(module)
         if why is None:
-            dtype = module.conv1d.weight.dtype
-            hv = int(module.num_v_heads)
-            hk = int(module.num_k_heads)
-            hd = int(module.head_v_dim)
-            _rows.beta_table(dtype)
+            _rows.beta_table(module.conv1d.weight.dtype)
             try:
-                if not getattr(module, "_mtplx_gdn_rows", None):
-                    # A layer the rows cut bound has had this check already.
-                    why = _rows.decay_check(module.A_log, module.dt_bias)
-                if why is None:
-                    case = list(
-                        _captured_case(
-                            4, dtype, 9100 + 17 * index, module.A_log.dtype, hv=hv, hk=hk, hd=hd
-                        )
-                    )
-                    case[8], case[9] = module.A_log, module.dt_bias
-                    for keep in DEFAULT_KEEPS:
-                        why = check_case(*case, keep)
-                        if why is not None:
-                            why = f"{why} keeping {keep} of 4 rows"
-                            break
+                why = _layer_case(module, index)
             except Exception as exc:  # noqa: BLE001 - a layer that cannot be proven keeps its replay
                 why = f"probe raised {type(exc).__name__}: {exc}"
         if why is None:

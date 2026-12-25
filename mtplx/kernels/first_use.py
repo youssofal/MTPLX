@@ -11,7 +11,10 @@ import platform
 import re
 import tempfile
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import wraps
 from importlib.metadata import version
 from pathlib import Path
 from threading import RLock
@@ -28,6 +31,7 @@ _RACE_MARGIN_PERCENT = 5
 _OVERLAP_RETRY_SECONDS = 24 * 60 * 60
 _OVERLAP_VISITS = 3
 _RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 4096
+_KERNEL_SWITCHES = tuple(f"MTPLX_{kind}_" for kind in ("QWEN4", "QSA", "MOE", "GDN", "HC", "FUSED", "NAX", "GQA"))
 
 
 def _race_decision(stock, candidate):
@@ -187,6 +191,8 @@ class ProofCache:
         self._prepared = False
         self.hits = 0
         self.checks = 0
+        #: Set when a check made again at this start said something else than the saved one.
+        self.forgotten = False
 
     @classmethod
     def for_pack(cls, path: Path):
@@ -194,6 +200,7 @@ class ProofCache:
         try:
             import mlx.core as mx
             from mtplx.artifacts import expected_mtp_file
+            from mtplx.engine.verdict_table import detect_os_build
             from mtplx.nax_detect import gpu_family_fallback_forced
 
             info = mx.device_info(mx.gpu)
@@ -213,11 +220,13 @@ class ProofCache:
             if native := os.getenv("MTPLX_NATIVE_ENGINE_MODULE"):
                 roots.append(Path(native))
             identity = {
-                "schema": 3, "build": _source_digest(*roots), "mtplx": __version__,
-                "mlx": mx.__version__, "mlx_lm": version("mlx-lm"), "os": platform.release(),
+                "schema": 4, "build": _source_digest(*roots), "mtplx": __version__,
+                "mlx": mx.__version__, "mlx_lm": version("mlx-lm"), "os": platform.release(), "macos": detect_os_build(),
                 "device": info["device_name"], "architecture": info["architecture"],
                 "architecture_override": os.getenv("MLX_METAL_GPU_ARCH"),
                 "rehearsal": gpu_family_fallback_forced(), "older_gpu_kernels": os.getenv("MTPLX_OLDER_GPU_KERNELS"), "files": files,
+                # A switch can change what a kernel does under the same name: its results are kept apart.
+                "switches": {k: v for k, v in sorted(os.environ.items()) if k.startswith(_KERNEL_SWITCHES)},
             }
             root = os.getenv("MTPLX_KERNEL_PROOF_DIR") or Path.home() / ".mtplx/cache/kernel-proofs"
             return cls(identity, root, pack_path=path)
@@ -273,28 +282,18 @@ class ProofCache:
         key = _digest([name, shape, bool(race)])
         if key in self._memo:
             return self._memo[key]
-        self._prepare()
-        path = self.directory / f"{name}-{key}.json" if self.directory and re.fullmatch(r"[A-Za-z0-9_.-]+", name) else None
-        expired_race = None
-        if path is not None:
-            try:
-                saved = json.loads(path.read_bytes())
-                result, timing = saved["result"], saved["race"]
-                if (saved["checksum"] != _digest([self.identity, key, result, timing]) or len(result) != 2 or
-                        (timing is not None and not isinstance(timing, dict))):
-                    raise ValueError("proof checksum or result layout differs")
-                retry_after = timing.get("retry_after") if timing else None
-                if retry_after is None or time.time() < retry_after:
-                    if timing is not None:
-                        self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
-                    self.hits += 1
-                    self._memo[key] = tuple(result)
-                    return self._memo[key]
-                expired_race = timing
-            except FileNotFoundError:
-                pass
-            except (OSError, KeyError, TypeError, ValueError) as exc:
-                log.warning("Checking %s again after reading %s: %s", name, path, exc)
+        path, expired_race = self._path(name, key), None
+        found = self._read(name, key, path)
+        if found is not None:
+            result, timing = found
+            retry_after = timing.get("retry_after") if timing else None
+            if retry_after is None or time.time() < retry_after:
+                if timing is not None:
+                    self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
+                self.hits += 1
+                self._memo[key] = tuple(result)
+                return self._memo[key]
+            expired_race = timing
 
         self.checks += 1
         timing = None
@@ -352,14 +351,95 @@ class ProofCache:
                 log.warning("Serving %s's proof for this load only: its result is not JSON: %s", name, exc)
                 persist = False
         self._memo[key] = (plan, reason)
-        if persist and path is not None:
-            result = [plan, reason]
-            try:
-                _write_json(path, {"cut": name, "shape": shape, "result": result, "race": timing,
-                                   "checksum": _digest([self.identity, key, result, timing])})
-            except OSError as exc:
-                log.warning("Could not save %s proof at %s: %s", name, path, exc)
+        if persist:
+            self._write(name, shape, key, path, [plan, reason], timing)
         return self._memo[key]
+
+    def _path(self, name, key):
+        self._prepare()
+        return self.directory / f"{name}-{key}.json" if self.directory and re.fullmatch(r"[A-Za-z0-9_.-]+", name) else None
+
+    def _read(self, name, key, path):
+        """The saved [plan, reason] and timing under ``key``, or None where there is none to trust."""
+        if path is None:
+            return None
+        try:
+            saved = json.loads(path.read_bytes())
+            result, timing = saved["result"], saved["race"]
+            if (saved["checksum"] != _digest([self.identity, key, result, timing]) or len(result) != 2 or
+                    (timing is not None and not isinstance(timing, dict))):
+                raise ValueError("proof checksum or result layout differs")
+            return result, timing
+        except FileNotFoundError:
+            return None
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            log.warning("Checking %s again after reading %s: %s", name, path, exc)
+            return None
+
+    def _write(self, name, shape, key, path, result, timing):
+        if path is None:
+            return
+        try:
+            _write_json(path, {"cut": name, "shape": shape, "result": result, "race": timing,
+                               "checksum": _digest([self.identity, key, result, timing])})
+        except OSError as exc:
+            log.warning("Could not save %s proof at %s: %s", name, path, exc)
+
+    def recall(self, name, shape):
+        """What ``keep`` saved for this pack on this Mac, or None."""
+        with self._lock:
+            key = _digest([name, shape, "kept"])
+            found = self._read(name, key, self._path(name, key))
+            self.hits += found is not None
+            return found[0][0] if found is not None else None
+
+    def keep(self, name, shape, verdicts):
+        """Save the verdicts of a check that went through, refusals included, for later starts."""
+        with self._lock:
+            key = _digest([name, shape, "kept"])
+            self.checks += 1
+            self._write(name, shape, key, self._path(name, key), [json.loads(json.dumps(verdicts)), None], None)
+
+
+#: The proofs of the pack that is being loaded, so a check deep in a load can ask whether this Mac has made it before.
+_LOADING = ContextVar("mtplx_loading_proofs", default=None)
+
+
+@contextmanager
+def loading(proofs):
+    """The load checks made inside are read back from ``proofs`` where an earlier start has made them. None: all are made."""
+    token = _LOADING.set(proofs)
+    try:
+        yield
+    finally:
+        _LOADING.reset(token)
+
+
+def of_this_load():
+    """The proofs ``loading`` was given, or None outside a load."""
+    return _LOADING.get()
+
+
+def remembered(name, case):
+    """For a load check that returns None, or what is wrong. ``case(*args)`` tells one call from another, weights apart.
+
+    The same build on the same chip, macOS and pack gives the same bits at every start, so the check runs at the first
+    start and later ones read its answer. Outside a load it always runs, and so does one that could not finish.
+    """
+    def wrap(check):
+        @wraps(check)
+        def run(*args, **kwargs):
+            proofs = _LOADING.get()
+            if proofs is None:
+                return check(*args, **kwargs)
+
+            def prove():
+                why = check(*args, **kwargs)
+                return (True, None) if why is None else (None, Mismatch(why))
+
+            return proofs.decide(name, case(*args, **kwargs), prove)[1]
+        return run
+    return wrap
 
 
 def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False, fresh_inputs=None):

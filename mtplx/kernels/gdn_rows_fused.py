@@ -69,6 +69,7 @@ import mlx.core as mx
 
 from mtplx.backends.fences import M1_MAX_THREADS_PER_THREADGROUP
 from mtplx.kernels import launch_cuts
+from mtplx.kernels.first_use import remembered
 from mtplx.kernels.launch_cuts import COMPILED, EAGER_VERIFY
 
 logger = logging.getLogger(__name__)
@@ -1300,6 +1301,11 @@ def _split(wide: mx.array, *, hv: int = _HV, hk: int = _HK, hd: int = _HD):
     return wide[:, :c], wide[:, c:z_end], wide[:, z_end + hv_i :], wide[:, z_end : z_end + hv_i]
 
 
+@remembered("gdn_decay", lambda module, index: [index])
+def _layer_decay(module: Any, index: int) -> Optional[str]:
+    return decay_check(module.A_log, module.dt_bias)
+
+
 def _build_tables(dtype) -> None:
     """Make every table of ``dtype`` now, outside any trace."""
 
@@ -1551,6 +1557,7 @@ def _static_reason(module: Any) -> Optional[str]:
     return None
 
 
+@remembered("gdn_rows_layer", lambda module, rows, context, seed, *, batch=1: [rows, context, seed, batch])
 def _layer_case(
     module: Any,
     rows: int,
@@ -1653,7 +1660,7 @@ def install(model: Any) -> dict:
             why = _static_reason(module)
             if why is None:
                 _build_tables(module.conv1d.weight.dtype)
-                why = decay_check(module.A_log, module.dt_bias)
+                why = _layer_decay(module, index)
             served = []
             served_wide: set[tuple[str, int]] = set()
             served_batched = []
