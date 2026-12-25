@@ -191,7 +191,7 @@ WARM_CALLS = 2
 # first round: that is what a geometry that recurs buys. A geometry of a
 # family that has been live waits ``_FAMILY_QUIET_TOKENS`` instead.
 QUIET_TOKENS = 96
-_DEFAULT_PROGRAMS = 96
+_DEFAULT_PROGRAMS = 192
 # What a program owns is small: its constants on the GPU (0.5 MB for the
 # Flash-Next verify step) and the host memory of its launches, about 1 MB for
 # the 1,241 launches of that step; until it is proven also its recording, 3 MB

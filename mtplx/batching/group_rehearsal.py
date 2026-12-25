@@ -23,12 +23,13 @@ from __future__ import annotations
 import logging
 import time
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import mlx.core as mx
 
 from .. import rehearsal
 from ..attention_context import attention_phase
+from ..backends.family_settings import QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS
 from ..sampling import SamplerConfig
 from . import qwen4_mtp
 from .mtp_group_planner import PLAIN_FROM_STREAMS, most_drafts
@@ -38,7 +39,9 @@ _LOG = logging.getLogger(__name__)
 NAME, ORDER = "several agents", 20
 #: Tokens of the longest chat a step serves, in the order people meet them: up to 2,048 the whole
 #: chat is read, then the page table doubles (``qwen4_exp._bucket_max_pages``).
-CHATS = (16_384, 2_048, 32_768, 65_536)
+CHATS = (16_384, 2_048, 32_768, 65_536, 131_072, 262_144)
+#: Past this a group finds only its first pick ready, after everybody else's.
+LONG = 65_536
 #: One agent is the last of a group: it goes on in the group's pages.
 AGENTS = (2, 4, 1, 3, 5, 6, 8, 7)
 #: Groups too wide to draft write plainly, padded to these sizes.
@@ -85,19 +88,26 @@ def _agent(driver: Any) -> tuple[list[Any], list[Any], mx.array]:
     return cache, head, last
 
 
-def _group(
-    driver: Any, agent: tuple, agents: int, chat: int, sampler: SamplerConfig, all_words: bool = False,
-) -> tuple[_Stage, tuple, tuple]:
-    """``agents`` copies of the invented agent in one page pool, their chats just inside ``chat`` tokens.
-    ``all_words``: they write in a script that takes the group's drafts back to the whole vocabulary."""
+class Step(NamedTuple):
+    chat: int  # tokens of the longest chat it serves
+    agents: int
+    drafts: int
+    all_words: bool = False  # they write in a script that takes the group's drafts back to the whole vocabulary
+    recent: bool = False  # their prompts were past 131,072 tokens: the drafts look back over the last 8,192
+
+
+def _group(driver: Any, agent: tuple, step: Step, sampler: SamplerConfig) -> tuple[_Stage, tuple, tuple]:
+    """Copies of the invented agent in one page pool, their chats just inside the length ``step`` serves."""
 
     from ..models.qwen4_exp import merge_qwen4_caches
 
+    chat, agents = step.chat, step.agents
     *caches, wide = agent
     trunk, head = (merge_qwen4_caches([one] * agents, paged=True) for one in caches)
-    for entry in (*trunk, *head):
-        if getattr(entry, "is_paged", False) and chat > 2_048:
-            entry.repeat_first_page(chat // entry.page_size - 2)
+    for entries, tokens in (trunk, chat), (head, QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS if step.recent else chat):
+        for entry in entries:
+            if getattr(entry, "is_paged", False) and chat > 2_048:
+                entry.repeat_first_page(tokens // entry.page_size - 2)
     stops = driver._resolve_stop_ids(SimpleNamespace(metadata={}))
     token = rehearsal.invented_tokens(_PROMPT + 1)[-1] % int(driver.lm.args.vocab_size)
     slots = tuple(
@@ -109,7 +119,7 @@ def _group(
     states = tuple(
         SimpleNamespace(slot_id=i, extra=dict(
             pending_token=token, pending_token_emitted=True, pending_widened=wide, stop_token_ids=stops,
-            draft_vocabulary=SimpleNamespace(full=all_words)))
+            draft_vocabulary=SimpleNamespace(full=step.all_words)))
         for i in range(agents)
     )
     return _Stage(driver, trunk, head), states, slots
@@ -143,16 +153,18 @@ def _check_experts(state: Any, rows: int, should_stop: Callable[[], bool]) -> bo
     return not (report or {}).get("stopped")
 
 
-def steps(planner: Any, drafts: int) -> list[tuple[int, int, int, bool]]:
-    """(chat, agents, drafts, all words) to prove: what a fresh group picks, the depths it may move to, wide groups,
-    then the first picks once more with drafts from the whole vocabulary."""
+def steps(planner: Any, drafts: int) -> list[Step]:
+    """What to prove: what a fresh group picks, the depths it may move to, wide groups, then the first
+    picks once more with drafts from the whole vocabulary."""
 
     most = {n: min(drafts, most_drafts(n)) for n in AGENTS}
     first = {n: planner.choose_depth(n, most[n], min_depth=1, mode_key="sampled") for n in AGENTS}
     # Alone, an agent also writes without a draft: the last word its limit allows.
-    plan = [(chat, n, d, False) for chat in CHATS for n in AGENTS for d in range(min(1, n - 1), most[n] + 1)]
-    plan.sort(key=lambda s: (s[2] != first[s[1]], s[1] > 4))
-    return plan + [(CHATS[0], n, 0, False) for n in PLAIN] + [(CHATS[0], n, first[n], True) for n in AGENTS]
+    plan = [Step(chat, n, d) for chat in CHATS for n in AGENTS for d in range(min(1, n - 1), most[n] + 1)
+            if chat <= LONG or d == first[n]]
+    plan += [Step(chat, n, first[n], recent=True) for chat in CHATS if chat > 2 * LONG for n in AGENTS]
+    plan.sort(key=lambda s: (s.drafts != first[s.agents], s.chat > LONG, s.agents > 4))
+    return plan + [Step(CHATS[0], n, 0) for n in PLAIN] + [Step(CHATS[0], n, first[n], all_words=True) for n in AGENTS]
 
 
 def _lane(state: Any) -> tuple[Any, Any, int, int, SamplerConfig] | None:
@@ -192,13 +204,13 @@ def before_ready(state: Any) -> None:
     until = time.monotonic() + BEFORE_READY_S[new]
     agent = _agent(driver)
     first = [s for s in steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
-             if s[0] in CHATS[:2] and s[0] <= window and s[1] <= min(4, lanes) and not s[3]]
-    for chat, agents, drafts, _ in first if new else ():
-        with rehearsal.rehearsing(chat):
-            qwen4_mtp.name(*_group(driver, agent, agents, chat, sampler), drafts)
-    for chat, agents, drafts, _ in [s for s in first if s[1] == 1][:2]:  # what it picks at either length
-        with rehearsal.rehearsing(chat):
-            _prove(*_group(driver, agent, agents, chat, sampler), drafts, lambda: time.monotonic() > until)
+             if s.chat in CHATS[:2] and s.chat <= window and s.agents <= min(4, lanes) and not s.all_words]
+    for step in first if new else ():
+        with rehearsal.rehearsing(step.chat):
+            qwen4_mtp.name(*_group(driver, agent, step, sampler), step.drafts)
+    for step in [s for s in first if s.agents == 1][:2]:  # what it picks at either length
+        with rehearsal.rehearsing(step.chat):
+            _prove(*_group(driver, agent, step, sampler), step.drafts, lambda: time.monotonic() > until)
     runner.programs.clear()
 
 
@@ -221,26 +233,28 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
     driver, runner, lanes, window, sampler = lane
     if runner.unproved is None:
         plan = steps(driver.mtp_planner, int(getattr(state.args, "depth", None) or 3))
-        runner.unproved = [
-            s for s in plan if s[1] <= lanes and s[0] <= window and (runner.short_head is not None or not s[3])]
+        runner.unproved = [  # (a size serves the chats from half of it up)
+            s for s in plan
+            if s.agents <= lanes and s.chat < 2 * window and (runner.short_head is not None or not s.all_words)]
     agent = None
     while runner.unproved:
-        chat, agents, drafts, all_words = runner.unproved[0]
-        if not _check_experts(state, agents * (1 + drafts), should_stop) or should_stop():
+        step = runner.unproved[0]
+        if not _check_experts(state, step.agents * (1 + step.drafts), should_stop) or should_stop():
             return False
         agent = agent or _agent(driver)
-        group = lambda: _group(driver, agent, agents, chat, sampler, all_words)  # noqa: E731
-        with rehearsal.rehearsing(chat):
-            if _first_start(runner) and not _build_kernels(runner, group(), drafts, should_stop):
+        with rehearsal.rehearsing(step.chat):
+            if _first_start(runner) and not _build_kernels(
+                runner, _group(driver, agent, step, sampler), step.drafts, should_stop
+            ):
                 return False
-            proved = _prove(*group(), drafts, should_stop)
+            proved = _prove(*_group(driver, agent, step, sampler), step.drafts, should_stop)
         if proved is None:
             return False
         runner.unproved.pop(0)
         runner.programs.clear()  # the engine has the step: the graph it was recorded from is only weight
         if not proved:
             _LOG.warning("Rounds of %d agents with %d drafts each, chats up to %d tokens: not proved ahead",
-                         agents, drafts, chat)
+                         step.agents, step.drafts, step.chat)
     if agent is not None:
         del agent
         mx.clear_cache()  # the invented groups' memory: up to 32 agents, more than anybody here needs

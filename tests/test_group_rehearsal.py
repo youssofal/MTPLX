@@ -27,19 +27,24 @@ def _server(lm, *, lanes: int = 32, drafts: int = 2):
 def test_a_fresh_groups_first_choice_comes_before_the_depths_it_may_move_to() -> None:
     planner = MtpGroupPlanner()
     plan = gr.steps(planner, 2)
-    last = [s[:3] for s in plan if s[3]]
-    assert [s[3] for s in plan] == sorted(s[3] for s in plan)
-    plan = [s[:3] for s in plan if not s[3]]
-    plan, plain = plan[:-len(gr.PLAIN)], plan[-len(gr.PLAIN):]
-    assert plain == [(16_384, n, 0) for n in (12, 16, 24, 32)]
-    assert len(plan) == len(set(plan)) == len(gr.CHATS) * (1 + sum(min(2, most_drafts(n)) for n in gr.AGENTS))
-    assert all(d or n == 1 for _, n, d in plan)
-    assert all(n * (1 + d) <= 16 for _, n, d in plan)
+    last = [s[:3] for s in plan if s.all_words]
+    assert [s.all_words for s in plan] == sorted(s.all_words for s in plan)
     first = {n: planner.choose_depth(n, min(2, most_drafts(n)), min_depth=1, mode_key="sampled") for n in gr.AGENTS}
     assert last == [(16_384, n, first[n]) for n in gr.AGENTS]  # the same picks, drafting from every word
-    picks = [d == first[n] for _, n, d in plan]
-    assert picks == sorted(picks, reverse=True)
-    assert [n for _, n, _ in plan[:3]] == [2, 4, 1]
+    plan = [s for s in plan if not s.all_words]
+    plan, plain = plan[:-len(gr.PLAIN)], plan[-len(gr.PLAIN):]
+    assert plain == [(16_384, n, 0, False, False) for n in (12, 16, 24, 32)]
+    assert len(plan) == len(set(plan)) and [s.agents for s in plan[:3]] == [2, 4, 1]
+    assert all(n * (1 + d) <= 16 and (d or n == 1) for _, n, d, *_ in plan)
+    short = [s for s in plan if s.chat <= 65_536]
+    assert len(short) == 4 * (1 + sum(min(2, most_drafts(n)) for n in gr.AGENTS))
+    # Past 65,536 tokens every size of group finds its pick ready: with its whole draft history, and past
+    # 131,072 also with the recent part a prompt of that length keeps.
+    long = [s for s in plan if s.chat > 65_536]
+    assert sorted(long) == sorted((chat, n, first[n], False, recent) for n in gr.AGENTS for chat, recent in (
+        (131_072, False), (262_144, False), (262_144, True)))
+    picks = [s for s in plan if s.drafts == first[s.agents]]
+    assert plan[:len(picks)] == picks and picks[-len(long):] == long  # nobody gets that far in the first minutes
 
 
 @pytest.fixture
@@ -52,8 +57,9 @@ def fake_engine(monkeypatch):
         trunk = next(e for e in stage._active_cache if getattr(e, "is_paged", False))
         head = stage._active_mtp_cache[0]
         assert len(states) == len(slots) == trunk.batch_size == head.batch_size
-        assert head.max_offset == trunk.max_offset - 1
-        key = int(trunk.replay_page_table().shape[1]), trunk.max_offset, len(slots), drafts
+        recent = head.max_offset != trunk.max_offset - 1
+        assert not recent or (trunk.max_offset > 131_072 and head.max_offset == 8_192 - 212 - 1)
+        key = int(trunk.replay_page_table().shape[1]), trunk.max_offset, len(slots), drafts, *([recent] * recent)
         ran.append(key)
         if ran.count(key) >= 3:
             slots[0].metadata["qwen4_mtp_receipt"].update({"draft_replay" if drafts else "ar_replay": 1}, verify_replay=1)
@@ -120,7 +126,7 @@ def test_a_request_does_not_wait_while_macos_builds_a_steps_kernels(fake_engine,
 
 def test_the_idle_server_proves_every_step_and_goes_on_where_a_request_stopped_it(fake_engine) -> None:
     state, driver = _server(_build_mini_qwen4_lm())
-    count = sum(not all_words for *_, all_words in gr.steps(driver.mtp_planner, 2))  # this model has no short word list
+    count = sum(not s.all_words for s in gr.steps(driver.mtp_planner, 2))  # this model has no short word list
     calls = iter([False] * 5 + [True])  # a request arrives during the second step
     assert gr.run(state, lambda: next(calls)) is False
     assert count - len(driver._batch_mtp_runner.unproved) == 1
@@ -129,7 +135,8 @@ def test_the_idle_server_proves_every_step_and_goes_on_where_a_request_stopped_i
     assert gr.run(state, lambda: False) is True  # nothing is run twice
     assert len(set(fake_engine)) == count
     # The chats end just inside the size they stand for, and the driver's own group was never touched.
-    assert {(pages, rows) for pages, rows, _, _ in fake_engine} == {(64, 16_172), (64, 300), (128, 32_556), (256, 65_324)}
+    assert {(pages, rows) for pages, rows, *_ in fake_engine} == {
+        (64, 16_172), (64, 300), (128, 32_556), (256, 65_324), (512, 130_860), (1_024, 261_932)}
     assert driver._active_cache is None and not driver._live_slots
 
 
@@ -139,6 +146,13 @@ def test_only_groups_that_fit_this_server_are_rehearsed(fake_engine) -> None:
     assert gr.run(state, lambda: False) is True
     assert {n for *_, n, _ in fake_engine} == {1, 2, 3} and {d for *_, d in fake_engine} == {0, 1}
     assert {pages for pages, *_ in fake_engine} == {64}
+
+
+def test_a_window_between_two_sizes_has_its_longest_chats_rehearsed(fake_engine) -> None:
+    state, _ = _server(_build_mini_qwen4_lm(), lanes=2)
+    state.context_window = 100_000
+    assert gr.run(state, lambda: False) is True
+    assert max(pages for pages, *_ in fake_engine) == 512  # 65,537 to 100,000 tokens
 
 
 def test_a_group_in_another_script_is_rehearsed_with_every_word(fake_engine, monkeypatch) -> None:
@@ -222,7 +236,7 @@ def test_a_group_whose_size_is_not_checked_yet_takes_another_step(size_checks) -
 
 def test_a_long_chat_is_laid_out_without_its_memory() -> None:
     state, driver = _server(_build_mini_qwen4_lm())
-    stage, _, _ = gr._group(driver, gr._agent(driver), 2, 32_768, None)
+    stage, _, _ = gr._group(driver, gr._agent(driver), gr.Step(32_768, 2, 2), None)
     for entry in (*stage._active_cache, *stage._active_mtp_cache):
         if getattr(entry, "is_paged", False):
             assert min(entry.slot_num_pages) == 128 and entry._pool_used == 4
@@ -246,7 +260,7 @@ def test_a_real_group_finds_its_steps_ready(monkeypatch) -> None:
         pytest.fail(f"no engine: {runner.disabled}")
     assert gr.run(state, lambda: False) is True
     monkeypatch.setattr(gr, "_PROMPT", 700)  # other chats, three pages long instead of two
-    stage, states, slots = gr._group(driver, gr._agent(driver), 2, 2_048, slots_sampler(state))
+    stage, states, slots = gr._group(driver, gr._agent(driver), gr.Step(2_048, 2, 2), slots_sampler(state))
     receipt = slots[0].metadata["qwen4_mtp_receipt"] = {}
     assert qwen4_mtp.decode(stage, states, slots, 2) is not None
     assert receipt["draft_replay"] == receipt["verify_replay"] == 1, receipt
