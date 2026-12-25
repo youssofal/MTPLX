@@ -166,7 +166,18 @@ def test_counters_distinguish_all_four_tiers():
         for node in cls.body
         if isinstance(node, ast.FunctionDef) and node.name == "__call__"
     )
-    assert "_qsa_prefill_dispatch_tier(" in (ast.get_source_segment(text, call) or "")
+    assert "self._call_single_pre_o_proj(" in (
+        ast.get_source_segment(text, call) or ""
+    )
+    single = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_call_single_pre_o_proj"
+    )
+    assert "_qsa_prefill_dispatch_tier(" in (
+        ast.get_source_segment(text, single) or ""
+    )
 
 
 def test_engagement_snapshot_reports_the_direct_lane():

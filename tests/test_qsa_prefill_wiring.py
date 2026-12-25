@@ -176,7 +176,9 @@ def test_compile_capture_is_limited_to_the_full_chunk_widths():
 
 
 def test_attention_consumes_blocks_directly_before_any_dense_ndim_path():
-    attention = _source(_class_method("Attention", "__call__"))
+    call = _source(_class_method("Attention", "__call__"))
+    assert "self._call_single_pre_o_proj(" in call
+    attention = _source(_class_method("Attention", "_call_single_pre_o_proj"))
     branch = attention.index('sel_mask[0] == "flash_prefill"')
     dense_ndim = attention.index("sel_mask.ndim == 1")
     assert branch < dense_ndim

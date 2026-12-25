@@ -64,22 +64,26 @@ def test_attention_dispatch_order_is_flash_direct_gather_dense():
     portable gather tier and the dense-mask reconstruction.
     """
 
-    source = _class_method_source("Attention", "__call__")
-    flash = source.index("qsa_prefill_flash(")
-    direct = source.index("qsa_prefill_direct(")
-    gather = source.index("_qsa_prefill_gather_attention(")
-    dense = source.index("_qsa_blocks_to_dense_mask(")
+    assert "self._call_single_pre_o_proj(" in _class_method_source(
+        "Attention", "__call__"
+    )
+    source = _class_method_source("Attention", "_call_single_pre_o_proj")
+    standard_branch = source[source.index("def _qsa_flash_supported") :]
+    flash = standard_branch.index("qsa_prefill_flash(")
+    direct = standard_branch.index("qsa_prefill_direct(")
+    gather = standard_branch.index("_qsa_prefill_gather_attention(")
+    dense = standard_branch.index("_qsa_blocks_to_dense_mask(")
     assert flash < direct < gather < dense
 
 
 def test_direct_branch_is_independent_of_the_mpp_branch():
     """The direct tier must not import or probe the MPP kernel to run.
 
-    If the direct support check were nested inside the MPP branch, M3 — where
-    the MPP check is always False — would never reach it.
+    If the direct support check were nested inside the MPP branch, M3 (where
+    the MPP check is always False) would never reach it.
     """
 
-    source = _class_method_source("Attention", "__call__")
+    source = _class_method_source("Attention", "_call_single_pre_o_proj")
     start = source.index("qsa_prefill_direct_supported(")
     branch = source[source.index("_qsa_prefill_direct_attention_enabled(") : start]
     assert "qsa_prefill_flash_supported" not in branch
@@ -91,7 +95,7 @@ def test_direct_branch_passes_logical_cache_views_not_capacity_backing():
     capacity. The MPP branch deliberately takes cache.kv.keys and carries a
     separate total_tokens contract; this ABI has no logical-K parameter."""
 
-    source = _class_method_source("Attention", "__call__")
+    source = _class_method_source("Attention", "_call_single_pre_o_proj")
     call_start = source.index("out = qsa_prefill_direct(")
     call = source[call_start : source.index("def _qsa_gather_call")]
     assert "cache.kv.keys" not in call

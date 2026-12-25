@@ -198,13 +198,23 @@ def test_attention_routes_gather_tier_before_dense_reconstruction():
         for node in cls.body
         if isinstance(node, ast.FunctionDef) and node.name == "__call__"
     )
-    source = ast.get_source_segment(text, call)
+    assert "self._call_single_pre_o_proj(" in (
+        ast.get_source_segment(text, call) or ""
+    )
+    single = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_call_single_pre_o_proj"
+    )
+    source = ast.get_source_segment(text, single)
     assert source is not None
-    kernel = source.index("qsa_prefill_flash(")
-    gather = source.index("_qsa_prefill_gather_attention(")
-    dense = source.index("_qsa_blocks_to_dense_mask(")
+    standard_branch = source[source.index("def _qsa_flash_supported") :]
+    kernel = standard_branch.index("qsa_prefill_flash(")
+    gather = standard_branch.index("_qsa_prefill_gather_attention(")
+    dense = standard_branch.index("_qsa_blocks_to_dense_mask(")
     assert kernel < gather < dense
-    assert "_qsa_prefill_gather_enabled()" in source
+    assert "_qsa_prefill_gather_enabled()" in standard_branch
 
 
 def test_gather_tier_knobs_are_registered_for_operator_overrides():
