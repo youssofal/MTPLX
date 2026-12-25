@@ -1065,9 +1065,10 @@ def test_32gb_mac_qwen4_27b_smode_dramatic_context_lift_to_262k_plus() -> None:
 
     # 3. Unified physical admission at 262,144 tokens on 32 GB Mac:
     #    - QSA models where runtime disables KV quant MUST charge full-width KV
-    #      (e.g. 5.00 GiB on Qwen4-35B-A3B at 262K, NEVER 2.75 GiB!), while still
-    #      compressing QSA pooled-key mirror and GDN state.
-    #    - Explicit kv_mode="rot_k5v4" (or dense full-KV models) still applies compressed KV.
+    #      (e.g. 5.00 GiB on Qwen4-35B-A3B at 262K, NEVER 2.75 GiB!) and full
+    #      BF16 QSA aux + MTP-head KV (matching commit 451545888 honest pricing).
+    #    - Explicit kv_mode="rot_k5v4" (or dense full-KV models) still applies
+    #      compressed KV and compressed QSA aux.
     profile_27b = ModelMemoryProfile(
         model_weights_bytes=weights_27b_4bit,
         config=cfg_27b,
@@ -1098,14 +1099,15 @@ def test_32gb_mac_qwen4_27b_smode_dramatic_context_lift_to_262k_plus() -> None:
     )
     assert adm_loss.admitted is False
     assert adm_loss.committed_kv_bytes == 16 * GIB
-    # QSA default runtime disables KV quant -> honest 16 GiB KV, NOT 8.8 GiB!
+    # QSA default runtime disables KV quant -> honest 16 GiB KV and full BF16 QSA aux.
     assert adm_qsa_std.committed_kv_bytes == 16 * GIB
     assert adm_qsa_std.admitted is False
-    assert adm_qsa_std.committed_qsa_aux_bytes < adm_loss.committed_qsa_aux_bytes
+    assert adm_qsa_std.committed_qsa_aux_bytes == adm_loss.committed_qsa_aux_bytes
     # Live GDN recurrent state stays FP32 unless runtime live compression is active.
     assert adm_qsa_std.committed_gdn_bytes == adm_loss.committed_gdn_bytes
-    # Explicit kv_mode override still compresses KV when requested.
+    # Explicit kv_mode override still compresses KV and QSA aux when requested.
     assert adm_ext_explicit_kv.committed_kv_bytes < adm_loss.committed_kv_bytes * 0.36
+    assert adm_ext_explicit_kv.committed_qsa_aux_bytes < adm_loss.committed_qsa_aux_bytes
     assert adm_ext_explicit_kv.admitted is True
 
     # Honest 262K Qwen4-35B-A3B pricing: 10 full layers * 2 * 2 * 256 * 2 B = 20,480 B/tok -> 5.00 GiB!
