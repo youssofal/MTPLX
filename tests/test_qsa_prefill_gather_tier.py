@@ -209,12 +209,14 @@ def test_attention_routes_gather_tier_before_dense_reconstruction():
     )
     source = ast.get_source_segment(text, single)
     assert source is not None
-    standard_branch = source[source.index("def _qsa_flash_supported") :]
-    kernel = standard_branch.index("qsa_prefill_flash(")
-    gather = standard_branch.index("_qsa_prefill_gather_attention(")
-    dense = standard_branch.index("_qsa_blocks_to_dense_mask(")
+    # The ladder every BF16 and FP16 bank goes down; the 8-bit bank above it is
+    # held by tests/test_qsa_prefill_direct_static.py.
+    ladder = source[source.index("def _qsa_flash_supported") :]
+    kernel = ladder.index("qsa_prefill_flash(")
+    gather = ladder.index("_qsa_prefill_gather_attention(")
+    dense = ladder.index("_qsa_blocks_to_dense_mask(")
     assert kernel < gather < dense
-    assert "_qsa_prefill_gather_enabled()" in standard_branch
+    assert "_qsa_prefill_gather_enabled()" in ladder
 
 
 def test_gather_tier_knobs_are_registered_for_operator_overrides():

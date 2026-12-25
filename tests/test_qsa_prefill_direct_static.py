@@ -68,12 +68,19 @@ def test_attention_dispatch_order_is_flash_direct_gather_dense():
         "Attention", "__call__"
     )
     source = _class_method_source("Attention", "_call_single_pre_o_proj")
-    standard_branch = source[source.index("def _qsa_flash_supported") :]
-    flash = standard_branch.index("qsa_prefill_flash(")
-    direct = standard_branch.index("qsa_prefill_direct(")
-    gather = standard_branch.index("_qsa_prefill_gather_attention(")
-    dense = standard_branch.index("_qsa_blocks_to_dense_mask(")
+    start = source.index("def _qsa_flash_supported")
+    above, ladder = source[:start], source[start:]
+    flash = ladder.index("qsa_prefill_flash(")
+    direct = ladder.index("qsa_prefill_direct(")
+    gather = ladder.index("_qsa_prefill_gather_attention(")
+    dense = ladder.index("_qsa_blocks_to_dense_mask(")
     assert flash < direct < gather < dense
+    # Above the ladder only the 8-bit KV bank, which has a kernel of its own,
+    # may still end in a dense mask: no other bank skips the three tiers.
+    assert above.count("_qsa_blocks_to_dense_mask(") == 1
+    assert above.rindex("if kv_i8 is not None:") < above.index(
+        "_qsa_blocks_to_dense_mask("
+    )
 
 
 def test_direct_branch_is_independent_of_the_mpp_branch():
