@@ -177,7 +177,12 @@ def test_post_weight_load_streams_the_table_and_never_loads_it(tmp_path, monkeyp
     assert np.array_equal(_gather(table, ids), np.asarray(ref.astype(mx.float32))[ids])
 
 
-def test_plan_streams_table_as_note_not_commitment():
+def test_plan_streams_table_as_note_not_commitment(monkeypatch):
+    # Pin untouched macOS wired-limit defaults independent of this host's sysctl
+    # iogpu.wired_limit_mb (matching tests/test_memory_plan.py after 863c6e884).
+    monkeypatch.setattr(
+        "mtplx.memory_plan.detect_iogpu_wired_limit_bytes", lambda: None
+    )
     # 128G Mac, 69G weights, 30G table streamed: fits, and the banner says
     # where the other 30G of the pack lives.
     plan = plan_memory(
