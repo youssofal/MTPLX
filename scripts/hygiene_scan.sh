@@ -84,6 +84,14 @@ record_model_artifact() {
         return 0
       fi
       ;;
+    # The shipped Nano SSD-streaming frequency table is 28x512 float16 routing
+    # counts (28.8 KB), not model parameters. Only these reviewed bytes are
+    # exempt; a changed table still fails this check.
+    mtplx/data/nano_expert_use.npy|./mtplx/data/nano_expert_use.npy)
+      if [[ "$(shasum -a 256 "$path" | cut -d ' ' -f 1)" == "b4946462e7e50379dcd2aeb4b097d9829c2fc34be2cd1acc3aa79add3a332aec" ]]; then
+        return 0
+      fi
+      ;;
     # The deepseek_v4 parity suite gates the whole forward against a 2.3 MB
     # deterministic golden (toy dims, float32 arrays, no pickled objects) —
     # a test fixture, not a checkpoint. Exempted by exact path; everything

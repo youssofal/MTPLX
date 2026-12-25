@@ -47,3 +47,20 @@ def test_hygiene_scan_flags_public_model_residue(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "Model artifacts do not belong in Git" in result.stdout
     assert "Private workspace residue found" in result.stdout
+
+
+def test_hygiene_scan_allows_pinned_nano_expert_table_and_blocks_tampered(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    data_dir = tmp_path / "mtplx" / "data"
+    data_dir.mkdir(parents=True)
+    table = data_dir / "nano_expert_use.npy"
+    table.write_bytes((ROOT / "mtplx" / "data" / "nano_expert_use.npy").read_bytes())
+
+    clean = _run_hygiene(tmp_path)
+    assert clean.returncode == 0, clean.stdout
+
+    table.write_bytes(b"tampered")
+    tampered = _run_hygiene(tmp_path)
+    assert tampered.returncode == 1
+    assert "Model artifacts do not belong in Git" in tampered.stdout
+
