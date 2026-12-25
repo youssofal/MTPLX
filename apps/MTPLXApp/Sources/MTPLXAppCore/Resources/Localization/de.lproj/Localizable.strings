@@ -1420,7 +1420,6 @@
 "Stopping" = "Wird gestoppt";
 "STOPPING" = "WIRD GESTOPPT";
 "Stopping MTPLX" = "MTPLX wird gestoppt";
-"Stopping MTPLX…" = "MTPLX wird gestoppt …";
 "Stopping problem %lld..." = "Problem %lld wird gestoppt …";
 "Stopping…" = "Wird gestoppt …";
 "STOPPING…" = "WIRD GESTOPPT …";
@@ -1452,7 +1451,6 @@
 "That folder doesn't exist on this Mac." = "Dieser Ordner existiert nicht auf diesem Mac.";
 "That folder is not a complete MTPLX model yet." = "Dieser Ordner ist noch kein vollständiges MTPLX-Modell.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Der Speicher ist knapp. Das Tempo kann sinken, und bei anhaltendem Druck werden möglicherweise Speicher-Caches geleert.";
-"The app is closing the model server and restoring fans." = "Die App schließt den Modellserver und setzt die Lüfter zurück.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "Der Build lädt das Modell herunter und schreibt eine konvertierte Kopie. Gib Festplattenspeicher frei oder wähle ein kleineres Modell.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "Die Änderung konnte nicht übernommen werden, daher läuft MTPLX weiter mit den bisherigen Einstellungen: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "Der Download konnte Hugging Face nicht erreichen. Prüfe die Netzwerkverbindung und versuche es erneut.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Die Integritätsprüfung des Modells ist bei einer rein lokalen Datei fehlgeschlagen (%@). Korrigiere oder entferne die lokale Datei manuell oder lade das Modellpaket erneut herunter.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max ist gespeichert, aber MTPLX kann die Lüfter gerade nicht halten: Der Lüfter-Helfer fehlt oder hat seine Berechtigung verloren. Das Modell läuft, und macOS steuert die Lüfter.";
 "Set up fan control" = "Lüftersteuerung einrichten";
+"Saving your chats" = "Chats werden gesichert";
+"Saving your chats…" = "Chats werden gesichert …";

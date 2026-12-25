@@ -251,7 +251,7 @@ struct ChatComposerView: View {
         case .starting, .warming:
             return tr("Loading %@…", MTPLXModelOption.displayName(for: selectedModel))
         case .stopping:
-            return tr("Stopping MTPLX…")
+            return tr("Saving your chats…")
         case .stopped:
             return tr("Start MTPLX to send.")
         case .degraded, .crashed:

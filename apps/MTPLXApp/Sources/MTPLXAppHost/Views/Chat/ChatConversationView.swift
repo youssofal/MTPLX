@@ -564,7 +564,7 @@ struct ChatConversationEmptyStateView: View {
         case .stopping:
             return ChatStartupStatusView.State(
                 title: tr("Stopping MTPLX"),
-                detail: tr("The app is closing the model server and restoring fans.")
+                detail: tr("Saving your chats…")
             )
         case .degraded(let reason):
             let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)

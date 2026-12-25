@@ -1420,7 +1420,6 @@
 "Stopping" = "Menghentikan";
 "STOPPING" = "MENGHENTIKAN";
 "Stopping MTPLX" = "Menghentikan MTPLX";
-"Stopping MTPLX…" = "Menghentikan MTPLX…";
 "Stopping problem %lld..." = "Menghentikan soal %lld...";
 "Stopping…" = "Menghentikan…";
 "STOPPING…" = "MENGHENTIKAN…";
@@ -1452,7 +1451,6 @@
 "That folder doesn't exist on this Mac." = "Folder itu tidak ada di Mac ini.";
 "That folder is not a complete MTPLX model yet." = "Folder itu belum merupakan model MTPLX yang lengkap.";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "Memori hampir penuh. Kecepatan bisa turun, dan cache memori mungkin dikosongkan jika tekanan berlanjut.";
-"The app is closing the model server and restoring fans." = "Aplikasi sedang menutup server model dan memulihkan kipas.";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "Build mengunduh model dan menulis salinan yang dikonversi. Kosongkan ruang disk atau pilih model yang lebih kecil.";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "Perubahan tidak dapat diterapkan, jadi MTPLX masih berjalan dengan pengaturan sebelumnya: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "Unduhan tidak dapat menjangkau Hugging Face. Periksa koneksi jaringan dan coba lagi.";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "Verifikasi integritas model gagal pada file khusus lokal (%@). Perbaiki atau hapus file lokal secara manual, atau unduh ulang paket model.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max tersimpan, tetapi MTPLX tidak dapat menahan kipas saat ini: pembantu kipasnya tidak ada atau kehilangan izinnya. Model berjalan, dan macOS mengatur kipas.";
 "Set up fan control" = "Siapkan kontrol kipas";
+"Saving your chats" = "Menyimpan obrolan Anda";
+"Saving your chats…" = "Menyimpan obrolan Anda…";

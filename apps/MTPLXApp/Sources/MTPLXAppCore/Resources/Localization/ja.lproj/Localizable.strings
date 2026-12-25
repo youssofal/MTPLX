@@ -1420,7 +1420,6 @@
 "Stopping" = "停止中";
 "STOPPING" = "停止中";
 "Stopping MTPLX" = "MTPLXを停止中";
-"Stopping MTPLX…" = "MTPLXを停止中…";
 "Stopping problem %lld..." = "問題%lldを停止中...";
 "Stopping…" = "停止中…";
 "STOPPING…" = "停止中…";
@@ -1452,7 +1451,6 @@
 "That folder doesn't exist on this Mac." = "そのフォルダはこのMac上に存在しません。";
 "That folder is not a complete MTPLX model yet." = "そのフォルダはまだ完全なMTPLXモデルではありません。";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "メモリが不足しています。速度が下がる場合があり、負荷が続くとメモリキャッシュが消去されることがあります。";
-"The app is closing the model server and restoring fans." = "アプリがモデルサーバーを終了し、ファンを元に戻しています。";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "ビルドはモデルをダウンロードし、変換されたコピーを書き込みます。ディスク領域を解放するか、より小さいモデルを選択してください。";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "変更を適用できなかったため、MTPLXは以前の設定のまま動作しています: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "ダウンロードでHugging Faceに接続できませんでした。ネットワーク接続を確認して再試行してください。";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "ローカル専用ファイル（%@）でモデルの整合性検証に失敗しました。ローカルファイルを手動で修正または削除するか、モデルパックを再ダウンロードしてください。";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max は保存されていますが、MTPLX は現在ファンを保持できません。ファン用ヘルパーが見つからないか、権限を失っています。モデルは動作し、ファンは macOS が制御します。";
 "Set up fan control" = "ファン制御を設定";
+"Saving your chats" = "チャットを保存中";
+"Saving your chats…" = "チャットを保存中…";

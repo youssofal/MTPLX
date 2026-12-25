@@ -1412,6 +1412,18 @@ struct ModelPickerOverlay: View, Equatable {
         return offered.contains { $0.lowercased() == level } ? level : nil
     }
 
+    /// What the menu says while the switch picked in it is under way: the old
+    /// server saves its chats, then the new model loads. Nil when the menu is
+    /// only watching a start or stop it did not ask for.
+    static func ownSwitchHint(applying: Bool, daemonState: DaemonStateKind, model: String) -> String? {
+        guard applying else { return nil }
+        switch daemonState {
+        case .stopping: return tr("Saving your chats…")
+        case .starting, .warming: return tr("Loading %@…", MTPLXModelOption.displayName(for: model))
+        case .stopped, .running, .degraded, .crashed: return nil
+        }
+    }
+
     private var restartRequired: Bool {
         switch daemonState.kind {
         case .running, .degraded, .crashed: return true
@@ -1427,6 +1439,13 @@ struct ModelPickerOverlay: View, Equatable {
     }
 
     private var restartHint: String {
+        if let own = Self.ownSwitchHint(
+            applying: applyingModelID != nil,
+            daemonState: daemonState.kind,
+            model: configuration.model
+        ) {
+            return own
+        }
         if isTransitioning {
             return tr("Wait for startup or shutdown to finish.")
         }

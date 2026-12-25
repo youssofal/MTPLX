@@ -73,8 +73,10 @@ public struct DaemonStatusBadge: Equatable, Sendable {
             help = tr("Loading the model…")
             tone = .pending
         case .stopping:
-            label = tr("Stopping")
-            help = tr("Stopping…")
+            // What the wait is for: before it exits, the server writes the
+            // chats it has not saved yet to the SSD, for up to 16 s.
+            label = tr("Saving your chats")
+            help = tr("Saving your chats…")
             tone = .pending
         case .crashed(let status):
             label = tr("Crashed")

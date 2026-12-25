@@ -1420,7 +1420,6 @@
 "Stopping" = "रोका जा रहा है";
 "STOPPING" = "रोका जा रहा है";
 "Stopping MTPLX" = "MTPLX को रोका जा रहा है";
-"Stopping MTPLX…" = "MTPLX को रोका जा रहा है…";
 "Stopping problem %lld..." = "प्रश्न %lld को रोका जा रहा है...";
 "Stopping…" = "रोका जा रहा है…";
 "STOPPING…" = "रोका जा रहा है…";
@@ -1452,7 +1451,6 @@
 "That folder doesn't exist on this Mac." = "वह फ़ोल्डर इस Mac पर मौजूद नहीं है।";
 "That folder is not a complete MTPLX model yet." = "वह फ़ोल्डर अभी तक एक पूर्ण MTPLX मॉडल नहीं है।";
 "Memory is tight. Speed may dip, and in-memory caches may be cleared if pressure continues." = "मेमोरी कम है। गति घट सकती है, और दबाव बना रहने पर मेमोरी कैश साफ़ किए जा सकते हैं।";
-"The app is closing the model server and restoring fans." = "ऐप मॉडल सर्वर को बंद कर रहा है और पंखों को सामान्य कर रहा है।";
 "The build downloads the model and writes a converted copy. Free up disk space or pick a smaller model." = "बिल्ड मॉडल डाउनलोड करता है और एक परिवर्तित प्रति लिखता है। डिस्क स्थान खाली करें या एक छोटा मॉडल चुनें।";
 "The change could not be applied, so MTPLX is still running the previous settings: %@" = "बदलाव लागू नहीं हो सका, इसलिए MTPLX अभी भी पिछली सेटिंग्स के साथ चल रहा है: %@";
 "The download could not reach Hugging Face. Check the network connection and try again." = "डाउनलोड Hugging Face तक नहीं पहुंच सका। नेटवर्क कनेक्शन जांचें और पुनः प्रयास करें।";
@@ -2109,3 +2107,5 @@
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "केवल-स्थानीय फ़ाइल (%@) पर मॉडल अखंडता सत्यापन विफल रहा। स्थानीय फ़ाइल को मैन्युअल रूप से सुधारें या हटाएँ, या मॉडल पैक को फिर से डाउनलोड करें।";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max सहेजा गया है, लेकिन MTPLX अभी फ़ैन को रोककर नहीं रख सकता: इसका फ़ैन हेल्पर मौजूद नहीं है या उसकी अनुमति चली गई है। मॉडल चल रहा है, और फ़ैन macOS चला रहा है।";
 "Set up fan control" = "फ़ैन नियंत्रण सेट करें";
+"Saving your chats" = "आपकी चैट सहेजी जा रही हैं";
+"Saving your chats…" = "आपकी चैट सहेजी जा रही हैं…";

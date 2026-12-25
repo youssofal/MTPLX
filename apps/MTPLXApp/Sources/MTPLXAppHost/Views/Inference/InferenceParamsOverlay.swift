@@ -284,7 +284,12 @@ struct InferenceParamsOverlay: View, Equatable {
                 runExitChoreography()
             }
         }
-        .alert(applyBarMessage, isPresented: $confirmModeChange) {
+        // The title is worked out only for an alert that is shown. This body
+        // also runs while Model controls is closed, on every change of the
+        // engine's state, and the sentence asks which model is selected: four
+        // searches of the model catalog each time, most of the first second
+        // after a press on Stop.
+        .alert(confirmModeChange ? applyBarMessage : "", isPresented: $confirmModeChange) {
             Button(tr("Apply + Restart")) { applyPendingChanges() }
             Button(tr("Revert"), role: .cancel) { computeMode = configuredComputeMode }
         }
