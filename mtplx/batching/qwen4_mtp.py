@@ -697,9 +697,11 @@ class _Runner:
                 if any(p != o // idx.ratio for o, p in zip(head.offsets, head.pooled_lens)):
                     idx._extend_pooled_batched(head, head.offsets)
                 wp = head.ensure_tail_pages_writable(width, bucket_pool=True)
-                # The history ends a row before the chat, or starts late. It takes the chat's table width:
-                # a width of its own would be another step for every page the longest history grows by.
-                pt = head.page_table_array(min_pages=max_pages)
+                # The history ends a row before the chat, or starts late. It takes the chat's table width: one
+                # of its own would be another step for every page the longest history grows by. Only a prompt
+                # past 131,072 tokens keeps no more of it than the smallest table holds, and scans no more.
+                window = max_pages > 512 and max(head.slot_num_pages) <= 64
+                pt = head.page_table_array(min_pages=64 if window else max_pages)
                 draft_pages = int(pt.shape[1])
                 paged_extra += (pt, *wp)
                 head_cap = min(draft_pages * int(head.page_size), int(head.indexer_budget) + int(head.page_size))

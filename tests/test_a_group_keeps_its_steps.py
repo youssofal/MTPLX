@@ -66,3 +66,12 @@ def test_long_chats_keep_one_step_while_they_grow(history) -> None:
 
 def test_a_doubling_is_one_new_step() -> None:
     assert len(set(_steps(1, 130_000, 16, 4))) == 2  # 131,072 tokens lie between
+
+
+def test_a_very_long_chat_scans_only_the_history_it_kept() -> None:
+    """Past 131,072 tokens a prompt keeps the last 8,192 tokens of its draft history: 32 pages and what is written."""
+
+    steps = _steps(1, 140_000, 30, 6, history=8_192)
+    assert len(set(steps)) == 1 and steps[0][5] == ("paged", 64)
+    steps = _steps(1, 140_000, 48, 8, history=8_192)
+    assert {step[5] for step in steps} == {("paged", 64), ("paged", 1_024)}  # no third width in between
