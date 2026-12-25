@@ -114,6 +114,11 @@ def _tool_call_scenario(monkeypatch) -> str:
 
 
 def test_stream_transcript_capture(monkeypatch):
+    # The fake generator pushes all ~1,200 single-character tokens synchronously
+    # in one burst, faster than any reader drains them. The 1,024-item SSE queue
+    # cap is covered by its own backpressure tests, so lift it here (matching
+    # test_server_openai.py).
+    monkeypatch.setenv("MTPLX_SSE_QUEUE_MAXSIZE", "0")
     sections = {
         "plain": _plain_content_scenario(monkeypatch),
         "long_json_line": _long_json_line_scenario(monkeypatch),
