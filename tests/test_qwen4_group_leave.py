@@ -298,6 +298,32 @@ def test_a_chat_that_comes_back_alone_copies_only_itself_and_waits_once(driver, 
     assert all(_same(chats[sid][2], _bank(3000, 10 * sid + 1)) for sid in (1, 2, 3, 4))
 
 
+def test_a_group_that_writes_finishes_giving_its_pages_back(driver, monkeypatch) -> None:
+    """Every round grew a trimmed pool to one of the usual sizes again, so the group trimmed and grew the same layers
+    and emptied MLX's free list before every round, for as long as it wrote."""
+
+    monkeypatch.setattr(q4, "_REGROUP_IN_FLIGHT_BYTES", 1)  # a layer between two rounds
+    for sid, rows in ((1, 9000), (2, 9000), (3, 5000), (4, 7000)):
+        driver.arrive(sid, rows)
+    driver._sync_active_cohort((1, 2, 3, 4))
+    driver.release_slot(4)
+    pools = [driver._active_cache[0], driver._active_cache[2], driver._active_mtp_cache[0]]
+
+    def a_round() -> list[int]:
+        driver._trim_pools()
+        for pool in pools:
+            pool.ensure_tail_pages_writable(4)
+        return [pool.pool_cap for pool in pools]
+
+    before = a_round()
+    driver.ask_pages_back()
+    after = [a_round() for _ in range(7)]
+    assert not driver._pages_asked
+    assert after[4:] == [after[3]] * 3
+    assert all(now < then for now, then in zip(after[3], before, strict=True))
+    assert _same(pools[0].extract_slot(0), _bank(9000, 10)) and _same(pools[1].extract_slot(2), _bank(5000, 31))
+
+
 def test_the_last_agent_does_not_keep_the_memory_of_those_that_were_cancelled(driver, monkeypatch) -> None:
     now = [100.0]
     monkeypatch.setattr(server.time, "monotonic", lambda: now[0])

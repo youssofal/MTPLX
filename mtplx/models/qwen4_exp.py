@@ -8312,9 +8312,9 @@ class PagedBatchedQSACache(BatchedQSACache):
 
         Returns ``write_pid_0`` (``[B]`` int32) when ``width == 1``, or
         ``(write_pid_0, write_pid_1)`` when ``width > 1``. When ``bucket_pool`` is
-        True, grows ``POOL_CAP`` geometrically (``64, 128, 256, 512, ...``) once
-        before allocating so pool pointers and compiled shapes stay pinned across
-        replay rounds.
+        True, a pool that has too few pages grows to the next usual size once
+        before allocating. One trimmed for lack of memory stays as it is until then:
+        grown again at once, it would be trimmed again before every round.
         """
         w = max(1, int(width))
         pg = self.page_size
@@ -8351,7 +8351,7 @@ class PagedBatchedQSACache(BatchedQSACache):
         needed_pool = max(1, self._pool_used + extra_beyond_free)
         if bucket_pool:
             self._native_bucketed = True
-            target_cap = _bucket_pool_cap(max(self._pool_cap, needed_pool))
+            target_cap = _bucket_pool_cap(needed_pool) if needed_pool > self._pool_cap else self._pool_cap
         else:
             target_cap = max(self._pool_cap, needed_pool)
         if target_cap > self._pool_cap:
