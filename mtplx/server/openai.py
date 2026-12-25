@@ -258,6 +258,7 @@ from mtplx.reasoning_codecs import (
     normalize_qwen_thinking_tags,
     normalize_reasoning_tags as normalize_backend_reasoning_tags,
     split_reasoning_text,
+    split_stripped_qwen_style_reasoning,
     strip_qwen_style_reasoning_control_markup,
     strip_qwen_style_reasoning_from_content,
     stream_splitter_for_parser,
@@ -63164,6 +63165,34 @@ def _prompt_opens_thinking(state: ServerState, prompt_ids: Any) -> bool:
         return False
 
 
+def _stripped_hidden_reasoning_text(
+    state: ServerState,
+    raw_text: str,
+    *,
+    prefilled_open: bool = False,
+    allow_tool_implicit_close: bool = True,
+) -> str:
+    """Return hidden reasoning text that was stripped when thinking is off."""
+    if not raw_text:
+        return ""
+    parser = _reasoning_parser_for_state(state)
+    if parser == "none":
+        return ""
+    if parser in {"qwen3", "qwen4", "step3p5", "poolside_v1", "lfm2"}:
+        return split_stripped_qwen_style_reasoning(raw_text).reasoning
+    if parser == "gemma4" or parser in MISTRAL_REASONING_PARSERS:
+        hidden, visible = _split_backend_reasoning_for_state(
+            state,
+            raw_text,
+            thinking_enabled=True,
+            prefilled_open=prefilled_open if parser in MISTRAL_REASONING_PARSERS else False,
+            allow_tool_implicit_close=allow_tool_implicit_close,
+        )
+        if hidden and visible != raw_text:
+            return hidden
+    return ""
+
+
 def _nonstream_chat_message_parts(
     state: ServerState,
     generated: dict[str, Any],
@@ -63180,6 +63209,7 @@ def _nonstream_chat_message_parts(
         str(generated.get("text") or "")
     )
     reasoning_text = ""
+    hidden_reasoning_text = ""
     display_text = raw_text
     parser = _reasoning_parser_for_state(state)
     parser_enabled = parser != "none"
@@ -63198,10 +63228,18 @@ def _nonstream_chat_message_parts(
             prefilled_open=starts_in_think if parser in MISTRAL_REASONING_PARSERS else False,
             allow_tool_implicit_close=allow_tool_implicit_close,
         )
+        if not thinking_enabled and not reasoning_text and display_text != raw_text:
+            hidden_reasoning_text = _stripped_hidden_reasoning_text(
+                state,
+                raw_text,
+                prefilled_open=starts_in_think,
+                allow_tool_implicit_close=allow_tool_implicit_close,
+            )
+        counted_reasoning_text = reasoning_text or hidden_reasoning_text
         stats = generated.setdefault("stats", {})
         stats["reasoning_tokens"] = _count_text_tokens(
             state.runtime.tokenizer,
-            reasoning_text,
+            counted_reasoning_text,
         )
         stats["answer_tokens"] = _count_text_tokens(
             state.runtime.tokenizer,
@@ -63209,7 +63247,7 @@ def _nonstream_chat_message_parts(
         )
         stats["nonstream_reasoning_content_routed"] = bool(reasoning_text)
         stats["visible_reasoning_stripped"] = bool(
-            reasoning_text and display_text != raw_text
+            counted_reasoning_text and display_text != raw_text
         )
     elif parser_enabled and parser in {"qwen3", "qwen4", "step3p5", "poolside_v1", "lfm2"}:
         # starts_in_think covers the marker-less truncation case: the prompt
@@ -63226,13 +63264,16 @@ def _nonstream_chat_message_parts(
                 allow_tool_implicit_close=allow_tool_implicit_close,
             )
         elif not thinking_enabled:
+            stripped_parts = split_stripped_qwen_style_reasoning(raw_text)
+            hidden_reasoning_text = stripped_parts.reasoning
             reasoning_text = ""
-            display_text = strip_qwen_style_reasoning_from_content(raw_text)
+            display_text = stripped_parts.content
+        counted_reasoning_text = reasoning_text or hidden_reasoning_text
         stats = generated.setdefault("stats", {})
-        if reasoning_text or display_text != raw_text:
+        if counted_reasoning_text or display_text != raw_text:
             stats["reasoning_tokens"] = _count_text_tokens(
                 state.runtime.tokenizer,
-                reasoning_text,
+                counted_reasoning_text,
             )
             stats["answer_tokens"] = _count_text_tokens(
                 state.runtime.tokenizer,
@@ -63290,11 +63331,12 @@ def _nonstream_chat_message_parts(
     elif (
         finish_reason_for_parts == "length"
         and not display_text.strip()
-        and reasoning_text.strip()
+        and (reasoning_text.strip() or hidden_reasoning_text.strip())
     ):
-        # Quiet-envelope truth stat (#F3): the row is empty because
-        # max_tokens ran out inside the reasoning block — stamped only when
-        # it applies so unaffected envelopes stay byte-stable.
+        # Quiet-envelope truth stat (#F3, #782): the row is empty because
+        # max_tokens ran out inside the reasoning block (visible or hidden
+        # when thinking is off) -- stamped only when it applies so unaffected
+        # envelopes stay byte-stable.
         generated.setdefault("stats", {})["content_empty_reason"] = (
             "truncated_inside_reasoning"
         )
@@ -73352,9 +73394,25 @@ def create_app(state: ServerState) -> FastAPI:
                             )
                             reasoning_text = "".join(history_reasoning_chunks).strip()
                             answer_text = "".join(history_content_chunks).strip()
+                            counted_reasoning_text = reasoning_text
+                            if (
+                                not thinking_enabled
+                                and not counted_reasoning_text
+                                and raw_generated_text
+                            ):
+                                counted_reasoning_text = _stripped_hidden_reasoning_text(
+                                    state,
+                                    raw_generated_text,
+                                    prefilled_open=_prompt_opens_thinking(
+                                        state,
+                                        generated.get(_ATTEMPT_PROMPT_IDS_KEY)
+                                        or prompt_ids,
+                                    ),
+                                    allow_tool_implicit_close=tools_active,
+                                )
                             generated["stats"]["reasoning_tokens"] = _count_text_tokens(
                                 state.runtime.tokenizer,
-                                reasoning_text,
+                                counted_reasoning_text,
                             )
                             generated["stats"]["answer_tokens"] = _count_text_tokens(
                                 state.runtime.tokenizer,
@@ -73365,13 +73423,13 @@ def create_app(state: ServerState) -> FastAPI:
                                 and str(generated.get("finish_reason") or "")
                                 == "length"
                                 and not answer_text
-                                and reasoning_text
+                                and counted_reasoning_text
                             ):
-                                # Quiet-envelope truth stat (#F3): the row is
+                                # Quiet-envelope truth stat (#F3, #782): the row is
                                 # empty because max_tokens ran out inside the
-                                # reasoning block — stamped only when it
-                                # applies so unaffected envelopes stay
-                                # byte-stable.
+                                # reasoning block (visible or hidden when thinking
+                                # is off) -- stamped only when it applies so
+                                # unaffected envelopes stay byte-stable.
                                 generated["stats"]["content_empty_reason"] = (
                                     "truncated_inside_reasoning"
                                 )

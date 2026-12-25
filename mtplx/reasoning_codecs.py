@@ -179,6 +179,48 @@ def strip_qwen_style_reasoning_control_markup(text: str) -> str:
     return QWEN_STYLE_REASONING_CONTROL_RE.sub("", str(text or ""))
 
 
+def split_stripped_qwen_style_reasoning(text: str) -> ReasoningTextParts:
+    """Split stripped reasoning and visible content when Qwen/Step thinking is off.
+
+    Matches ``strip_qwen_style_reasoning_from_content`` for visible content
+    while capturing any closed (or orphan-closed) reasoning blocks that were
+    removed, so usage accounting can report hidden ``reasoning_tokens`` and
+    ``truncated_inside_reasoning`` without exposing ``reasoning_content``.
+    """
+
+    raw = str(text or "")
+    stripped_parts: list[str] = []
+
+    def _capture_block(match: re.Match[str]) -> str:
+        inner = strip_qwen_style_reasoning_control_markup(match.group(1)).strip()
+        if inner:
+            stripped_parts.append(inner)
+        return ""
+
+    cleaned = re.sub(
+        rf"<\s*(?:{_QWEN_STYLE_TAG_NAME_PATTERN})\b[^>\n]*>"
+        rf"(.*?)</\s*(?:{_QWEN_STYLE_TAG_NAME_PATTERN})\b[^>\n]*>",
+        _capture_block,
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    close_matches = list(QWEN_STYLE_REASONING_CLOSE_RE.finditer(cleaned))
+    if close_matches:
+        after_last_close = cleaned[close_matches[-1].end() :]
+        if after_last_close.strip():
+            before_last_close = strip_qwen_style_reasoning_control_markup(
+                cleaned[: close_matches[-1].start()]
+            ).strip()
+            if before_last_close:
+                stripped_parts.append(before_last_close)
+            cleaned = after_last_close
+    cleaned = strip_qwen_style_reasoning_control_markup(cleaned).strip()
+    return ReasoningTextParts(
+        "\n".join(stripped_parts).strip(),
+        cleaned,
+    )
+
+
 def strip_qwen_style_reasoning_from_content(text: str) -> str:
     """Return visible content when Qwen/Step reasoning is disabled.
 
@@ -191,14 +233,7 @@ def strip_qwen_style_reasoning_from_content(text: str) -> str:
     post-thought answer position in Qwen/Step templates.
     """
 
-    cleaned = QWEN_STYLE_REASONING_BLOCK_RE.sub("", str(text or ""))
-    close_matches = list(QWEN_STYLE_REASONING_CLOSE_RE.finditer(cleaned))
-    if close_matches:
-        after_last_close = cleaned[close_matches[-1].end() :]
-        if after_last_close.strip():
-            cleaned = after_last_close
-    cleaned = strip_qwen_style_reasoning_control_markup(cleaned)
-    return cleaned.strip()
+    return split_stripped_qwen_style_reasoning(text).content
 
 
 def _split_qwen_prefilled_thinking_text(
