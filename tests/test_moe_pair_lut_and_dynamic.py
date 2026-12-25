@@ -189,9 +189,9 @@ def test_pair_lut_exact_bit_patterns_and_tg_budgets(monkeypatch: pytest.MonkeyPa
     for m4 in (False, True):
         assert _snax.tg_memory_bytes("gate_up_glu", metal4=m4, mode="lut4_lm") <= _snax.MAX_TG_BYTES
         assert _snax.tg_memory_bytes("down", metal4=m4, mode="lut4_lm") <= _snax.MAX_TG_BYTES
-        for r in range(_snax.MIN_ROWS, _snax.MAX_ROWS + 1):
+        for r in range(_snax.MIN_ROWS, _snax.DOWN_FUSED_MAX_ROWS + 1):
             for tk in (1, 4, 8, 16):
-                if r * tk > _snax.MAX_PAIRS:
+                if r * tk > _snax.DOWN_FUSED_MAX_PAIRS:
                     continue
                 for mode in ("lut4_lm", "affine"):
                     tb = _snax.tg_memory_bytes("down_fused", metal4=m4, rows=r, mode=mode, top_k=tk)
