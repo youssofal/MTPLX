@@ -82,7 +82,8 @@ def test_original_cycle_plus_one_reconciliation_paths_remain_available():
         ):
             original_rollbacks += 1
 
-    assert original_rollbacks == 3
+    # Three original commit branches plus the pre-stop rewind branch (812df8537).
+    assert original_rollbacks == 4
 
 
 def test_qsa_cache_is_excluded_from_both_outer_device_compile_routes():
