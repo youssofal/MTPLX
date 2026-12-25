@@ -107,6 +107,26 @@ class DecodedPayload:
     codec_version: int = LEGACY_CODEC_SCHEMA_VERSION
 
 
+class HostTensor:
+    """One tensor of a saved chat in host memory of its own. The model's thread copied it, the writer's thread
+    reads it and never touches MLX."""
+
+    __slots__ = ("dtype", "bits")
+
+    def __init__(self, dtype: str, bits: np.ndarray) -> None:
+        self.dtype, self.bits = dtype, bits
+
+    shape = property(lambda self: self.bits.shape)
+    ndim = property(lambda self: self.bits.ndim)
+    nbytes = property(lambda self: self.bits.nbytes)
+
+    def __getitem__(self, rows: Any) -> HostTensor:
+        return HostTensor(self.dtype, self.bits[rows])
+
+
+_TENSORS = (mx.array, HostTensor)
+
+
 class ColdEncodeInterrupted(RuntimeError):
     """Raised between tensor evals when the encode's should_abort fires.
 
@@ -148,20 +168,13 @@ def _is_qsa_sym_int8_state_tuple(value: Any) -> bool:
     """True when ``value`` is a 6-leaf sym-INT8 ``QSACache.state`` tuple."""
     if not isinstance(value, tuple) or len(value) != 6:
         return False
-    k_i8, k_sc, v_i8, v_sc, _raw, _pooled = value
+    if not all(isinstance(leaf, _TENSORS) for leaf in value[:4]):
+        return False
+    k_i8, k_sc, v_i8, v_sc = value[:4]
     return (
-        isinstance(k_i8, mx.array)
-        and isinstance(k_sc, mx.array)
-        and isinstance(v_i8, mx.array)
-        and isinstance(v_sc, mx.array)
-        and k_i8.ndim == 3
-        and v_i8.ndim == 3
-        and k_sc.ndim == 2
-        and v_sc.ndim == 2
-        and k_i8.dtype == mx.int8
-        and v_i8.dtype == mx.int8
-        and k_sc.dtype == mx.float32
-        and v_sc.dtype == mx.float32
+        (k_i8.ndim, k_sc.ndim, v_i8.ndim, v_sc.ndim) == (3, 2, 3, 2)
+        and [str(leaf.dtype).removeprefix("mlx.core.") for leaf in value[:4]]
+        == ["int8", "float32", "int8", "float32"]
         and tuple(int(d) for d in k_i8.shape[:2]) == tuple(int(d) for d in k_sc.shape)
         and tuple(int(d) for d in v_i8.shape[:2]) == tuple(int(d) for d in v_sc.shape)
         and int(k_i8.shape[1]) == int(v_i8.shape[1])
@@ -256,8 +269,11 @@ class TreeCodec:
         next tensor's graph build.
         """
         started = time.perf_counter()
-        mx.eval(array)
-        raw = bytes(memoryview(array))
+        if isinstance(array, HostTensor):
+            raw = array.bits.tobytes()
+        else:
+            mx.eval(array)
+            raw = bytes(memoryview(array))
         observer = self.on_unit
         if observer is not None:
             try:
@@ -317,7 +333,7 @@ class TreeCodec:
             return self.encode(value.item())
         if isinstance(value, Path):
             return {"kind": "str", "value": str(value)}
-        if isinstance(value, mx.array):
+        if isinstance(value, _TENSORS):
             return self._encode_tensor(value)
         if isinstance(value, tuple):
             if _is_qsa_sym_int8_state_tuple(value):

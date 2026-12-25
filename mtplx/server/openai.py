@@ -31297,6 +31297,32 @@ def _in_flight_session_ids(state: Any) -> set[str]:
     return ids
 
 
+def _save_chats_between_rounds(state: Any) -> None:
+    """The model's thread is between two rounds: a chat at rest gets on to the SSD (``SessionBank.save_between_rounds``)."""
+
+    bank = getattr(getattr(state, "sessions", None), "bank", None)
+    if not hasattr(bank, "save_between_rounds"):
+        return
+    from mtplx.engine import runtime as engine_runtime
+
+    engine = engine_runtime._ENGINE
+    if engine is not None and (engine.in_flight() or engine.recording()):
+        return
+    try:
+        bank.save_between_rounds(lambda: _in_flight_session_ids(state))
+    except Exception:  # noqa: BLE001 - never at the cost of the answer being written
+        LOGGER.exception("saving a chat between two rounds failed")
+
+
+def _owner_work_waits(state: Any, adapter: Any) -> Callable[[], bool]:
+    """Whether the model's thread has something to do at the next clean boundary of a lone answer: a request that
+    waits, or a chat whose save needs its next rows."""
+
+    requests = getattr(adapter, "owner_work_pending", None) or (lambda: False)
+    bank = getattr(getattr(state, "sessions", None), "bank", None)
+    return lambda: requests() or bool(getattr(bank, "save_waits_for_rows", False))
+
+
 def _merge_release_receipts(rounds: list[dict[str, Any]]) -> dict[str, Any]:
     merged: dict[str, Any] = {
         "rounds": len(rounds),
@@ -46171,6 +46197,7 @@ class _ServerV3SchedulerHooks:
         return 0
 
     def prefill_packed_batch(self, batch: Any) -> dict[int, Any]:
+        _save_chats_between_rounds(self.state)
         if self.qwen4_coordinator is None:
             s0 = batch.slots[0]
             c0 = batch.contexts[0]
@@ -46284,6 +46311,7 @@ class _ServerV3SchedulerHooks:
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.engine.contracts import StopReason
 
+        _save_chats_between_rounds(self.state)
         runtime = getattr(self.state, "runtime", None)
         step_fn = getattr(runtime, "v3_prefill_chunk", None)
         if not callable(step_fn) and self.qwen4_coordinator is not None:
@@ -46327,6 +46355,7 @@ class _ServerV3SchedulerHooks:
         from mtplx.batching.v3_scheduler import V3DecodeStepResult
         from mtplx.engine.contracts import StopReason
 
+        _save_chats_between_rounds(self.state)
         runtime = getattr(self.state, "runtime", None)
         step_fn = getattr(runtime, "v3_decode_microbatch", None)
         results: list[Any] | None = None
@@ -58189,6 +58218,7 @@ def _run_generation_steps(
         token_times.extend([now for _token in new_tokens])
         if token_callback is not None:
             token_callback(new_tokens)
+        _save_chats_between_rounds(state)
         if not stream_mode:
             try:
                 _maybe_yield_serial_to_v3_step(
@@ -58523,6 +58553,7 @@ def _run_generation_steps(
                         non_compute_elapsed_s=non_compute_elapsed_s,
                         is_compile_or_io_outlier=is_compile_or_io_outlier,
                     )
+                _save_chats_between_rounds(state)
                 if _maybe_yield_serial_to_v3_step(
                     state,
                     live_decode_sink=_active_yield_sinks["live"],
@@ -58696,7 +58727,7 @@ def _run_generation_steps(
                     (lambda: _scheduler.peer_prefill_limit(_unread())) if _scheduler is not None else None
                 ),
                 peer_prefill_yield=_yield_after_read if _adapter and not stream_mode else None,
-                owner_work_pending=getattr(_adapter, "owner_work_pending", None),
+                owner_work_pending=_owner_work_waits(state, _adapter),
                 solo_reserved_rows=_solo_rows if _capacity is not None else 0,
             )
             energy_start = _capture_request_telemetry_baseline(state, _rt_rid)

@@ -38,6 +38,7 @@ from .cache_state import (
     snapshot_cache_lazy_hybrid,
     snapshot_untrimmable_cache,
 )
+from .cache_bank.chat_save import REST_S, ChatSave
 from .cache_bank.codec import ColdEncodeInterrupted
 from .checkpoint_anchors import (
     AnchorPlan,
@@ -2781,6 +2782,8 @@ class SessionBankEntry:
     evicted_lease: SessionBankEntry | None = field(
         default=None, repr=False, compare=False
     )
+    # The SSD had no room for it, or its write failed.
+    save_refused: bool = False
 
     @property
     def prefix_len(self) -> int:
@@ -3336,6 +3339,9 @@ class SessionBank:
         # when unset (tests, CLI paths without a scheduler) the enqueue stays
         # synchronous, preserving legacy behavior.
         self.cold_enqueue_dispatch: Callable[[Callable[[], None]], Any] | None = None
+        # The chat on its way to the SSD while the engine works for others.
+        self._chat_save: ChatSave | None = None
+        self._next_save_look = 0.0
         # Cancels the PENDING idle-lane persistence job filed under a
         # coalesce key (cold_persistence_key) and returns how many it dropped.
         # The server wires it to the model scheduler; the memory guard calls it
@@ -8127,6 +8133,8 @@ class SessionBank:
         # Cleared entries let go of their live caches like evicted ones do
         # (see _evict_entry): /admin/cache/clear and the admission shed's
         # superseded-session clear are both expected to give memory back.
+        if (save := self._chat_save) is not None and session_id in (None, save.entry.session_id):
+            save.give_up()
         if session_id is None:
             count = len(self._entries)
             for entry in list(self._entries.values()):
@@ -8174,10 +8182,13 @@ class SessionBank:
     def flush_cold_tier(self, *, timeout_s: float = 30.0) -> bool:
         if self.cold_tier is None:
             return True
+        started = time.monotonic()
+        if (save := self._chat_save) is not None:
+            save.join(timeout_s)
         flush = getattr(self.cold_tier, "flush", None)
         if not callable(flush):
             return True
-        return bool(flush(timeout_s=timeout_s))
+        return bool(flush(timeout_s=max(0.1, timeout_s - (time.monotonic() - started))))
 
     def to_dict(self) -> dict[str, Any]:
         entries = list(self._entries.values())
@@ -8492,7 +8503,7 @@ class SessionBank:
         generation: int | None = None,
     ) -> None:
         key = cold_persistence_key(entry)
-        if not self._persistence_generation_current(key, generation):
+        if not self._persistence_generation_current(key, generation) or self._is_being_saved(entry):
             return
         # The tier serializes only MATERIALIZED boundary records. An entry
         # whose records still sit behind the lazy loader (inherited from an
@@ -8795,6 +8806,8 @@ class SessionBank:
         entry = self._entries.get(as_token_tuple(token_ids))
         if entry is None or not entry.live_ref_only or entry.cache_ref is None:
             return False
+        if self._is_being_saved(entry):
+            return False
         key = cold_persistence_key(entry)
         if not self._persistence_generation_current(key, generation):
             return False
@@ -8847,17 +8860,7 @@ class SessionBank:
                 )
                 return False
             snapshot, mtp_snapshot = rewound
-            snapshot_layout = _infer_qsa_payload_kv_layout(cache_snapshot=snapshot)
-            entry_layout_norm = (
-                str(entry.kv_layout).strip().lower()
-                if entry.kv_layout is not None and str(entry.kv_layout).strip()
-                else None
-            )
-            if snapshot_layout == _MIXED_QSA_KV_LAYOUT or (
-                snapshot_layout is not None
-                and entry_layout_norm is not None
-                and (snapshot_layout == "qsa_sym_int8") != (entry_layout_norm == "qsa_sym_int8")
-            ):
+            if not self._layout_is_the_entrys(entry, snapshot):
                 self.eviction_log.append(
                     {
                         "reason": "ssd_spill_layout_mismatch",
@@ -8865,7 +8868,9 @@ class SessionBank:
                         "prefix_len": entry.prefix_len,
                         "token_hash": entry.token_hash,
                         "entry_kv_layout": entry.kv_layout,
-                        "snapshot_kv_layout": snapshot_layout,
+                        "snapshot_kv_layout": _infer_qsa_payload_kv_layout(
+                            cache_snapshot=snapshot
+                        ),
                     }
                 )
                 return False
@@ -8922,6 +8927,120 @@ class SessionBank:
         if stored:
             entry.cold_encode_completed_at = time.monotonic()
         return bool(stored)
+
+    def save_between_rounds(self, busy: Callable[[], set[str]]) -> None:
+        """The model's thread is between two rounds of somebody's answer: hand the running save its next rows, or start
+        one. ``busy`` names the chats a request is running for."""
+
+        if (save := self._chat_save) is not None:
+            self._finish_save(save) if save.done else save.answer()
+        elif (now := time.monotonic()) >= self._next_save_look:
+            self._next_save_look = now + 1.0
+            if (entry := self._next_to_save(busy())) is not None:
+                self._start_save(entry)
+
+    @property
+    def save_waits_for_rows(self) -> bool:
+        return (save := self._chat_save) is not None and save.waits
+
+    def _next_to_save(self, busy: set[str]) -> SessionBankEntry | None:
+        """The newest state of the chat that has rested longest without a place on the SSD."""
+
+        tier = self.cold_tier
+        if not getattr(tier, "enabled", False):
+            return None
+        newest: dict[str, SessionBankEntry] = {}
+        for entry in list(self._entries.values()):
+            sid = entry.session_id
+            if not sid or sid in busy or (entry.live_ref_only and entry.cache_ref is None):
+                continue
+            if sid not in newest or entry.created_at_s >= newest[sid].created_at_s:
+                newest[sid] = entry
+        rested = time.time() - REST_S
+        return min(
+            (
+                entry
+                for entry in newest.values()
+                if entry.last_access_s <= rested
+                and entry.cold_encode_completed_at is None
+                and not entry.save_refused
+                and entry.prefix_len >= tier.min_prefix_tokens
+                # Checkpoints still on the SSD would have to be read first: the idle lane does that.
+                and (entry.gdn_boundaries or entry.gdn_boundary_loader is None)
+            ),
+            key=lambda entry: entry.last_access_s,
+            default=None,
+        )
+
+    def _start_save(self, entry: SessionBankEntry) -> None:
+        def states() -> tuple[CacheSnapshot, CacheSnapshot | None] | None:
+            if self._entries.get(entry.token_ids) is not entry:
+                return None
+            if entry.live_ref_only:
+                return self._snapshot_live_ref_for_spill(entry)
+            return entry.cache_snapshot, entry.mtp_history_snapshot
+
+        try:
+            current = states()
+            if current is None or not self._layout_is_the_entrys(entry, current[0]):
+                entry.save_refused = True
+                return
+            self._chat_save = save = ChatSave(
+                entry,
+                tier=self.cold_tier,
+                states=states,
+                when_idle=self._when_idle,
+                finished=lambda: self._finish_save(save),
+                capabilities=_persistence_capabilities(entry),
+            )
+        except RuntimeError as exc:  # e.g. a paged long context that must not be materialized
+            entry.save_refused = True
+            self._log_save_error("ssd_spill_snapshot_unavailable", entry, exc)
+
+    def _finish_save(self, save: ChatSave) -> None:
+        if self._chat_save is not save:
+            return
+        self._chat_save = None
+        if save.stored:
+            save.entry.cold_encode_completed_at = time.monotonic()
+        elif save.stored is False:
+            save.entry.save_refused = True
+        if save.error is not None:
+            self._log_save_error("ssd_spill_error", save.entry, save.error)
+
+    def _is_being_saved(self, entry: SessionBankEntry) -> bool:
+        return (save := self._chat_save) is not None and save.entry is entry and not save.done
+
+    def _when_idle(self, job: Callable[[], None]) -> None:
+        """Run ``job`` on the model's thread as soon as that has nothing else to do."""
+
+        def run() -> None:
+            job()
+
+        run.immediate_persistence, run.coalesce_key = True, "chat_save"
+        if self.cold_enqueue_dispatch is not None:
+            self.cold_enqueue_dispatch(run)
+
+    def _log_save_error(self, reason: str, entry: SessionBankEntry, exc: BaseException) -> None:
+        self.eviction_log.append(
+            {
+                "reason": reason,
+                "session_id": entry.session_id,
+                "prefix_len": entry.prefix_len,
+                "token_hash": entry.token_hash,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        )
+
+    @staticmethod
+    def _layout_is_the_entrys(entry: SessionBankEntry, snapshot: CacheSnapshot) -> bool:
+        """Whether the rows are kept the way the entry says. Written under another name they could never be read."""
+
+        layout = _infer_qsa_payload_kv_layout(cache_snapshot=snapshot)
+        named = str(entry.kv_layout or "").strip().lower()
+        return layout != _MIXED_QSA_KV_LAYOUT and (
+            layout is None or not named or (layout == "qsa_sym_int8") == (named == "qsa_sym_int8")
+        )
 
     def _restore_cold(
         self,

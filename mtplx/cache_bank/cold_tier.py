@@ -1906,6 +1906,7 @@ class SessionBankColdTier:
         capabilities: list[str] | tuple[str, ...] | None = None,
         raise_on_yield: bool = False,
         give_up_at_s: float | None = None,
+        stop: Callable[[], bool] | None = None,
     ) -> bool:
         """Stream one entry to disk tensor-by-tensor, no RAM staging.
 
@@ -1939,6 +1940,10 @@ class SessionBankColdTier:
         polled then (that caller is the work it reports); the spill stops at
         the deadline instead, the same way it yields: nothing restorable is
         left behind.
+
+        ``stop`` is for a caller on a thread of its own (:mod:`.chat_save`):
+        nobody waits behind it, so it goes on beside foreground work until
+        ``stop()`` says so. It has no MLX array and no GPU work to wait for.
         """
         if self.mode == "off":
             return False
@@ -1946,7 +1951,9 @@ class SessionBankColdTier:
         if len(token_ids) < self.min_prefix_tokens:
             self._inc("skipped_too_short")
             return False
-        if give_up_at_s is None:
+        if stop is not None:
+            should_abort = stop
+        elif give_up_at_s is None:
             should_abort = self.encode_should_abort()
         else:
             deadline = float(give_up_at_s)
@@ -2024,6 +2031,7 @@ class SessionBankColdTier:
                 raise_on_yield=raise_on_yield,
                 claimed_digests=claimed_digests,
                 should_abort=should_abort,
+                gpu_work=stop is None,
             )
         finally:
             self._release_inflight(entry_dirs=(entry_dir_rel,), digests=claimed_digests)
@@ -2121,6 +2129,7 @@ class SessionBankColdTier:
         raise_on_yield: bool,
         claimed_digests: set[str],
         should_abort: Callable[[], bool] | None,
+        gpu_work: bool = True,
     ) -> bool:
         tensor_blobs: dict[str, dict[str, Any]] = {}
         written_was_new: dict[str, bool] = {}
@@ -2264,7 +2273,7 @@ class SessionBankColdTier:
             write_sink = None
         try:
             _check_spill_abort()
-            if should_abort is not None:
+            if should_abort is not None and gpu_work:
                 # Same fencing rationale as put_entry: the per-tensor evals
                 # above schedule GPU work whose command buffers must drain in
                 # this idle window, not into the next request's decode.

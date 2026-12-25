@@ -1,0 +1,193 @@
+"""A chat that waits reaches the SSD while the engine works for others.
+
+25 December 2026, Claude Code on the 35B: the main chat waited 22 minutes for its five agents. The SSD writer ran only
+while the model's thread had nothing to do, which was never, memory ran short, and 91,375 tokens were read again. The
+writer has a thread of its own now and gets the rows between two rounds of the others. The real bank, the real store
+on disk, the real page pool, and rows that spell their tokens.
+"""
+
+from __future__ import annotations
+
+import time
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from test_a_chat_at_rest_in_its_groups_pages import OTHER, _third_turn
+from test_chat_rows_held_once import Agents, _attention, _on_the_processor, _spells  # noqa: F401
+
+from mtplx.cache_bank import SessionBankColdTier
+from mtplx.cache_bank.chat_save import REST_S, in_host_memory
+from mtplx.cache_bank.codec import TreeCodec
+from mtplx.model_scheduler import ModelWorkScheduler
+from mtplx.models import qwen4_exp as q4
+
+
+@pytest.fixture
+def ssd(tmp_path):
+    """Chats on a bank with an SSD, on an engine that never has a moment for itself."""
+
+    tiers = []
+
+    def start():
+        tier = SessionBankColdTier(base_dir=tmp_path / "ssd", mode="on", min_prefix_tokens=1)
+        tiers.append(tier)
+        agents = Agents(cold_tier=tier)
+        agents.bank.cold_enqueue_dispatch = lambda job: None
+        return agents
+
+    yield start
+    for tier in tiers:
+        tier.close()
+
+
+def _waited(agents, seconds=REST_S + 1):
+    for entry in agents.held():
+        entry.last_access_s -= seconds
+
+
+def _rounds(agents, between=lambda: None, *, until=None, busy=("agent",), limit_s=20.0):
+    """The others' rounds, until the chat's newest state is on the SSD (or ``until``)."""
+
+    bank, end = agents.bank, time.monotonic() + limit_s
+    until = until or (lambda: agents.held()[-1].cold_encode_completed_at is not None)
+    while not until():
+        assert time.monotonic() < end, bank.eviction_log
+        bank._next_save_look = 0.0
+        bank.save_between_rounds(lambda: set(busy))
+        between()
+        time.sleep(0.0005)
+
+
+def _comes_back_from_the_ssd(start, tokens):
+    agents = start()
+    got = agents.restore(tokens + [5, 6])
+    assert got is not None and got.cache_source == "ssd" and got.entry.prefix_len == len(tokens)
+    assert _spells(got.cache, got.mtp_history_cache, tokens) and float(got.logits[0, 0]) == float(len(tokens))
+    return got
+
+
+@pytest.mark.parametrize("home", ["rows of its own", "its group's pages"])
+def test_a_chat_that_waits_for_its_agents_is_written_while_they_write(ssd, home):
+    agents = ssd()
+    states = agents.turns(2)
+    if home == "its group's pages":
+        _, by_length, *_ = _third_turn(agents, states)
+        states = list(by_length.values())
+        assert isinstance(agents.held()[-1].cache_ref[0], q4.HeldQSACache)
+    longest = max(states, key=len)
+    _waited(agents)
+    _rounds(agents)
+    assert agents.held()[-1].prefix_len == len(longest)  # still in memory as well
+    assert _spells((again := agents.restore(longest + [5])).cache, again.mtp_history_cache, longest)
+    got = _comes_back_from_the_ssd(ssd, longest)
+    assert [r[0] for r in got.entry.gdn_boundaries or got.entry.gdn_boundary_loader()] == [r[0] for r in agents.checkpoints]
+
+
+def test_the_group_goes_on_writing_in_its_own_pages(ssd):
+    """A reader of the pool that is still there at the next write would make that write copy the whole pool."""
+
+    agents, _, trunk, _ = _third_turn(chat := ssd(), chat.turns(2))
+    where, at, wrote = lambda: np.array(trunk.k_pages, copy=False).__array_interface__["data"][0], [], [0]
+
+    def a_round():
+        if (rows := trunk.offsets[0]) < len(OTHER) + 60:
+            row = _attention([77])
+            trunk.k_pages[trunk._slot_pages[0][rows // 256], :, rows % 256] = row.state[0][0, :, 0]
+            mx.eval(trunk.k_pages)
+            trunk.offsets[0], wrote[0] = rows + 1, wrote[0] + 1
+        at.append(where())
+
+    a_round()
+    _waited(agents)
+    _rounds(agents, a_round)
+    assert len(set(at)) == 1 and wrote[0] > 4
+
+
+def test_a_chat_that_comes_back_in_the_middle_goes_first_and_the_next_save_goes_on(ssd):
+    agents = ssd()
+    longest = agents.turns(2)[-1]
+    _waited(agents)
+    bank, tier = agents.bank, agents.bank.cold_tier
+    _rounds(agents, until=lambda: bank._chat_save is not None and tier._block_spill_cache)
+    save, entry = bank._chat_save, agents.held()[-1]
+    got = agents.restore(longest + [9], mode="reference")
+    assert got.restore_mode == "reference_lease" and got.entry is entry
+    keys = got.cache[0].kv.keys
+    mx.eval(keys)
+    assert keys.shape[2] == len(longest)  # his own buffer, whole
+    _rounds(agents, until=lambda: bank._chat_save is not save)
+    assert save.stored is None and not entry.save_refused and not tier.stats()["entries"]
+    tokens = longest + [9] * 30
+    agents.put(tokens, lease=True, prompt_len=len(longest))
+    _waited(agents)
+    _rounds(agents)
+    assert tier.stats()["spill_resumed_blobs"] > 0
+    _comes_back_from_the_ssd(ssd, tokens)
+
+
+def test_nobody_is_written_between_two_quick_turns_or_while_his_request_runs(ssd):
+    agents = ssd()
+    agents.turns(2)
+    look = lambda busy: (setattr(agents.bank, "_next_save_look", 0.0), agents.bank.save_between_rounds(lambda: busy))
+    look(set())
+    assert agents.bank._chat_save is None
+    _waited(agents)
+    look({"chat"})
+    assert agents.bank._chat_save is None
+    look({"agent"})
+    assert agents.bank._chat_save is not None
+
+
+def test_a_chat_the_user_deletes_on_its_way_is_not_written(ssd):
+    agents = ssd()
+    agents.turns(2)
+    _waited(agents)
+    bank = agents.bank
+    _rounds(agents, until=lambda: bank._chat_save is not None and bank._chat_save.waits)
+    save = bank._chat_save
+    bank.clear(session_id="chat")
+    assert save.join(5.0) and save.stored is None and not bank.cold_tier.stats()["entries"]
+
+
+def test_a_chat_the_disk_has_no_room_for_is_tried_once(ssd, monkeypatch):
+    agents = ssd()
+    agents.turns(2)
+    _waited(agents)
+    monkeypatch.setattr(agents.bank.cold_tier, "_free_disk_bytes", lambda: 1 << 20)
+    entry = agents.held()[-1]
+    _rounds(agents, until=lambda: entry.save_refused)
+    assert agents.bank._next_to_save(set()) is None
+
+
+def test_an_engine_that_falls_idle_finishes_the_save_by_itself(ssd):
+    agents, scheduler = ssd(), ModelWorkScheduler()
+    bank, on_its_thread = agents.bank, lambda work: scheduler.submit_foreground(work).result(5)
+    try:
+        longest = on_its_thread(lambda: (mx.set_default_device(mx.cpu), agents.turns(2))[1])[-1]
+        bank.cold_enqueue_dispatch = lambda job: scheduler.submit_idle_persistence(
+            job, coalesce_key=getattr(job, "coalesce_key", None)
+        )
+        _waited(agents)
+        on_its_thread(lambda: bank.save_between_rounds(set))
+        save = bank._chat_save
+        assert bank.flush_cold_tier(timeout_s=20) and save.stored  # what a server that is stopped waits for
+        on_its_thread(lambda: None)
+        assert bank._chat_save is None and agents.held()[-1].cold_encode_completed_at is not None
+        _comes_back_from_the_ssd(ssd, longest)
+    finally:
+        scheduler.shutdown()
+
+
+def test_the_writer_gets_the_same_bytes_as_from_mlx():
+    rows = mx.random.normal((1, 2, 700, 8))
+    int8 = tuple((rows[0, :, :, :4] * 9).astype(mx.int8) if i % 2 == 0 else rows[0, :, :, 0] for i in range(4))
+    tree = {
+        "half": rows.astype(mx.bfloat16),
+        "part": (rows[:, :, :600, 1:], [rows.swapaxes(1, 3), None]),
+        "s-mode": (*int8, rows[0].astype(mx.float16), None),
+        "few": [mx.array(3), mx.array([True, False]), mx.zeros((0, 4)), 7, "text"],
+    }
+    ours, plain = TreeCodec(block_size=256), TreeCodec(block_size=256)
+    assert ours.encode(in_host_memory(tree)) == plain.encode(tree)
+    assert ours.tensors == plain.tensors and len(ours.tensors) > 20
