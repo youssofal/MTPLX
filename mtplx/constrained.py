@@ -768,9 +768,10 @@ _XML_STRVAL_TERMINAL = (
     "XML_STRVAL: /(?s:.*)\\n<\\/parameter>\\n/"
     " & ~/(?s:.*)\\n<\\/parameter>(?s:.){2,}/\n"
 )
-# A parameter key the schema does not declare (matches the server's XML
-# tool-call parser key class: "<parameter=([^>\\s]+)>").
-_XML_KEY_TERMINAL = "XML_KEY: /[^>\\s]+/\n"
+# A parameter key (the server's XML tool-call parser reads
+# "<parameter=([^>\\s]+)>"). A tool's undeclared keys are this minus the ones it
+# declares, so a declared parameter never passes as a raw undeclared one.
+_XML_KEY = "/[^>\\s]+/"
 # Name under which a %json subschema carries a copy of the tool's root
 # parameters schema, so "#/..." refs outside $defs/definitions still resolve.
 _XML_ROOT_DEF = "__mtplx_tool_root"
@@ -1018,12 +1019,13 @@ def _tool_call_xml_lark_grammar(
 
     Same outer structure as ``_tool_call_lark_grammar`` (prelude, think
     segments, free tail). The body is fixed to the declared tool names.
-    Declared parameters (``properties``, then keys only in ``required``)
-    come in schema order: required ones are forced, optional ones can be
-    skipped. Unless ``additionalProperties`` is ``false``, any number of
-    undeclared parameters (raw values) can follow them.
+    Required parameters are forced, in schema order. Optional ones can be
+    skipped or come at any point, and keep their type there. Unless
+    ``additionalProperties`` is ``false``, undeclared parameters (raw values)
+    can follow the required ones.
     """
     rules: list[str] = []
+    terminals = [_XML_STRVAL_TERMINAL]
     call_alternatives = []
     for index, (name, schema) in enumerate(functions):
         _xml_check_name("tool name", name)
@@ -1038,7 +1040,8 @@ def _tool_call_xml_lark_grammar(
         )
         required_set = set(required)
         keys = list(properties) + list(dict.fromkeys(k for k in required if k not in properties))
-        parts = [_lark_string(f"\n<function={name}>\n")]
+        forced: list[str] = []
+        optional: list[str] = []
         for p_index, key in enumerate(keys):
             _xml_check_name("parameter key", key)
             rule = f"c{index}_p{p_index}"
@@ -1047,21 +1050,29 @@ def _tool_call_xml_lark_grammar(
                 f"{_lark_string(key + '>' + chr(10))} "
                 f"{_xml_value_expr(properties.get(key, {}), schema)}"
             )
-            parts.append(rule if key in required_set else f"{rule}?")
+            (forced if key in required_set else optional).append(rule)
+        anywhere = f"({' | '.join(optional)})*" if optional else ""
+        parts = [_lark_string(f"\n<function={name}>\n")]
+        for rule in forced:
+            parts += [anywhere, rule]
         if schema.get("additionalProperties") is not False:
+            declared = " | ".join(_lark_string(key) for key in keys)
+            terminals.append(
+                f"XML_KEY_{index}: {_XML_KEY}" + (f" & ~({declared})" if keys else "") + "\n"
+            )
             rules.append(
-                f"c{index}_x: {_lark_string('<parameter=')} XML_KEY "
+                f"c{index}_x: {_lark_string('<parameter=')} XML_KEY_{index} "
                 f"{_lark_string('>' + chr(10))} XML_STRVAL"
             )
-            parts.append(f"c{index}_x*")
-        parts.append(_lark_string("</function>\n"))
+            anywhere = f"({' | '.join([*optional, f'c{index}_x'])})*"
+        parts += [anywhere, _lark_string("</function>\n")]
         rules.append(f"c{index}: " + " ".join(parts))
         call_alternatives.append(f"TAG_TEXT <tool_call> c{index} </tool_call>")
     return _wrap_tool_call_segments(
         call_alternatives,
         include_think=include_think,
         require_call=require_call,
-        extra_terminals=f"{_XML_STRVAL_TERMINAL}{_XML_KEY_TERMINAL}",
+        extra_terminals="".join(terminals),
         extra_rules="".join(rule + "\n" for rule in rules),
     )
 

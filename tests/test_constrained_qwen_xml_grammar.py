@@ -164,6 +164,28 @@ def test_extra_parameters_follow_declared_ones():
     assert _rejects(params, good, "thirty\n</parameter>\n")
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_declared_parameter_keeps_its_type_wherever_it_comes(closed):
+    params = {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "timeout": {"type": "integer"},
+            "description": {"type": "string"},
+        },
+        "required": ["command"],
+    }
+    if closed:
+        params["additionalProperties"] = False
+    assert _accepts(params, {"command": "ls", "description": "d", "timeout": 3})
+    assert _accepts(params, {"timeout": 3, "command": "ls"})
+    head = "<tool_call>\n<function=f>\n<parameter=command>\nls\n</parameter>\n"
+    late = head + "<parameter=description>\nd\n</parameter>\n"
+    assert _rejects(params, late + "<parameter=timeout>\n", "soon\n</parameter>\n")
+    # A required parameter comes once: a second one is not an undeclared one.
+    assert _rejects(params, late, "<parameter=command>\nrm\n</parameter>\n")
+
+
 def test_additional_properties_false_stays_strict():
     params = {
         "type": "object",
