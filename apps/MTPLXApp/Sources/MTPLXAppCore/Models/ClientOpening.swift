@@ -297,3 +297,63 @@ public enum ClientOpenings {
         )
     }
 }
+
+// MARK: - The environment a client starts in
+
+extension ClientOpenings {
+    /// What `open` is run with: whose session this is. `open` hands its own
+    /// environment to the app it starts, on top of the login session's that
+    /// every app gets, so a client opened with only these starts as it does
+    /// from a click in the Dock. Started from a shell that another coding
+    /// agent had opened, MTPLX carried that agent's session into the client:
+    /// on 25 Dec Claude Code kept two chats in the other agent's
+    /// CLAUDE_CONFIG_DIR and compacted at its CLAUDE_CODE_AUTO_COMPACT_WINDOW.
+    static let openedAppEnvironmentNames: Set<String> = [
+        "HOME", "CFFIXED_USER_HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG",
+    ]
+    static let openedAppEnvironmentPrefixes = ["LC_"]
+    /// What a coding agent sets in the shells it starts: its own session, not
+    /// the user's setup.
+    static let agentSessionEnvironmentPrefixes = ["CLAUDE", "ANTHROPIC", "CODEX", "T3CODE"]
+    static let agentSessionEnvironmentNames: Set<String> = ["AI_AGENT"]
+
+    public static func openedAppEnvironment(
+        _ environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        environment.filter { name, _ in
+            openedAppEnvironmentNames.contains(name)
+                || openedAppEnvironmentPrefixes.contains { name.hasPrefix($0) }
+        }
+    }
+
+    static func isAgentSessionVariable(_ name: String) -> Bool {
+        agentSessionEnvironmentNames.contains(name)
+            || agentSessionEnvironmentPrefixes.contains { name.hasPrefix($0) }
+    }
+
+    public static func withoutAgentSession(_ environment: [String: String]) -> [String: String] {
+        environment.filter { name, _ in !isAgentSessionVariable(name) }
+    }
+
+    /// `/usr/bin/open` with `arguments`, for every client the app opens that way.
+    public static func openProcess(
+        arguments: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = arguments
+        process.environment = openedAppEnvironment(environment)
+        return process
+    }
+
+    /// Takes this process out of the agent session whose shell started it.
+    /// The engine, the tools the app runs and the apps it opens through
+    /// NSWorkspace all start in the app's own environment, so the app calls
+    /// this once, before it starts anything.
+    public static func leaveAgentSession() {
+        for name in ProcessInfo.processInfo.environment.keys where isAgentSessionVariable(name) {
+            unsetenv(name)
+        }
+    }
+}

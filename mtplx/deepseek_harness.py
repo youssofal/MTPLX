@@ -56,6 +56,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from mtplx import client_opening
+
 CLIENT_ID = "deepseek-harness"
 DISPLAY_NAME = "DeepSeek Harness"
 EXECUTABLE = "dsh"
@@ -556,7 +558,7 @@ def dump_config(
 
 
 def _child_env(plan: Mapping[str, Any]) -> dict[str, str]:
-    env = dict(os.environ)
+    env = client_opening.without_agent_session()
     for name in plan.get("unset_env") or ():
         env.pop(name, None)
     env.update({key: str(value) for key, value in (plan.get("env") or {}).items()})
@@ -779,7 +781,10 @@ def start_web(
             "log": str(log),
         }
     if open_browser:
-        subprocess.run(["/usr/bin/open", url], capture_output=True, timeout=30, check=False)
+        subprocess.run(
+            ["/usr/bin/open", url], capture_output=True, timeout=30, check=False,
+            env=client_opening.opened_app_env(),
+        )
     return {
         "ok": True,
         "pid": process.pid,

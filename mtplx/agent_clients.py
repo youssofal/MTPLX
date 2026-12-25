@@ -371,6 +371,14 @@ def terminal_script(plan: dict[str, Any], *, workspace: str, executable: str) ->
     return "\n".join(lines) + "\n"
 
 
+def _opened_app_env() -> dict[str, str]:
+    """What ``open`` is run with for a desktop copy (``client_opening``)."""
+
+    from mtplx import client_opening
+
+    return client_opening.opened_app_env()
+
+
 def open_in_terminal(
     plan: dict[str, Any], *, workspace: str, handoff_dir_override: Path | None = None
 ) -> dict[str, Any]:
@@ -954,7 +962,8 @@ def open_codex_desktop(
     write_plan_files(plan)
     try:
         completed = subprocess.run(
-            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False,
+            env=_opened_app_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": str(exc), "plan": plan}
@@ -1194,7 +1203,8 @@ def open_claude_desktop(
     write_plan_files(plan)
     try:
         completed = subprocess.run(
-            plan["argv"], capture_output=True, text=True, timeout=30, check=False
+            plan["argv"], capture_output=True, text=True, timeout=30, check=False,
+            env=_opened_app_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": str(exc), "plan": plan}

@@ -17965,10 +17965,13 @@ def _detect_hermes_app() -> dict[str, Any]:
 def _launch_hermes_app(app_path: str) -> dict[str, Any]:
     if sys.platform != "darwin":
         return {"ok": False, "error": "opening the Hermes app needs macOS"}
+    from mtplx import client_opening
+
     argv = ["/usr/bin/open", "-a", app_path]
     try:
         completed = subprocess.run(
-            argv, capture_output=True, text=True, timeout=30, check=False
+            argv, capture_output=True, text=True, timeout=30, check=False,
+            env=client_opening.opened_app_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": str(exc), "argv": argv}

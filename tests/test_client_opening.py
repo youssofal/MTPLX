@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import plistlib
 import subprocess
 from pathlib import Path
@@ -343,6 +344,49 @@ def test_claude_code_opens_mtplxs_claude_app_copy_only_when_picked(monkeypatch, 
     lists_tools[0] = False
     server._open_agent_client_later(SimpleNamespace(args=args))
     assert opened[-1]["tool_search"] is False
+
+
+def test_a_client_opened_from_another_agents_shell_starts_without_that_agents_session(
+    monkeypatch, tmp_path
+):
+    """25 Dec: started from a shell inside another coding agent, MTPLX handed that agent's
+    CLAUDE_CONFIG_DIR and CLAUDE_CODE_AUTO_COMPACT_WINDOW on to the Claude app it opened."""
+    from mtplx import deepseek_harness
+    from mtplx.commands import public
+
+    for name in list(os.environ):
+        monkeypatch.delenv(name)
+    for name, value in co.FIXTURE_AGENT_SHELL_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv(ac.CLIENTS_DIR_ENV, str(tmp_path / "clients"))
+    monkeypatch.setattr(co.sys, "platform", "darwin")
+    handed = []
+
+    def run(argv, **kw):
+        if argv[0] == "/usr/bin/open":
+            handed.append(kw.get("env"))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    base = "http://127.0.0.1:8000"
+    assert co.open_script(tmp_path / "open-pi.command", None)["ok"]
+    assert ac.open_claude_desktop(
+        base_url=base, api_key=None, app={"path": "/Applications/Claude.app", "version": "5.11492.5"}
+    )["ok"]
+    assert ac.open_codex_desktop(
+        base_url=base, model_id="mtplx-qwen4-35b-a3b", context_window=None, api_key=None,
+        app={"path": "/Applications/ChatGPT.app", "version": "26.1106.51428", "supported": True},
+        instance_timeout_s=0, user_codex_config=None,
+    )["ok"]
+    assert public._launch_hermes_app("/Applications/Hermes.app")["ok"]
+    whose_session = {"HOME", "LANG", "LC_CTYPE", "LOGNAME", "SHELL", "TMPDIR", "USER"}
+    assert [set(env or os.environ) for env in handed] == [whose_session] * 4
+
+    # A client MTPLX runs as its own child keeps the user's shell, not the agent's session.
+    child = deepseek_harness._child_env({"env": {"DSH_HOME": "/h"}, "unset_env": ["DEEPSEEK_API_KEY"]})
+    foreign = [n for n in child if n.startswith(("CLAUDE", "ANTHROPIC", "CODEX", "T3CODE")) or n == "AI_AGENT"]
+    assert foreign == [] and child["DSH_HOME"] == "/h"
+    assert {"HF_TOKEN", "PATH", "SSH_AUTH_SOCK", "HOMEBREW_PREFIX"} <= set(child)
 
 
 def test_the_swift_fixture_is_current():

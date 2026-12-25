@@ -131,9 +131,9 @@ public struct PiIntegration: Sendable {
 
         // The terminal the user picked for Pi (Settings, or `pi_opens_in`).
         let opening = ClientOpenings.currentTerminal(.pi)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", opening.openApplication, handoff.commandURL.path]
+        let process = ClientOpenings.openProcess(
+            arguments: ["-a", opening.openApplication, handoff.commandURL.path]
+        )
         let stderr = Pipe()
         process.standardError = stderr
         // The backend store calls this from the main actor, so a wedged

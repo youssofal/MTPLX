@@ -1403,9 +1403,9 @@ public struct HermesIntegration: Sendable {
 
         // The terminal the user picked for Hermes (Settings, or `hermes_opens_in`).
         let opening = ClientOpenings.currentTerminal(.hermes)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", opening.openApplication, handoff.commandURL.path]
+        let process = ClientOpenings.openProcess(
+            arguments: ["-a", opening.openApplication, handoff.commandURL.path]
+        )
         let stderr = Pipe()
         process.standardError = stderr
         // The backend store calls this from the main actor, so a wedged

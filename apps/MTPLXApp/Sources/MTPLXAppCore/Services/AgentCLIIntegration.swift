@@ -502,9 +502,9 @@ public struct AgentCLIIntegration: Sendable {
         // The terminal the user picked for this client (Settings, or
         // `claude_code_opens_in` / `codex_opens_in`).
         let opening = ClientOpenings.currentTerminal(client.target)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", opening.openApplication, commandURL.path]
+        let process = ClientOpenings.openProcess(
+            arguments: ["-a", opening.openApplication, commandURL.path]
+        )
         let stderr = Pipe()
         process.standardError = stderr
         // Called from the main actor: a wedged LaunchServices `open` costs one

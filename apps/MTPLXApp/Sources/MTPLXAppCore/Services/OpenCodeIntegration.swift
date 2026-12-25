@@ -2202,9 +2202,9 @@ public struct OpenCodeIntegration: Sendable {
         } catch {
             return result(.unavailable, tr("could not open OpenCode automatically: %@", String(describing: error)))
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", opening.openApplication, scriptURL.path]
+        let process = ClientOpenings.openProcess(
+            arguments: ["-a", opening.openApplication, scriptURL.path]
+        )
         let watchdog = SubprocessWatchdog(process)
         do {
             try process.run()

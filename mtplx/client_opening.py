@@ -47,6 +47,22 @@ TERMINAL = "terminal"  # Terminal, the terminal every Mac has
 MTPLX_APP = "mtplx-app"  # MTPLX's own copy of the client's desktop app
 OWN_APP = "app"  # the client's own desktop app (OpenCode, Hermes)
 
+# The environment a client starts in. ``open`` hands its own environment to
+# the app it starts, on top of the login session's that every app gets. Typed
+# in a shell another coding agent had started, MTPLX carried that agent's
+# session into the client: on 25 Dec Claude Code kept two chats in the other
+# agent's CLAUDE_CONFIG_DIR and compacted at its
+# CLAUDE_CODE_AUTO_COMPACT_WINDOW. So ``open`` is given only whose session
+# this is, and the client starts as it does from a click in the Dock.
+OPENED_APP_ENV: tuple[str, ...] = (
+    "HOME", "CFFIXED_USER_HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG",
+)
+OPENED_APP_ENV_PREFIXES: tuple[str, ...] = ("LC_",)
+# What a coding agent sets in the shells it starts: its own session, not the
+# user's setup. A client MTPLX runs as its own child starts without them.
+AGENT_SESSION_ENV_PREFIXES: tuple[str, ...] = ("CLAUDE", "ANTHROPIC", "CODEX", "T3CODE")
+AGENT_SESSION_ENV_NAMES: tuple[str, ...] = ("AI_AGENT",)
+
 
 @dataclass(frozen=True)
 class Client:
@@ -272,6 +288,30 @@ def write_command_script(
     return script
 
 
+def opened_app_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """What ``open`` is run with: home, user, shell, language and temporary
+    folder. LaunchServices adds the rest of the login session's environment."""
+
+    environ = os.environ if environ is None else environ
+    return {
+        name: value
+        for name, value in environ.items()
+        if name in OPENED_APP_ENV or name.startswith(OPENED_APP_ENV_PREFIXES)
+    }
+
+
+def without_agent_session(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``environ`` without another coding agent's session variables."""
+
+    environ = os.environ if environ is None else environ
+    return {
+        name: value
+        for name, value in environ.items()
+        if name not in AGENT_SESSION_ENV_NAMES
+        and not name.startswith(AGENT_SESSION_ENV_PREFIXES)
+    }
+
+
 def open_argv(script: str | Path, terminal: TerminalApp | None) -> list[str]:
     application = terminal.path if terminal is not None else "Terminal"
     return ["/usr/bin/open", "-a", application, str(script)]
@@ -284,7 +324,9 @@ def open_script(script: str | Path, terminal: TerminalApp | None) -> dict[str, A
         return {"ok": False, "error": "opening a terminal client needs macOS"}
     argv = open_argv(script, terminal)
     try:
-        completed = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+        completed = subprocess.run(
+            argv, capture_output=True, text=True, timeout=30, check=False, env=opened_app_env()
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": str(exc), "argv": argv}
     if completed.returncode != 0:
@@ -440,9 +482,51 @@ FIXTURE_INFOS: tuple[dict[str, Any], ...] = (
 )
 
 
+# The environment of a shell inside another coding agent: the variable names
+# MTPLX was started with on 25 Dec, values made up.
+FIXTURE_AGENT_SHELL_ENV: dict[str, str] = {
+    "AI_AGENT": "claude-code",
+    "ANTHROPIC_API_KEY": "sk-ant-other",
+    "ANTHROPIC_BASE_URL": "https://gateway.example",
+    "CLAUDECODE": "1",
+    "CLAUDE_AGENT_SDK_VERSION": "0.2.1",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "750000",
+    "CLAUDE_CODE_ENTRYPOINT": "sdk-ts",
+    "CLAUDE_CODE_MESSAGING_SOCKET": "/tmp/other-agent.sock",
+    "CLAUDE_CODE_SESSION_ID": "0b6c4d0e-other-session",
+    "CLAUDE_CONFIG_DIR": "/Users/me/.other-agent/account",
+    "CLAUDE_EFFORT": "max",
+    "CODEX_COMPANION_SESSION_ID": "other-session",
+    "CODEX_HOME": "/Users/me/.other-agent/codex",
+    "T3CODE_THREAD_ID": "other-thread",
+    "COMMAND_MODE": "unix2003",
+    "GIT_EDITOR": "true",
+    "HF_HOME": "/Users/me/Models/hf",
+    "HF_TOKEN": "hf_made_up",
+    "HOME": "/Users/me",
+    "HOMEBREW_PREFIX": "/opt/homebrew",
+    "LANG": "en_GB.UTF-8",
+    "LC_CTYPE": "en_GB.UTF-8",
+    "LOGNAME": "me",
+    "PATH": "/Users/me/.other-agent/guard:/opt/homebrew/bin:/usr/bin:/bin",
+    "PWD": "/Users/me/project",
+    "SHELL": "/bin/zsh",
+    "SHLVL": "3",
+    "SSH_AUTH_SOCK": "/private/tmp/com.apple.launchd.x/Listeners",
+    "TMPDIR": "/var/folders/xx/T/",
+    "USER": "me",
+    "__CF_USER_TEXT_ENCODING": "0x1F5:0x0:0x2",
+}
+
+
 def app_parity_fixture() -> dict[str, Any]:
     terminals = list(FIXTURE_TERMINALS)
     return {
+        "environment": {
+            "agent_shell": FIXTURE_AGENT_SHELL_ENV,
+            "opened_app": opened_app_env(FIXTURE_AGENT_SHELL_ENV),
+            "without_agent_session": without_agent_session(FIXTURE_AGENT_SHELL_ENV),
+        },
         "version": 1,
         "generated_by": "scripts/write_client_opening_cases.py",
         "clients": [asdict(client) for client in CLIENTS],

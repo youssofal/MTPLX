@@ -23,6 +23,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from mtplx import client_opening
 from mtplx.jsonc import load_config_file
 
 OPENCODE_PROVIDER_ID = "mtplx"
@@ -362,9 +363,10 @@ def launch_opencode_app(*, model_id: str | None = None) -> dict[str, Any]:
     for app_name in ("OpenCode", "OpenCode Desktop"):
         try:
             subprocess.Popen(
-                ["open", "-a", app_name],
+                ["/usr/bin/open", "-a", app_name],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=client_opening.opened_app_env(),
             )
             return {
                 "ok": True,
@@ -393,8 +395,6 @@ def open_opencode(
     ("app" or "terminal", from ``mtplx start opencode --app|--cli``) decides
     for this launch only. ``opened`` in the result names what opened, for the
     caller's line ("OpenCode Desktop", "OpenCode in Ghostty")."""
-
-    from mtplx import client_opening
 
     saved = client_opening.saved_choice("opencode")
     if surface == client_opening.OWN_APP:

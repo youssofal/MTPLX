@@ -64,10 +64,23 @@ final class ClientOpeningTests: XCTestCase {
             let terminal: Terminal?
         }
 
+        struct Environment: Decodable {
+            let agentShell: [String: String]
+            let openedApp: [String: String]
+            let withoutAgentSession: [String: String]
+
+            enum CodingKeys: String, CodingKey {
+                case agentShell = "agent_shell"
+                case openedApp = "opened_app"
+                case withoutAgentSession = "without_agent_session"
+            }
+        }
+
         let clients: [Client]
         let terminals: [Terminal]
         let resolve: [Case]
         let infos: [InfoCase]
+        let environment: Environment
     }
 
     /// The Info.plist subset the fixture carries: strings, and arrays of
@@ -114,6 +127,90 @@ final class ClientOpeningTests: XCTestCase {
         XCTAssertEqual(swift.surface, python.surface, label)
         XCTAssertEqual(swift.terminal, python.terminal?.app, label)
         XCTAssertEqual(swift.note, python.note, label)
+    }
+
+    private var sourcesURL: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources")
+    }
+
+    /// 25 Dec: opened from a shell inside another coding agent, the app handed
+    /// that agent's CLAUDE_CONFIG_DIR and compaction window on to the Claude
+    /// app. The fixture's shell carries the variable names of that day.
+    func testAClientIsOpenedWithoutTheShellTheAppWasStartedFrom() throws {
+        let environment = try loadFixture().environment
+        XCTAssertEqual(
+            Set(environment.openedApp.keys),
+            ["HOME", "LANG", "LC_CTYPE", "LOGNAME", "SHELL", "TMPDIR", "USER"]
+        )
+        XCTAssertEqual(ClientOpenings.openedAppEnvironment(environment.agentShell), environment.openedApp)
+        XCTAssertEqual(
+            ClientOpenings.withoutAgentSession(environment.agentShell),
+            environment.withoutAgentSession
+        )
+        let process = ClientOpenings.openProcess(
+            arguments: ["-a", "Terminal", "/x.command"],
+            environment: environment.agentShell
+        )
+        XCTAssertEqual(process.executableURL?.path, "/usr/bin/open")
+        XCTAssertEqual(process.environment, environment.openedApp)
+    }
+
+    /// `open` hands on the environment it is run with, so the app runs it in
+    /// one place only.
+    func testNothingElseInTheAppRunsOpen() throws {
+        var builders: [String] = []
+        let files = FileManager.default.enumerator(at: sourcesURL, includingPropertiesForKeys: nil)
+        while let url = files?.nextObject() as? URL {
+            guard url.pathExtension == "swift" else { continue }
+            let text = try String(contentsOf: url, encoding: .utf8)
+            if text.contains("fileURLWithPath: \"/usr/bin/open\"")
+                || text.contains("fileURLWithPath: plan.argv[0]") {
+                builders.append(url.lastPathComponent)
+            }
+        }
+        XCTAssertEqual(builders, ["ClientOpening.swift"])
+    }
+
+    /// The engine, the tools the app runs and the apps NSWorkspace opens all
+    /// start in the app's own environment.
+    func testTheAppLeavesTheAgentSessionItWasStartedInBeforeItStartsAnything() throws {
+        let shell = try loadFixture().environment.agentShell
+        let before = ProcessInfo.processInfo.environment.filter { ClientOpenings.isAgentSessionVariable($0.key) }
+        defer { for (name, value) in before { setenv(name, value, 1) } }
+        for (name, value) in shell where ClientOpenings.isAgentSessionVariable(name) {
+            setenv(name, value, 1)
+        }
+        XCTAssertEqual(ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"], shell["CLAUDE_CONFIG_DIR"])
+
+        ClientOpenings.leaveAgentSession()
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        let output = Pipe()
+        child.standardOutput = output
+        try child.run()
+        let listing = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        child.waitUntilExit()
+        let handedOn = Set(listing.split(separator: "\n").compactMap { $0.split(separator: "=").first.map(String.init) })
+        XCTAssertEqual(handedOn.filter(ClientOpenings.isAgentSessionVariable), [])
+        XCTAssertTrue(handedOn.isSuperset(of: ["HOME", "PATH"]))
+        let engine = MTPLXCommandBuilder.appSubprocessEnvironment()
+        XCTAssertEqual(engine.keys.filter(ClientOpenings.isAgentSessionVariable), [])
+
+        let app = try String(
+            contentsOf: sourcesURL.appendingPathComponent("MTPLXAppHost/App/MTPLXApp.swift"),
+            encoding: .utf8
+        )
+        let start = try XCTUnwrap(app.range(of: "    init() {\n"))
+        let firstStatement = app[start.upperBound...]
+            .split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.hasPrefix("//") }
+        XCTAssertEqual(firstStatement, "ClientOpenings.leaveAgentSession()")
     }
 
     func testTheClientsMatchTheCLI() throws {

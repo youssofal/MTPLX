@@ -172,6 +172,9 @@ struct MTPLXApp: App {
     private let memoryPressureMonitor = AppMemoryPressureMonitor()
 
     init() {
+        // Opened from a shell inside another coding agent, the app would
+        // start its engine and every client inside that agent's session.
+        ClientOpenings.leaveAgentSession()
         // Existing users skip onboarding, so the legacy terminal symlink is
         // migrated on every app launch, before a terminal can run the
         // bundled Python through it without the signature-safe bytecode

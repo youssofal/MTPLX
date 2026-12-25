@@ -558,9 +558,8 @@ extension AgentCLIIntegration {
         } catch {
             return codexDesktopResult(.unavailable, String(describing: error), command: command)
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: plan.argv[0])
-        process.arguments = Array(plan.argv.dropFirst())
+        // The plan's first word is `/usr/bin/open`.
+        let process = ClientOpenings.openProcess(arguments: Array(plan.argv.dropFirst()))
         let stderr = Pipe()
         process.standardError = stderr
         let stderrTail = SubprocessTailBuffer(capacity: 4096)
