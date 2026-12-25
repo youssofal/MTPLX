@@ -241,6 +241,32 @@ def test_agents_with_the_same_saved_start_read_their_own_parts_together(machine)
     assert max(gaps(m.sent["writer"])) <= 0.110
 
 
+def test_nobodys_first_word_waits_for_the_others_prompts_to_be_saved(machine):
+    m = machine(width=2048, restore_s=0.005)
+    rules, save = prompt(2, 300), m.driver._materialize_cache_leaves
+    m.save("rules", rules)
+
+    def slowly(*a, **kw):
+        m.now += 0.060
+        return save(*a, **kw)
+
+    m.driver._materialize_cache_leaves = slowly
+    slots = [m.ask(f"a{i}", rules + prompt(10 + i, 200), shared=300) for i in range(4)]
+    m.finish(*slots)
+    assert m.forwards == [4 * 200]
+    assert len({m.sent[f"a{i}"][0] for i in range(4)}) == 1
+
+
+def test_three_agents_with_longer_rests_do_not_all_wait_for_the_last_one(machine):
+    m = machine(width=2048, restore_s=0.005)
+    rules = prompt(2, 300)
+    m.writer()
+    m.save("rules", rules)
+    slots = [m.ask(f"a{i}", rules + prompt(10 + i, 500), shared=300) for i in range(3)]
+    m.finish(*slots)
+    assert m.forwards[1:] == [2 * 500, 500]
+
+
 def test_a_few_new_tokens_do_not_wait_for_another_agents_long_read(machine):
     m = machine(width=2048, restore_s=0.005)
     rules, history = prompt(2, 300), prompt(4, 400)
@@ -252,9 +278,25 @@ def test_a_few_new_tokens_do_not_wait_for_another_agents_long_read(machine):
     arrived = m.now
     short = m.ask("short", rules + history + prompt(5, 30), shared=300)
     m.finish(short, long)
-    assert short.known_uncached_tokens == 30
+    assert short.saved_prefix_tokens == 700
     assert m.sent["short"][0] - arrived <= 0.250
     assert m.sent["short"][0] < m.sent["long"][0]
+
+
+@pytest.mark.parametrize("writing", (True, False))
+def test_a_read_under_way_is_not_put_aside_for_one_of_the_same_length(machine, writing):
+    m = machine(width=2048, restore_s=0.005)
+    rules = prompt(2, 300)
+    writer = m.writer()
+    m.save("rules", rules)
+    first = m.ask("first", rules + prompt(10, 530), shared=300)
+    m.run(lambda: m.sched._reads_in_flight)
+    if not writing:
+        writer.cancel_event.set()
+    others = [m.ask(f"b{i}", rules + prompt(11 + i, 500), shared=300) for i in range(2)]
+    m.finish(first, *others)
+    assert m.forwards[1:] == [530, 2 * 500]
+    assert m.sent["first"][0] < min(m.sent[f"b{i}"][0] for i in range(2))
 
 
 def test_a_row_of_restores_does_not_add_up_to_one_long_pause(machine):
@@ -465,7 +507,7 @@ def test_a_checkpoint_that_fails_ends_only_its_own_agent(machine, alone, monkeyp
     monkeypatch.setattr(m.driver, "_capture_v3_gdn_checkpoint", no_room)
     # One stops where its system prompt ends, worth a checkpoint; the other gets its first word from the same forward.
     monkeypatch.setattr(m.driver, "_system_end", lambda _state, slot: 160 if slot.request_id == "broken" else 0)
-    broken, other = m.ask("broken", prompt(5, 300)), m.ask("other", prompt(6, 250))
+    broken, other = m.ask("broken", prompt(5, 240)), m.ask("other", prompt(6, 250))
     m.finish(broken, other)
     assert m.forwards == [160 + 250]
     assert broken.phase == RequestPhase.FAILED and isinstance(broken.error, MemoryError)
@@ -483,7 +525,7 @@ def test_a_shared_forward_that_fails_spares_the_agent_that_was_not_in_it(machine
 
     m.writer()
     monkeypatch.setattr(type(model), "forward_packed_prefill", fails_half_way)
-    inside = [m.ask("a", prompt(5, 240)), m.ask("b", prompt(6, 280))]
+    inside = [m.ask("a", prompt(5, 240)), m.ask("b", prompt(6, 260))]
     outside = m.ask("outside", prompt(7, 600))
     m.finish(*inside, outside)
     assert [slot.phase for slot in inside] == [RequestPhase.FAILED] * 2

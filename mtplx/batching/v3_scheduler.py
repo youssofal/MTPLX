@@ -48,6 +48,7 @@ from functools import lru_cache
 import inspect
 import math
 import re
+from statistics import median
 import sys
 import threading
 import time
@@ -122,6 +123,9 @@ _WRITER_GAP_S: float = 0.075
 _READ_PER_ROUND: float = 0.6
 #: Widest chunk read beside writers.
 _READ_BESIDE_WRITERS_TOKENS: int = 2048
+#: Beside writers, prompts share one chunk up to here. Past it they lose more by waiting for each
+#: other than they save by reading the expert weights once and joining the group together.
+_SHARED_READ_TOKENS: int = 1024
 _MIN_READ_TOKENS: int = 256
 #: Prompt tokens per second and GPU cores it was seen on, until this Mac has read its first chunk.
 _READ_RATE_PRIOR: dict[ChipTier, tuple[float, float]] = {
@@ -615,10 +619,8 @@ def owner_prefill_spans(
             result.append((start, end))
         return result
 
-    limit_self = getattr(limit, "__self__", None)
-    depth_aware_limit = isinstance(limit_self, (V3ContinuousScheduler, V3ServerSchedulerAdapter))
     for index, (start, _) in enumerate(plan):
-        requested = limit(kv_len=start) if depth_aware_limit else limit()
+        requested = limit()
         if requested != width:
             width = requested
             if lookahead is None:
@@ -2240,7 +2242,8 @@ class V3ContinuousScheduler:
         self._soft_pressure_retries: dict[str, tuple[float, float, float, int]] = {}
         self._step_soft_probes_used: int = 0
         self._last_prefill_slot_id: int | None = None
-        self._last_decode_time_s = 0.0
+        self._recent_rounds_s: deque[float] = deque(maxlen=5)
+        self._group_round_s = 0.0
         self._solo_round_s = 0.0
         # Writers that are owed a round since the last stretch of reading: "group", "solo".
         self._round_due: set[str] = set()
@@ -4092,7 +4095,7 @@ class V3ContinuousScheduler:
         """How long reading may hold up the writers, and how long their round takes. Zeros when nobody writes."""
         round_s = 0.0
         if self._has_runnable_decode_locked():
-            round_s += self._last_decode_time_s
+            round_s += self._group_round_s
         elif not self._has_external_decode_locked():
             return 0.0, 0.0
         if self._has_external_decode_locked():
@@ -4119,8 +4122,8 @@ class V3ContinuousScheduler:
         if tokens >= _MIN_READ_TOKENS and seconds > 0.0:
             self.read_costs.learn(tokens, self._prompt_layers(), seconds)
 
-    def _read_width_locked(self, *, kv_len: int = 0, writers: bool) -> int:
-        """Tokens of the next chunk.
+    def _read_width_locked(self, *, unread: int, kv_len: int = 0, writers: bool) -> int:
+        """Most tokens the next chunk may hold when ``unread`` are left.
 
         Beside writers the chunk pauses between layers, so only one layer of it has to fit the
         pause, and the width that reads fastest stays affordable at any depth.
@@ -4134,6 +4137,7 @@ class V3ContinuousScheduler:
         pause_s, round_s = self._pause_and_round_locked()
         return self.read_costs.width(
             self._prompt_layers(),
+            unread=unread,
             pause_s=pause_s,
             round_s=round_s,
             narrowest=min(_MIN_READ_TOKENS, full),
@@ -4144,7 +4148,9 @@ class V3ContinuousScheduler:
         """Tokens of ``slot``'s next chunk, cut at the shared-prefix boundary and outside images."""
         budget = min(
             slot.remaining_prefill_tokens,
-            self._read_width_locked(kv_len=slot.prompt_tokens_done, writers=writers),
+            self._read_width_locked(
+                unread=self._eff_rem_locked(slot), kv_len=slot.prompt_tokens_done, writers=writers
+            ),
         )
         if budget <= 0:
             return 0
@@ -4197,12 +4203,12 @@ class V3ContinuousScheduler:
             )
             self._note_read_rate_locked(max(0, int(tokens)), seconds)
 
-    def peer_prefill_limit(self, *, kv_len: int = 0) -> int:
-        """Widest chunk a solo prompt may read beside the group's writers. 0: any width."""
+    def peer_prefill_limit(self, unread: int = 1 << 20) -> int:
+        """Widest chunk a solo prompt with ``unread`` tokens to go may read beside the group's writers. 0: any width."""
         with self._lock:
             if self._deferred_peak_bytes or not self._has_runnable_decode_locked():
                 return 0
-            return self._read_width_locked(kv_len=kv_len, writers=True)
+            return self._read_width_locked(unread=unread, writers=True)
 
     def has_waiting_read(self) -> bool:
         """Whether a prompt in the group could read now."""
@@ -4285,10 +4291,14 @@ class V3ContinuousScheduler:
 
     def _resolve_prefill_hints_locked(self, slot: V3Slot) -> None:
         """Resolve once-at-admission uncached-tail and warm-followup hints from existing metadata."""
-        matched = max(int(slot.prompt_tokens_done), min(slot.prompt_len, slot.saved_prefix_tokens))
-        coalesced = slot.metadata.get("_coalesced_prefix_tokens")
-        if isinstance(coalesced, int) and not isinstance(coalesced, bool) and coalesced > matched:
-            matched = min(slot.prompt_len, coalesced)
+        # Its own saved chat, or the shared start that another reader has just left for it.
+        matched = max(
+            int(slot.prompt_tokens_done),
+            slot.saved_prefix_tokens,
+            int(slot.metadata.get("_coalesced_prefix_tokens") or 0),
+            int(slot.metadata.get("_cow_pending_prefix_tokens") or 0),
+        )
+        matched = min(slot.prompt_len, matched)
         obs = slot.metadata.get("request_observability")
         obs_map = obs if isinstance(obs, Mapping) else None
         bank_bypass = bool(obs_map.get("request_session_bank_bypass")) if obs_map is not None else False
@@ -4322,9 +4332,12 @@ class V3ContinuousScheduler:
         slot.warm_followup_hint = warm
 
     def _eff_rem_locked(self, slot: V3Slot) -> int:
+        """Tokens ``slot`` has yet to read. A chunk under way counts as half read, so only a much shorter prompt goes in between."""
+        left = slot.remaining_prefill_tokens
         if not slot.prefill_chunks_run and slot.known_uncached_tokens is not None:
-            return slot.known_uncached_tokens
-        return slot.remaining_prefill_tokens
+            left = slot.known_uncached_tokens
+        read = self._read_of_locked(slot)
+        return left if read is None else left - min(left, read.tokens) // 2
 
     def _eff_prio_locked(self, slot: V3Slot) -> int:
         return (
@@ -4533,10 +4546,10 @@ class V3ContinuousScheduler:
         return True
 
     def _plan_packed_prefill_batch_locked(self, primary_slot: V3Slot, *, writers: bool) -> PackedPrefillBatch | None:
-        """Let short reads share one forward, so they pay for the expert weights once.
+        """Let short reads share one forward, so they pay for the expert weights once and join together.
 
-        The chosen prompt goes first, then the shortest. The driver fills the chunk in that
-        order once it knows what each one restored from the cache.
+        The chosen prompt goes first, then the shortest that fit as a whole. A part of a prompt would
+        hold up the others and bring its own agent no word.
         """
         if self._draining is not None or not callable(getattr(self.hooks, "prefill_packed_batch", None)):
             return None
@@ -4545,25 +4558,25 @@ class V3ContinuousScheduler:
             supports_packed() if callable(supports_packed) else supports_packed
         ):
             return None
-        if not self._is_packable_locked(primary_slot):
+        most = _SHARED_READ_TOKENS if writers else _READ_BESIDE_WRITERS_TOKENS
+        left = most - self._eff_rem_locked(primary_slot)
+        if left <= 0 or not self._is_packable_locked(primary_slot):
             return None
-        width = min(
-            _READ_BESIDE_WRITERS_TOKENS,
-            self._read_width_locked(kv_len=primary_slot.prompt_tokens_done, writers=writers),
-        )
-
-        def _waits_for_disk(slot: V3Slot) -> bool:
-            return bool(isinstance(slot.metadata, Mapping) and slot.metadata.get("_ssd_prefetch_pending"))
-
+        width = min(most, self._read_width_locked(unread=most, kv_len=primary_slot.prompt_tokens_done, writers=writers))
+        left -= most - width
+        chosen = [primary_slot]
         peers = [s for s in self._prefill if s is not primary_slot and self._is_packable_locked(s)]
-        peers.sort(
-            key=lambda s: (_waits_for_disk(s), -self._eff_prio_locked(s), self._eff_rem_locked(s), s.submitted_s, s.slot_id)
-        )
-        chosen = (primary_slot, *peers[: (16 if writers else 32) - 1])
+        for peer in sorted(
+            peers, key=lambda s: (-self._eff_prio_locked(s), self._eff_rem_locked(s), s.submitted_s, s.slot_id)
+        ):
+            left -= self._eff_rem_locked(peer)
+            if left < 0 or len(chosen) >= (16 if writers else 32):
+                break
+            chosen.append(peer)
         if len(chosen) < 2:
             return None
         return PackedPrefillBatch(
-            slots=chosen,
+            slots=tuple(chosen),
             contexts=tuple(
                 self._read_context_locked(s, min(max(1, s.remaining_prefill_tokens), width), len(chosen), width)
                 for s in chosen
@@ -5451,11 +5464,9 @@ class V3ContinuousScheduler:
         with self._lock:
             self.stats.decode_rounds += 1
             self.stats.total_decode_time_s += round_elapsed_s
-            self._last_decode_time_s = (
-                0.5 * (self._last_decode_time_s + round_elapsed_s)
-                if self._last_decode_time_s > 0.0
-                else round_elapsed_s
-            )
+            # One slow round, after a join or for a step that is recorded, says nothing about the next.
+            self._recent_rounds_s.append(round_elapsed_s)
+            self._group_round_s = median(self._recent_rounds_s)
             self._take_round_locked("group")
             self._cow_deferred_slot_ids.clear()
             if self._draining is not None and self._draining in cohort:
@@ -6040,8 +6051,8 @@ class V3ServerSchedulerAdapter:
     ) -> frozenset[str]:
         return self.scheduler.other_waiting_only_session_ids(exclude_session_id)
 
-    def peer_prefill_limit(self, *, kv_len: int = 0) -> int:
-        return self.scheduler.peer_prefill_limit(kv_len=kv_len)
+    def peer_prefill_limit(self, unread: int = 1 << 20) -> int:
+        return self.scheduler.peer_prefill_limit(unread)
 
     def has_waiting_read(self) -> bool:
         return self.scheduler.has_waiting_read()

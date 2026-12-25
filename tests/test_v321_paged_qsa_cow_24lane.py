@@ -642,7 +642,7 @@ def test_cow_shared_prefix_600_unmaterialized_suffix_tokens_and_isolation() -> N
             request_id="follower-exact-600",
             prompt_ids=shared_600,
             shared_prefix_tokens=600,
-            max_tokens=3,
+            max_tokens=6,  # It has nothing to read and writes first. Long enough to meet the leader.
             metadata=greedy_meta(),
         )
     )
@@ -680,14 +680,15 @@ def test_cow_shared_prefix_600_unmaterialized_suffix_tokens_and_isolation() -> N
     # All three requests finished cleanly!
     for s in (leader, follower_suffix, follower_exact):
         assert s.phase.value == "finished", f"{s.request_id} did not finish: {s.phase} {s.error}"
-        assert len(s.emitted_tokens) == 3
+        assert len(s.emitted_tokens) == s.max_tokens
 
     # Follower A restored 600 shared tokens AND materialized EVERY SINGLE ONE of its 600 suffix tokens!
     assert follower_suffix.prefix_restored_tokens == 600
     assert follower_suffix.prompt_tokens_done == 1200
     assert follower_suffix.metadata.get("cow_prefix_hit") is True
-    assert (600, 900) in mini.prefill_spans and (900, 1200) in mini.prefill_spans, (
-        f"Expected full [600, 900) and [900, 1200) suffix prefill spans, got {mini.prefill_spans}"
+    read = sorted(pos for start, end in mini.prefill_spans for pos in range(start, end))
+    assert read == sorted([*range(600), *range(600, 1200), *range(600, 1200)]), (
+        f"The leader reads all 1,200 and follower A its own 600, each once, got {mini.prefill_spans}"
     )
 
     # Follower B hit exact 600-token match and emitted first token with zero redundant prefill.

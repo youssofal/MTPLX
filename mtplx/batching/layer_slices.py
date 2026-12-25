@@ -62,24 +62,29 @@ class LayerCosts:
         return end
 
     def width(
-        self, kinds: Sequence[float], *, pause_s: float, round_s: float, narrowest: int, widest: int
+        self, kinds: Sequence[float], *, unread: int, pause_s: float, round_s: float, narrowest: int, widest: int
     ) -> int:
-        """Tokens of the chunk that reads fastest while the writers have a round after every stretch."""
+        """Tokens a chunk may hold so that ``unread`` of them are read soonest, with a round for the writers after every stretch."""
         cost = self._s_per_token(kinds)
+        whole, longest = sum(cost), max(cost)
 
-        def tokens_per_s(rows: int) -> float:
+        def seconds(rows: int) -> float:
             read = rows + WEIGHTS_AS_TOKENS
             room = _SLACK * pause_s / read
-            if max(cost) > room:
-                return -rows  # One of its layers alone is longer than the pause. Then narrower is better.
             stretches, spent = 1, 0.0
             for layer in cost:
                 spent += layer
                 if spent > room:
                     stretches, spent = stretches + 1, layer
-            return rows / (read * sum(cost) + stretches * round_s)
+            return read * whole + stretches * round_s
 
-        return max(range(narrowest, widest + 1, 64), key=tokens_per_s)
+        def all_of_it(rows: int) -> float:
+            if longest * (rows + WEIGHTS_AS_TOKENS) > _SLACK * pause_s:
+                return float("inf")  # One of its layers alone is longer than the pause.
+            chunks, rest = divmod(unread, rows)
+            return (chunks * seconds(rows) if chunks else 0.0) + (seconds(rest) if rest else 0.0)
+
+        return min(range(narrowest, widest + 1, 64), key=all_of_it)
 
 
 class LayerSlices:

@@ -87,7 +87,7 @@ def test_interleaved_vision_prefill_uses_private_rows_in_trunk_and_shifted_histo
 
     def restore(runtime, keys, **kwargs):
         assert kwargs["mode"] == "clone" and not kwargs["require_mtp_history"]
-        assert keys == vision_bank_key_ids(ids, seen[2][2])
+        assert list(keys) == vision_bank_key_ids(ids, seen[2][2])
         return SimpleNamespace(
             entry=SimpleNamespace(prefix_len=5), mtp_history_cache=None, hidden=None,
             cache=[SimpleNamespace(offset=5, ratio=4, values=[1, 20, 21, 22, 23])],

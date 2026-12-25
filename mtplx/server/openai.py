@@ -38601,32 +38601,24 @@ class _Qwen4BatchedExecutionDriver:
         except Exception:
             return False
 
-    def _v3_slot_prompt_bank_keys(
-        self, slot: Any, *, slot_state: Any = None
-    ) -> Sequence[int]:
-        if slot is None:
-            return []
-        if slot_state is not None:
-            vision = slot_state.extra.get("vision")
-            if vision is not None and getattr(vision, "keys", None):
-                return [int(t) for t in vision.keys]
-        # One object for all questions about this prompt: the bank then compares it with each chat once.
+    @staticmethod
+    def _v3_slot_prompt_bank_keys(slot: Any) -> Sequence[int]:
+        """The prompt as the bank reads it, with pixels in place of image pads. The same object every time,
+        so that the bank compares it with each saved chat once."""
         raw = as_token_tuple(getattr(slot, "prompt_ids", ()) or ())
-        if not raw:
-            return []
         meta = getattr(slot, "metadata", None) or {}
-        gen_kw = meta.get("generation_kwargs") or {}
-        splice = gen_kw.get("vision_splice")
-        if splice is not None:
+        splice = (meta.get("generation_kwargs") or {}).get("vision_splice")
+        if splice is None or not raw:
+            return raw
+        if "_bank_key_ids" not in meta:
             try:
                 from mtplx.vision.splice import vision_bank_key_ids
 
                 keyed = vision_bank_key_ids(raw, splice)
-                if keyed is not None and len(keyed) == len(raw):
-                    return [int(t) for t in keyed]
             except Exception:
-                pass
-        return raw
+                keyed = None
+            meta["_bank_key_ids"] = raw if keyed is None or len(keyed) != len(raw) else as_token_tuple(keyed)
+        return meta["_bank_key_ids"]
 
     @staticmethod
     def _v3_near_prefix_restore_allowed() -> bool:
@@ -38673,7 +38665,7 @@ class _Qwen4BatchedExecutionDriver:
         """Resolve all validated RAM donor keys (pixel-keyed, exact/near, and exact retries) for ``slot``."""
         if bank is None or slot is None:
             return set()
-        keys = self._v3_slot_prompt_bank_keys(slot, slot_state=slot_state)
+        keys = self._v3_slot_prompt_bank_keys(slot)
         if not keys:
             return set()
         donor_keys: set[tuple[int, ...]] = set()
@@ -38683,17 +38675,15 @@ class _Qwen4BatchedExecutionDriver:
         near_allowed = self._v3_near_prefix_restore_allowed()
         plan = self._ram_restore_plan(bank, slot, keys, near_prefix=near_allowed)
         if plan is not None:
-            for k in plan.get("keys") or ():
-                donor_keys.add(tuple(int(t) for t in k))
+            donor_keys.update(map(as_token_tuple, plan.get("keys") or ()))
             source = plan.get("source")
             if source is not None and getattr(source, "token_ids", None):
-                donor_keys.add(tuple(int(t) for t in source.token_ids))
+                donor_keys.add(as_token_tuple(source.token_ids))
         else:
             src_keys_fn = getattr(bank, "restore_source_keys", None)
             if callable(src_keys_fn):
                 try:
-                    for k in src_keys_fn(keys) or ():
-                        donor_keys.add(tuple(int(t) for t in k))
+                    donor_keys.update(map(as_token_tuple, src_keys_fn(keys) or ()))
                 except Exception:
                     pass
         # Exact prompt-retry donor (committed session history carrying a prompt checkpoint).
@@ -38709,12 +38699,11 @@ class _Qwen4BatchedExecutionDriver:
                 n in (getattr(session, "turn_generated_ends", ()) or ())
                 or n in (getattr(session, "turn_prompt_lens", ()) or ())
             ):
-                accepted = getattr(session, "committed_token_ids", ()) or ()
-                if len(accepted) > n and tuple(int(t) for t in accepted[:n]) == tuple(keys):
-                    accepted_tuple = tuple(int(t) for t in accepted)
-                    retry = self._ram_restore_plan(bank, slot, accepted_tuple, near_prefix=False)
-                    if retry is None or tuple(getattr(retry.get("source"), "token_ids", ()) or ()) == accepted_tuple:
-                        donor_keys.add(accepted_tuple)
+                accepted = as_token_tuple(getattr(session, "committed_token_ids", ()) or ())
+                if len(accepted) > n and accepted[:n] == tuple(keys):
+                    retry = self._ram_restore_plan(bank, slot, accepted, near_prefix=False)
+                    if retry is None or tuple(getattr(retry.get("source"), "token_ids", ()) or ()) == accepted:
+                        donor_keys.add(accepted)
         # AR exact boundary retry donor.
         find_ar = getattr(bank, "exact_boundary_ram_candidate", None)
         if (
@@ -38744,7 +38733,7 @@ class _Qwen4BatchedExecutionDriver:
                 # Cache the lookup result so _restore_ar_exact_retry does not scan twice.
                 slot_state.extra["_prefetched_ar_exact_retry"] = cand
             if cand is not None and getattr(cand, "token_ids", None):
-                donor_keys.add(tuple(int(t) for t in cand.token_ids))
+                donor_keys.add(as_token_tuple(cand.token_ids))
         return donor_keys
 
     def _collect_outstanding_donor_keys(
@@ -42880,7 +42869,13 @@ class _Qwen4BatchedExecutionDriver:
         if callable(record_fn):
             record_fn(tokens)
 
-    def _emit_prefill_first_token(
+    def _emit_prefill_first_token(self, **end: Any) -> Any:
+        """The end of one prompt: its first word, then its save."""
+        from mtplx.batching.layer_slices import run_to_end
+
+        return run_to_end(self._prompt_end(**end))
+
+    def _prompt_end(
         self,
         *,
         slot: Any,
@@ -42895,6 +42890,7 @@ class _Qwen4BatchedExecutionDriver:
         compute_start_s: float | None = None,
         non_compute_elapsed_s: float = 0.0,
     ) -> Any:
+        """Yields once when the first word is out. What follows saves the prompt and takes longer."""
         import mlx.core as mx
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.engine.contracts import StopReason
@@ -42963,6 +42959,7 @@ class _Qwen4BatchedExecutionDriver:
             finished, stop_reason = self._after_grammar(
                 slot_state, slot, (tok0,) if first_emitted else (), finished, stop_reason
             )
+        yield
 
         extra_leaves: list[Any] = []
         if pw is not None:
@@ -43431,7 +43428,7 @@ class _Qwen4BatchedExecutionDriver:
                     and len(slot.prompt_ids) >= 1
                     and cow_cand_len < int(slot.prompt_len)
                 ):
-                    keys = vision.keys if vision is not None else as_token_tuple(slot.prompt_ids)
+                    keys = self._v3_slot_prompt_bank_keys(slot)
                     request = slot.metadata.get("request_observability") or {}
                     can_peek_session = (
                         bool(identity["session_id"])
@@ -44145,6 +44142,9 @@ class _Qwen4BatchedExecutionDriver:
             if prep["first_prefill"]:
                 restoring_s += restore_s
             result = prep["early_result"]
+            if result is None and rows and int(slot.prompt_len) - int(slot.prompt_tokens_done) > room:
+                # Less was saved than the plan thought. It would only hold up the others.
+                result = V3PrefillStepResult(tokens_consumed=0, done_prefill=False)
             if result is None:
                 start = int(slot.prompt_tokens_done)
                 end = min(int(slot.prompt_len), start + room)
@@ -44180,7 +44180,7 @@ class _Qwen4BatchedExecutionDriver:
         """One forward for the next tokens of these prompts. A single one is read like a lone prompt."""
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
-        from mtplx.batching.layer_slices import sliced_by
+        from mtplx.batching.layer_slices import run_to_end, sliced_by
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.models.qwen4_exp import PackedPrefillSpan
 
@@ -44320,6 +44320,7 @@ class _Qwen4BatchedExecutionDriver:
         if packed_eval_leaves:
             mx.eval(*packed_eval_leaves)
 
+        ends: dict[int, Any] = {}
         for idx_i, item in enumerate(compute_items):
             sid = item["sid"]
             slot = item["slot"]
@@ -44353,7 +44354,7 @@ class _Qwen4BatchedExecutionDriver:
                                     0, max(0, int(slot.prompt_len) - 1) - int(final_mtp_off)
                                 )
                             self._set_slot_mtp_position_base(sid, mtp_cache, final_base)
-                    results[sid] = self._emit_prefill_first_token(
+                    end_of_prompt = self._prompt_end(
                         slot=slot,
                         slot_state=slot_state,
                         logits_row=logits_i[0, -1, :],
@@ -44366,6 +44367,8 @@ class _Qwen4BatchedExecutionDriver:
                         compute_start_s=compute_start_s,
                         non_compute_elapsed_s=item["restore_s"],
                     )
+                    next(end_of_prompt)
+                    ends[sid] = end_of_prompt
                     continue
                 mid_bank = slot_state.extra.get("session_bank")
                 mid_extra_eval: list[Any] = []
@@ -44403,6 +44406,11 @@ class _Qwen4BatchedExecutionDriver:
                 )
             except Exception as exc:
                 # The shared part is over. This prompt's sampler, checkpoint, client or save is its own.
+                results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
+        for sid, end_of_prompt in ends.items():  # Everybody has a first word. Now the saves.
+            try:
+                results[sid] = run_to_end(end_of_prompt)
+            except Exception as exc:
                 results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
         return results
 
@@ -58391,7 +58399,9 @@ def _run_generation_steps(
                     family=_model_family_for_state(state),
                 ),
                 cancel_event=cancel_event,
-                peer_prefill_limit=getattr(_scheduler, "peer_prefill_limit", None),
+                peer_prefill_limit=(
+                    (lambda: _scheduler.peer_prefill_limit(_unread())) if _scheduler is not None else None
+                ),
                 peer_prefill_yield=_yield_after_read if _adapter and not stream_mode else None,
                 owner_work_pending=getattr(_adapter, "owner_work_pending", None),
                 solo_reserved_rows=_solo_rows if _capacity is not None else 0,

@@ -205,6 +205,29 @@ def _wait_beside(clock: Clock, gpu: Gpu, writers: int, tokens: int) -> tuple[flo
     return newcomer.first_token_s - arrived, sorted(gaps)
 
 
+@pytest.mark.parametrize("rate", [3700.0, 2600.0, 1900.0])
+@pytest.mark.parametrize("rest", [300, 506, 700, 1000])
+def test_a_short_rest_is_read_in_one_chunk(_virtual_time, rate, rest):
+    """Cut in two it would pay for the expert weights twice, and its end would wait for another chunk."""
+    gpu = Gpu(_virtual_time, tokens_per_s=rate)
+    _, gaps = _wait_beside(_virtual_time, gpu, 3, rest)
+    assert [tokens for name, tokens in gpu.chunks if name == "new"] == [rest]
+    assert gaps[-1] <= 0.090
+
+
+def test_one_slow_round_does_not_lengthen_the_pauses_after_it(_virtual_time):
+    """A round after a join, or one that is recorded, takes 200 to 600 ms. The next ones do not."""
+    gpu, rounds = Gpu(_virtual_time), []
+
+    def round_s(writers):
+        rounds.append(writers)
+        return 0.400 if len(rounds) == 60 else 0.037
+
+    gpu.round_s = round_s
+    _, gaps = _wait_beside(_virtual_time, gpu, 3, 12_000)
+    assert sum(gap > 0.080 for gap in gaps) == 3  # that round itself, once for each writer
+
+
 @pytest.mark.parametrize("tokens", [12_000, 60_000])
 def test_one_writer_and_a_newcomer_on_a_cool_mac_keep_both_limits(_virtual_time, tokens):
     alone = _alone_s(tokens)

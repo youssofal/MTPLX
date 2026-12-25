@@ -1382,8 +1382,8 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
     prompts = [
         [5, 15, 25, 35, 45, 55, 65, 75],         # final (8 toks)
         [8, 18, 28, 38, 48, 58, 68, 78, 88, 98],  # final (10 toks)
-        [12, 22, 32, 42, 52, 62, 72, 82, 92, 102, 112, 122],  # non-final under budget 24 (6 toks)
-        [20, 30, 40, 50, 60, 70],                 # unreached under budget 24
+        [12, 22, 32, 42, 52, 62, 72, 82, 92, 102, 112, 122],  # 12 do not fit after them: it waits, restored
+        [20, 30, 40, 50, 60, 70],                 # final (6 toks)
     ]
 
     # Reference serial logits for first 2 final prompts.
@@ -1420,9 +1420,10 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
 
     emitted_logits: dict[int, mx.array] = {}
 
-    def _fake_emit_first_token(**kw: Any) -> V3PrefillStepResult:
+    def _fake_prompt_end(**kw: Any):
         sid = int(kw["slot"].slot_id)
         emitted_logits[sid] = kw["logits_last"]
+        yield
         return V3PrefillStepResult(
             tokens_consumed=int(kw["tokens_consumed"]),
             done_prefill=True,
@@ -1430,7 +1431,7 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
             finished=False,
         )
 
-    drv._emit_prefill_first_token = _fake_emit_first_token
+    drv._prompt_end = _fake_prompt_end
 
     slots = [_make_dummy_slot(i, prompts[i]) for i in range(4)]
     states = [
@@ -1444,7 +1445,7 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
     batch = PackedPrefillBatch(
         slots=tuple(slots),
         contexts=ctxs,
-        total_token_budget=24,  # 8 (final) + 10 (final) + 6 (non-final of 12) = 24!
+        total_token_budget=24,  # 8 + 10 + 6
         has_live_decoders=False,
     )
 
@@ -1455,11 +1456,12 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
     )
     assert drv.packed_prefill_batches == 1
     assert drv.packed_prefill_slots == 3
-    assert set(res.keys()) == {0, 1, 2}
+    assert set(res.keys()) == {0, 1, 2, 3}
     assert res[0].done_prefill is True and res[0].tokens_consumed == 8
     assert res[1].done_prefill is True and res[1].tokens_consumed == 10
-    assert res[2].done_prefill is False and res[2].tokens_consumed == 6
-    assert set(emitted_logits.keys()) == {0, 1}
+    assert not res[2].advanced
+    assert res[3].done_prefill is True and res[3].tokens_consumed == 6
+    assert set(emitted_logits.keys()) == {0, 1, 3}
     for idx in (0, 1):
         diff = float(
             mx.max(
@@ -1784,6 +1786,7 @@ def test_r1_p0_3_mixed_length_packed_prefill_per_span_targets_and_dense_cow_hand
         budget_bytes=64 << 20,
         growth_guard=lambda _p, _s: True,
     )
+    sched.config = replace(sched.config, prefill_chunk_tokens=2048)
     orig_fwd = drv.model.forward_packed_prefill
     captured: list[tuple[list[int], int, int]] = []
 
@@ -1798,12 +1801,12 @@ def test_r1_p0_3_mixed_length_packed_prefill_per_span_targets_and_dense_cow_hand
     drv.model.forward_packed_prefill = _tracked
     seq = [
         sched.submit(spec(f"m{i}", f"ag{i}", shared + (10 + i,) * n, out=16))
-        for i, n in enumerate([8] * 15 + [32768 - len(shared)])
+        for i, n in enumerate([8] * 15 + [1112 - len(shared)])
     ]
     sched.step()
     assert drv.packed_prefill_batches == 1 and len(captured) == 1
     row_shapes, total_bytes, reserved_bytes = captured[0]
-    assert row_shapes[:15] == [768] * 15 and row_shapes[15] == 32768
+    assert row_shapes[:15] == [768] * 15 and row_shapes[15] == 1280
     assert total_bytes <= reserved_bytes, (
         f"Mixed packed batch allocated {total_bytes} B > reserved {reserved_bytes} B"
     )
@@ -2217,7 +2220,9 @@ def test_r1_p1_9_serial_continuation_preserves_packed_prefill_fallback_receipt()
     bank.clear()
 
     one = sched.submit(spec("one", "one", shared + (72,) * 16, out=3))
-    two = sched.submit(spec("two", "two", shared + (66,) * 384, out=3))
+    two = sched.submit(spec("two", "two", shared + (66,) * 200, out=3))
+    # Its system prompt ends inside the shared forward, a place worth a checkpoint. It reads on by itself.
+    drv._system_end = lambda _state, slot: len(shared) + 100 if slot is two else 0
 
     ran = {"calls": 0, "missed": 0}
 
