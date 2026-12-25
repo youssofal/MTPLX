@@ -193,19 +193,20 @@ WARM_CALLS = 2
 QUIET_TOKENS = 96
 _DEFAULT_PROGRAMS = 96
 # What a program owns is small: its constants on the GPU (0.5 MB for the
-# Flash-Next verify step), the same bytes again in the recording kept beside
-# it, and the host memory of its launches (``_owned_bytes``): about 4 MB for
-# the 1,241 launches of that step. Its temporaries are not its own (the
+# Flash-Next verify step) and the host memory of its launches, about 1 MB for
+# the 1,241 launches of that step; until it is proven also its recording, 3 MB
+# more (``_owned_bytes``). Its temporaries are not its own (the
 # executor serves every program's from one pool, as large as the largest
 # program needs: 8 to 78 MiB for that step, the executor's ``pool_bytes``),
 # and its outputs are allocated per run: they are the round's outputs, which
 # the MLX path allocates as well. The budget is what a site may add to the
 # process for all its programs; the least recently used go first.
 _DEFAULT_PROGRAM_BYTES = 256 << 20
-# Host memory of one launch: 1,750 bytes in the recording (measured 10 Nov on
-# a dumped Flash-Next verify program: 2.18 MB for 1,241 launches, without its
-# constants' bytes), and an allowance for the sealed program's own tables.
-_LAUNCH_HOST_BYTES = 2200
+# Host memory of one launch: in the recording (measured 10 Nov on a dumped
+# Flash-Next verify program: 2.18 MB for 1,241 launches, without its constants'
+# bytes), and an allowance for the sealed program's own tables.
+_RECORDED_LAUNCH_BYTES = 1750
+_LAUNCH_HOST_BYTES = 450
 _REMEMBERED_REFUSALS = 256
 _TIMING_SAMPLES = 8192  # native calls whose times are kept for the percentiles
 # One native call, start to end:
@@ -2258,7 +2259,7 @@ class ReplaySite:
             "programs_evicted": delta("programs_evicted"),
             "programs_held": sum(1 for e in self._entries.values() if e.program is not None),
             "programs_mb": round(
-                sum(e.owned_bytes for e in self._entries.values() if e.ir is not None) / 2**20, 1
+                sum(e.owned_bytes for e in self._entries.values()) / 2**20, 1
             ),
             "programs_budget_mb": self._program_budget() >> 20,
             "keys": len(self._entries),
@@ -3391,8 +3392,8 @@ class ReplaySite:
                 counters[name] += int(last.get(name, 0) or 0)
             counters["inputs_grown"] += int(last.get("grown", 0) or 0)
             counters["inputs_grown_bytes"] += int(last.get("grown_bytes", 0) or 0)
-        if run_launches <= 0 and (last is None or "launches" not in last) and entry.ir is not None:
-            run_launches = max(0, int(entry.ir.launches()))
+        if run_launches <= 0 and (last is None or "launches" not in last):
+            run_launches = int(getattr(entry.program, "launches", 0))
         if run_cbs <= 0 and run_launches > 0 and (last is None or "command_buffers" not in last):
             split_n = int(getattr(entry.program, "split", 0) or 0)
             run_cbs = 1 if split_n <= 0 else (run_launches + split_n - 1) // split_n
@@ -3535,6 +3536,11 @@ class ReplaySite:
             f"program {entry.digest} live: {entry.ir.launches()} launches, "
             f"{len(entry.clobbered)} inputs written in place, bit-identical on first use",
         )
+        if _runtime.mode() != "shadow" and _runtime.dump_dir() is None:
+            # Only a check or a dump reads the recording, and it is most of a program: megabytes
+            # of small objects that every full garbage collection would walk.
+            entry.owned_bytes -= self._recording_bytes(entry.ir)
+            entry.ir = entry.program.ir = None
 
     def _compare_in_place(self, ticket: Ticket, outputs: list) -> dict[str, Any] | None:
         """``compare_outputs`` for a check run on the live banks: every output
@@ -3976,16 +3982,19 @@ class ReplaySite:
         """What one program adds to the process (see ``_DEFAULT_PROGRAM_BYTES``).
 
         Its constants on the GPU (the sealed program's own count when it has
-        one), their bytes again in the recording, and its launches' host
-        memory. Not its temporaries (one pool for all programs) and not its
-        outputs (the round's own, allocated per run).
+        one), its launches' host memory and its recording. Not its temporaries
+        (one pool for all programs) and not its outputs (the round's own,
+        allocated per run).
         """
 
         const = getattr(getattr(program, "native", None), "const_bytes", None)
         if const is None:
             const = sum(int(buf.nbytes) for buf in ir.buffers if buf.role in ("const", "seed"))
-        held = sum(len(buf.data) for buf in ir.buffers if buf.data)
-        return int(const) + held + _LAUNCH_HOST_BYTES * len(ir.steps)
+        return int(const) + _LAUNCH_HOST_BYTES * len(ir.steps) + ReplaySite._recording_bytes(ir)
+
+    @staticmethod
+    def _recording_bytes(ir: ProgramIR) -> int:
+        return sum(len(buf.data) for buf in ir.buffers if buf.data) + _RECORDED_LAUNCH_BYTES * len(ir.steps)
 
     def _seal(self, engine: Any, key: Any, entry: _Entry) -> None:
         """The held recording becomes a program (working memory, constants).
@@ -4100,13 +4109,11 @@ class ReplaySite:
 
     def _evict_programs(self) -> None:
         """Keep the most recently used programs inside the byte budget (and
-        the count limit); an evicted key starts again. The newest stays.
-
-        A recording held but not sealed yet counts as its program does: it is
-        most of what a program owns."""
+        the count limit); an evicted key starts again. The newest stays. A
+        recording held but not sealed yet counts as a program does."""
 
         limit, budget = self._program_limit(), self._program_budget()
-        holders = [key for key, e in self._entries.items() if e.ir is not None]
+        holders = [key for key, e in self._entries.items() if e.owned_bytes]
         owned = sum(self._entries[key].owned_bytes for key in holders)
         while len(holders) > 1 and (len(holders) > limit or owned > budget):
             key = holders.pop(0)

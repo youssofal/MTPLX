@@ -48,6 +48,7 @@ def test_four_streams_keep_their_solo_tokens_and_commit_boundaries(tmp_path, mon
     if not group_experts:
         cuts += f",-{expert_block.CUT}"
     monkeypatch.setenv(launch_cuts.ENV, cuts)
+    monkeypatch.setenv(engine.DUMP_ENV, str(tmp_path / "programs"))  # keeps what a live program was recorded from
     comparisons = []
     structural_check = site.compare_structure
     def check_recordings(first, second, **kwargs):
@@ -304,6 +305,7 @@ def test_one_native_verify_replays_different_member_widths_together(tmp_path, mo
     from mtplx.kernels import launch_cuts
 
     monkeypatch.setenv(launch_cuts.ENV, "a,+cohort_verify")
+    monkeypatch.setenv(engine.DUMP_ENV, str(tmp_path / "programs"))  # keeps what a live program was recorded from
     def packing(path, layer):
         if not hasattr(layer, "to_quantized"):
             return False

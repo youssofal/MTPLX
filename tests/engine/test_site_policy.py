@@ -173,7 +173,7 @@ def test_a_first_recording_with_extra_launches_is_replaced_by_the_shorter_one():
     report = driver.site.report()
     assert report["programs_built"] == 1 and report["programs_rerecorded"] == 1
     assert report["programs_live"] == 1 and report["programs_refused"] == {}
-    assert len(driver.site._entries[next(iter(driver.site._entries))].ir.steps) == 3
+    assert len(driver.site._entries[next(iter(driver.site._entries))].program["ir"].steps) == 3
 
 
 def test_a_longer_second_recording_keeps_the_first_and_records_again():
@@ -186,7 +186,7 @@ def test_a_longer_second_recording_keeps_the_first_and_records_again():
     report = driver.site.report()
     assert report["rechecks"] == 1 and report.get("programs_rerecorded") is None
     assert report["programs_live"] == 1
-    assert len(driver.site._entries[next(iter(driver.site._entries))].ir.steps) == 3
+    assert len(driver.site._entries[next(iter(driver.site._entries))].program["ir"].steps) == 3
 
 
 def test_recordings_that_never_agree_in_length_refuse_the_program():
@@ -836,14 +836,16 @@ def test_programs_are_kept_by_the_memory_they_own(monkeypatch):
     for step in range(6):
         driver.call("a", _inputs(step))
     report = driver.site.report()
-    # The stand-in program owns a 4,096-byte constant, the 1,024 bytes the
-    # recording holds of it, and three launches. Not its outputs (allocated
-    # per run) and no temporaries (the executor's shared pool).
-    owned = 4096 + 1024 + 3 * site_module._LAUNCH_HOST_BYTES
+    # The stand-in program owns a 4,096-byte constant and three launches. Not its
+    # outputs (allocated per run), no temporaries (the executor's shared pool),
+    # and no longer its recording.
+    owned = 4096 + 3 * site_module._LAUNCH_HOST_BYTES
     assert report["programs_held"] == 1 and report["programs_budget_mb"] == 256
     assert driver.site._entries[next(iter(driver.site._entries))].owned_bytes == owned
-    # Room for two such programs, not three: the least recently used goes.
-    monkeypatch.setattr(site_module, "_DEFAULT_PROGRAM_BYTES", 2 * owned)
+    # Room for one such program beside one that still has its recording, not for two: the least
+    # recently used goes.
+    recorded = owned + 1024 + 3 * site_module._RECORDED_LAUNCH_BYTES
+    monkeypatch.setattr(site_module, "_DEFAULT_PROGRAM_BYTES", owned + recorded)
     for step in range(6):
         driver.call("b", _inputs(step, width=6))
     assert driver.site.report()["programs_held"] == 2
@@ -860,6 +862,33 @@ def test_programs_are_kept_by_the_memory_they_own(monkeypatch):
         driver.call("d", _inputs(step, width=10))
     assert driver.site.report()["programs_held"] == 1
     assert driver.call("d", _inputs(7, width=10)).kind == "native"
+
+
+def test_a_proven_program_lets_go_of_its_recording(monkeypatch, tmp_path):
+    """The recording is most of a program and nothing reads it once the check has passed. It was
+    kept for good: 2 to 3 MB of small objects for each size a group had met."""
+    from mtplx.engine.ir import ProgramIR
+    from mtplx.engine.runtime import Program
+
+    def proven():
+        engine = FakeEngine(_fn)
+        driver = _Driver(_site(engine))
+        for step in range(6):
+            driver.call("k", _inputs(step))
+        assert driver.kinds[-1] == "native"
+        entry, = driver.site._entries.values()
+        return entry, engine
+
+    entry, _engine = proven()
+    assert entry.state == "live" and entry.ir is None and entry.program.ir is None
+    # A shadow check and a dump read it, so there it stays.
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_DUMP", str(tmp_path))
+    assert proven()[0].ir is not None
+
+    # Sealing does not hash the recording either (44 ms of the 1,064 launches of a group's check).
+    monkeypatch.setattr(ProgramIR, "signature", lambda self: pytest.fail("hashed at every seal"))
+    program = Program(native=None, ir=entry.program["ir"])
+    assert (program.launches, program.outputs) == (3, 2) and "launches=3" in repr(program)
 
 
 def test_the_program_budget_setting(monkeypatch):
@@ -1286,7 +1315,7 @@ def test_a_steady_program_seen_again_after_several_longer_recordings_is_sealed()
     report = driver.site.report()
     assert report["rechecks"] == 3 and report["programs_refused"] == {}
     assert report["programs_live"] == 1
-    assert len(driver.site._entries[next(iter(driver.site._entries))].ir.steps) == 3
+    assert len(driver.site._entries[next(iter(driver.site._entries))].program["ir"].steps) == 3
 
 
 def test_a_key_that_spent_its_rechecks_rests_and_is_sealed_when_the_steady_program_returns():
@@ -1339,7 +1368,7 @@ def test_recordings_of_one_length_with_a_copy_in_another_place_are_recorded_agai
     assert report["rechecks"] == 2 and report["programs_rerecorded"] == 1
     assert "copies_settled" not in report
     entry = driver.site._entries[next(iter(driver.site._entries))]
-    assert [step.kernel_name for step in entry.ir.steps] == steady
+    assert [step.kernel_name for step in entry.program["ir"].steps] == steady
 
 
 def test_a_new_capacity_of_a_live_step_is_recorded_once_when_it_launches_the_same_kernels():
@@ -1376,7 +1405,7 @@ def test_kin_matches_the_raw_recording_after_a_sealed_program_eliminates_a_copy(
             lane.call(("step", capacity), _inputs(step), kin="step")
     assert lane.kinds[5:] == ["mlx", "record", "verify", "native", "native"]
     assert lane.site.report()["steady_by_kin"] == 1
-    assert all(len(entry.ir.steps) == 2 for entry in lane.site._entries.values())
+    assert all(len(entry.program["ir"].steps) == 2 for entry in lane.site._entries.values())
 
 
 def test_a_recording_with_a_copy_the_live_step_does_not_make_is_recorded_again():
@@ -1398,7 +1427,7 @@ def test_a_recording_with_a_copy_the_live_step_does_not_make_is_recorded_again()
     assert report["steady_by_kin"] == 1 and report["programs_rerecorded"] == 1
     assert report["programs_refused"] == {} and report["programs_live"] == 2
     newest = list(lane.site._entries.values())[-1]
-    assert [step.kernel_name for step in newest.ir.steps] == steady
+    assert [step.kernel_name for step in newest.program["ir"].steps] == steady
 
 
 def test_a_new_row_count_is_recorded_once_unless_it_carries_a_copy():
@@ -1421,7 +1450,7 @@ def test_a_new_row_count_is_recorded_once_unless_it_carries_a_copy():
         lane.call(("step", 7), _inputs(step), family="step", kin="step")
     assert lane.kinds[7:] == ["record", "record", "verify", "native"]
     newest = list(lane.site._entries.values())[-1]
-    assert [step.kernel_name for step in newest.ir.steps] == six
+    assert [step.kernel_name for step in newest.program["ir"].steps] == six
 
 
 def test_a_call_that_makes_constants_while_it_traces_is_not_the_recording():
@@ -1538,7 +1567,7 @@ def test_recordings_that_differ_only_by_copies_settle_on_the_shorter_without_res
         assert report["copies_settled"] == 1 and report["copies_settled_rechecked"] == 1, report
         assert "rests" not in report and "rechecks" not in report, report
         entry = driver.site._entries[next(iter(driver.site._entries))]
-        assert [step.kernel_name for step in entry.ir.steps] == steady
+        assert [step.kernel_name for step in entry.program["ir"].steps] == steady
 
 
 def test_a_length_difference_that_is_not_only_copies_is_still_checked_again():

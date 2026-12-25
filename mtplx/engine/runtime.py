@@ -525,14 +525,14 @@ class Trace:
 
 
 class Program:
-    """A sealed program: the IR it came from and its executable form."""
+    """A sealed program: its executable form and the IR it came from (a site lets go of that once proven)."""
 
     def __init__(self, native: Any, ir: ProgramIR) -> None:
         self.native = native
         self.ir = ir
         self.name = ir.name
-        self.signature = ir.signature()
         self.launches = len(ir.steps)
+        self.outputs = len(ir.outputs)
         # Inputs the program writes into.  After a run they are consumed: the
         # caller must drop them and use the outputs.
         self.clobbered_inputs = sorted(
@@ -549,7 +549,7 @@ class Program:
         self.split: int | None = None
 
     def __repr__(self) -> str:
-        return f"<Program {self.name!r} launches={self.launches} sig={self.signature[:8]}>"
+        return f"<Program {self.name!r} launches={self.launches}>"
 
 
 class Engine:

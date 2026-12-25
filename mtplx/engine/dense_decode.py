@@ -215,7 +215,7 @@ class DenseDecode:
                 if (
                     (records and not outputs)
                     or (not records and (not reason or runs != 1))
-                    or (outputs and len(outputs) != len(program.ir.outputs))
+                    or (outputs and len(outputs) != program.outputs)
                 ):
                     raise runtime.ReplayLost("failed:incomplete dense replay")
                 self.records = records

@@ -28,6 +28,7 @@ from mtplx.server import openai as openai_mod
 class _FakeIr:
     def __init__(self, kernel_names: list[str]) -> None:
         self.steps = [SimpleNamespace(kernel_name=k, indirect_grid=None) for k in kernel_names]
+        self.buffers = ()
 
     def launches(self) -> int:
         return len(self.steps)
@@ -57,7 +58,7 @@ def test_replay_site_notes_live_family_immediately_on_transition(
     entry.state = "recorded"
     entry.checks_left = 2  # copy-settled double bit-check
     entry.family = fam
-    entry.ir = _FakeIr(["mlx_op"] * 12)
+    entry.ir, entry.program = _FakeIr(["mlx_op"] * 12), SimpleNamespace()
     monkeypatch.setattr(rs, "_compare_in_place", lambda t, o: None)
 
     def _run_verify_once() -> None:
@@ -88,12 +89,11 @@ def test_replay_site_dispatch_counters_and_sites_delta() -> None:
     rs_a = site_mod.ReplaySite("test.dispatch_a")
     rs_b = site_mod.ReplaySite("test.dispatch_b")
 
-    # Exercise _begin_native directly for both engine.last_run() present and IR fallback.
+    # Exercise _begin_native directly for both engine.last_run() present and the program's own count.
     ea = site_mod._Entry("aaaa0001")
     ea.state = "live"
-    ea.ir = _FakeIr(["custom_kernel_qkv"] * 15 + ["gemm_bf16"] * 85)
     ea.custom_launches = 15
-    ea.program = SimpleNamespace(split=40)
+    ea.program = SimpleNamespace(split=40, launches=100)
     engine_a = SimpleNamespace(
         try_run=lambda prog, ins, extra_refs=0: ([], ""),
         last_run=lambda: {
@@ -108,10 +108,9 @@ def test_replay_site_dispatch_counters_and_sites_delta() -> None:
 
     eb = site_mod._Entry("bbbb0002")
     eb.state = "live"
-    eb.ir = _FakeIr(["custom_kernel_attn"] * 4 + ["copy_f16"] * 16)
     eb.custom_launches = 4
-    eb.program = SimpleNamespace(split=10)
-    # Omit launches/command_buffers from last_run -> must fall back to IR/split.
+    eb.program = SimpleNamespace(split=10, launches=20)
+    # Omit launches/command_buffers from last_run -> must fall back to the program and its split.
     engine_b = SimpleNamespace(
         try_run=lambda prog, ins, extra_refs=0: ([], ""),
         last_run=lambda: None,

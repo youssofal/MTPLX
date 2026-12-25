@@ -30,6 +30,12 @@ from mtplx.qsa_mtp_precompute import precompute_mtp_indexer_replay
 load_early()
 
 
+@pytest.fixture(autouse=True)
+def keep_recordings(monkeypatch, tmp_path):
+    """A proven program lets go of its recording. Tests here read it, and a dump folder keeps it."""
+    monkeypatch.setenv(_engine_runtime.DUMP_ENV, str(tmp_path))
+
+
 # ---------------------------------------------------------------------------
 # Synthetic Qwen4 / Flash-Next MTP fixtures & stock eager reference helpers
 # ---------------------------------------------------------------------------

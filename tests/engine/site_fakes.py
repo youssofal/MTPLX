@@ -17,6 +17,10 @@ from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
 from mtplx.engine.runtime import BuildRefused
 
 
+class FakeProgram(dict):
+    """What was sealed (``["ir"]``); a site sets attributes on it as on a real program."""
+
+
 class FakeEngine:
     def __init__(
         self,
@@ -126,7 +130,7 @@ class FakeEngine:
         )
 
     def seal(self, ir: ProgramIR) -> Any:
-        return {"ir": ir}
+        return FakeProgram(ir=ir)
 
     # -- running -------------------------------------------------------------
 

@@ -330,7 +330,7 @@ def test_two_recordings_one_signature():
     del junk[::2]
     gc.collect()
     second, _t2, _ir2 = record(engine, fn, make, name="stable", warm=False, pinned=[weight])
-    assert first.signature == second.signature
+    assert first.ir.signature() == second.ir.signature()
     assert check(engine, second, fn, make) == ""
 
 
@@ -493,7 +493,7 @@ def test_undeclared_host_input_that_changes_is_caught():
     third, _t, _ir = record(
         engine, fn, lambda s: make(s + 17), name="hidden_input", warm=False
     )
-    assert third.signature != second.signature or second.signature != program.signature
+    assert third.ir.signature() != second.ir.signature() or second.ir.signature() != program.ir.signature()
 
 
 def test_cpu_side_primitive_is_refused_or_caught():

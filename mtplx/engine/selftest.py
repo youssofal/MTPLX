@@ -185,7 +185,7 @@ def run(*, verbose: bool = True) -> dict:
             entry["mlx_command_buffers"] = trace.mlx_command_buffers
             entry["clobbered_inputs"] = program.clobbered_inputs
             problem = check(engine, program, fn, make_inputs)
-            if not problem and again.signature != program.signature:
+            if not problem and again.ir.signature() != program.ir.signature():
                 problem = "a second recording gave another signature"
             entry["last_run"] = engine.last_run()
         except Exception as exc:  # a refusal is a failure of the self-test

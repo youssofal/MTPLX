@@ -589,7 +589,7 @@ def test_gpu_class_a_bit_exact_shipping_block_and_warmup(dtype, monkeypatch: pyt
 
 
 @nax_gpu_only
-def test_gpu_replaysite_live_block_indirect_dispatch_and_dynamic_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gpu_replaysite_live_block_indirect_dispatch_and_dynamic_routes(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     from mtplx.engine import runtime as engine_runtime
     from mtplx.engine.site import ReplaySite
 
@@ -600,6 +600,7 @@ def test_gpu_replaysite_live_block_indirect_dispatch_and_dynamic_routes(monkeypa
         monkeypatch.delenv(env, raising=False)
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    monkeypatch.setenv(engine_runtime.DUMP_ENV, str(tmp_path))  # keeps what a live program was recorded from
     engine_runtime.native_module()
 
     block, pins = _build_shipping_qwen4_bare_block(501, dtype=mx.bfloat16, down_affine8=False)
@@ -628,7 +629,7 @@ def test_gpu_replaysite_live_block_indirect_dispatch_and_dynamic_routes(monkeypa
             ticket.finish(outs)
             mx.eval(*outs)
         assert ticket is not None and ticket.native, f"{label} did not seal native: {site.report()}"
-        ir = ticket.entry.program.ir if ticket.entry.program is not None else ticket.entry.ir
+        ir = ticket.entry.ir
         return eng, site, key, ir
 
     # (a) B=6, 8 D=2 live SparseMoeBlock.__call__ -> wide_schedule direct + 2 indirect NAX tiles
