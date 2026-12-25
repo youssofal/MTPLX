@@ -5,6 +5,15 @@ import XCTest
 @testable import MTPLXAppCore
 @testable import MTPLXAppHost
 
+/// Milliseconds of processor time this thread spends in `work`. The wall clock
+/// also counts the time other programs hold the processor, and on a busy Mac
+/// that alone looked like a growing cost.
+private func threadMs(_ work: () -> Void) -> Double {
+    let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+    work()
+    return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1_000_000
+}
+
 /// Streamwar 2026-08-19 O(n^2) tripwires.
 ///
 /// The installed 2.8.3 shipped with the live code card's TextKit storage
@@ -149,9 +158,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         var costAt400: [Double] = []
         growFence(to: 460, surface: surface, coordinator: coordinator) { line, _ in
             guard (36...42).contains(line) || (396...402).contains(line) else { return }
-            let started = ProcessInfo.processInfo.systemUptime
-            drawOnce()
-            let ms = (ProcessInfo.processInfo.systemUptime - started) * 1000
+            let ms = threadMs(drawOnce)
             if line <= 42 { costAt40.append(ms) } else { costAt400.append(ms) }
         }
 
@@ -173,11 +180,11 @@ final class StreamRenderFlatnessTests: XCTestCase {
         store.append("```swift\n")
 
         func deriveCostMs() -> Double {
-            let started = ProcessInfo.processInfo.systemUptime
-            _ = StreamingAssistantMarkdownView.renderItems(
-                for: store.blocks, lexChain: lexChain
-            )
-            return (ProcessInfo.processInfo.systemUptime - started) * 1000
+            threadMs {
+                _ = StreamingAssistantMarkdownView.renderItems(
+                    for: store.blocks, lexChain: lexChain
+                )
+            }
         }
 
         var costAt40 = [Double]()
@@ -406,8 +413,7 @@ final class StreamRenderFlatnessTests: XCTestCase {
         var surfaces: [Int: (StreamingProseNSView, StreamingProseTextSurface.Coordinator)] = [:]
         let image = NSImage(size: NSSize(width: 548, height: 1200))
 
-        func syncAndDrawActive() -> Double {
-            let started = ProcessInfo.processInfo.systemUptime
+        func syncAndDrawActive() {
             if case let .prose(id, blocks)? = model.latestItems.last {
                 let pair = surfaces[id] ?? {
                     let v = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 548, height: 1200))
@@ -421,14 +427,13 @@ final class StreamRenderFlatnessTests: XCTestCase {
                 pair.0.draw(NSRect(x: 0, y: 0, width: 548, height: min(1200, pair.0.measuredHeight)))
                 image.unlockFocus()
             }
-            return (ProcessInfo.processInfo.systemUptime - started) * 1000
         }
 
         var costAt30: [Double] = []
         var costAt220: [Double] = []
         for line in 1...240 {
             store.append("Line \(line) with **bold** and `code_\(line)` streaming smoothly.\n")
-            let ms = syncAndDrawActive()
+            let ms = threadMs(syncAndDrawActive)
             if (26...34).contains(line) { costAt30.append(ms) }
             if (216...224).contains(line) { costAt220.append(ms) }
         }
