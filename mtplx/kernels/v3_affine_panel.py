@@ -30,7 +30,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 import re
-import subprocess
 from typing import Any
 
 import mlx.core as mx
@@ -72,39 +71,12 @@ class V3DeviceProfile:
 
 
 @lru_cache(maxsize=1)
-def _detect_gpu_cores_cached() -> int:
-    """Fast GPU core count detection via ioreg (cached once per process)."""
-    try:
-        proc = subprocess.run(
-            ["ioreg", "-rc", "AGXAccelerator"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-        if proc.returncode == 0:
-            match = re.search(r'"gpu-core-count"\s*=\s*(\d+)', proc.stdout)
-            if match is not None:
-                cores = int(match.group(1))
-                if cores > 0:
-                    return cores
-    except Exception:
-        pass
-    arch = (nax_detect.gpu_architecture() or "").lower()
-    if arch.endswith("d"):
-        return 80  # Ultra dual-die
-    if arch.endswith("s"):
-        return 40  # Max
-    if arch.endswith("p"):
-        return 16  # Pro
-    return 10  # Base
-
-
-@lru_cache(maxsize=1)
 def _static_device_facts() -> tuple[str, int, bool, int]:
     """Hardware identity memoized once per process (zero per-layer mx.device_info calls!)."""
+    from mtplx.kernels.moe_persistent_m27 import gpu_core_count
+
     arch = nax_detect.gpu_architecture() or "unknown"
-    cores = _detect_gpu_cores_cached()
+    cores = gpu_core_count()
     dual_die = nax_detect.dual_die_gpu() or cores >= 64
     if dual_die or cores >= 64:
         target_min_tgs = max(160, cores * 2)

@@ -58,6 +58,12 @@ def start(tmp_path, monkeypatch):
     return begin
 
 
+def test_the_app_search_path_without_sbin_builds_them_too(start, monkeypatch) -> None:
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    _file(start.file, [_unseen(i) for i in range(8)])
+    assert start()[-1].startswith("Metal kernels built in")
+
+
 def test_every_kernel_is_built_and_the_next_start_asks_for_a_few(start, monkeypatch) -> None:
     kernels = [_unseen(i) for i in range(12)]
     # The first programs a model makes are of the library that ships with MLX: they say nothing about the texts.

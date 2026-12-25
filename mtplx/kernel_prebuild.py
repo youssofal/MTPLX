@@ -21,7 +21,6 @@ import lzma
 import os
 import platform
 import re
-import subprocess
 import threading
 import time
 from ctypes import CFUNCTYPE, POINTER, byref, c_bool, c_char_p, c_long, c_ulong, c_void_p
@@ -246,8 +245,9 @@ def read(path: Path) -> Iterator[Sequence]:
 def _built_before(path: Path) -> Path:
     """The note that this Mac has built all of this file: macOS forgets its kernels with an update."""
 
-    system = subprocess.run(["sysctl", "-n", "kern.osversion"], capture_output=True, text=True).stdout.strip()
-    digest = hashlib.sha256(path.read_bytes() + system.encode()).hexdigest()[:24]
+    from mtplx.engine.verdict_table import detect_os_build
+
+    digest = hashlib.sha256(path.read_bytes() + detect_os_build().encode()).hexdigest()[:24]
     return Path.home() / ".mtplx" / "cache" / "kernels-built" / f"{path.stem}-{digest}"
 
 

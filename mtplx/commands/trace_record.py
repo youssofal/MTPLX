@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import shutil
 import subprocess
 import sys
 import time
@@ -122,10 +121,9 @@ def cmd_trace_record(args: Any) -> int:
                 sched_preempt = _extract_scheduler_preemption(snapshot)
                 if sched_preempt:
                     sample["scheduler"] = sched_preempt
-                sysctl = shutil.which("sysctl") if sys.platform == "darwin" else None
-                if sysctl:
+                if sys.platform == "darwin":
                     swap = subprocess.run(
-                        [sysctl, "-n", "vm.swapusage"],
+                        ["/usr/sbin/sysctl", "-n", "vm.swapusage"],
                         capture_output=True,
                         text=True,
                         timeout=2,
