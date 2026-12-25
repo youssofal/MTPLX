@@ -2195,6 +2195,9 @@ def _qwen4_pack_lane_notes(
         and "MTPLX_QWEN4_M4_STAGE3" not in overrides
         and _qwen4_port_opt_in(overrides, "MTPLX_FUSED_GATE_UP")
         and not plan.verdict(fences.EXPERT_LANE).absent
+        # The grouped expert step reads every packing and names at load any layer it refuses:
+        # a pack is only without a fast step when that one is switched off too.
+        and (os.environ.get("MTPLX_QWEN4_MOE_COALESCED") or "1").strip().lower() in {"0", "false", "no", "off"}
     ):
         reason = _qwen4_stage3_decline(args)
         if reason:

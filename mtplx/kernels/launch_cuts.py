@@ -503,16 +503,24 @@ def load_all() -> None:
         importlib.import_module(home)
 
 
+#: Cuts that only a dense Qwen trunk (3.5, 3.6, 3.8) can use. Its own install proves them.
+DENSE_TRUNK = frozenset({
+    "dense_causal_attention", "dense_down_residual", "dense_gate_up", "dense_kv_trim", "dense_residual_norm",
+    "dense_tape_commit", "ranked_draft_read",
+})
+
+
 def prove_all() -> dict[str, dict]:
     """Run every requested cut's probe now, and report.
 
-    Called where the model is installed, outside any trace: the first round
+    Called where a Qwen4 model is installed, outside any trace: the first round
     then finds each verdict made and each kernel built.  A cut first met
-    anywhere else still proves itself on first use.
+    anywhere else still proves itself on first use, so the ones no Qwen4 model
+    has a layer for (``DENSE_TRUNK``) do not hold up its start.
     """
 
     load_all()
-    for name in sorted(CUTS):
+    for name in sorted(CUTS.keys() - DENSE_TRUNK):
         serves(name)
     return report()
 

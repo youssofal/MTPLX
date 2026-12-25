@@ -715,14 +715,14 @@ def test_flash_next_speed_lane_is_default_on_and_pack_gated(
 def test_a_flash_next_pack_outside_a_lane_contract_says_so_at_startup(
     tmp_path, monkeypatch
 ) -> None:
-    """A pack the expert lane or the FR-Spec head cannot serve boots without
-    them; the startup log names the lane and the module that keeps it off
-    (before, the launch cuts announced themselves on and nothing said they
-    never bound). Both shipped speed packs get both lanes and no line."""
+    """A pack without a fast expert step or the FR-Spec head says so at start and
+    names the module that keeps it off. A pack the grouped expert step serves
+    gets no such line: Optimized Quality said "expert lane off" on every start
+    while all its layers ran the grouped step."""
 
     from mtplx.server.openai import _qwen4_pack_lane_notes, _server_runtime_env_overrides
 
-    for key in (*_FLASH_NEXT_LANE_KEYS, "MTPLX_QSA_GATHER", "MTPLX_FUSED_GATE_UP"):
+    for key in (*_FLASH_NEXT_LANE_KEYS, "MTPLX_QSA_GATHER", "MTPLX_FUSED_GATE_UP", "MTPLX_QWEN4_MOE_COALESCED"):
         monkeypatch.delenv(key, raising=False)
     model = tmp_path / "flash-next"
     model.mkdir()
@@ -746,6 +746,9 @@ def test_a_flash_next_pack_outside_a_lane_contract_says_so_at_startup(
             quality[f"language_model.model.layers.{index}.mlp.switch_mlp.{name}"] = {
                 "bits": 8, "group_size": 64, "mode": "affine",
             }
+    # The grouped expert step serves this packing, so nothing is off; without it the older lane's refusal is named.
+    assert notes(quality) == []
+    monkeypatch.setenv("MTPLX_QWEN4_MOE_COALESCED", "0")
     (line,) = notes(quality)
     assert line.startswith("[mtplx] expert lane off for this pack")
     assert "layer 0 mlp.switch_mlp.gate_proj is Q8/g64, not Q4/g64" in line

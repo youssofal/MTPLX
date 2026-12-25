@@ -50,7 +50,6 @@ these kernels call, or whose GPU picks other kernels for the stock products
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 from functools import lru_cache
@@ -60,10 +59,6 @@ import mlx.core as mx
 
 from mtplx.kernels import launch_cuts
 
-_LOG = logging.getLogger(__name__)
-_NAX_SPLIT_PROVED: bool = False
-_NAX_SPLIT_PROVED_DTYPES: set[Any] = set()
-_DECLINE_COUNTERS: dict[str, int] = {}
 
 #: Env toggle for paired-query QSA prefill (``PAIR=1`` on M5+/NAX, paired
 #: ``GEMVKernel`` reuse on non-NAX gather tier). Default ON; set ``=0`` for ABBA.
@@ -104,35 +99,6 @@ def reset_paired_prefill_stats() -> None:
 
     for key in _PAIRED_PREFILL_STATS:
         _PAIRED_PREFILL_STATS[key] = 0
-
-
-def nax_split_proved(dtype: Any = None) -> bool:
-    """True when split-K NAX verify passed exact Class A bit-equality on this GPU.
-
-    When ``dtype`` is supplied (e.g. ``mx.bfloat16`` or ``mx.float16``), requires
-    an explicit proof verdict for that exact dtype so FP16 never inherits BF16's
-    rounding verdict.
-    """
-
-    if dtype is None:
-        return bool(_NAX_SPLIT_PROVED)
-    if dtype == mx.bfloat16:
-        if not _NAX_SPLIT_PROVED:
-            return False
-        return (not _NAX_SPLIT_PROVED_DTYPES) or (mx.bfloat16 in _NAX_SPLIT_PROVED_DTYPES)
-    return dtype in _NAX_SPLIT_PROVED_DTYPES
-
-
-def decline_counters() -> dict[str, int]:
-    """Return explicit decline counters for Class A split-K proof checks."""
-
-    return dict(_DECLINE_COUNTERS)
-
-
-def reset_decline_counters() -> None:
-    """Clear recorded split-K decline counters."""
-
-    _DECLINE_COUNTERS.clear()
 
 CUT = "qsa_rows_attend"
 RATIO = 4  # tokens per block; equal to the library kernel's rows per thread
@@ -1238,11 +1204,9 @@ def attention(
 ) -> mx.array:
     """``_qsa_rows_gather_attention`` for a group-shared K/V bank, without the gathered copies.
 
-    Default Class A serving routes ``2 <= S <= 16, D = 256`` through
-    :mod:`mtplx.kernels.qsa_nax_split_verify` ONLY after ``_probe()`` proves
-    exact bit-equality against stock attention on this GPU (including BF16 dot
-    rounding). Pass ``use_nax_split=True`` to opt in explicitly or
-    ``use_nax_split=False`` to force the 4-launch ``GEMVKernel``/``GEMVTKernel`` path.
+    Lossless takes the four launches of ``GEMVKernel``/``GEMVTKernel``. S-Mode, or
+    ``MTPLX_QSA_NAX_SPLIT_VERIFY=1``, takes :mod:`mtplx.kernels.qsa_nax_split_verify`,
+    which rounds differently. ``use_nax_split`` True or False names one of the two.
     Optional ``ancestors_u32`` + ``anchor_pos`` apply tree visibility on top of
     ``token_ok`` for ``t >= anchor_pos`` (zero cost when ``None``).
     """
@@ -1623,9 +1587,6 @@ def _run_probe_cases(
 
 
 def _probe() -> Optional[str]:
-    global _NAX_SPLIT_PROVED
-    _NAX_SPLIT_PROVED = False
-    _NAX_SPLIT_PROVED_DTYPES.clear()
     source, reason = _library_templates()
     if source is None:
         return reason
@@ -1637,37 +1598,10 @@ def _probe() -> Optional[str]:
         dict(rows=2, position=2500, seed=3),
         dict(rows=7, position=3000, seed=4, spread=0.25),
     )
-    from mtplx.kernels import gdn_conv_norm, qsa_nax_split_verify
+    from mtplx.kernels import gdn_conv_norm
 
-    probe_dtypes = gdn_conv_norm.gdn_probe_dtypes()
-    proved_dtypes: set[Any] = set()
-    if qsa_nax_split_verify.available():
-        for probe_dtype in probe_dtypes:
-            try:
-                split_why = _run_probe_cases(cases, dtype=probe_dtype, use_nax_split=True)
-            except Exception as exc:
-                split_why = f"{type(exc).__name__}: {exc}"
-            if split_why is None:
-                proved_dtypes.add(probe_dtype)
-            else:
-                key = (
-                    "nax_split_not_bit_exact"
-                    if probe_dtype == mx.bfloat16
-                    else "nax_split_not_bit_exact_fp16"
-                )
-                _DECLINE_COUNTERS[key] = _DECLINE_COUNTERS.get(key, 0) + 1
-                _LOG.warning(
-                    "[mtplx] qsa_rows_attend declined split-K NAX verify for Class A %s (%s); "
-                    "keeping exact 4-launch stock-rounding path",
-                    probe_dtype,
-                    split_why,
-                )
-        _NAX_SPLIT_PROVED_DTYPES.update(proved_dtypes)
-        _NAX_SPLIT_PROVED = mx.bfloat16 in proved_dtypes
-    for probe_dtype in probe_dtypes:
-        if probe_dtype in proved_dtypes:
-            continue
-        why = _run_probe_cases(cases, dtype=probe_dtype, use_nax_split=False)
+    for dtype in gdn_conv_norm.gdn_probe_dtypes():
+        why = _run_probe_cases(cases, dtype=dtype, use_nax_split=False)
         if why is not None:
             return why
     return None

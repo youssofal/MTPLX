@@ -100,7 +100,6 @@ def _cpu_device_and_clean_state(monkeypatch: pytest.MonkeyPatch):
     ):
         monkeypatch.delenv(var, raising=False)
     m27.reset_decline_counters()
-    qra.reset_decline_counters()
     qsa_v3.reset_route_counters()
     hc_verify_read.reset_for_tests()
     try:
@@ -108,9 +107,7 @@ def _cpu_device_and_clean_state(monkeypatch: pytest.MonkeyPatch):
     finally:
         hc_verify_read.reset_for_tests()
         m27.reset_decline_counters()
-        qra.reset_decline_counters()
         qsa_v3.reset_route_counters()
-        qra._NAX_SPLIT_PROVED = False
         mx.set_default_device(prev)
 
 
@@ -398,15 +395,9 @@ def test_rrev4_02_persistent_moe_fresh_sync_buffer_per_dispatch(
 # ---------------------------------------------------------------------------
 
 
-def test_rrev4_03_qsa_rows_attend_proof_matches_serving_and_bf16_rounding(
+def test_rrev4_03_lossless_never_offers_split_k_and_bf16_rounding(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.WARNING)
-    check_src = inspect.getsource(qra.check)
-    assert "use_nax_split=False" not in check_src
-    assert "use_nax_split=use_nax_split" in check_src
-
     # Verify BF16 intermediate dot rounding math for (256, 257), scale=1/16, values=(0, 1).
     q = mx.ones((1, 8, 2, 256), dtype=mx.bfloat16)
     k_np = np.zeros((1, 2, 8, 256), dtype=np.float32)
@@ -432,8 +423,8 @@ def test_rrev4_03_qsa_rows_attend_proof_matches_serving_and_bf16_rounding(
     assert "if constexpr (MODE == 1)" in qsv._PASS1_SOURCE
     assert "raw_score = float(static_cast<T>(raw_score));" in qsv._PASS1_SOURCE
 
-    # Simulate _probe() when split-K returns stale unrounded 0.515625: must decline split-K
-    # loudly and keep exact Class A 4-launch serving.
+    # Split-K rounds differently from the library, so a start on a Mac that could run it neither offers it to the bit
+    # check nor prints a refusal, and Lossless serves the exact launches.
     monkeypatch.setattr(qra, "_library_templates", lambda *a, **k: ("// ok", None))
     monkeypatch.setattr(qsv, "available", lambda: True)
     monkeypatch.setattr(qsv, "serves_tokens", lambda *a, **k: True)
@@ -467,23 +458,16 @@ def test_rrev4_03_qsa_rows_attend_proof_matches_serving_and_bf16_rounding(
         .reshape(1, heads, int(ti.shape[0]), int(vv.shape[3])),
     )
 
-    # check() exercises split-K when _NAX_SPLIT_PROVED is True (no bypass!).
-    qra._NAX_SPLIT_PROVED = True
-    assert qra._check_bf16_dot_rounding() is not None
+    assert qra._check_bf16_dot_rounding(use_nax_split=True) is not None
     assert len(split_calls) == 1
-
-    # Full _probe() runs canary + rejects bad split-K + approves exact 4-launch path.
-    monkeypatch.setattr(qra, "check", lambda **kw: None if not qra.nax_split_proved() else "diff")
+    assert qra._check_bf16_dot_rounding() is None
+    asked = []
+    monkeypatch.setattr(qra, "check", lambda **kw: asked.append(kw["use_nax_split"]))
     assert qra._probe() is None
-    assert qra.nax_split_proved() is False
-    assert qra.decline_counters().get("nax_split_not_bit_exact", 0) == 1
-    assert any("declined split-K NAX verify" in r.message for r in caplog.records)
-
-    # When _NAX_SPLIT_PROVED is False, serving does NOT dispatch to split-K.
-    calls_before = len(split_calls)
+    assert asked and not any(asked)
     out_exact = qra.attention(q, bk, bv, tidx, tok, 1.0 / 16.0)
     mx.eval(out_exact)
-    assert len(split_calls) == calls_before
+    assert len(split_calls) == 1
     assert np.all(np.asarray(out_exact.astype(mx.float32)) == 0.5)
 
     # Pass 2 merge uses IEEE metal::precise::divide and metal::precise::exp2 (no 1/l double-rounding).
@@ -501,35 +485,7 @@ def test_rrev4_03_qsa_rows_attend_proof_matches_serving_and_bf16_rounding(
     assert float(mx.array(q_div, dtype=mx.bfloat16).astype(mx.float32).item()) == 1.671875
     assert float(mx.array(q_mul, dtype=mx.bfloat16).astype(mx.float32).item()) == 1.6640625
 
-    # Exception inside _probe() MUST leave _NAX_SPLIT_PROVED == False and record decline.
-    monkeypatch.setattr(qra, "_check_bf16_dot_rounding", lambda **kw: None)
-
-    def _boom_on_split(**kw):
-        assert qra.nax_split_proved() is False  # never transiently True mid-probe!
-        if kw.get("use_nax_split") is True:
-            raise RuntimeError("split_probe_crash")
-        return None
-
-    monkeypatch.setattr(qra, "check", _boom_on_split)
-    before_decl = qra.decline_counters().get("nax_split_not_bit_exact", 0)
-    assert qra._probe() is None
-    assert qra.nax_split_proved() is False
-    assert qra.decline_counters().get("nax_split_not_bit_exact", 0) == before_decl + 1
-
-    # _probe() sets _NAX_SPLIT_PROVED = True ONLY AFTER every split-K case succeeds.
-    seen_during_probe: list[bool] = []
-
-    def _pass_split(**kw):
-        seen_during_probe.append(qra.nax_split_proved())
-        return None
-
-    monkeypatch.setattr(qra, "check", _pass_split)
-    assert qra._probe() is None
-    assert seen_during_probe and all(flag is False for flag in seen_during_probe)
-    assert qra.nax_split_proved() is True
-
-    # Reset proof flag and verify serves_tokens / serves_blocks / serves_dense + Attention gating.
-    qra._NAX_SPLIT_PROVED = False
+    # serves_tokens / serves_blocks / serves_dense and the attention's own choice.
     monkeypatch.undo()
     monkeypatch.setattr(qsv, "available", lambda: True)
     q24 = mx.zeros((1, 24, 4, 256), dtype=mx.bfloat16)
@@ -562,7 +518,7 @@ def test_rrev4_03_qsa_rows_attend_proof_matches_serving_and_bf16_rounding(
         assert qsv.proof_admitted() is False
         monkeypatch.delenv(qsv.ENV_SWITCH, raising=False)
 
-    # Attention gather_rows MUST skip qsa_nax_half2_tokens when nax_split_proved() is False.
+    # The attention skips qsa_nax_half2_tokens in Lossless.
     from mtplx.kernels import qsa_nax_half2
 
     args = q4.TextArgs(
@@ -604,20 +560,14 @@ def test_rrev4_03_qsa_rows_attend_proof_matches_serving_and_bf16_rounding(
         lambda qq, *a, **k: (rows_hits.append(True) or mx.zeros_like(qq)),
     )
     x_bf16 = mx.zeros((1, 4, 64), dtype=mx.bfloat16)
-    qra._NAX_SPLIT_PROVED = False
     attn(x_bf16, cache)
     assert half2_hits == [] and len(rows_hits) == 1
 
-    # Once proved (or explicitly enabled via env), qsa_nax_half2_tokens is admitted.
-    cache.kv.offset = 8
-    qra._NAX_SPLIT_PROVED = True
-    attn(x_bf16, cache)
-    assert len(half2_hits) == 1 and len(rows_hits) == 1
-    qra._NAX_SPLIT_PROVED = False
+    # Named with the switch, it runs.
     cache.kv.offset = 8
     monkeypatch.setenv(qsv.ENV_SWITCH, "1")
     attn(x_bf16, cache)
-    assert len(half2_hits) == 2 and len(rows_hits) == 1
+    assert len(half2_hits) == 1 and len(rows_hits) == 1
 
 
 # ---------------------------------------------------------------------------

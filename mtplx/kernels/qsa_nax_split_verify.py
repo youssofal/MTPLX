@@ -31,9 +31,8 @@ Key design properties:
 - Pass 2 merges across ``NSPLIT`` using ``256`` threads/TG (1 thread per head
   dimension, 100% coalesced reads and writes) with FP32 log-sum-exp rescaling
   and optional fused exact ``sigmoid(gate)`` output multiply.
-- In default lossless mode, strictly gated on ``qsa_rows_attend.nax_split_proved()``
-  (Class A bit-equality proof on this GPU). Opt-in S-Mode or an explicit
-  ``MTPLX_QSA_NAX_SPLIT_VERIFY=1`` toggle enables split-K for benchmarking, and
+- Never runs in Lossless: it rounds differently from the library. Opt-in S-Mode or an
+  explicit ``MTPLX_QSA_NAX_SPLIT_VERIFY=1`` enables split-K, and
   ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` is the hard kill switch everywhere.
 - Static-shape grids (independent of runtime KV length) for full ``mx.compile``
   and native replay-site compatibility.
@@ -173,20 +172,11 @@ def smode_active() -> bool:
 
 
 def proof_admitted(dtype: Any = None) -> bool:
-    """Return True when split-K verify is authorized for serving dispatch.
+    """Whether this process may run split-K: in S-Mode, or named with ``MTPLX_QSA_NAX_SPLIT_VERIFY=1``.
 
-    Default lossless execution strictly requires ``qsa_rows_attend.nax_split_proved(dtype)``
-    so FP16 never inherits BF16's rounding verdict. Opt-in S-Mode scopes or an
-    explicit ``MTPLX_QSA_NAX_SPLIT_VERIFY=1`` allow benchmarking while
-    ``MTPLX_QSA_NAX_SPLIT_VERIFY=0`` always disables dispatch.
+    It rounds differently from the library (class C), so Lossless never runs it and no start offers it to a bit check.
     """
-    if not enabled():
-        return False
-    if explicitly_enabled() or smode_active():
-        return True
-    from mtplx.kernels.qsa_rows_attend import nax_split_proved
-
-    return nax_split_proved(dtype)
+    return enabled() and (explicitly_enabled() or smode_active())
 
 
 def available() -> bool:
