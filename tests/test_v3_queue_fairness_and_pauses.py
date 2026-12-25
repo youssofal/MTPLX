@@ -131,6 +131,22 @@ def _switches(calls: list[tuple[str, int, int, float]]) -> int:
     return sum(1 for i in range(1, len(calls)) if calls[i][0] != calls[i - 1][0])
 
 
+def test_prompts_that_start_together_are_read_one_after_the_other():
+    """In turns everybody starts as late as the last one: five agents with 34,700 tokens each had their
+    first words after 48, 69, 73, 96 and 99 seconds."""
+    clock = _TickingClock(tick_s=0.0002)
+    hooks = _TimedHooks(clock)
+    sched = _make_sched(clock, hooks, pc=4096)
+    alone = 5 * hooks.prefill_ms_fn(4096, 8192) / 1000.0
+    agents = [
+        sched.submit(V3RequestSpec(request_id=f"a{i}", prompt_ids=[i] * (20_000 + 7 * i), max_tokens=1)) for i in range(5)
+    ]
+    sched.run_until_idle()
+    assert _switches(hooks.prefill_calls) == 4
+    for place, agent in enumerate(agents, 1):
+        assert agent.first_token_s - agent.submitted_s <= 1.05 * place * alone
+
+
 @pytest.mark.parametrize("with_live_decoder", [True, False])
 def test_eight_normals_plus_tool_burst_bounds_forced_overrides_and_serves_tool5_by_read6(with_live_decoder: bool):
     """R2 burst: 8 older multi-chunk normals N1..N8 then 5 equal-cost 1-read tools T1..T5
@@ -432,8 +448,8 @@ def test_warm_metadata_resolution_uses_existing_metadata_only_with_zero_token_re
     assert s2.step() and cold_1k.prompt_tokens_done == 512
 
 
-def test_fairness_fifo_32k_128k_drr_fast_track_cancel_depth_and_donor_preservation():
-    """Preserve equal-read FIFO, idle 32K [9, 36] & 128K [96, 97] DRR on positive ticks,
+def test_fairness_fifo_32k_128k_fast_track_cancel_depth_and_donor_preservation():
+    """Preserve equal-read FIFO, idle 32K [9, 36] & 128K [56, 57] at full width on positive ticks,
     non-hijack fast-track, cancel-in-prefill non-stacking, verify_width, and donor boost."""
     # 1. Equal-read Qwen4 FIFO (1548 vs 1547 -> 4 reads each) + non-hijack under _decode_due_s > 0.
     c = _TickingClock(tick_s=0.0002)
@@ -460,7 +476,7 @@ def test_fairness_fifo_32k_128k_drr_fast_track_cancel_depth_and_donor_preservati
     s2.step()
     assert sht.prompt_tokens_done > 0 and lng.prompt_tokens_done == lng_done
 
-    # 2. Idle dual 32K (x=9) and dual 128K (x=56, 2,048 tokens or wider at any depth) preserve full-width DRR on positive ticks,
+    # 2. Idle dual 32K (x=9) and dual 128K (x=56, 2,048 tokens or wider at any depth) read at full width on positive ticks,
     #    then adapt y's chunks once x starts decoding so x's decode pause stays tightly bounded.
     for prompt_len, expected_x, min_y, max_pause in ((32_765, 9, 36, 0.30), (131_069, 56, 57, 0.70)):
         c3 = _TickingClock(tick_s=0.0002)

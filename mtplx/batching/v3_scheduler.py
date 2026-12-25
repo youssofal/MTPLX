@@ -747,7 +747,6 @@ class _ReadInFlight:
     matched_before: dict[int, tuple[int, int]]
     chosen_prio: int
     was_forced: bool
-    writers: bool
     paused: bool = False
 
 
@@ -884,7 +883,6 @@ class V3Slot:
     hol_bypass_count: int = 0
     aged_bypass_peer_id: str | None = None
     admission_waits: int = 0
-    prefill_deficit_tokens: int = 0
     known_uncached_tokens: int | None = None
     #: What the driver could restore of this prompt when it was admitted.
     saved_prefix_tokens: int = 0
@@ -1150,7 +1148,6 @@ class V3SchedulerConfig:
     prefill_chunk_tokens: int = 2048
     prefill_stall_overrun_threshold_s: float = DEFAULT_PREFILL_STALL_OVERRUN_THRESHOLD_S
     short_prefill_fast_track_tokens: int = DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS
-    prefill_drr_quantum_tokens: int = 2048
     max_prefill_bypass_chunks: int = 4
     admission_scan_limit: int = 32
     max_hol_bypass_count: int = 8
@@ -1786,7 +1783,6 @@ class V3SchedulerConfig:
             "prefill_chunk_tokens": self.prefill_chunk_tokens,
             "prefill_stall_overrun_threshold_s": self.prefill_stall_overrun_threshold_s,
             "short_prefill_fast_track_tokens": self.short_prefill_fast_track_tokens,
-            "prefill_drr_quantum_tokens": self.prefill_drr_quantum_tokens,
             "admission_scan_limit": self.admission_scan_limit,
             "pressure_handoff_timeout_s": self.pressure_handoff_timeout_s,
             "total_kv_budget_bytes": self.total_kv_budget_bytes,
@@ -4361,7 +4357,12 @@ class V3ContinuousScheduler:
             else int(slot.priority)
         )
 
-    def _pick_prefill_candidate_locked(self, candidates: Sequence[V3Slot], *, has_live_decode: bool) -> V3Slot:
+    def _pick_prefill_candidate_locked(self, candidates: Sequence[V3Slot]) -> V3Slot:
+        """The prompt that reads next: the shortest one, and among equals the first that came.
+
+        The one being read has the least left of its equals, so prompts that start together are
+        read one after the other. In turns all of them would start as late as the last one.
+        """
         if self._draining is not None and self._draining in candidates:
             return self._draining
         if self._prefill_bypass_streak >= max(1, int(self.config.max_prefill_bypass_chunks)):
@@ -4373,14 +4374,12 @@ class V3ContinuousScheduler:
                 key=lambda s: ((self._eff_prio_locked(s) == top_prio) if mixed else False, s.submitted_s, s.slot_id),
             )
         chunk = min(self.config.prefill_chunk_tokens, _READ_BESIDE_WRITERS_TOKENS)
-        drr_threshold = 4 * max(1, int(self.config.prefill_drr_quantum_tokens))
 
-        def _score(slot: V3Slot) -> tuple[bool, int, bool, int, tuple[int, int], float, int]:
+        def _score(slot: V3Slot) -> tuple[bool, int, int, tuple[int, int], float, int]:
             ssd_pending = bool(
                 isinstance(slot.metadata, Mapping) and slot.metadata.get("_ssd_prefetch_pending")
             )
             prio = -self._eff_prio_locked(slot)
-            drr_overdue = (not has_live_decode) and slot.prefill_deficit_tokens >= drr_threshold
             waiters = (
                 self.prefix_waiter.follower_count(slot.prefix_key)
                 if (slot.is_prefix_leader and not slot.prefix_published and slot.prefix_key is not None)
@@ -4396,26 +4395,18 @@ class V3ContinuousScheduler:
                 )
             else:
                 rem_key = (eff_rem, 0)
-            return (ssd_pending, prio, not drr_overdue, 0 if waiters > 0 else 1, rem_key, slot.submitted_s, slot.slot_id)
+            return (ssd_pending, prio, 0 if waiters > 0 else 1, rem_key, slot.submitted_s, slot.slot_id)
 
         return min(candidates, key=_score)
 
-    def _update_prefill_fairness_locked(
-        self, chosen: V3Slot, *, chosen_prio: int, was_forced: bool, consumed: int, had_live_decoders: bool,
-    ) -> None:
-        """Bound consecutive priority/SRPT bypasses to one forced turn and preserve idle full-width DRR."""
-        quantum = max(1, int(self.config.prefill_drr_quantum_tokens))
-        chosen.prefill_deficit_tokens = 0 if had_live_decoders else max(0, chosen.prefill_deficit_tokens - quantum)
+    def _count_bypass_locked(self, chosen: V3Slot, *, chosen_prio: int, was_forced: bool) -> None:
+        """Count the chunks in a row that went past an older or less urgent prompt. Its turn comes after a few."""
         chosen_order = (chosen.submitted_s, chosen.slot_id)
-        bypassed_other = False
-        for other in self._prefill:
-            if other is chosen or other.is_terminal or other.cancel_event.is_set():
-                continue
-            other_prio = self._eff_prio_locked(other)
-            if (other.submitted_s, other.slot_id) < chosen_order or chosen_prio > other_prio:
-                bypassed_other = True
-            elif not had_live_decoders and consumed > 0 and chosen_prio == other_prio:
-                other.prefill_deficit_tokens += quantum if consumed >= 64 else consumed
+        bypassed_other = any(
+            (other.submitted_s, other.slot_id) < chosen_order or chosen_prio > self._eff_prio_locked(other)
+            for other in self._prefill
+            if other is not chosen and not other.is_terminal and not other.cancel_event.is_set()
+        )
         self._prefill_bypass_streak = 0 if (was_forced or not bypassed_other) else self._prefill_bypass_streak + 1
 
     def _slot_dense_cow_handoff_fits_locked(self, slot: V3Slot) -> bool:
@@ -4477,9 +4468,7 @@ class V3ContinuousScheduler:
             if "solo" in self._round_due:
                 # Only the solo turn itself can take its round: hand control back to it.
                 return "postcommit" if self._postcommit else "idle"
-            self._next_prefill_slot = self._pick_prefill_candidate_locked(
-                readable, has_live_decode=has_group or has_solo
-            )
+            self._next_prefill_slot = self._pick_prefill_candidate_locked(readable)
             return "prefill"
 
     def _readable_locked(self) -> list[V3Slot]:
@@ -4639,9 +4628,7 @@ class V3ContinuousScheduler:
             if not live:
                 return None
             affordable = [s for s in live if self._slot_dense_cow_handoff_fits_locked(s)]
-            slot = self._pick_prefill_candidate_locked(
-                affordable or live, has_live_decode=self._has_any_active_decoder_locked()
-            )
+            slot = self._pick_prefill_candidate_locked(affordable or live)
         if slot.is_terminal or slot.cancel_event.is_set():
             return None
         paused = self._read_of_locked(slot)
@@ -4668,7 +4655,6 @@ class V3ContinuousScheduler:
                 self._draining is None
                 and self._prefill_bypass_streak >= max(1, int(self.config.max_prefill_bypass_chunks))
             ),
-            writers=writers,
         )
 
     def _run_one_prefill_chunk(self) -> bool:
@@ -4813,13 +4799,7 @@ class V3ContinuousScheduler:
             if settled_work or terminals:
                 self._cow_deferred_slot_ids.clear()
             if self._draining is None and advanced:
-                self._update_prefill_fairness_locked(
-                    chosen,
-                    chosen_prio=read.chosen_prio,
-                    was_forced=read.was_forced,
-                    consumed=total,
-                    had_live_decoders=read.writers,
-                )
+                self._count_bypass_locked(chosen, chosen_prio=read.chosen_prio, was_forced=read.was_forced)
             read.slots = tuple(reading)
             if reading:
                 read.paused = True
