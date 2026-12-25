@@ -26,9 +26,13 @@ def _bank(runtime, marker):
     return bank
 
 
+def _stub_compile(fn, *_args, **_kwargs):
+    return fn
+
+
 def test_shared_compiled_trace_does_not_own_completed_bank(monkeypatch):
     # The retention defect is Python ownership, independent of MLX execution.
-    monkeypatch.setattr(graphbank.mx, "compile", lambda fn: fn)
+    monkeypatch.setattr(graphbank.mx, "compile", _stub_compile)
     monkeypatch.setattr(graphbank, "_SHARED_VERIFY_STEPS", {})
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_SHARED_TRACES", "1")
     runtime = Runtime()
@@ -48,7 +52,7 @@ def test_shared_compiled_trace_does_not_own_completed_bank(monkeypatch):
 
 
 def test_unshared_callable_does_not_create_a_bank_cycle(monkeypatch):
-    monkeypatch.setattr(graphbank.mx, "compile", lambda fn: fn)
+    monkeypatch.setattr(graphbank.mx, "compile", _stub_compile)
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_SHARED_TRACES", "0")
     bank = _bank(Runtime(), "unshared")
     reference = weakref.ref(bank)
@@ -60,7 +64,7 @@ def test_unshared_callable_does_not_create_a_bank_cycle(monkeypatch):
 
 
 def test_model_unload_releases_its_shared_programs(monkeypatch):
-    monkeypatch.setattr(graphbank.mx, "compile", lambda fn: fn)
+    monkeypatch.setattr(graphbank.mx, "compile", _stub_compile)
     monkeypatch.setattr(graphbank, "_SHARED_VERIFY_STEPS", {})
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_SHARED_TRACES", "1")
     runtime = Runtime()
