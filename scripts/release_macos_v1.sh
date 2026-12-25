@@ -79,6 +79,10 @@ if /usr/bin/grep -n -E 'Release draft|Pending|Unreleased|release candidate|provi
   echo "error: draft wording above in the release notes or README.md; finish them before releasing" >&2
   exit 1
 fi
+if ! /usr/bin/grep -q -E "^## \\[${VERSION//./\\.}\\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" "$ROOT/CHANGELOG.md"; then
+  echo "error: CHANGELOG.md has no dated entry for $VERSION" >&2
+  exit 1
+fi
 
 export MTPLX_SPARKLE_PUBLIC_ED_KEY="${MTPLX_SPARKLE_PUBLIC_ED_KEY:-GQ0sTm6nb5kv+Btri7wc4LqnXGZ48vIs6PGMwsI/mBM=}"
 SPARKLE_PRIVATE_KEY="${MTPLX_SPARKLE_PRIVATE_KEY:-${SPARKLE_PRIVATE_KEY:-}}"
@@ -110,16 +114,81 @@ fi
 
 mkdir -p "$OUT_ROOT" "$PYTHON_DIST" "$SITE_OUT" "$RELEASES_OUT" "$NOTES_OUT" "$SPARKLE_ARCHIVES"
 
+# Both logins are tried now. The gates and the builds take over an hour, and
+# a refused login or a Keychain window at the end would cost all of it.
+NOTARY_LOGIN=()
+if [[ -n "${MTPLX_NOTARY_PROFILE:-}" ]]; then
+  NOTARY_LOGIN=(--keychain-profile "$MTPLX_NOTARY_PROFILE")
+elif [[ -n "${MTPLX_ASC_KEY:-}" && -n "${MTPLX_ASC_KEY_ID:-}" && -n "${MTPLX_ASC_ISSUER_ID:-}" ]]; then
+  NOTARY_LOGIN=(--key "$MTPLX_ASC_KEY" --key-id "$MTPLX_ASC_KEY_ID" --issuer "$MTPLX_ASC_ISSUER_ID")
+fi
+if [[ "${MTPLX_SKIP_NOTARIZATION:-0}" != "1" ]]; then
+  if [[ "${#NOTARY_LOGIN[@]}" == "0" ]]; then
+    echo "error: notarization credentials missing; set MTPLX_NOTARY_PROFILE or App Store Connect key env" >&2
+    exit 1
+  fi
+  if ! xcrun notarytool history "${NOTARY_LOGIN[@]}" >/dev/null; then
+    echo "error: Apple's notary service refused the login above" >&2
+    exit 1
+  fi
+fi
+
+(cd "$APP_ROOT" && swift package resolve)
+sparkle_tool() {
+  local tool
+  tool="$(/usr/bin/find "$APP_ROOT/.build" -path "*/bin/$1" -type f -print 2>/dev/null | /usr/bin/head -n 1)"
+  if [[ -z "$tool" ]]; then
+    echo "error: Sparkle $1 tool not found under $APP_ROOT/.build" >&2
+    exit 1
+  fi
+  printf '%s' "$tool"
+}
+GENERATE_APPCAST="$(sparkle_tool generate_appcast)"
+GENERATE_KEYS="$(sparkle_tool generate_keys)"
+if [[ -z "$SPARKLE_PRIVATE_KEY" && -z "$SPARKLE_PRIVATE_KEY_FILE" ]]; then
+  # The Keychain knows a program by its exact build: after a Sparkle update
+  # it asks for the password once for each of the two tools.
+  echo "Reading the Sparkle key from the Keychain (allow both tools if macOS asks)"
+  KEYCHAIN_PUBLIC_KEY="$("$GENERATE_KEYS" -p --account "$SPARKLE_KEY_ACCOUNT")"
+  if [[ "$KEYCHAIN_PUBLIC_KEY" != "$MTPLX_SPARKLE_PUBLIC_ED_KEY" ]]; then
+    echo "error: Sparkle Keychain public key does not match MTPLX_SPARKLE_PUBLIC_ED_KEY" >&2
+    echo "  keychain[$SPARKLE_KEY_ACCOUNT]: $KEYCHAIN_PUBLIC_KEY" >&2
+    echo "  app build public key: $MTPLX_SPARKLE_PUBLIC_ED_KEY" >&2
+    exit 1
+  fi
+  # On the still empty folder: it reads the key first and, without one, goes
+  # on and writes an unsigned feed.
+  FEED_PROBE="$("$GENERATE_APPCAST" --account "$SPARKLE_KEY_ACCOUNT" "$SPARKLE_ARCHIVES" 2>&1 || true)"
+  if [[ "$FEED_PROBE" == *"not found in the Keychain"* ]]; then
+    echo "error: generate_appcast may not read the Sparkle key; the feed would go out unsigned" >&2
+    exit 1
+  fi
+fi
+
 # Release gates: the full Python and Swift suites must be green before any
 # artifact is built or signed (no skip bypasses allowed).
 if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
   echo "error: $ROOT/.venv is missing; create it and install '.[server,dev]' before releasing" >&2
   exit 1
 fi
+PILLAR_QA_RUNNER="${MTPLX_RELEASE_PILLAR_QA_RUNNER:-}"
+if [[ -z "${MTPLX_RELEASE_PILLAR_QA_URL:-}" ]]; then
+  echo "error: pillar gate needs MTPLX_RELEASE_PILLAR_QA_URL (a serving daemon under verified max fans)" >&2
+  exit 1
+fi
+if [[ -n "$PILLAR_QA_RUNNER" && ! -x "$PILLAR_QA_RUNNER" ]]; then
+  echo "error: pillar lifecycle runner is not executable: $PILLAR_QA_RUNNER" >&2
+  exit 1
+fi
 echo "Release gate: pytest"
 (cd "$ROOT" && MTPLX_THERMALFORGE_FORBID_LIVE=1 "$ROOT/.venv/bin/python" -m pytest -q -rs)
 echo "Release gate: swift test"
-(cd "$APP_ROOT" && MTPLX_THERMALFORGE_FORBID_LIVE=1 swift test)
+# With a home folder of their own: these tests write settings and diagnostics.
+TEST_HOME="$OUT_ROOT/test-home"
+mkdir -p "$TEST_HOME"
+(cd "$APP_ROOT" && swift build --build-tests \
+  && HOME="$TEST_HOME" CFFIXED_USER_HOME="$TEST_HOME" MTPLX_THERMALFORGE_FORBID_LIVE=1 swift test --skip-build)
+rm -rf "$TEST_HOME"
 
 # Pillar gate: live product checks against a serving daemon (vision-cache
 # survival, memory ceiling, long-output decode decay). These are the
@@ -131,17 +200,8 @@ echo "Release gate: swift test"
 # An executable lifecycle runner can own start/stop and return freshly
 # verified RPM from `start URL` and `fan-rpm`. Start happens after Swift:
 # unit tests must never alter live host fans.
-PILLAR_QA_RUNNER="${MTPLX_RELEASE_PILLAR_QA_RUNNER:-}"
-if [[ -z "${MTPLX_RELEASE_PILLAR_QA_URL:-}" ]]; then
-  echo "error: pillar gate needs MTPLX_RELEASE_PILLAR_QA_URL (a serving daemon under verified max fans)" >&2
-  exit 1
-fi
 PILLAR_FAN_RPM="${MTPLX_RELEASE_PILLAR_QA_FAN_RPM:-0}"
 if [[ -n "$PILLAR_QA_RUNNER" ]]; then
-  if [[ ! -x "$PILLAR_QA_RUNNER" ]]; then
-    echo "error: pillar lifecycle runner is not executable: $PILLAR_QA_RUNNER" >&2
-    exit 1
-  fi
   trap '"$PILLAR_QA_RUNNER" stop' EXIT
   PILLAR_FAN_RPM="$("$PILLAR_QA_RUNNER" start "$MTPLX_RELEASE_PILLAR_QA_URL")"
 fi
@@ -170,19 +230,7 @@ if [[ -n "$PILLAR_QA_RUNNER" ]]; then
 fi
 
 submit_notarization() {
-  local artifact="$1"
-  if [[ -n "${MTPLX_NOTARY_PROFILE:-}" ]]; then
-    xcrun notarytool submit "$artifact" --keychain-profile "$MTPLX_NOTARY_PROFILE" --wait
-  elif [[ -n "${MTPLX_ASC_KEY:-}" && -n "${MTPLX_ASC_KEY_ID:-}" && -n "${MTPLX_ASC_ISSUER_ID:-}" ]]; then
-    xcrun notarytool submit "$artifact" \
-      --key "$MTPLX_ASC_KEY" \
-      --key-id "$MTPLX_ASC_KEY_ID" \
-      --issuer "$MTPLX_ASC_ISSUER_ID" \
-      --wait
-  else
-    echo "error: notarization credentials missing; set MTPLX_NOTARY_PROFILE or App Store Connect key env" >&2
-    exit 1
-  fi
+  xcrun notarytool submit "$1" "${NOTARY_LOGIN[@]}" --wait
 }
 
 # Bundled Python interpreter: python-build-standalone (Astral), pinned by
@@ -353,6 +401,21 @@ if /usr/bin/grep -R -I -E '/Users/youssof|[0-9a-f]+-dirty|MTPLXLocalRuntimeWrapp
   echo "error: signed app contains a local path, dirty marker, or local runtime wrapper key" >&2
   exit 1
 fi
+# grep -I skips bytecode, where a build path hid in build 3001001.
+LEAKY_BYTECODE="$(/usr/bin/find "$APP_BUNDLE" -name '*.pyc' -exec /usr/bin/grep -a -l -F "$HOME/" {} + || true)"
+if [[ -n "$LEAKY_BYTECODE" ]]; then
+  echo "error: bytecode in the signed app carries a path of this Mac:" >&2
+  echo "$LEAKY_BYTECODE" >&2
+  exit 1
+fi
+
+# The symbols of exactly this binary, to read crash reports with.
+/usr/bin/ditto "$APP_ROOT/.build/release/MTPLXApp.dSYM" "$OUT_ROOT/dSYMs/MTPLXApp.dSYM"
+if [[ "$(/usr/bin/dwarfdump --uuid "$OUT_ROOT/dSYMs/MTPLXApp.dSYM" | /usr/bin/awk '{print $2}')" \
+  != "$(/usr/bin/dwarfdump --uuid "$APP_BUNDLE/Contents/MacOS/MTPLXApp" | /usr/bin/awk '{print $2}')" ]]; then
+  echo "error: the debug symbols do not belong to the app that was signed" >&2
+  exit 1
+fi
 
 if [[ "${MTPLX_SKIP_NOTARIZATION:-0}" != "1" ]]; then
   echo "Submitting app for notarization"
@@ -407,7 +470,7 @@ DMG_URL="$GITHUB_ASSET_BASE/$(basename "$DMG")"
 "$PYTOOLS_VENV/bin/python" "$ROOT/scripts/render_release_notes.py" \
   "$RELEASE_NOTES_MD" "$NOTES_OUT/v$VERSION.html" "$VERSION"
 
-python3 - "$RELEASES_OUT/latest.json" "$VERSION" "$APP_BUILD" "$DMG_URL" "$DMG_SHA256" "$DMG_SIZE" "$RELEASE_NOTES_URL" <<'PY'
+"$PYTOOLS_VENV/bin/python" - "$RELEASES_OUT/latest.json" "$VERSION" "$APP_BUILD" "$DMG_URL" "$DMG_SHA256" "$DMG_SIZE" "$RELEASE_NOTES_URL" <<'PY'
 import datetime
 import json
 import sys
@@ -435,32 +498,6 @@ PY
 /usr/bin/ditto --norsrc "$NOTES_OUT/v$VERSION.html" "$SPARKLE_ARCHIVES/MTPLX-$VERSION.html"
 /usr/bin/ditto --norsrc "$NOTES_OUT/v$VERSION.html" "$NOTES_OUT/MTPLX-$VERSION.html"
 
-GENERATE_APPCAST="$(
-  /usr/bin/find "$APP_ROOT/.build" -path '*/bin/generate_appcast' -type f -print 2>/dev/null | /usr/bin/head -n 1
-)"
-if [[ -z "$GENERATE_APPCAST" ]]; then
-  echo "error: Sparkle generate_appcast tool not found under $APP_ROOT/.build" >&2
-  exit 1
-fi
-
-GENERATE_KEYS="$(
-  /usr/bin/find "$APP_ROOT/.build" -path '*/bin/generate_keys' -type f -print 2>/dev/null | /usr/bin/head -n 1
-)"
-if [[ -z "$GENERATE_KEYS" ]]; then
-  echo "error: Sparkle generate_keys tool not found under $APP_ROOT/.build" >&2
-  exit 1
-fi
-
-if [[ -z "$SPARKLE_PRIVATE_KEY" && -z "$SPARKLE_PRIVATE_KEY_FILE" && "${MTPLX_SPARKLE_ALLOW_KEYCHAIN:-0}" == "1" ]]; then
-  KEYCHAIN_PUBLIC_KEY="$("$GENERATE_KEYS" -p --account "$SPARKLE_KEY_ACCOUNT")"
-  if [[ "$KEYCHAIN_PUBLIC_KEY" != "$MTPLX_SPARKLE_PUBLIC_ED_KEY" ]]; then
-    echo "error: Sparkle Keychain public key does not match MTPLX_SPARKLE_PUBLIC_ED_KEY" >&2
-    echo "  keychain[$SPARKLE_KEY_ACCOUNT]: $KEYCHAIN_PUBLIC_KEY" >&2
-    echo "  app build public key: $MTPLX_SPARKLE_PUBLIC_ED_KEY" >&2
-    exit 1
-  fi
-fi
-
 APPCAST_ARGS=()
 if "$GENERATE_APPCAST" --help 2>&1 | /usr/bin/grep -q -- '--download-url-prefix'; then
   APPCAST_ARGS+=(--download-url-prefix "$GITHUB_ASSET_BASE/")
@@ -473,12 +510,8 @@ if [[ -n "$SPARKLE_PRIVATE_KEY" ]]; then
   printf '%s' "$SPARKLE_PRIVATE_KEY" | "$GENERATE_APPCAST" --ed-key-file - "${APPCAST_ARGS[@]}" "$SPARKLE_ARCHIVES"
 elif [[ -n "$SPARKLE_PRIVATE_KEY_FILE" ]]; then
   "$GENERATE_APPCAST" --ed-key-file "$SPARKLE_PRIVATE_KEY_FILE" "${APPCAST_ARGS[@]}" "$SPARKLE_ARCHIVES"
-elif [[ "${MTPLX_SPARKLE_ALLOW_KEYCHAIN:-0}" == "1" ]]; then
-  "$GENERATE_APPCAST" --account "$SPARKLE_KEY_ACCOUNT" "${APPCAST_ARGS[@]}" "$SPARKLE_ARCHIVES"
 else
-  echo "error: Sparkle appcast signing key missing; set MTPLX_SPARKLE_PRIVATE_KEY or MTPLX_SPARKLE_PRIVATE_KEY_FILE" >&2
-  echo "note: set MTPLX_SPARKLE_ALLOW_KEYCHAIN=1 only for interactive local signing, because Keychain access can block unattended releases" >&2
-  exit 1
+  "$GENERATE_APPCAST" --account "$SPARKLE_KEY_ACCOUNT" "${APPCAST_ARGS[@]}" "$SPARKLE_ARCHIVES"
 fi
 
 APPCAST_SOURCE="$(
@@ -490,7 +523,7 @@ if [[ -z "$APPCAST_SOURCE" ]]; then
 fi
 /usr/bin/ditto --norsrc "$APPCAST_SOURCE" "$RELEASES_OUT/appcast.xml"
 
-python3 - "$RELEASES_OUT/appcast.xml" "$RELEASE_NOTES_URL" "$VERSION" <<'PY'
+"$PYTOOLS_VENV/bin/python" - "$RELEASES_OUT/appcast.xml" "$RELEASE_NOTES_URL" "$VERSION" <<'PY'
 import pathlib
 import sys
 

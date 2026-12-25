@@ -271,6 +271,13 @@ def test_release_script_keeps_bundled_python_clean_and_versions_aligned():
     assert '"$PBS_EXTRACT_DIR/bin/python3" -m venv' not in release_script
     assert 'PBS_BUILD_DIR="$OUT_ROOT/build-python"' in release_script
 
+    # A refused login or a Keychain window must show up before the hour of gates.
+    first_gate = release_script.index('echo "Release gate: pytest"')
+    for early in ("notarytool history", '"$GENERATE_KEYS" -p', 'FEED_PROBE="$(', "MTPLX_RELEASE_PILLAR_QA_URL:-"):
+        assert release_script.index(early) < first_gate, early
+    # The app's tests write settings and diagnostics; never into the user's own folder.
+    assert 'CFFIXED_USER_HOME="$TEST_HOME"' in release_script
+
     citation = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
     assert f"version: {CURRENT_VERSION}\n" in citation
 
