@@ -6,6 +6,11 @@ from types import SimpleNamespace
 
 from mtplx import graphbank
 
+# A program's key reads two of this module's switches and imports it on first
+# use. Loaded here, before a test swaps the compiler: imported under the swap,
+# the model library's own functions would stay uncompiled for the whole process.
+import mtplx.models.qwen4_exp  # noqa: F401
+
 
 class Runtime:
     pass
@@ -26,13 +31,9 @@ def _bank(runtime, marker):
     return bank
 
 
-def _stub_compile(fn, *_args, **_kwargs):
-    return fn
-
-
 def test_shared_compiled_trace_does_not_own_completed_bank(monkeypatch):
     # The retention defect is Python ownership, independent of MLX execution.
-    monkeypatch.setattr(graphbank.mx, "compile", _stub_compile)
+    monkeypatch.setattr(graphbank.mx, "compile", lambda fn: fn)
     monkeypatch.setattr(graphbank, "_SHARED_VERIFY_STEPS", {})
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_SHARED_TRACES", "1")
     runtime = Runtime()
@@ -52,7 +53,7 @@ def test_shared_compiled_trace_does_not_own_completed_bank(monkeypatch):
 
 
 def test_unshared_callable_does_not_create_a_bank_cycle(monkeypatch):
-    monkeypatch.setattr(graphbank.mx, "compile", _stub_compile)
+    monkeypatch.setattr(graphbank.mx, "compile", lambda fn: fn)
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_SHARED_TRACES", "0")
     bank = _bank(Runtime(), "unshared")
     reference = weakref.ref(bank)
@@ -64,7 +65,7 @@ def test_unshared_callable_does_not_create_a_bank_cycle(monkeypatch):
 
 
 def test_model_unload_releases_its_shared_programs(monkeypatch):
-    monkeypatch.setattr(graphbank.mx, "compile", _stub_compile)
+    monkeypatch.setattr(graphbank.mx, "compile", lambda fn: fn)
     monkeypatch.setattr(graphbank, "_SHARED_VERIFY_STEPS", {})
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_SHARED_TRACES", "1")
     runtime = Runtime()
