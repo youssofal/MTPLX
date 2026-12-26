@@ -22728,6 +22728,16 @@ def generate_mtpk(
     mtp_history_cache = prompt_state.committed_mtp_cache
     mtp_history_policy = prompt_state.mtp_history_policy
     mtp_history_position_base = int(prompt_state.mtp_history_position_base)
+    if (_rehearsing := _rehearsal.active()) is not None and _rehearsing.context and not _nemochonk_verify:
+        # An invented chat (mtplx/rehearsal.py) gets its length here, before its cache
+        # becomes a fixed bank. The draft history stays as far behind as the prompt left it.
+        _behind = len(prompt_ids) - _mtp_cache_offset(mtp_history_cache) if mtp_history_cache else 0
+        _rehearsing.held = _rehearsal.stretch(
+            cache, _rehearsing.context, _qwen4_fixed_m4_bank_rows(rt, _rehearsing.context), abort_check
+        )
+        if _rehearsing.held:
+            _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held, behind=_behind)
+            prompt_ids = _rehearsal.invented_tokens(_rehearsing.held)
     prompt_eval_time = prompt_state.prompt_eval_time_s
     prompt_target_prefill_time = max(
         0.0, prompt_eval_time - prompt_state.prompt_mtp_history_time_s
@@ -25408,16 +25418,18 @@ def generate_mtpk(
         # drafted ones and copied ones, and nothing but the walk ends it.
         _walk = _rehearsing.start(
             # Fewer drafts than usual: the last round of an answer that reaches its limit.
-            range(speculative_depth + 1, 1, -1),
+            range(speculative_depth + 1, 1, -1) if _nemochonk_verify else [speculative_depth + 1],
             # The widest first: nearly every looked-up or copied round takes it.
             range(compiled_verify_bank.max_verify_len, 1, -1)
-            if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
+            if _nemochonk_verify and ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
         )
-        stop_token_ids, adaptive_policy, _v3_lookup_active = set(), None, False
+        stop_token_ids, _v3_lookup_active = set(), False
         # It ends as an answer does, with the step that puts the chat away.
         capture_final_state = capture_final_state or not _rehearsing.context
-        _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context, stop=abort_check)
-        _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
+        if _nemochonk_verify:
+            adaptive_policy = None
+            _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context, stop=abort_check)
+            _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
         if others_wait is not None and (step == 0 or others_wait()):
             yield

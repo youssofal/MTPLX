@@ -56,6 +56,7 @@ from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from queue import Empty
 from threading import Condition, Event, Lock, Thread, Timer
@@ -60213,6 +60214,20 @@ def _block_drafter_drafts(state: Any, runtime: Any) -> bool:
     )
 
 
+def _qwen4_heads_draft(state: Any) -> bool:
+    """Whether a lone answer on this server is drafted by the heads built into the 35B:
+    on Macs too small for the block drafter, or because the user chose them."""
+
+    from mtplx.generation import _drafter_family
+
+    return (
+        _drafter_family(state.runtime) == "qwen4_moe"
+        and bool(getattr(state.runtime, "qwen4_fixed_m4_compiled_verify", False))
+        and bool(getattr(state.runtime, "mtp_enabled", False))
+        and _effective_generation_mode(state, None) != "ar"
+    )
+
+
 def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]] | None:
     """How the lane that drafts a lone answer here sizes its memory: the rows a chat of so
     many tokens gets, and the sizes to rehearse. None: this lane has no rehearsal.
@@ -60242,6 +60257,13 @@ def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]]
             from mtplx.graphbank import sparse_rows
 
             return sparse_rows, (2048, 16384, 32768)
+        if _qwen4_heads_draft(state):
+            from mtplx.generation import _qwen4_fixed_m4_bank_rows
+
+            rows = partial(_qwen4_fixed_m4_bank_rows, runtime)
+            if rows(100) != rows(101):  # banks cut to the token: no two chats share a program
+                return None
+            return rows, tuple(dict.fromkeys(map(rows, (100, 12_000, 20_000, 24_000, 5_000, 1_500, 2_500, 3_500))))
     except Exception as exc:  # an odd runtime starts without rehearsals, never not at all
         LOGGER.warning("No rehearsal on this server: %s", exc)
     return None
@@ -60406,6 +60428,9 @@ class _BackgroundWarmup:
             opened_on = sizes[: sizes.index(max(sizes)) + 1]  # the rest is met on the way there
             sizes = dict.fromkeys((sizes[0], *map(self._rows_of, lengths), *sizes[1:]))
             self.steps += _rehearsal_steps(state, sizes)
+            if self.steps and not _block_drafter_drafts(state, state.runtime) and _qwen4_heads_draft(state):
+                # Their drafts have a program for each number of words just accepted.
+                self.steps.insert(1, {**self.steps[0], "kind": "drafts"})
             opening = max((i + 1 for i, step in enumerate(self.steps) if step["rows"] in opened_on), default=0)
             if self.steps and _server_vision_spec(state) is not None and not _proves_itself(state):
                 # Its rounds run the same programs. What is new to it is the picture tower.
@@ -60715,6 +60740,12 @@ class _BackgroundWarmup:
         """Run one rehearsal on the model's thread. True when all it wanted is proved."""
 
         stop = _ForegroundYield(self.state)
+        if step["kind"] == "drafts":
+            made = _prewarm_qwen4_draft_for_state(self.state, cancel_event=stop)
+            if made.get("cancelled"):
+                raise _StreamCancelled()
+            self._draft_prewarm_done = True
+            return bool(made.get("ran")) and made["keys_live"] == made["keys_total"]
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
             return bool(lane.run(self.state, stop.is_set))
@@ -60729,7 +60760,8 @@ class _BackgroundWarmup:
             return proved
         # Nano reads this prompt itself, in pieces of up to 256: a short and a long one, and
         # past 2,048 tokens in the other kind of attention. The 35B lays out its own.
-        prompt = _rehearsal.invented_tokens(300 if rows <= 2048 else 2048 + 300)
+        nano = getattr(self.state.runtime, "backend_id", None) == "nemochonk"
+        prompt = _rehearsal.invented_tokens(16 if not nano else 300 if rows <= 2048 else 2048 + 300)
         if step["kind"] == "picture":
             spec = _server_vision_spec(self.state)
             picture = [spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id]
@@ -60954,10 +60986,11 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
             # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
+            nano = getattr(state.runtime, "backend_id", None) == "nemochonk"
             with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
-                    _rehearsal.invented_tokens(256 + 24) if rehearse else prompt_ids,
+                    _rehearsal.invented_tokens(256 + 24 if nano else 24) if rehearse else prompt_ids,
                     max_tokens=None if rehearse else warmup_tokens,
                     temperature=state.args.temperature,
                     top_p=state.args.top_p,

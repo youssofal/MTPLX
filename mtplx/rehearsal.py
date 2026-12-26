@@ -180,15 +180,16 @@ def small_picture(side: int = 64) -> bytes:
 
 
 def stretch(
-    cache: Sequence[Any], context: int, room: int = 0, stop: Callable[[], bool] | None = None
+    cache: Sequence[Any], context: int, room: int = 0, stop: Callable[[], bool] | None = None, *, behind: int = 0
 ) -> int:
     """Lay ``cache``, filled by a few real tokens, out like a chat of ``context`` tokens.
 
     The rows added repeat the rows there, so every value is one the model made. Attention
     layers of the 35B get arrays of ``room`` rows at once, the size the chat's bank opens on,
-    so that nothing is copied when the chat goes on. ``stop`` is asked before each layer.
-    Returns the tokens the cache now holds: 0 when it was stopped, or, with nothing changed,
-    when a layer keeps its history in a form this does not know.
+    so that nothing is copied when the chat goes on, and leave their last ``behind`` tokens
+    open. ``stop`` is asked before each layer. Returns the tokens the cache now has rows for:
+    0 when it was stopped, or, with nothing changed, when a layer keeps its history in a form
+    this does not know.
     """
 
     import mlx.core as mx
@@ -215,11 +216,11 @@ def stretch(
         if stop is not None and stop():
             return 0
         if isinstance(entry, QSACache):
-            ratio = int(entry.ratio)
+            ratio, entry.kv.offset = int(entry.ratio), want - behind
             entry.kv.keys, entry.kv.values = (rows(a, 2, have, room) for a in (entry.kv.keys, entry.kv.values))
             entry.raw_keys = rows(entry.raw_keys, 1, have, room)
             entry.pooled = rows(entry.pooled, 1, int(entry.pooled_len), room // ratio)
-            entry.pooled_len, entry.pooled_f32_t, entry.kv.offset = want // ratio, None, want
+            entry.pooled_len, entry.pooled_f32_t = entry.kv.offset // ratio, None
             mx.eval(entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
         elif isinstance(entry, NemoChonkDSACache):
             entry.kv_cache = rows(entry.kv_cache, 1, have, want)

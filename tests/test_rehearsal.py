@@ -518,6 +518,26 @@ def test_inkling_without_its_drafter_has_nothing_to_prove(inkling):
     assert inkling.written == [16] and not inkling.proved and not status["background"]["steps"]
 
 
+@pytest.mark.parametrize("model_type, heads", [("qwen4_moe", True), ("qwen4_exp", False)])
+def test_only_the_heads_built_into_the_35b_rehearse(model_type, heads, monkeypatch):
+    """Flash-Next drafts on the same lane, but nobody has run its rehearsal yet."""
+
+    monkeypatch.setenv("MTPLX_QSA_GATHER", "1")
+    monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", "4096")  # M1 to M4
+    monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "1024")  # as on a GPU
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: False)
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    text = SimpleNamespace(args=SimpleNamespace(
+        model_type=model_type + "_text", indexer_compress_ratio=4, indexer_budget=2048))
+    state = make_state(FakeScheduler(), generation_mode="mtp")
+    state.runtime = SimpleNamespace(
+        model=SimpleNamespace(model_type=model_type, language_model=text), config={"model_type": model_type},
+        mtp_enabled=True, qwen4_fixed_m4_compiled_verify=True, backend_id=None, model_path="/no/such/pack")
+    steps = [(s["kind"], s.get("rows")) for s in server._BackgroundWarmup(state, {}, [1]).steps if s["kind"] in ("rehearsal", "drafts")]
+    sizes = [2048, 16384, 24576, 32768, 8192, 3072, 4092, 5120]
+    assert steps == ([("rehearsal", 2048), ("drafts", 2048), *(("rehearsal", rows) for rows in sizes[1:])] if heads else [])
+
+
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):
     monkeypatch.setattr(rehearsal, "STEPS", [])
     rehearsal.add("later", 20, lambda state, stop: True)
