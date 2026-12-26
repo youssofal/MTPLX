@@ -30,6 +30,7 @@ from mtplx.batching.v3_scheduler import RoundContext, round_context_scope
 from mtplx.block_draft.runtime import StaticContextRing
 from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter, pack_block_draft_ring_snapshot
 from mtplx.cache_state import CacheSnapshot, snapshot_cache, snapshot_untrimmable_cache
+from mtplx.checkpoint_anchors import AnchorPlan, CheckpointSink
 from mtplx.models.qwen4_exp import QSACache
 from mtplx.sampling import SamplerConfig
 from mtplx.session_bank import SessionBank, SessionBankEntry, SessionBankRestore
@@ -3666,12 +3667,7 @@ def test_reverse_prefill_stutter_image_spans_and_idempotent_cursor(monkeypatch: 
         peer_prefill_limit=lambda: 4,
     )
 
-    class _ImageAwareSink(list):
-        def __init__(self, spans):
-            super().__init__()
-            self.plan = SimpleNamespace(image_spans=tuple(spans))
-
-    img_sink = _ImageAwareSink([(3, 9)])
+    img_sink = CheckpointSink(plan=AnchorPlan(image_spans=((3, 9),)))
     with round_context_scope(ctx):
         adapter.prefill(
             prompt,
