@@ -551,6 +551,7 @@
 "Executable path" = "Çalıştırılabilir dosya yolu";
 "exit %@" = "çıkış %@";
 "Expand %@" = "%@ bölümünü genişlet";
+"Expand chat" = "Sohbeti genişlet";
 "EXPECTED" = "BEKLENEN";
 "expected %lld" = "beklenen %lld";
 "External Client" = "Harici istemci";
@@ -1561,7 +1562,7 @@
 "Use Codex in the terminal, powered by MTPLX." = "MTPLX destekli Codex'i terminalde kullanın.";
 "Use Folder" = "Klasörü kullan";
 "Use for Downloads" = "İndirmeler için kullan";
-"Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools." = "MTPLX destekli Hermes Desktop'ı kullanın: terminal, dosya, web, tarayıcı ve mesajlaşma araçları.";
+"Use Hermes Desktop, powered by MTPLX." = "MTPLX destekli Hermes Desktop'ı kullanın.";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX destekli OpenCode Desktop'ı kullanın.";
 "Use Pi in the terminal." = "Pi'yi terminalde kullanın.";
 "Use the Copy button to copy the full code." = "Kodun tamamını kopyalamak için Kopyala düğmesini kullanın.";
@@ -1781,7 +1782,7 @@
 "OpenCode did not open" = "OpenCode açılmadı";
 "Pi runs in the terminal you pick." = "Pi seçtiğiniz terminalde çalışır.";
 "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one." = "mtplx start ile ortak: `mtplx clients` listeler, `mtplx config set pi_opens_in Ghostty` birini değiştirir.";
-"Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools." = "Hermes'i terminalde MTPLX ile kullanın; dosya, web, tarayıcı ve mesajlaşma araçlarıyla.";
+"Use Hermes in the terminal, powered by MTPLX." = "MTPLX destekli Hermes'i terminalde kullanın.";
 "Use OpenCode in the terminal, powered by MTPLX." = "OpenCode'u terminalde MTPLX ile kullanın.";
 "Where clients open" = "İstemcilerin açıldığı yer";
 "could not open OpenCode automatically: %@" = "OpenCode otomatik olarak açılamadı: %@";

@@ -551,6 +551,7 @@
 "Executable path" = "Pfad der ausführbaren Datei";
 "exit %@" = "Exit %@";
 "Expand %@" = "%@ ausklappen";
+"Expand chat" = "Chat ausklappen";
 "EXPECTED" = "ERWARTET";
 "expected %lld" = "erwartet %lld";
 "External Client" = "Externer Client";
@@ -1561,7 +1562,7 @@
 "Use Codex in the terminal, powered by MTPLX." = "Verwende Codex im Terminal, powered by MTPLX.";
 "Use Folder" = "Ordner verwenden";
 "Use for Downloads" = "Für Downloads verwenden";
-"Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools." = "Verwende Hermes Desktop, powered by MTPLX: Terminal-, Datei-, Web-, Browser- und Messaging-Tools.";
+"Use Hermes Desktop, powered by MTPLX." = "Verwende Hermes Desktop, powered by MTPLX.";
 "Use OpenCode Desktop, powered by MTPLX." = "Verwende OpenCode Desktop, powered by MTPLX.";
 "Use Pi in the terminal." = "Verwende Pi im Terminal.";
 "Use the Copy button to copy the full code." = "Verwende die Kopieren-Taste, um den gesamten Code zu kopieren.";
@@ -1781,7 +1782,7 @@
 "OpenCode did not open" = "OpenCode wurde nicht geöffnet";
 "Pi runs in the terminal you pick." = "Pi läuft im Terminal deiner Wahl.";
 "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one." = "Mit mtplx start geteilt: `mtplx clients` listet sie auf, `mtplx config set pi_opens_in Ghostty` ändert eine.";
-"Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools." = "Hermes im Terminal nutzen, betrieben von MTPLX, mit Datei-, Web-, Browser- und Messaging-Tools.";
+"Use Hermes in the terminal, powered by MTPLX." = "Verwende Hermes im Terminal, powered by MTPLX.";
 "Use OpenCode in the terminal, powered by MTPLX." = "OpenCode im Terminal nutzen, betrieben von MTPLX.";
 "Where clients open" = "Wo Clients öffnen";
 "could not open OpenCode automatically: %@" = "OpenCode konnte nicht automatisch geöffnet werden: %@";

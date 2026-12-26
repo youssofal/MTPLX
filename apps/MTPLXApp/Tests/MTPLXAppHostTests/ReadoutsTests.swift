@@ -187,6 +187,13 @@ final class ReadoutsTests: XCTestCase {
         XCTAssertEqual(Format.transferRate(0), "--")
     }
 
+    /// "Zero KB" stood between figures on the System and Cache pages until
+    /// the first chat ("Null KB" on a German Mac).
+    func testNoMemoryIsAFigureToo() {
+        XCTAssertTrue(Format.bytes(0).hasPrefix("0"), Format.bytes(0))
+        XCTAssertEqual(Format.bytes(nil), "--")
+    }
+
     // MARK: Thinking before the answer
 
     private func thinkingRow(tokens: Int?, seconds: Double?, firstAnswer: Double?) -> MetricsLatest {

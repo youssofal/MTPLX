@@ -1,0 +1,111 @@
+import AppKit
+import SwiftUI
+import XCTest
+
+@testable import MTPLXAppCore
+@testable import MTPLXAppHost
+
+/// Nothing in the Start menu and in the settings sidebar is cut off, in any language.
+@MainActor
+final class WholeWordsTests: XCTestCase {
+    override func tearDown() {
+        L10n.activate(.english)
+        super.tearDown()
+    }
+
+    /// A row gives its sentence 236 points and three lines. Hermes' was cut in
+    /// English, Codex' and DeepSeek Harness' in French.
+    func testTheStartMenusSentencesFitTheirThreeLines() {
+        let sentences = [
+            "Chat right here with web search and file uploads.",
+            "Chat in your browser.",
+            "Use Pi in the terminal.",
+            "Use OpenCode in the terminal, powered by MTPLX.",
+            "Use OpenCode Desktop, powered by MTPLX.",
+            "Use Hermes in the terminal, powered by MTPLX.",
+            "Use Hermes Desktop, powered by MTPLX.",
+            "Opens a separate copy of the Claude app (experimental), powered by MTPLX.",
+            "Use Claude Code in the terminal, powered by MTPLX.",
+            "Opens a separate copy of the Codex app with its own history, powered by MTPLX.",
+            "Use Codex in the terminal, powered by MTPLX.",
+            "Starts DeepSeek Harness from the terminal and opens it in your browser, powered by MTPLX, telemetry off.",
+            "Use DeepSeek Harness in your browser, powered by MTPLX, telemetry off.",
+            "Run AIME 2026.",
+            "Connect Cursor, Cline, or any compatible app.",
+        ]
+        let font = NSFont.preferredFont(forTextStyle: .caption2)
+        for language in AppLanguage.allCases {
+            L10n.activate(language)
+            for sentence in sentences {
+                let text = tr(sentence)
+                if language != .english { XCTAssertNotEqual(text, sentence, "\(language.rawValue): not translated") }
+                XCTAssertLessThanOrEqual(lines(text, font, width: 236), 3, "\(language.rawValue): \(text)")
+            }
+        }
+    }
+
+    /// The sidebar has 108 points for a word and shrinks it to three quarters
+    /// at most. "Refroidissement" ended in three dots.
+    func testTheSettingsSidebarsWordsFit() {
+        let look: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold), .kern: 0.4]
+        for language in AppLanguage.allCases {
+            L10n.activate(language)
+            for section in SettingsSection.allCases {
+                let width = (section.title as NSString).size(withAttributes: look).width
+                XCTAssertLessThanOrEqual(width * 0.75, 108, "\(language.rawValue): \(section.title)")
+            }
+        }
+    }
+
+    /// Ten rows are taller than a small window. They scroll there, or "Other"
+    /// could not be reached; in a window with room nothing scrolls.
+    func testTheStartMenuScrollsInASmallWindow() async throws {
+        let small = try await scrollViews(height: 540)
+        let large = try await scrollViews(height: 900)
+        XCTAssertEqual(large, 0)
+        XCTAssertEqual(small, 1)
+    }
+
+    private struct OpenMenu: View {
+        let backend: MTPLXBackendStore
+        @State private var presented = false
+
+        var body: some View {
+            LaunchOverlay(backend: backend, configuration: backend.configuration, presented: $presented)
+                .onAppear { presented = true }
+        }
+    }
+
+    private func scrollViews(height: CGFloat) async throws -> Int {
+        let settings = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).json")
+        let backend = MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(),
+            settingsStore: MTPLXSettingsStore(settingsURL: settings),
+            localFanRestorer: { true },
+            localFanAutoVerifier: { true }
+        )
+        let host = NSHostingView(rootView: OpenMenu(backend: backend).environmentObject(ThemeStore()).environmentObject(AppRouter()))
+        let window = NSWindow(contentRect: CGRect(x: -4000, y: -4000, width: 1040, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        host.layoutSubtreeIfNeeded()
+        func count(_ view: NSView) -> Int { (view is NSScrollView ? 1 : 0) + view.subviews.map(count).reduce(0, +) }
+        return count(host)
+    }
+
+    private func lines(_ text: String, _ font: NSFont, width: CGFloat) -> Int {
+        let one = ("X" as NSString).size(withAttributes: [.font: font]).height
+        let all = (text as NSString).boundingRect(
+            with: CGSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        ).height
+        return Int((all / one).rounded())
+    }
+}

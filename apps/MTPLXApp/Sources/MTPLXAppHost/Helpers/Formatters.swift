@@ -64,6 +64,7 @@ enum Format {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .memory
         formatter.allowedUnits = [.useGB, .useMB, .useKB]
+        formatter.allowsNonnumericFormatting = false  // "0 KB", not "Zero KB"
         return formatter.string(fromByteCount: Int64(value))
     }
 
@@ -74,7 +75,6 @@ enum Format {
         return tr("%.1f GB", gb)
     }
 
-    /// Duration in seconds, picks the most readable unit.
     /// The size of files and downloads, counted as Finder and Hugging Face
     /// count it: 1 GB is 1,000,000,000 bytes. Memory is `gigabytes`.
     static func fileSize(_ bytes: Int64, fractionDigits: Int = 1) -> String {
@@ -89,6 +89,7 @@ enum Format {
         bytesPerSecond < 1_000 ? "--" : tr("%.1f MB/s", bytesPerSecond / 1_000_000)
     }
 
+    /// Duration in seconds, picks the most readable unit.
     static func duration(_ seconds: Double?) -> String {
         guard let seconds, seconds.isFinite, seconds >= 0 else { return "--" }
         if seconds < 1 {

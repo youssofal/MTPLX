@@ -2209,7 +2209,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(LaunchTarget.hermes.title, "Hermes")
         XCTAssertEqual(
             LaunchTarget.hermes.tagline,
-            "Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools."
+            "Use Hermes Desktop, powered by MTPLX."
         )
         XCTAssertEqual(LaunchTarget.hermes.systemImage, "sparkles")
         XCTAssertTrue(LaunchTarget.hermes.spawnsDaemon)

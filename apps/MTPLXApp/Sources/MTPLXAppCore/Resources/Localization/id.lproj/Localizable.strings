@@ -551,6 +551,7 @@
 "Executable path" = "Jalur executable";
 "exit %@" = "keluar %@";
 "Expand %@" = "Perluas %@";
+"Expand chat" = "Perluas obrolan";
 "EXPECTED" = "DIHARAPKAN";
 "expected %lld" = "diharapkan %lld";
 "External Client" = "Klien Eksternal";
@@ -1561,7 +1562,7 @@
 "Use Codex in the terminal, powered by MTPLX." = "Gunakan Codex di terminal, didukung oleh MTPLX.";
 "Use Folder" = "Gunakan Folder";
 "Use for Downloads" = "Gunakan untuk unduhan";
-"Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools." = "Gunakan Hermes Desktop, didukung oleh MTPLX: alat terminal, file, web, browser, dan perpesanan.";
+"Use Hermes Desktop, powered by MTPLX." = "Gunakan Hermes Desktop, didukung oleh MTPLX.";
 "Use OpenCode Desktop, powered by MTPLX." = "Gunakan OpenCode Desktop, didukung oleh MTPLX.";
 "Use Pi in the terminal." = "Gunakan Pi di terminal.";
 "Use the Copy button to copy the full code." = "Gunakan tombol Salin untuk menyalin kode lengkap.";
@@ -1781,7 +1782,7 @@
 "OpenCode did not open" = "OpenCode tidak terbuka";
 "Pi runs in the terminal you pick." = "Pi berjalan di terminal pilihan Anda.";
 "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one." = "Dibagikan dengan mtplx start: `mtplx clients` menampilkannya, `mtplx config set pi_opens_in Ghostty` mengubah salah satunya.";
-"Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools." = "Gunakan Hermes di terminal, didukung MTPLX, dengan alat file, web, browser, dan perpesanan.";
+"Use Hermes in the terminal, powered by MTPLX." = "Gunakan Hermes di terminal, didukung oleh MTPLX.";
 "Use OpenCode in the terminal, powered by MTPLX." = "Gunakan OpenCode di terminal, didukung MTPLX.";
 "Where clients open" = "Tempat klien dibuka";
 "could not open OpenCode automatically: %@" = "tidak dapat membuka OpenCode secara otomatis: %@";

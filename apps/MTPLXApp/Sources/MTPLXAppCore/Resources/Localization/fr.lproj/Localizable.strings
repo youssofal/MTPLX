@@ -551,6 +551,7 @@
 "Executable path" = "Chemin de l'exécutable";
 "exit %@" = "sortie %@";
 "Expand %@" = "Développer %@";
+"Expand chat" = "Développer la discussion";
 "EXPECTED" = "ATTENDU";
 "expected %lld" = "attendu %lld";
 "External Client" = "Client externe";
@@ -1293,7 +1294,7 @@
 "Search failed: %@" = "Échec de la recherche : %@";
 "Search languages" = "Rechercher des langues";
 "Search models, creators…" = "Rechercher des modèles, des créateurs…";
-"Search settings" = "Rechercher dans les réglages";
+"Search settings" = "Rechercher un réglage";
 "Searching" = "Recherche en cours";
 "Searching the web" = "Recherche sur le Web";
 "Searching: %@" = "Recherche : %@";
@@ -1561,7 +1562,7 @@
 "Use Codex in the terminal, powered by MTPLX." = "Utilisez Codex dans le terminal, propulsé par MTPLX.";
 "Use Folder" = "Utiliser le dossier";
 "Use for Downloads" = "Utiliser pour les téléchargements";
-"Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools." = "Utilisez Hermes Desktop, propulsé par MTPLX: outils de terminal, de fichiers, Web, de navigateur et de messagerie.";
+"Use Hermes Desktop, powered by MTPLX." = "Utilisez Hermes Desktop, propulsé par MTPLX.";
 "Use OpenCode Desktop, powered by MTPLX." = "Utilisez OpenCode Desktop, propulsé par MTPLX.";
 "Use Pi in the terminal." = "Utilisez Pi dans le terminal.";
 "Use the Copy button to copy the full code." = "Utilisez le bouton Copier pour copier l'intégralité du code.";
@@ -1781,7 +1782,7 @@
 "OpenCode did not open" = "OpenCode ne s'est pas ouvert";
 "Pi runs in the terminal you pick." = "Pi s'exécute dans le terminal de votre choix.";
 "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one." = "Partagé avec mtplx start : `mtplx clients` les liste, `mtplx config set pi_opens_in Ghostty` en change un.";
-"Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools." = "Utilisez Hermes dans le terminal, propulsé par MTPLX, avec des outils de fichiers, web, navigateur et messagerie.";
+"Use Hermes in the terminal, powered by MTPLX." = "Utilisez Hermes dans le terminal, propulsé par MTPLX.";
 "Use OpenCode in the terminal, powered by MTPLX." = "Utilisez OpenCode dans le terminal, propulsé par MTPLX.";
 "Where clients open" = "Où s'ouvrent les clients";
 "could not open OpenCode automatically: %@" = "impossible d'ouvrir OpenCode automatiquement : %@";

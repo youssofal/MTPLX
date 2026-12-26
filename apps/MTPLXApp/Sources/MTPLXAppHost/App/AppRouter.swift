@@ -78,11 +78,12 @@ enum AppExpandableSurface: String, Hashable, Sendable {
     case hermes
     case benchmark
 
-    var title: String {
+    /// What the handle that brings the surface back says.
+    var expandLabel: String {
         switch self {
-        case .chat: return "chat"
-        case .hermes: return tr("Hermes")
-        case .benchmark: return tr("AIME")
+        case .chat: return tr("Expand chat")
+        case .hermes: return tr("Expand %@", tr("Hermes"))
+        case .benchmark: return tr("Expand %@", tr("AIME"))
         }
     }
 }

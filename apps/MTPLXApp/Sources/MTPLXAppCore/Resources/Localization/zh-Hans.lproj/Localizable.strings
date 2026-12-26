@@ -551,6 +551,7 @@
 "Executable path" = "可执行文件路径";
 "exit %@" = "退出 %@";
 "Expand %@" = "展开 %@";
+"Expand chat" = "展开聊天";
 "EXPECTED" = "预期";
 "expected %lld" = "预期 %lld";
 "External Client" = "外部客户端";
@@ -1561,7 +1562,7 @@
 "Use Codex in the terminal, powered by MTPLX." = "在终端中使用由 MTPLX 提供支持的 Codex。";
 "Use Folder" = "使用文件夹";
 "Use for Downloads" = "用于下载";
-"Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools." = "使用由 MTPLX 提供支持的 Hermes Desktop：终端、文件、网页、浏览器和消息传递工具。";
+"Use Hermes Desktop, powered by MTPLX." = "使用由 MTPLX 提供支持的 Hermes Desktop。";
 "Use OpenCode Desktop, powered by MTPLX." = "使用由 MTPLX 提供支持的 OpenCode Desktop。";
 "Use Pi in the terminal." = "在终端中使用 Pi。";
 "Use the Copy button to copy the full code." = "使用“复制”按钮复制完整代码。";
@@ -1781,7 +1782,7 @@
 "OpenCode did not open" = "OpenCode 未打开";
 "Pi runs in the terminal you pick." = "Pi 在你选择的终端中运行。";
 "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one." = "与 mtplx start 共用：`mtplx clients` 列出它们，`mtplx config set pi_opens_in Ghostty` 修改其中一项。";
-"Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools." = "在终端中使用由 MTPLX 驱动的 Hermes，带文件、网页、浏览器和消息工具。";
+"Use Hermes in the terminal, powered by MTPLX." = "在终端中使用由 MTPLX 提供支持的 Hermes。";
 "Use OpenCode in the terminal, powered by MTPLX." = "在终端中使用由 MTPLX 驱动的 OpenCode。";
 "Where clients open" = "客户端打开位置";
 "could not open OpenCode automatically: %@" = "无法自动打开 OpenCode：%@";

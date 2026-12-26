@@ -180,7 +180,7 @@ struct SurfaceExpandTab: View {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.up")
                     .font(.system(size: 10, weight: .heavy))
-                Text(tr("Expand %@", surface.title))
+                Text(surface.expandLabel)
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .tracking(0.3)
             }
@@ -213,8 +213,8 @@ struct SurfaceExpandTab: View {
             .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
-        .help(tr("Expand %@", surface.title))
-        .accessibilityLabel(tr("Expand %@", surface.title))
+        .help(surface.expandLabel)
+        .accessibilityLabel(surface.expandLabel)
         .onHover { hovering = $0 }
         .animation(
             reduceMotion ? nil : .easeOut(duration: 0.16),

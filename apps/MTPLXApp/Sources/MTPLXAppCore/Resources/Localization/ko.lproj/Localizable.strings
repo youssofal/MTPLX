@@ -551,6 +551,7 @@
 "Executable path" = "실행 파일 경로";
 "exit %@" = "종료 %@";
 "Expand %@" = "%@ 펼치기";
+"Expand chat" = "대화 펼치기";
 "EXPECTED" = "예상값";
 "expected %lld" = "예상값 %lld";
 "External Client" = "외부 클라이언트";
@@ -1561,7 +1562,7 @@
 "Use Codex in the terminal, powered by MTPLX." = "MTPLX 기반의 Codex를 터미널에서 사용하세요.";
 "Use Folder" = "폴더 사용";
 "Use for Downloads" = "다운로드에 사용";
-"Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools." = "MTPLX 기반의 Hermes Desktop을 사용하세요: 터미널, 파일, 웹, 브라우저 및 메시징 도구 제공.";
+"Use Hermes Desktop, powered by MTPLX." = "MTPLX 기반의 Hermes Desktop을 사용하세요.";
 "Use OpenCode Desktop, powered by MTPLX." = "MTPLX 기반의 OpenCode Desktop을 사용하세요.";
 "Use Pi in the terminal." = "터미널에서 Pi를 사용하세요.";
 "Use the Copy button to copy the full code." = "전체 코드를 복사하려면 복사 버튼을 사용하십시오.";
@@ -1781,7 +1782,7 @@
 "OpenCode did not open" = "OpenCode가 열리지 않음";
 "Pi runs in the terminal you pick." = "Pi는 선택한 터미널에서 실행됩니다.";
 "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one." = "mtplx start와 공유됨: `mtplx clients`로 목록을 보고 `mtplx config set pi_opens_in Ghostty`로 변경합니다.";
-"Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools." = "MTPLX로 구동되는 Hermes를 터미널에서 사용합니다. 파일, 웹, 브라우저, 메시징 도구 포함.";
+"Use Hermes in the terminal, powered by MTPLX." = "MTPLX 기반의 Hermes를 터미널에서 사용하세요.";
 "Use OpenCode in the terminal, powered by MTPLX." = "MTPLX로 구동되는 OpenCode를 터미널에서 사용합니다.";
 "Where clients open" = "클라이언트 여는 위치";
 "could not open OpenCode automatically: %@" = "OpenCode를 자동으로 열 수 없음: %@";

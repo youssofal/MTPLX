@@ -66,6 +66,7 @@ struct LaunchOverlay: View, Equatable {
             if presented {
                 popoverColumn
                     .padding(.top, topOffset)
+                    .padding(.bottom, 12)
                     .padding(.trailing, rightOffset)
                     .transition(.identity)
             }
@@ -123,24 +124,35 @@ struct LaunchOverlay: View, Equatable {
             if otherExpanded {
                 customClientForm
             } else {
-                ForEach(Array(LaunchTarget.offered().enumerated()), id: \.element.id) { idx, target in
-                    if idx > 0 {
-                        rowDivider(precedesRow: idx)
-                    }
-                    LaunchRow(
-                        target: target,
-                        index: idx,
-                        visible: rowsVisibleCount > idx,
-                        isLast: configuration.lastLaunchTarget == target.rawValue,
-                        motionEnabled: motionEnabled,
-                        onPick: handlePick
-                    )
+                // Ten rows are taller than a small window: there they scroll,
+                // or "Other" could not be reached.
+                ViewThatFits(in: .vertical) {
+                    targetRows
+                    ScrollView(.vertical) { targetRows }
                 }
             }
         }
         .padding(.vertical, 6)
         .animation(motionEnabled ? .smooth(duration: 0.30) : nil, value: otherExpanded)
         .overlaySurface(cornerRadius: cornerRadius, borderProgress: borderProgress)
+    }
+
+    private var targetRows: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(LaunchTarget.offered().enumerated()), id: \.element.id) { idx, target in
+                if idx > 0 {
+                    rowDivider(precedesRow: idx)
+                }
+                LaunchRow(
+                    target: target,
+                    index: idx,
+                    visible: rowsVisibleCount > idx,
+                    isLast: configuration.lastLaunchTarget == target.rawValue,
+                    motionEnabled: motionEnabled,
+                    onPick: handlePick
+                )
+            }
+        }
     }
 
     // MARK: - Header
@@ -420,7 +432,7 @@ private struct LaunchRow: View {
                     Text(target.tagline)
                         .font(.caption2)
                         .foregroundStyle(Brand.typeTertiary)
-                        .lineLimit(2)
+                        .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)

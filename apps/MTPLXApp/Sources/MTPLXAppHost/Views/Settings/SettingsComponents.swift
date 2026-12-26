@@ -398,6 +398,7 @@ private struct SettingsSidebarItem: View {
                     .tracking(0.4)
                     .foregroundStyle(isSelected ? Brand.typeHi : Brand.typeBody.opacity(0.8))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 Spacer(minLength: 4)
                 // Always laid out so showing/hiding the unsaved indicator
                 // never shifts sidebar label geometry.

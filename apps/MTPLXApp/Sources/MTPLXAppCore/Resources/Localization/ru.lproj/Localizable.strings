@@ -549,6 +549,7 @@
 "Executable path" = "Путь к исполняемому файлу";
 "exit %@" = "код выхода %@";
 "Expand %@" = "Развернуть %@";
+"Expand chat" = "Развернуть чат";
 "EXPECTED" = "ОЖИДАЛОСЬ";
 "expected %lld" = "ожидалось %lld";
 "External Client" = "Внешний клиент";
@@ -1561,7 +1562,7 @@
 "Use Codex in the terminal, powered by MTPLX." = "Используйте Codex в терминале на базе MTPLX.";
 "Use Folder" = "Использовать папку";
 "Use for Downloads" = "Использовать для загрузок";
-"Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools." = "Используйте Hermes Desktop на базе MTPLX: инструменты для терминала, файлов, веба, браузера и сообщений.";
+"Use Hermes Desktop, powered by MTPLX." = "Используйте Hermes Desktop на базе MTPLX.";
 "Use OpenCode Desktop, powered by MTPLX." = "Используйте OpenCode Desktop на базе MTPLX.";
 "Use Pi in the terminal." = "Используйте Pi в терминале.";
 "Use the Copy button to copy the full code." = "Используйте кнопку «Скопировать», чтобы скопировать весь код.";
@@ -1781,7 +1782,7 @@
 "OpenCode did not open" = "OpenCode не открылся";
 "Pi runs in the terminal you pick." = "Pi работает в выбранном терминале.";
 "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one." = "Общие с mtplx start: `mtplx clients` показывает их, `mtplx config set pi_opens_in Ghostty` меняет один.";
-"Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools." = "Hermes в терминале на MTPLX с инструментами для файлов, веба, браузера и сообщений.";
+"Use Hermes in the terminal, powered by MTPLX." = "Используйте Hermes в терминале на базе MTPLX.";
 "Use OpenCode in the terminal, powered by MTPLX." = "OpenCode в терминале на MTPLX.";
 "Where clients open" = "Где открываются клиенты";
 "could not open OpenCode automatically: %@" = "не удалось автоматически открыть OpenCode: %@";

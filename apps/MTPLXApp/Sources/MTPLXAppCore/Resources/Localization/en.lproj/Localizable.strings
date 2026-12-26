@@ -551,6 +551,7 @@
 "Executable path" = "Executable path";
 "exit %@" = "exit %@";
 "Expand %@" = "Expand %@";
+"Expand chat" = "Expand chat";
 "EXPECTED" = "EXPECTED";
 "expected %lld" = "expected %lld";
 "External Client" = "External Client";
@@ -1561,7 +1562,7 @@
 "Use Codex in the terminal, powered by MTPLX." = "Use Codex in the terminal, powered by MTPLX.";
 "Use Folder" = "Use Folder";
 "Use for Downloads" = "Use for Downloads";
-"Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools." = "Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools.";
+"Use Hermes Desktop, powered by MTPLX." = "Use Hermes Desktop, powered by MTPLX.";
 "Use OpenCode Desktop, powered by MTPLX." = "Use OpenCode Desktop, powered by MTPLX.";
 "Use Pi in the terminal." = "Use Pi in the terminal.";
 "Use the Copy button to copy the full code." = "Use the Copy button to copy the full code.";
@@ -1781,7 +1782,7 @@
 "OpenCode did not open" = "OpenCode did not open";
 "Pi runs in the terminal you pick." = "Pi runs in the terminal you pick.";
 "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one." = "Shared with mtplx start: `mtplx clients` lists them, `mtplx config set pi_opens_in Ghostty` changes one.";
-"Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools." = "Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools.";
+"Use Hermes in the terminal, powered by MTPLX." = "Use Hermes in the terminal, powered by MTPLX.";
 "Use OpenCode in the terminal, powered by MTPLX." = "Use OpenCode in the terminal, powered by MTPLX.";
 "Where clients open" = "Where clients open";
 "could not open OpenCode automatically: %@" = "could not open OpenCode automatically: %@";

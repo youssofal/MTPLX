@@ -80,8 +80,8 @@ public enum LaunchTarget: String, Codable, CaseIterable, Identifiable, Sendable 
                 : tr("Use OpenCode Desktop, powered by MTPLX.")
         case .hermes:
             return ClientOpenings.currentSurface(.hermes) == ClientOpenings.terminalChoice
-                ? tr("Use Hermes in the terminal, powered by MTPLX, with file, web, browser and messaging tools.")
-                : tr("Use Hermes Desktop, powered by MTPLX: terminal, file, web, browser, and messaging tools.")
+                ? tr("Use Hermes in the terminal, powered by MTPLX.")
+                : tr("Use Hermes Desktop, powered by MTPLX.")
         case .claudeCode:
             // The terminal by default; MTPLX's own copy of the Claude app
             // when picked in Settings (ClientOpenings), experimental.
