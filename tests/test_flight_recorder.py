@@ -725,7 +725,10 @@ def test_memory_overlap_global_cadence_idle_stop_and_privacy(tmp_path):
         by_rid = {i["rid"]: i for i in overlap["active"]}
         assert by_rid["r3"]["phase"] == "prefill" and by_rid["r3"]["ctx"] == 30_000
         assert by_rid["r1"]["phase"] == "decode" and by_rid["r1"]["ctx"] > 10_000
-        assert 2 <= calls["n"] <= 5  # global cap, never 3x users
+        # One cadence for all three users: no two samples closer than the
+        # interval, however long a busy Mac took for the loop above.
+        samples, elapsed = calls["n"], time.perf_counter() - t0
+        assert 2 <= samples <= elapsed / interval_s + 1
 
         raw = json.dumps(overlap)
         for forbidden in ("SENSITIVE_SES_999", "secret_user", "SECRET_PROMPT", "SECRET_COMP", "SECRET_REASON", "sk-secret-123", "SECRET_TAIL"):
