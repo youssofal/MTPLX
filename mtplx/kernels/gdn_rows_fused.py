@@ -256,9 +256,12 @@ inline float gdn_rows_decay(float a_log, T a, T dt_bias) {
     return GdnRowsExp()(scaled);
 }
 
-// Pure Metal 3.1 (C++14) template dispatch: S <= 8 keeps k/q in registers for
-// peak reuse; S = 9..16 streams k/q from threadgroup SRAM per step instead of
-// pinning 72..128 FP32 registers per thread (exact same arithmetic order).
+// Pure Metal 3.1 (C++14) template dispatch: S <= 6 keeps k/q in registers for
+// peak reuse; S = 7..16 streams k/q from threadgroup SRAM per step instead of
+// pinning 56..128 FP32 registers per thread (exact same arithmetic order).
+// Timed in pairs on an M5 Max, as itself and with the kernels of M3 and M1: held
+// in registers 7 and 8 rows took 1.4 to 2.6 times as long, streamed 5 and 6 rows
+// take a tenth longer.
 template <typename T, typename StT, int S, int HD, int NSG, bool CacheKQ>
 struct GdnDeltaRecurrence {
     static inline void run(
@@ -493,7 +496,7 @@ _SOURCE = r"""
 
     // ---- delta recurrence: a simdgroup owns state rows sg, sg + NSG, ...;
     //      a lane owns four consecutive key columns of each ----
-    GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 8)>::run(
+    GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 6)>::run(
         hv, sg, lane, DS, dstate, dstate_out, qn, kn, vn, outv, decay, beta);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -648,7 +651,7 @@ _SOURCE_STOCK_CONV = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // ---- delta recurrence (identical arithmetic order to _SOURCE) ----
-    GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 8)>::run(
+    GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 6)>::run(
         bhv, sg, lane, DS, dstate, dstate_out, qn, kn, vn, outv, decay, beta);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -15,7 +15,9 @@ def test_gdn_rows_stock_conv_msl_contract_and_tg_footprint():
     assert "metal::fma(" in src
     assert "metal::precise::rsqrt(total + 1e-6f)" in src
     assert "q_scale * (T)(vals[j] * inv)" in src
-    assert "GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 8)>::run(" in src
+    # From 7 rows on keys and queries are read at every row: held in registers the launch took up to 2.6 times as long.
+    for source in (src, gdn_rows_fused._SOURCE):
+        assert "GdnDeltaRecurrence<T, StT, S, HD, NSG, (S <= 6)>::run(" in source
     # Original S <= 6 fused conv source must remain completely intact.
     assert "metal::precise::divide(acc, 1.0f + metal::precise::exp(-acc))" in gdn_rows_fused._SOURCE
     assert gdn_rows_fused.threadgroup_memory_bytes(16, 128) < 32 * 1024
