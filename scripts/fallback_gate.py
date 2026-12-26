@@ -35,7 +35,7 @@ import time
 import zlib
 from pathlib import Path
 
-STEPS = ("chat", "second-turn", "other-script", "tool", "tool-loop", "picture", "long-8k", "long-30k", "keep", "kept", "copy", "agents", "stop")
+STEPS = ("long-answer", "chat", "second-turn", "other-script", "tool", "tool-loop", "picture", "long-8k", "long-30k", "keep", "kept", "copy", "agents", "stop")
 
 # What the app's command builder sets for its chat and coding clients.
 APP_ENV = {
@@ -157,6 +157,8 @@ def session(client: Client, args: argparse.Namespace, picked: tuple[str, ...], s
             steps.append({"step": step, **{k: turn[k] for k in ("sent", "end", "first_s", "gap_ms", "finish")}})
         return turn
 
+    if "long-answer" in picked:  # with --settle 0 the server was never idle: the sizes this chat grows through are the start's to prove
+        ask("long-answer", "long", [user("Write a story of about 4,000 words about a lighthouse keeper and a storm.")], 5500)
     if "chat" in picked or "second-turn" in picked:
         talk = [user("Explain in about 150 words why the sky is blue and sunsets are red.")]
         turn = ask("chat", "chat", talk, 256)
