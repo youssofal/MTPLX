@@ -599,6 +599,16 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         displayCommand: String,
         timeout: TimeInterval = 900
     ) throws -> String {
+        // The command a quit stops looks like one that failed. The next one,
+        // the repair with `venv --clear` most of all, would run after the app
+        // is gone.
+        guard !AppQuitChildren.shared.isQuitting else {
+            throw MTPLXRuntimeBootstrapperError.commandFailed(
+                command: displayCommand,
+                exitCode: -3,
+                output: "MTPLX was quit"
+            )
+        }
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -652,15 +662,12 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         guard process.terminationStatus == 0 else {
             throw MTPLXRuntimeBootstrapperError.commandFailed(
                 command: displayCommand,
-                exitCode: AppQuitChildren.shared.didStop(process) ? Self.stoppedByQuit : process.terminationStatus,
+                exitCode: process.terminationStatus,
                 output: tail
             )
         }
         return tail
     }
-
-    /// The exit code reported for a command the app's quit ended.
-    private static let stoppedByQuit: Int32 = -3
 
     private func brewCommand(_ arguments: [String]) -> String {
         ("brew " + arguments.joined(separator: " "))
@@ -752,7 +759,7 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         // that.
         _ = try? run(
             executable: venvPython,
-            arguments: ["-m", "pip", "install", "--no-compile", "-U", "pip"],
+            arguments: ["-m", "pip", "install", "--no-compile", "--retries", "1", "-U", "pip"],
             displayCommand: "runtime python -m pip install -U pip"
         )
         let wheel = try selectedBundledRuntimeWheel(fallback: fallback, python: venvPython)
@@ -772,7 +779,6 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
                 failure = nil
                 break
             } catch {
-                if case MTPLXRuntimeBootstrapperError.commandFailed(_, Self.stoppedByQuit, _) = error { throw error }
                 Self.logger.error("Dependencies not installed: \(error.localizedDescription, privacy: .private)")
                 failure = error
             }
@@ -842,9 +848,10 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             }
         case .importFailed(let failure):
             let os = ProcessInfo.processInfo.operatingSystemVersion
-            if !Self.importFailsOnThisMacOS(os) {
-                // No rebuild fixes a macOS that cannot load MLX; everywhere
-                // else the next Retry must not reuse this venv.
+            if !Self.importFailsOnThisMacOS(os), !AppQuitChildren.shared.isQuitting {
+                // No rebuild fixes a macOS that cannot load MLX, and a check
+                // the quit stopped says nothing; everywhere else the next
+                // Retry must not reuse this venv.
                 Self.requestRuntimeImportRebuild(environment: environment)
             }
             throw MTPLXRuntimeBootstrapperError.bundledRuntimeUnusable(

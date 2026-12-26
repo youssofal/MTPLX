@@ -63,6 +63,7 @@ final class AppTerminationCoordinator {
     /// MTPLX was opened again. True when that called a waiting quit off.
     func reopen() -> Bool {
         guard isQuitting else { return false }
+        AppQuitChildren.shared.quitWasCalledOff()
         isQuitting = false
         end = nil
         showMenuBarItem?(true)

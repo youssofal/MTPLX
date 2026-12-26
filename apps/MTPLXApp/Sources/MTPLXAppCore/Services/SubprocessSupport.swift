@@ -180,7 +180,7 @@ public final class AppQuitChildren: @unchecked Sendable {
 
     private let lock = NSLock()
     private var processes: [Process] = []
-    private var stopped: [Process] = []
+    private var quitting = false
 
     public init() {}
 
@@ -193,9 +193,12 @@ public final class AppQuitChildren: @unchecked Sendable {
         }
     }
 
-    /// Whether a quit ended `process`, as against a failure of its own.
-    func didStop(_ process: Process) -> Bool {
-        lock.withLock { stopped.contains { $0 === process } }
+    /// From the start of a quit until it is called off.
+    var isQuitting: Bool { lock.withLock { quitting } }
+
+    /// The app was opened again while it was quitting, and stays.
+    public func quitWasCalledOff() {
+        lock.withLock { quitting = false }
     }
 
     /// Stops every tracked child and returns once they have exited: SIGINT
@@ -207,8 +210,8 @@ public final class AppQuitChildren: @unchecked Sendable {
         terminateGrace: TimeInterval = 2
     ) async {
         let running = lock.withLock {
-            stopped = processes.filter(\.isRunning)
-            return stopped
+            quitting = true
+            return processes.filter(\.isRunning)
         }
         guard !running.isEmpty else { return }
         running.forEach { $0.interrupt() }

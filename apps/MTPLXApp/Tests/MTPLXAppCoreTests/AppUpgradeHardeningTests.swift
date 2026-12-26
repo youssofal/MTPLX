@@ -327,22 +327,56 @@ final class AppUpgradeHardeningTests: XCTestCase {
         }
     }
 
-    func testAnInstallStoppedByQuitIsNotStartedAgain() async throws {
-        let (fixture, _) = try makeFixtureWithTestedVersions()
-        let loading = fixture.home.appendingPathComponent("loading")
-        try Data(#"case "$*" in *" -c "*) : > '\#(loading.path)'; exec sleep 60;; esac"#.utf8).write(to: fixture.pipRule)
+    // MARK: - A quit ends an install, whatever step it is in
+
+    /// Installs, quits the app once `started` exists, and expects the install to end there.
+    private func quit(during fixture: RuntimeFixture, once started: URL) async throws {
         let install = Task.detached {
             try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
         }
-        while !FileManager.default.fileExists(atPath: loading.path) {
+        while !FileManager.default.fileExists(atPath: started.path) {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-
         await AppQuitChildren.shared.stopAll()
-
         let result = await install.result
+        AppQuitChildren.shared.quitWasCalledOff()
         XCTAssertThrowsError(try result.get())
+    }
+
+    func testAnInstallStoppedByQuitIsNotStartedAgain() async throws {
+        let (fixture, _) = try makeFixtureWithTestedVersions()
+        let started = fixture.home.appendingPathComponent("started")
+        try Data(#"case "$*" in *" -c "*) : > '\#(started.path)'; exec sleep 60;; esac"#.utf8).write(to: fixture.pipRule)
+
+        try await quit(during: fixture, once: started)
+
         XCTAssertEqual(pipInvocations(fixture).count, 2, "\(pipInvocations(fixture))")
+    }
+
+    func testAQuitWhilePipRenewsItselfEndsTheInstall() async throws {
+        let (fixture, _) = try makeFixtureWithTestedVersions()
+        let started = fixture.home.appendingPathComponent("started")
+        try Data(#"case "$*" in *" -U pip") : > '\#(started.path)'; exec sleep 60;; esac"#.utf8).write(to: fixture.pipRule)
+
+        try await quit(during: fixture, once: started)
+
+        XCTAssertEqual(pipInvocations(fixture).count, 1, "\(pipInvocations(fixture))")
+    }
+
+    func testAQuitInTheFirstStepLeavesTheOwnersEnvironment() async throws {
+        let fixture = try makeRuntimeFixture()
+        _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
+        try Data("wheel-B".utf8).write(to: fixture.wheel)
+        let started = fixture.home.appendingPathComponent("started")
+        let python = URL(fileURLWithPath: try XCTUnwrap(fixture.environment["MTPLX_APP_PYTHON_PATH"]))
+        let script = try String(contentsOf: python, encoding: .utf8).dropFirst("#!/bin/sh\n".count)
+        let slow = #"case "$*" in "-m venv --clear"*) ;; "-m venv "*) : > '\#(started.path)'; exec sleep 60;; esac"#
+        try makeExecutable(python, "#!/bin/sh\n\(slow)\n\(script)")
+
+        try await quit(during: fixture, once: started)
+
+        XCTAssertEqual(clearRebuilds(fixture), 0, "the quit emptied the owner's environment")
+        XCTAssertFalse(MTPLXRuntimeBootstrapper.runtimeImportRebuildRequested(environment: fixture.environment))
     }
 
     func testTheInstallLockSitsBesideTheVenvAndIsReleasedOnReturn() throws {
