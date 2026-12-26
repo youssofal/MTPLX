@@ -102,8 +102,10 @@ def test_no_round_of_a_group_leaves_the_engine_and_the_words_stay_the_same(monke
 
     # Chats of different lengths that end one after the other: groups of four, three and two, then one alone.
     law = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0)
+    words = cfg["vocab_size"]  # the model has so few: a number behind them reads memory that belongs to something else
     asked = [
-        batch.InklingBatchRequest(str(i), tuple(range(1, 40 + 130 * i)), 12 + 9 * i, law, seed=5 + i, stop_token_ids=frozenset())
+        batch.InklingBatchRequest(
+            str(i), tuple(1 + n % (words - 1) for n in range(39 + 130 * i)), 12 + 9 * i, law, seed=5 + i, stop_token_ids=frozenset())
         for i in range(4)
     ]
     answers = batch.generate_batch(rt, asked)
