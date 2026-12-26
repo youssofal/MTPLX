@@ -180,8 +180,14 @@ if [[ -n "$PILLAR_QA_RUNNER" && ! -x "$PILLAR_QA_RUNNER" ]]; then
   echo "error: pillar lifecycle runner is not executable: $PILLAR_QA_RUNNER" >&2
   exit 1
 fi
+# An environment left from an older release has no engine for this tree, and
+# the suite would skip every engine test and still read green. With
+# INKLING_TEST_ENGINE such a skip is a failure (tests/conftest.py).
+echo "Release gate: this tree's packages and engine"
+MTPLX_REQUIRE_NATIVE=1 uv pip install --quiet --python "$ROOT/.venv/bin/python" -e "$ROOT[server,dev]"
+TEST_ENGINE="$(ls "$ROOT"/mtplx/_engine"$("$ROOT/.venv/bin/python" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')")"
 echo "Release gate: pytest"
-(cd "$ROOT" && MTPLX_THERMALFORGE_FORBID_LIVE=1 "$ROOT/.venv/bin/python" -m pytest -q -rs)
+(cd "$ROOT" && INKLING_TEST_ENGINE="$TEST_ENGINE" MTPLX_THERMALFORGE_FORBID_LIVE=1 "$ROOT/.venv/bin/python" -m pytest -q -rs)
 echo "Release gate: swift test"
 # With a home folder of their own: these tests write settings and diagnostics.
 TEST_HOME="$OUT_ROOT/test-home"
