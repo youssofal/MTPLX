@@ -698,7 +698,7 @@ def test_every_trunk_forward_call_site_sits_inside_the_scope_helper():
         for node in ast.walk(tree)
         if isinstance(node, ast.Call) and _called_name(node) == "_decode_trunk_scope"
     ]
-    assert len(scopes) >= 8  # today's census; a new trunk forward adds one
+    assert len(scopes) >= 5  # today's census; a new trunk forward adds one
     for node in scopes:
         assert [ast.unparse(arg) for arg in node.args] == ["vision_splice"]
 

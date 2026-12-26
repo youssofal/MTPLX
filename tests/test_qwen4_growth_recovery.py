@@ -43,7 +43,11 @@ def test_interrupted_growth_returns_the_prompt_lease(tiny, lane, error):
 
 
 def _copy_turn(session, *, failure=None, max_tokens=100):
-    """Force real copied rounds across a dense bank's capacity boundary."""
+    """Force real copied rounds across a dense bank's capacity boundary.
+
+    ``failure``: "refusal", the memory plan has no more room from the first copy on, for no round; "wide refusal",
+    it has none for the copies alone; "allocation", macOS refuses one growth halfway.
+    """
     streamed, reservations, copied, allocations = [], [], [], []
 
     def force_copy(patch):
@@ -59,6 +63,10 @@ def _copy_turn(session, *, failure=None, max_tokens=100):
                 reservations.append(kwargs["window_tokens"])
                 if failure == "refusal":
                     bank.capacity_plan.admit_growth = lambda need: False
+                elif failure == "wide refusal":
+                    with patch.context() as once:
+                        once.setattr(bank.capacity_plan, "admit_growth", lambda need: False)
+                        return real_reserve(bank, cache, **kwargs)
             return real_reserve(bank, cache, **kwargs)
 
         if failure == "allocation":
@@ -91,12 +99,13 @@ def test_refused_copy_keeps_the_stream_and_next_turn(tiny, lane, failure, compil
 
     ended = _copy_turn(session, failure=failure)
     stop = ended.stats.memory_stop
-    assert stop is not None and stop["reason"] == "fixed_m4_growth_refused"
-    assert stop["completion_tokens"] == len(ended.tokens)
-    assert 0 < len(ended.tokens) < 100
-    assert any("memory_stop" in event for event in ended.stats.events)
-    if failure == "allocation":
-        assert "Unable to allocate" in stop["allocation_error"]
+    if failure == "allocation":  # it was the copy that was too wide: the answer goes on with the drafts' own rounds
+        assert stop is None and len(ended.tokens) == 100
+    else:  # no room for those either
+        assert stop is not None and stop["reason"] == "fixed_m4_growth_refused"
+        assert stop["completion_tokens"] == len(ended.tokens)
+        assert 0 < len(ended.tokens) < 100
+        assert any("memory_stop" in event for event in ended.stats.events)
     committed = list(session.tokens)
     lease = session.bank.longest_prefix(committed)
     assert lease is not None and _cache_kv_offset(lease.cache_ref) == len(committed)
@@ -110,7 +119,7 @@ def test_refused_copy_keeps_the_stream_and_next_turn(tiny, lane, failure, compil
     assert len(after.tokens) == 24
 
 
-def test_copy_refusal_commits_the_same_prefix_as_a_normal_stop(tiny, lane):
+def test_an_answer_that_memory_ends_commits_the_same_prefix_as_a_normal_stop(tiny, lane):
     lane.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", "16384")
     lane.setenv("MTPLX_CONTEXT_COPY", "1")
     lane.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")
@@ -119,7 +128,7 @@ def test_copy_refusal_commits_the_same_prefix_as_a_normal_stop(tiny, lane):
     for session in (refused, reference):
         session.turn(_walk()[:-2], max_tokens=8)
     ended = _copy_turn(refused, failure="refusal")
-    normal = _copy_turn(reference, max_tokens=len(ended.tokens))
+    normal = _copy_turn(reference, failure="wide refusal", max_tokens=len(ended.tokens))
     assert normal.stats.memory_stop is None
     _same_turn(ended, normal)
     _same_turn(refused.turn([9, 10, 11, 12]), reference.turn([9, 10, 11, 12]))

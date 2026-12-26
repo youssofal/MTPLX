@@ -12,8 +12,9 @@ def force(patch, walk, *, rows=(9, 25, 17, 4), broken=True):
     """The answer writes ``walk``: every round that has room for it copies the next words, ``rows`` in turns.
 
     The check runs and is read as always, and then the odds say the walk's own words, so all of a copy
-    stands. With ``broken`` every second one has a wrong word in its middle: half of it stands, and the walk's
-    word comes in its place. Returns the copied rounds as they come: rows, and the odds the check was read with.
+    stands, and a round that drafts writes the walk's next word. With ``broken`` every second copy has a wrong
+    word in its middle: half of it stands, and the walk's word comes in its place. Returns the copied rounds as
+    they come: rows, and the odds the check was read with.
     """
 
     rounds, turn = [], {"at": 0, "copied": ()}
@@ -25,10 +26,15 @@ def force(patch, walk, *, rows=(9, 25, 17, 4), broken=True):
             widths = [*rows[len(rounds) % len(rows):], *rows[: len(rounds) % len(rows)]]
             self._rows = next((r for r in widths if r <= room), 0)
             words = list(walk[len(tokens) : len(tokens) + self._rows - 1]) if self._rows else []
-            if broken and len(rounds) % 2:
+            if words and broken and len(rounds) % 2:
                 words[len(words) // 2] ^= 1
+            self._draft = words
             turn.update(at=len(tokens), copied=words)
             return words
+
+        def cut(self, words, sizes=()):
+            turn["copied"] = super().cut(words, sizes)
+            return turn["copied"]
 
     def primary(*args, **kwargs):
         token, distribution = real_sample(*args, **kwargs)
@@ -36,9 +42,8 @@ def force(patch, walk, *, rows=(9, 25, 17, 4), broken=True):
 
     def read(bank, verify_logits, accept_logits, target_logits, n, config):
         odds = real_read(bank, verify_logits, accept_logits, target_logits, n, config)
-        if not turn["copied"]:
-            return odds
-        rounds.append((len(turn["copied"]) + 1, odds.token_ids.copy(), odds.probs.copy()))
+        if turn["copied"]:
+            rounds.append((len(turn["copied"]) + 1, odds.token_ids.copy(), odds.probs.copy()))
         written = np.asarray(walk[turn["at"] : turn["at"] + n])[:, None]
         return BatchedSparseDistributions(written, np.ones(written.shape), vocab_size=odds.vocab_size)
 
@@ -63,9 +68,10 @@ def once(patch, words):
     patch.setattr(copied_rounds, "CopiedRounds", Once)
 
 
-def offer(patch, words, *, every=1, times=None):
-    """Every so many rounds the answer is offered ``words(n)``, a copy of n words that fills the widest round there is
-    room for; no more than ``times`` of them. Returns the rooms the lane was asked for, as they come."""
+def offer(patch, words, *, first=1, every=1, times=None):
+    """From its ``first`` round on, every so many rounds, an answer is offered ``words(n)``: a copy of n words that
+    fills the widest round there is room for, ``times`` of them at most. Returns the rooms the lane was asked for,
+    as they come."""
 
     asked = []
 
@@ -73,7 +79,8 @@ def offer(patch, words, *, every=1, times=None):
         def next(self, tokens, room, checks):
             super().next(tokens, room, checks)
             asked.append(room)
-            now = len(asked) % every == 0 and (times is None or len(asked) <= times * every)
+            turn, between = divmod(self.asked - first, every)
+            now = turn >= 0 and not between and (times is None or turn < times)
             self._rows = max((rows for rows in self.widths if rows <= room), default=0) if now else 0
             self._draft = words(self._rows - 1) if self._rows else ()
             return self._draft

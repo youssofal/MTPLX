@@ -513,7 +513,7 @@ def test_copied_text_keeps_to_the_widths_the_server_proves(tmp_path, monkeypatch
     assert widths(walked) == ready and native_report(walked)["programs_live"] == len(ready)
     # (No draft step for a head this small, so the walk cannot call the drafted rounds proved. The copied ones have none.)
     assert not [pair for pair in invented.walk.unproved if pair[1] < 0]
-    rooms = copied_walk.offer(monkeypatch, prompt, every=2)
+    rooms = copied_walk.offer(monkeypatch, prompt, first=2, every=2)
     met = set()
     for seed in range(3):
         answer = _answer(rt, sampler=sampler, seed=seed, max_tokens=300)
@@ -558,7 +558,7 @@ def test_an_answer_goes_from_one_size_to_the_next_and_meets_no_other(tmp_path, m
         return out
 
     monkeypatch.setattr(graphbank.CompiledVerifyBank, "forward_ar_capture", note)
-    copied_walk.offer(monkeypatch, prompt, every=3)
+    copied_walk.offer(monkeypatch, prompt, first=3, every=3)
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
     for seed in range(3):
         met.clear()

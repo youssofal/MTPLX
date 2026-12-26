@@ -111,7 +111,7 @@ def _generate(
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
     if copy_streak:
-        # Every second round copies the prompt's first words, which the tiny random model rejects.
+        # The first and every second round copy the prompt's first words, which the tiny random model rejects.
         copied_walk.offer(monkeypatch, lambda words: prompt[:words], every=2)
     sampler = SamplerConfig(temperature=0.0) if greedy else SamplerConfig(
         temperature=0.6, top_p=0.95, top_k=20

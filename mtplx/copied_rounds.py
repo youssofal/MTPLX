@@ -48,8 +48,9 @@ def ladder(
     ``tensor_units`` (M5) the steps are 16 and 64 rows for a wide model (27B) and 8, 32 and 128 for others.
 
     ``greedy``: at temperature 0 a copy must change no word, so a copied round only has a size whose rows
-    round as the model's ordinary rounds do. The Qwen models' check gives up to eight rows the bits of a
-    one-row step then (``row_stable_verify``); the others keep to the sizes their own drafts take.
+    round as the model's ordinary rounds do. The dense Qwen models' check gives up to eight rows the bits of a
+    one-row step then (``row_stable_verify``). The others keep to the sizes their own drafts take: with experts
+    ("routed") the products are sorted from 64 picks on, eight rows of the 35B-A3B, and round differently.
     ``widest``: the most rows this runtime's check takes.
     """
 
@@ -68,7 +69,7 @@ def ladder(
     else:
         rungs = {own: 0.85, 8: 1.2, 32: 1.9, 128: 3.8}
     if greedy:
-        widest = {"nano": own, "gemma": own, "flash": 4, "inkling": 16 if tensor_units else 8}.get(family, 8)
+        widest = {"nano": own, "gemma": own, "routed": own, "flash": 4, "inkling": 16 if tensor_units else 8}.get(family, 8)
     return {rows: cost for rows, cost in rungs.items() if widest is None or rows <= widest}
 
 

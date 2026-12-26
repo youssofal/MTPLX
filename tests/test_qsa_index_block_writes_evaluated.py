@@ -420,7 +420,7 @@ def _generate(
     max_tokens: int,
     env: dict[str, str] | None = None,
     *,
-    expect_stop: bool = False,
+    stop: int | None = None,
 ):
     from mtplx.qwen4_fixed_verify import install_qwen4_fixed_verify_route
     from mtplx.sampling import SamplerConfig
@@ -452,11 +452,11 @@ def _generate(
         mtp_cache_policy="persistent",
         mtp_history_policy="committed",
         verify_strategy="batched",
-        stop_token_ids=set(),
+        stop_token_ids=set() if stop is None else {stop},
         capture_final_state=True,
     )
     assert out.final_state is not None
-    if expect_stop:
+    if stop is not None:
         assert out.finish_reason == "stop" and 0 < len(out.tokens) < max_tokens
     else:
         assert len(out.tokens) == max_tokens
@@ -492,27 +492,17 @@ def _copy_streak(
     max_tokens: int,
     *,
     lazy_history: bool = True,
-    stop_after_copy_rounds: int | None = None,
+    stop: int | None = None,
 ):
     """A generation whose first three rounds copy the prompt's first words.
 
     The tiny random model rejects them, so the three run back to back, each
     keeping one row for the draft history, which the head reads when it drafts
     again. Records the pending work of the draft history's keys as each append
-    starts.
+    starts, and the tokens written when the three were through.
     """
 
-    asked = copied_walk.offer(monkeypatch, lambda words: _PROMPT[:words], times=3)
-    if stop_after_copy_rounds is not None:
-        stop_token: int | None = None
-
-        def stop_on_nth_copy(token: int, _stops: set[int]) -> bool:
-            nonlocal stop_token
-            if len(asked) >= stop_after_copy_rounds and stop_token is None:
-                stop_token = int(token)
-            return stop_token is not None and int(token) == stop_token
-
-        monkeypatch.setattr(generation, "_is_stop", stop_on_nth_copy)
+    rooms = copied_walk.offer(monkeypatch, lambda words: _PROMPT[:words], times=3)
     at_append: list[int] = []
     original = generation._append_mtp_history
 
@@ -533,13 +523,13 @@ def _copy_streak(
             "MTPLX_FAMILY_CAPTURE_COMMIT": "1",
             "MTPLX_LAZY_MTP_HISTORY_APPEND": "1" if lazy_history else "0",
         },
-        expect_stop=stop_after_copy_rounds is not None,
+        stop=stop,
     )
-    return out, at_append
+    return out, at_append, [max_tokens - room for room in rooms[3:4]]
 
 
 def test_history_appends_no_draft_reads_never_stack(tiny_pack, monkeypatch):
-    out, at_append = _copy_streak(tiny_pack, monkeypatch, max_tokens=40)
+    out, at_append, _ = _copy_streak(tiny_pack, monkeypatch, max_tokens=40)
     assert out.stats.context_copy_rounds == 3
     assert out.stats.drafted_tokens > 0
     # Each copy round appended on top of the previous round's unread append,
@@ -552,13 +542,15 @@ def test_history_appends_no_draft_reads_never_stack(tiny_pack, monkeypatch):
 def test_a_generation_ending_in_a_copy_streak_leaves_no_pending_history(
     tiny_pack, monkeypatch
 ):
-    # Keep max_tokens large enough for the compiled copy-window ladder (min
-    # width 9) so all three copy rounds run on the shipped compiled lane, then
-    # end via a real stop token at the end of the third copy round before any
-    # draft forward can read the committed MTP history.
-    out, at_append = _copy_streak(
-        tiny_pack, monkeypatch, max_tokens=40, stop_after_copy_rounds=3
-    )
+    # Keep max_tokens large enough for the compiled copy windows, so all three
+    # copy rounds run on the shipped compiled lane, then end at a real stop
+    # token, the word behind the third, before any draft forward can read the
+    # committed MTP history.
+    whole, _, (written,) = _copy_streak(tiny_pack, monkeypatch, max_tokens=40)
+    stop = whole.tokens[written - 1]
+    assert stop not in whole.tokens[: written - 1]
+    out, at_append, _ = _copy_streak(tiny_pack, monkeypatch, max_tokens=40, stop=stop)
+    assert list(out.tokens) == list(whole.tokens[:written])
     assert out.stats.context_copy_rounds == 3
     assert out.stats.drafted_tokens == 0
     assert at_append and max(at_append) == 0, at_append
@@ -577,9 +569,9 @@ def test_a_generation_decodes_the_same_tokens_without_the_dependency(tiny_pack, 
 
 
 def test_evaluating_unread_appends_changes_no_token(tiny_pack, monkeypatch):
-    lazy, _ = _copy_streak(tiny_pack, monkeypatch, max_tokens=40)
+    lazy, *_ = _copy_streak(tiny_pack, monkeypatch, max_tokens=40)
     # Evaluating every append where it is made is the reference order.
-    eager, _ = _copy_streak(
+    eager, *_ = _copy_streak(
         tiny_pack, monkeypatch, max_tokens=40, lazy_history=False
     )
     assert lazy.stats.context_copy_rounds == eager.stats.context_copy_rounds == 3

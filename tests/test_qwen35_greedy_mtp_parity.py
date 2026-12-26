@@ -376,9 +376,10 @@ def test_compile_keys_separate_row_stable_verify_routes() -> None:
     src_mtpk = inspect.getsource(generation.generate_mtpk)
     assert "row_stable_verify(sampler.temperature <= 0)" in src_mtpk
     assert "greedy=sampler.temperature <= 0" in src_mtpk
-    for family in ("dense", "routed", "flash"):
+    # With eight experts a word, eight rows are 64 picks: the library sorts those and rounds them differently.
+    for family, most in (("dense", 8), ("routed", 4), ("flash", 4)):
         for tensor_units in (False, True):
-            assert max(copied_rounds.ladder(family, 4, tensor_units=tensor_units, greedy=True)) <= 8
+            assert max(copied_rounds.ladder(family, 4, tensor_units=tensor_units, greedy=True)) <= most
 
 
 class _MiniKVCache:
