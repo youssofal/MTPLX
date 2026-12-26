@@ -41,6 +41,10 @@ _F_NOCACHE = 48
 DEFAULT_READ_THREADS = 8
 # A blob larger than twice this is read as several ranges in parallel.
 READ_RANGE_BYTES = 4 * 1024 * 1024
+# A long chat is thousands of small files, and handing them to the threads one
+# by one took as long as reading them. A thread gets a run of them, and more than
+# one run, so that one the Mac holds up does not hold up the others.
+RUNS_PER_THREAD = 4
 # How often a caller waiting on the read pool gets its ``waiting`` callback.
 WAIT_TICK_S = 0.02
 
@@ -163,22 +167,28 @@ def write_file(path: Path, raw: bytes | bytearray | memoryview) -> None:
 
 
 def _read_range(path: Path, view: memoryview, offset: int, file_nbytes: int) -> None:
-    with open(path, "rb", buffering=0) as handle:
-        size = os.fstat(handle.fileno()).st_size
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        size = os.fstat(fd).st_size
         if size != file_nbytes:
             raise ValueError(
                 f"SSD blob size mismatch for {path}: {size} bytes on disk, "
                 f"{file_nbytes} expected"
             )
-        bypass_page_cache(handle.fileno(), "read")
-        if offset:
-            handle.seek(offset)
+        bypass_page_cache(fd, "read")
         while view:
-            count = handle.readinto(view)
+            count = os.preadv(fd, [view], offset)
             if not count:
                 raise ValueError(f"SSD blob {path} ended early at offset {offset}")
             view = view[count:]
             offset += count
+    finally:
+        os.close(fd)
+
+
+def _read_run(tasks: list[tuple[Path, memoryview, int, int]]) -> None:
+    for task in tasks:
+        _read_range(*task)
 
 
 def _executor(workers: int) -> ThreadPoolExecutor:
@@ -232,7 +242,11 @@ def read_into_many(
             if waiting is not None:
                 waiting()
         return
-    futures = [_executor(workers).submit(_read_range, *task) for task in tasks]
+    run = -(-len(tasks) // (RUNS_PER_THREAD * workers))
+    futures = [
+        _executor(workers).submit(_read_run, tasks[first : first + run])
+        for first in range(0, len(tasks), run)
+    ]
     if waiting is not None:
         pending = set(futures)
         while pending:

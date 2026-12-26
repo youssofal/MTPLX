@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,21 @@ def test_reads_every_file_into_its_slice_of_one_buffer(tmp_path):
         offset += len(data)
     blob_io.read_into_many(items)
     assert bytes(buffer) == b"".join(data for _, data in blobs)
+
+
+def test_the_small_files_of_a_long_chat_are_handed_out_in_runs(tmp_path, monkeypatch):
+    """A chat of 60,000 tokens is 7,500 of them. One task each took as long as reading them."""
+
+    files = [(tmp_path / f"{number}.bin", os.urandom(97 + number % 5)) for number in range(1000)]
+    for path, data in files:
+        path.write_bytes(data)
+    pool, handed = blob_io._executor(blob_io.read_threads()), []
+    counting = SimpleNamespace(submit=lambda work, *what: (handed.append(what), pool.submit(work, *what))[1])
+    monkeypatch.setattr(blob_io, "_executor", lambda _: counting)
+    views = [blob_io.allocate(len(data)) for _, data in files]
+    blob_io.read_into_many((path, view) for (path, _), view in zip(files, views))
+    assert [bytes(view) for view in views] == [data for _, data in files]
+    assert blob_io.read_threads() <= len(handed) <= 4 * blob_io.read_threads()
 
 
 def test_large_blob_is_read_as_parallel_ranges(tmp_path, monkeypatch):

@@ -4825,7 +4825,7 @@ class SessionBankColdTier:
         return blobs, missing_bytes
 
     def _blob_path(self, digest: str) -> Path:
-        return self.base_dir / "blobs" / digest[:2] / f"{digest}.bin"
+        return Path(f"{self.base_dir}/blobs/{digest[:2]}/{digest}.bin")  # asked thousands of times for a long chat
 
     def _write_blob(self, digest: str, raw: bytes) -> bool:
         path = self._blob_path(digest)
