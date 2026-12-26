@@ -60,6 +60,15 @@ def test_both_classifier_stages_are_detected(stage):
     assert _is_classifier(_classifier(stage)) is True
 
 
+@pytest.mark.parametrize("max_tokens", [64, 8192])
+def test_a_check_that_says_thinking_is_disabled_is_detected(max_tokens):
+    """claude-cli 2.1.358, both stages, as sent for claude-sonnet-5: with
+    thinking on, the first one's 64 tokens ended before the verdict."""
+
+    request = _classifier(2, model="claude-sonnet-5", max_tokens=max_tokens, thinking={"type": "disabled"})
+    assert _is_classifier(request) is True
+
+
 def test_empty_tools_list_still_counts_as_classifier_request():
     assert _is_classifier(_classifier(tools=[])) is True
 

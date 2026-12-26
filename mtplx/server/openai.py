@@ -10997,14 +10997,19 @@ def _claude_code_auto_mode_classifier(
 
     The classifier wants a verdict and is written for a model without extended
     thinking: it sends no ``thinking`` field, which on the Anthropic API means
-    thinking off, while this server thinks by default. Thinking first pushed
-    the verdict past Claude Code's classifier deadline (#669). Turning thinking
-    off changes generation, so only the classifier's exact shape matches:
-    Claude Code's billing block, a system prompt that begins with the
-    classifier's first sentence, no tools, no stream, and no thinking choice of
-    the client's own.
+    thinking off, or, when it names claude-sonnet-5, ``disabled`` (claude-cli
+    2.1.358), while this server thinks by default. Thinking first pushed the
+    verdict past Claude Code's classifier deadline (#669), and past the 64
+    tokens 2.1.358 allows for it. Turning thinking off changes generation, so
+    only the classifier's exact shape matches: Claude Code's billing block, a
+    system prompt that begins with the classifier's first sentence, no tools,
+    no stream, and no wish of the client's own to think.
     """
-    if request.tools or request.stream or request.thinking is not None:
+    no_thinking = (
+        request.thinking is None
+        or _anthropic_thinking_to_enable_thinking(request.thinking) is False
+    )
+    if request.tools or request.stream or not no_thinking:
         return False
     if not system_text.startswith(_CLAUDE_CODE_CLASSIFIER_SYSTEM_START):
         return False
