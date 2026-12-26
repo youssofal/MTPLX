@@ -8,6 +8,8 @@ on disk, the real page pool, and rows that spell their tokens.
 
 from __future__ import annotations
 
+import errno
+import threading
 import time
 
 import mlx.core as mx
@@ -179,6 +181,36 @@ def test_a_chat_the_disk_has_no_room_for_is_tried_once(ssd, monkeypatch):
     entry = agents.held()[-1]
     _rounds(agents, until=lambda: entry.save_refused)
     assert agents.bank._next_to_save(set()) is None
+
+
+@pytest.mark.parametrize("the_disk", ["takes them", "is full at the third"])
+def test_the_pieces_of_a_chat_are_written_side_by_side(ssd, monkeypatch, the_disk):
+    """A long chat is thousands of small files. One after the other, a chat of 88,000 tokens needed twelve seconds, and a
+    Mac that is critically short of memory waits for ten."""
+
+    agents, under_way = ssd(), threading.Barrier(4)
+    longest = agents.turns(2)[-1]
+    tier, write, pieces = agents.bank.cold_tier, agents.bank.cold_tier._write_blob, []
+
+    def beside_three_others(digest, raw):
+        pieces.append(digest)
+        if (number := len(pieces)) <= 4:
+            under_way.wait(5)
+        if the_disk != "takes them" and number == 3:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(digest, raw)
+
+    monkeypatch.setattr(tier, "_write_blob", beside_three_others)
+    _waited(agents)
+    entry = agents.held()[-1]
+    if the_disk == "takes them":
+        _rounds(agents)
+        _comes_back_from_the_ssd(ssd, longest)
+    else:
+        _rounds(agents, until=lambda: entry.save_refused)
+        assert not under_way.broken and not tier.stats()["entries"] and tier.stats()["write_failures"] == 1
+        assert _spells((again := agents.restore(longest + [5])).cache, again.mtp_history_cache, longest)
+    assert not tier._inflight_blob_hashes and not tier._inflight_entry_dirs
 
 
 def test_an_engine_that_falls_idle_finishes_the_save_by_itself(ssd):

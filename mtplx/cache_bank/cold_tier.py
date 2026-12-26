@@ -20,7 +20,9 @@ import threading
 import time
 import weakref
 import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -769,9 +771,15 @@ def _rotating_layer_indices(meta_states: Any) -> frozenset[int]:
 _SPILL_RESUMED_BLOB_YIELD_EVERY = 16
 
 
-class _WriteThroughTensors(dict):
+#: Threads that hash and write the pieces of a chat that is saved beside other work. A piece is a small file: it waits
+#: for the file system and for Python, hardly for the disk.
+_PIECE_WRITERS = 4
+
+
+class _WriteThroughTensors:
     """Module-scope TreeCodec sink: each tensor's bytes go straight to a blob
-    file (or dedupe against one) and are dropped, never retained.
+    file (or dedupe against one) and are dropped, never retained. With a
+    ``pool``, up to two per thread are under way at once.
 
     Kept at module scope (never a function-local class) so Python's __class__
     closure cell cannot participate in a reference cycle that pins KV snapshots
@@ -787,8 +795,10 @@ class _WriteThroughTensors(dict):
         written_state: dict[str, int],
         claimed_digests: set[str],
         should_abort: Callable[[], bool] | None,
+        pool: ThreadPoolExecutor | None,
     ) -> None:
-        super().__init__()
+        self._pool, self._claiming = pool, threading.Lock()
+        self._under_way: deque[tuple[str, int, Future[tuple[str, bool]], Callable[[], None]]] = deque()
         self._tier: SessionBankColdTier | None = tier
         self._tensor_blobs: dict[str, dict[str, Any]] | None = tensor_blobs
         self._written_was_new: dict[str, bool] | None = written_was_new
@@ -797,6 +807,8 @@ class _WriteThroughTensors(dict):
         self._should_abort = should_abort
 
     def release_transient_refs(self) -> None:
+        self._under_way.clear()
+        self._pool = None
         self._tier = None
         self._tensor_blobs = None
         self._written_was_new = None
@@ -804,7 +816,9 @@ class _WriteThroughTensors(dict):
         self._claimed_digests = None
         self._should_abort = None
 
-    def __setitem__(self, name: str, raw: bytes) -> None:  # noqa: N804
+    def write(self, name: str, raw: bytes, written: Callable[[], None]) -> None:
+        """Write ``raw`` or find it there, then call ``written`` on this thread."""
+
         # Abort, never wait (2026-08-29). This sink runs on the single
         # model-owner thread (spill_entry runs on the idle lane), and
         # foreground_busy counts QUEUED work: busy on the encode path means
@@ -821,24 +835,44 @@ class _WriteThroughTensors(dict):
         assert tier is not None
         if tier._stop.is_set():
             raise ColdEncodeInterrupted()
+        if self._pool is None:
+            self._record(name, len(raw), self._hash_and_write(raw), written)
+            return
+        self.settle(leave=2 * _PIECE_WRITERS - 1)
+        self._under_way.append((name, len(raw), self._pool.submit(self._hash_and_write, raw), written))
+
+    def settle(self, *, leave: int = 0) -> None:
+        """Wait for the pieces under way, oldest first, until ``leave`` are left. Raises what a write raised."""
+
+        while len(self._under_way) > leave:
+            name, nbytes, job, written = self._under_way.popleft()
+            self._record(name, nbytes, job.result(), written)
+
+    def _hash_and_write(self, raw: bytes) -> tuple[str, bool]:
+        tier, claimed = self._tier, self._claimed_digests
+        assert tier is not None and claimed is not None
         digest = hashlib.sha256(raw).hexdigest()
+        # Claim the digest before the blob exists on disk so orphan cleanup
+        # can never take it between write and manifest installation.
+        with self._claiming:
+            if digest not in claimed:
+                claimed.add(digest)
+                tier._claim_inflight(digests={digest})
+        return digest, bool(tier._write_blob(digest, raw))
+
+    def _record(self, name: str, nbytes: int, outcome: tuple[str, bool], written: Callable[[], None]) -> None:
         assert self._tensor_blobs is not None
         assert self._written_was_new is not None
         assert self._written_state is not None
-        assert self._claimed_digests is not None
-        self._tensor_blobs[name] = {"sha256": digest, "nbytes": len(raw)}
-        self._written_state["logical"] += len(raw)
-        # Claim the digest before the blob exists on disk so orphan cleanup
-        # can never take it between write and manifest installation.
-        if digest not in self._claimed_digests:
-            self._claimed_digests.add(digest)
-            tier._claim_inflight(digests={digest})
-        was_new = tier._write_blob(digest, raw)
-        self._written_was_new[name] = bool(was_new)
+        digest, was_new = outcome
+        self._tensor_blobs[name] = {"sha256": digest, "nbytes": nbytes}
+        self._written_was_new[name] = was_new
+        self._written_state["logical"] += nbytes
         if was_new:
-            self._written_state["physical"] += len(raw)
+            self._written_state["physical"] += nbytes
         else:
             self._written_state["deduped_hits"] += 1
+        written()
 
 
 class _ResumableSpillCodec(TreeCodec):
@@ -1209,8 +1243,7 @@ class _ResumableSpillCodec(TreeCodec):
                 out_spec["seq_axis"] = int(seq_axis)
             return out_spec
         raw = self._tensor_bytes(value, shape)
-        self.tensors[name] = raw
-        self._record_written_blob(name, dtype, shape_key, None, None)
+        self.tensors.write(name, raw, partial(self._record_written_blob, name, dtype, shape_key, None, None))
         self._check_abort()
         out_spec = {
             "kind": "tensor",
@@ -1282,14 +1315,18 @@ class _ResumableSpillCodec(TreeCodec):
             slices[axis] = slice(start, end)
             chunk = value[tuple(slices)]
             raw = self._materialize("block", chunk)
-            self.tensors[name] = raw
-            self._record_written_blob(
+            self.tensors.write(
                 name,
-                dtype,
-                shape_key,
-                int(start),
-                int(end),
-                block_cache_key=block_cache_key,
+                raw,
+                partial(
+                    self._record_written_blob,
+                    name,
+                    dtype,
+                    shape_key,
+                    int(start),
+                    int(end),
+                    block_cache_key=block_cache_key,
+                ),
             )
             self._check_abort()
             total += len(raw)
@@ -2214,6 +2251,9 @@ class SessionBankColdTier:
             should_abort=should_abort,
             on_unit=self._observe_encode_unit,
         )
+        # On the model's thread a waiting request stops the write after the
+        # piece under way: one at a time there.
+        pool = None if gpu_work else ThreadPoolExecutor(_PIECE_WRITERS, "mtplx-chat-save-piece")
         write_sink: _WriteThroughTensors | None = _WriteThroughTensors(
             tier=self,
             tensor_blobs=tensor_blobs,
@@ -2221,6 +2261,7 @@ class SessionBankColdTier:
             written_state=written_state,
             claimed_digests=claimed_digests,
             should_abort=should_abort,
+            pool=pool,
         )
         codec.tensors = write_sink
         try:
@@ -2238,6 +2279,7 @@ class SessionBankColdTier:
                 pinned_preamble=bool(getattr(entry, "pinned_preamble", False)),
                 boundary_aux_state=getattr(entry, "boundary_aux_state", None),
             )
+            write_sink.settle()
         except ColdEncodeInterrupted:
             if prior_checkpoint or current_checkpoint:
                 merged = dict(prior_checkpoint)
@@ -2262,6 +2304,8 @@ class SessionBankColdTier:
             )
             return False
         finally:
+            if pool is not None:
+                pool.shutdown()  # waits: nothing of this chat is written once its claims are gone
             if codec is not None:
                 codec.release_transient_refs()
             if write_sink is not None:
