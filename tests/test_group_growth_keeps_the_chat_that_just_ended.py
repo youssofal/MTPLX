@@ -157,6 +157,24 @@ def test_a_newcomer_waits_while_the_chat_is_saved_between_the_rounds(desk: Any) 
     assert desk.resident() == {"needs no longer go"}
 
 
+def test_an_answer_that_has_to_grow_is_not_held_up_by_the_save_under_way(desk: Any) -> None:
+    """The save's writer waits for this very thread to hand it the chat's next rows."""
+
+    chat = desk.save("waits for its helpers", 100, at=1_000.0)
+    drv, slots = desk.driver("first helper")
+    desk.short_by(drv, 500)
+    assert drv.growth_fits(GROWTH, _slot("second helper", 0)) is False
+    desk.bank.save_between_rounds(set)
+    save, end = desk.bank._chat_save, time.monotonic() + 60
+    while not save.waits:
+        assert time.monotonic() < end
+        time.sleep(0.0005)
+    assert drv.growth_fits(GROWTH, slots[1]) is True
+    assert desk.resident() == set() and desk.bank.entry_is_durable(chat)
+    desk.bank.save_between_rounds(set)  # the next round tells the writer that the chat is gone
+    assert save.join(60) and save.error is None
+
+
 def test_the_used_up_state_of_a_running_turn_is_not_written(desk: Any) -> None:
     used_up = desk.save("writing", 100, at=1_000.0)
     desk.save("just ended", 200, at=1_060.0)
