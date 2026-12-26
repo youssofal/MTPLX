@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from mtplx.opencode import (
+    OPENCODE_CLI_INSTALL_HINT,
     OPENCODE_INJECTED_OUTPUT_CAP,
     OPENCODE_INJECTED_QWEN_TEMPERATURE,
     OPENCODE_INJECTED_QWEN_TOP_P,
@@ -32,6 +33,13 @@ def test_opencode_injected_output_cap_matches_client_wire_truth():
     # = 32000. The 32_768 guess never matched, so the strip was a no-op and
     # five marathon generations truncated mid-think.
     assert OPENCODE_INJECTED_OUTPUT_CAP == 32_000
+
+
+def test_the_app_and_the_command_line_name_the_same_opencode():
+    # `opencode-ai` stopped at 1.19.6; version 2 is published under another name.
+    source = Path(__file__).parents[1] / "apps/MTPLXApp/Sources/MTPLXAppCore/Services/OpenCodeIntegration.swift"
+    assert OPENCODE_CLI_INSTALL_HINT == "npm install -g @opencode/cli"
+    assert f"not installed: {OPENCODE_CLI_INSTALL_HINT}\"" in source.read_text()
 
 
 def test_opencode_model_ref_uses_provider_namespace():

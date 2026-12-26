@@ -2166,7 +2166,7 @@ public struct OpenCodeIntegration: Sendable {
             "#!/bin/zsh",
             "cd \(quote(PiIntegration.resolvedWorkspacePath(configuration: configuration))) || exit 1",
             "command -v opencode >/dev/null 2>&1 || { print -r -- "
-                + quote("OpenCode for the terminal is not installed: npm install -g opencode-ai")
+                + quote("OpenCode for the terminal is not installed: npm install -g @opencode/cli")
                 + "; exit 127; }",
             "exec opencode --model \(quote(reference))",
         ].joined(separator: "\n") + "\n"

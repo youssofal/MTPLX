@@ -474,7 +474,7 @@ public struct HermesInstallStatus: Equatable, Sendable {
             integrationSummaries: [],
             warnings: [],
             detail: tr("Hermes is not on PATH."),
-            updateCommand: "pip install -U hermes-agent[web,pty]"
+            updateCommand: "curl -fsSL https://hermesagent.com/install.sh | bash"
         )
     }
 

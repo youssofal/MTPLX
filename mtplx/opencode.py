@@ -27,7 +27,7 @@ from mtplx import client_opening
 from mtplx.jsonc import load_config_file
 
 OPENCODE_PROVIDER_ID = "mtplx"
-OPENCODE_CLI_INSTALL_HINT = "npm install -g opencode-ai"
+OPENCODE_CLI_INSTALL_HINT = "npm install -g @opencode/cli"
 OPENCODE_NPM_PACKAGE = "@ai-sdk/openai-compatible"
 OPENCODE_DEFAULT_CONTEXT_WINDOW = 262_144
 OPENCODE_DEFAULT_CHUNK_TIMEOUT_MS = 900_000
