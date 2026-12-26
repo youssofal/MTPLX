@@ -262,6 +262,30 @@ def test_admin_cache_clear_invokes_reclaim_host_caches_and_returns_report(monkey
     }
 
 
+def test_admin_cache_clear_lets_go_of_the_beginnings_agents_shared():
+    """The beginning several agents have in common is kept in a store of its own, which "Clear" did not know: 0.4 GB
+    of Qwen4 35B stayed after the last chat. One that a running agent reads stays."""
+
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from mtplx.batching.cow_prefix import CowPrefixStore, PrefixIdentityKey
+    from mtplx.server.openai import create_app
+    from test_server_openai import _fake_state
+
+    state, store = _fake_state(), CowPrefixStore()
+    left, read = (
+        PrefixIdentityKey(token_prefix_hash=name, prefix_tokens=256, execution_profile_digest="p") for name in ("left", "read")
+    )
+    for beginning in (left, read):
+        store.publish(beginning, [object()], bytes_per_page_override=1024)
+    lease, state.v3_cow_prefix_store = store.acquire_lease(read, slot_id=1), store
+
+    answer = TestClient(create_app(state)).post("/admin/cache/clear").json()
+    assert answer["shared_beginnings_bytes"] == 1024
+    assert store.lookup(left) is None and store.lookup(read) is not None
+    lease.release()
+
+
 def test_admin_cache_clear_reclaims_safely_for_non_runtime_mock_state(monkeypatch):
     pytest.importorskip("fastapi")
     from pathlib import Path

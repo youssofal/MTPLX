@@ -68923,6 +68923,10 @@ def create_app(state: ServerState) -> FastAPI:
             cleared = {"cleared": cleared}
         if quiesced is not None:
             cleared["quiesced"] = quiesced
+        # The beginning that several agents share has a store of its own: 0.4 GB for each on Qwen4 35B.
+        beginnings = getattr(state, "v3_cow_prefix_store", None)
+        if beginnings is not None:
+            cleared["shared_beginnings_bytes"] = beginnings.evict_unreferenced()
         mlx_cleanup = _clear_mlx_cache_after_request(
             state,
             reason="admin_cache_clear",
