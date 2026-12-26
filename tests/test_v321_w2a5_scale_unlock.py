@@ -1408,17 +1408,19 @@ def test_w2a5_r2_cold_tier_retained_data_version_preserves_sqlite_locks_and_visi
             assert ct._manifest_observer_conn is None
 
     # 2) External cross-process & independent local commits + inode replacement (DELETE & WAL, 0 payload opens).
+    # Lookups run on this thread. The store's own disk scan reads payloads on another one, whenever it gets its turn.
     payload_opens: list[str] = []
+    owner_tid = threading.get_ident()
     real_open = builtins.open
     real_read_text = Path.read_text
 
     def _spy_open(file: Any, *args: Any, **kwargs: Any):
-        if str(file).endswith("payload.json"):
+        if threading.get_ident() == owner_tid and str(file).endswith("payload.json"):
             payload_opens.append(str(file))
         return real_open(file, *args, **kwargs)
 
     def _spy_read_text(self_p: Path, *args: Any, **kwargs: Any) -> str:
-        if self_p.name == "payload.json":
+        if threading.get_ident() == owner_tid and self_p.name == "payload.json":
             payload_opens.append(str(self_p))
         return real_read_text(self_p, *args, **kwargs)
 
