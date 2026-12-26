@@ -362,11 +362,33 @@ def test_set_switches_serve_the_prefill_phase_only(monkeypatch):
     assert np.array_equal(_bits(y), _bits(sw.down_proj(h, idx, sorted_indices=True)))
 
 
+@needs_tensor_units
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("bits, group", [(8, 64), (4, 64), (4, 32)])
+def test_from_four_rows_an_expert_both_products_are_the_librarys(bits, group, dtype):
+    """The floor of the affine tiles: from here on MLX multiplies sorted rows on the matrix units itself, in our steps."""
+
+    experts, k, n = 32, 512, 256
+    assert tiles.min_rows(experts) == 4 * experts and tiles.min_rows(1024) == tiles.min_rows() == 4096
+    keys = mx.random.split(mx.random.key(bits + group), 5)
+    w = mx.random.randint(0, 1 << 31, (experts, n, k * bits // 32), key=keys[0]).astype(mx.uint32) * 2 + 1
+    scales = (0.001 + 0.02 * mx.random.uniform(shape=(experts, n, k // group), key=keys[1])).astype(dtype)
+    biases = (-0.05 * mx.random.uniform(shape=scales.shape, key=keys[2])).astype(dtype)
+    for rows in (4 * experts, 4 * experts + 1, 200, 333, 1000):
+        idx = mx.sort((mx.random.uniform(shape=(rows,), key=mx.random.key(rows)) ** 2 * experts).astype(mx.uint32))
+        x = (mx.random.normal((rows, 1, k), key=keys[3]) * 2.0 ** mx.random.randint(-6, 4, (rows, 1, 1), key=keys[4])).astype(dtype)
+        want = mx.gather_qmm(x, w, scales, biases, rhs_indices=idx, transpose=True, group_size=group, bits=bits, sorted_indices=True)
+        gate, up = mx.split(want, 2, axis=-1)
+        how = dict(group_size=group, bits=bits, tiling=tiles.plan(rows, experts, paired=False, bits=bits))
+        assert np.array_equal(_bits(tiles._launch(x, None, w, scales, biases, idx, paired=False, **how)), _bits(want)), rows
+        assert np.array_equal(_bits(tiles._launch(x, None, w, scales, biases, idx, paired=True, **how)), _bits(nn.silu(gate) * up)), rows
+
+
 def test_below_the_row_floor_and_other_shapes_decline(monkeypatch):
     monkeypatch.setenv(tiles.ENV_DOWN, "1")
     monkeypatch.setenv(tiles.ENV_GATE_UP, "1")
     sw = _small_switch()
-    tokens = max(1, (tiles.min_rows() - 1) // 10)
+    tokens = max(1, (tiles.min_rows(64) - 1) // 10)
     tok, row_map, idx, _ = _routed(tokens, 64, 10, 256, seed=35)
     args = (sw.gu_weight, sw.gu_scales, sw.gu_biases, idx)
     assert tiles.gate_up(tok, row_map, *args, group_size=32, bits=4) is None

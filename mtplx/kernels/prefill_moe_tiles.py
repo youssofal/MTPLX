@@ -503,14 +503,21 @@ def _verify_wide_lut4_applies(
     return current_attention_phase() == "decode_verify" or in_wide_round()
 
 
-def min_rows(*, mode: str = "affine") -> int:
-    """The fewest routed rows a call needs (1 for ``lut4_lm``, shipped floor for affine)."""
+def min_rows(experts: int = 1024, *, mode: str = "affine") -> int:
+    """The fewest routed rows a call needs: 1 for ``lut4_lm``, which only we multiply.
+
+    MLX sums affine rows one by one below four rows an expert, in another order than any tile, so those stay its own.
+    From four rows on it uses the matrix units, with our steps and our bits, 1.2 to 2.7 times slower (512 tokens of the
+    35B's 8 bit experts, M5 Max). An MLX from 0.32.3 on tiles short runs itself, and other chips keep the floor they were
+    measured with."""
 
     if str(mode) == "lut4_lm":
         return 1
     from mtplx.kernels import moe_sorted_gather_nax
+    from mtplx.moe_sorted_gather import mlx_release_affected
 
-    return moe_sorted_gather_nax.min_rows()
+    floor = moe_sorted_gather_nax.min_rows()
+    return min(floor, 4 * int(experts)) if _path() == "tensor_units" and mlx_release_affected(mx.__version__) else floor
 
 
 def _parse_plan_env(env_name: str) -> Plan | None:
@@ -1710,9 +1717,11 @@ def _applies(x, w, scales, biases, idx, *, group_size, bits, mode, rows_of_x, up
     if idx is None or idx.ndim != 1 or idx.dtype != mx.uint32:
         return False
     rows = int(idx.shape[0])
-    if rows < min_rows(mode=m_str) or (rows_of_x is not None and int(x.shape[0]) != rows_of_x):
+    if rows_of_x is not None and int(x.shape[0]) != rows_of_x:
         return False
     if w.ndim != 3 or w.dtype != mx.uint32:
+        return False
+    if rows < min_rows(int(w.shape[0]), mode=m_str):
         return False
     n = int(w.shape[1])
     k = int(w.shape[2]) * 32 // int(bits)
