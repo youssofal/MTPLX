@@ -38237,6 +38237,8 @@ class _Qwen4BatchedExecutionDriver:
         self._slot_mtp_position_bases: dict[int, int] = {}
         # What a stream wrote plainly and its draft head has not read: (hidden state, token) in order.
         self._draft_gaps: dict[int, list[tuple[Any, int]]] = {}
+        # The prompt the bank saved for a stream, and whether it reads the group's pages yet.
+        self._saved_prompts: dict[int, tuple[Any, Callable[[], Any], bool]] = {}
         self._active_slot_ids: tuple[int, ...] = ()
         self._active_cache: list[Any] | None = None
         self._active_mtp_cache: list[Any] | None = None
@@ -41263,6 +41265,7 @@ class _Qwen4BatchedExecutionDriver:
             if self._slot_single_mtp_caches.pop(sid, None) is not None:
                 removed = True
             self._pending_retries.pop(sid, None)
+            self._saved_prompts.pop(sid, None)
             self._drop_draft_history_locked(sid)
             if self._leave_beside_locked((sid,), park=False):
                 removed = True
@@ -41847,7 +41850,12 @@ class _Qwen4BatchedExecutionDriver:
         histories stay in the page pools, held by reference, and the recurrent state goes to the GPU in
         one batch that nobody waits for."""
         from mtplx.batching.qwen4_mtp import ar_batch_bucket
-        from mtplx.models.qwen4_exp import drop_qwen4_batch_slots, extract_qwen4_slot_cache, start_cache_copies
+        from mtplx.models.qwen4_exp import (
+            bring_chats_home,
+            drop_qwen4_batch_slots,
+            extract_qwen4_slot_cache,
+            start_cache_copies,
+        )
 
         group, drafts, old_ids = self._active_cache, self._active_mtp_cache, self._active_slot_ids
         leaving = [
@@ -41886,18 +41894,34 @@ class _Qwen4BatchedExecutionDriver:
         if park and self._memory_is_short():
             # One stream writes on alone, on what a group that splits up is priced at: the others take
             # their rows out, a layer at a time, and the pools shrink to what stays.
+            for sid in rows:
+                bank, entry, _ = self._saved_prompts.pop(sid, (None, None, None))
+                if bank is not None and (entry := entry()) is not None:
+                    bank.let_go_of_pages(entry)
             for left, stays in ((group, kept), (drafts, kept_drafts)):
                 for idx in range(len(left or ())):
                     pool = stays[idx] if stays else left[idx]
                     left[idx] = None  # it holds the same buffers
-                    for chat in list(getattr(pool, "_held", ())):
-                        chat.bring_home(room=False)
+                    held = list(getattr(pool, "_held", ()))
+                    bring_chats_home([chat for chat in held if not pool.writes_on(chat)], room=False)
                     if stays and getattr(pool, "is_paged", False) and pool.shrink():
                         _release_allocator_pool()
         if not ids:
             self._resting_pools, self._resting_drafts = self._rest(group), self._rest(drafts)
         elif not park or self._active_cache_is_paged():
             self._sync_scheduler_layout_state(ids, is_paged=self._active_cache_is_paged())
+
+    def _keep_prompts_once(self) -> None:
+        """The rows of a prompt are in memory once while its answer is written: the saved prompt reads them in the
+        group's pages from the first round after its chat came in."""
+        for group, _, ids in self._groups():
+            for at, sid in enumerate(ids):
+                bank, entry, once = self._saved_prompts.get(sid, (None, None, True))
+                if once or not getattr(next((e for e in group if hasattr(e, "offsets")), None), "is_paged", False):
+                    continue
+                self._saved_prompts[sid] = bank, entry, True
+                if (entry := entry()) is not None:
+                    bank.rows_are_in_pages(entry, lambda layer, rows: group[layer].keep_prompt(at, rows, entry.prefix_len))
 
     def _end_row_locked(self, sid: int, slot: Any, *, save: bool) -> bool:
         """Let the others go on without a stream that ended. Returns whether its rows are there to save."""
@@ -43359,6 +43383,8 @@ class _Qwen4BatchedExecutionDriver:
                 gdn_boundaries=slot_state.extra.get("prompt_gdn_boundaries") or None,
             )
             commit_elapsed_s = max(0.0, time.perf_counter() - commit_started)
+            if bank_entry is not None and not finished and hasattr(bank, "rows_are_in_pages"):
+                self._saved_prompts[int(slot.slot_id)] = bank, weakref.ref(bank_entry), False
 
         prefix_payloads: Sequence[Any] | None = None
         prefix_aux = None
@@ -45964,6 +45990,7 @@ class _Qwen4BatchedExecutionDriver:
         del contexts
         with self._lock:
             self._trim_pools()
+            self._keep_prompts_once()
             # Whoever writes keeps its place in the group and new ones follow, in whatever order
             # the scheduler names them: then a join moves nobody else's rows.
             place = {sid: at for at, sid in enumerate(self._active_slot_ids)}
@@ -46257,6 +46284,7 @@ class _Qwen4BatchedExecutionDriver:
                         pass
             self._live_slots.pop(sid, None)
             self._pending_retries.pop(sid, None)
+            self._saved_prompts.pop(sid, None)
             self._release_donor_hold_for_slot(sid)
             self._drop_draft_history_locked(sid)
             slot_state.extra.clear()

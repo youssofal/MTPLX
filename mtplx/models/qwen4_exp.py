@@ -8213,6 +8213,39 @@ class PagedBatchedQSACache(BatchedQSACache):
     def free_pages(self) -> int:
         return len(self._free_pages) + self._pool_cap - self._pool_used
 
+    def writes_on(self, chat: HeldQSACache, paused: Sequence[Any] = ()) -> bool:
+        """Whether a stream here, or one that is ``paused``, has the rows of ``chat`` as well: then they stay, whatever
+        becomes of ``chat``. Any thread may ask."""
+
+        pids, full = chat.__dict__.get("_pids", ()), int(chat.kv.offset) // self.page_size
+        if not 0 < full <= len(pids):
+            return False
+        streams = (*self._slot_pages, *(p.__dict__.get("_pids", ()) for p in paused if isinstance(p, HeldQSACache)))
+        return any(len(pages) >= full and pages[full - 1] == pids[full - 1] for pages in streams)
+
+    def keep_prompt(self, slot_idx: int, saved: Sequence[Optional[mx.array]], rows: int) -> Optional[HeldQSACache]:
+        """The saved prompt of a stream that writes here, on the stream's own pages: its first ``rows`` rows, of which
+        ``saved`` is a second copy. The stream writes on in the last of those pages, so the saved prompt gets that one
+        as a copy. None when no page is free for it."""
+
+        full, rest = divmod(int(rows), self.page_size)
+        self._take_back_pages()
+        if self.offsets[slot_idx] < rows or (rest and not self.free_pages):
+            return None
+        chat = self.extract_slot(slot_idx, parked=True)
+        chat.trim(int(chat.kv.offset) - int(rows))
+        chat.pooled_len = min(chat.pooled_len, 0 if saved[3] is None else int(saved[3].shape[1]))
+        if rest:
+            last, stream = self._alloc_page(), chat._pids[-1]
+            for name, leaf in zip(("k_pages", "v_pages", "raw_pages", "pooled_pages"), saved):
+                if (pool := getattr(self, name)) is not None and leaf is not None:
+                    tail = leaf[0, ..., full * int(pool.shape[-2]) :, :]
+                    if tail.shape[-2]:
+                        _rows_into_pages(pool, [last], tail)
+            chat._pids = (*chat._pids[:-1], last)
+            self._release_page_ref(stream)
+        return chat
+
     def _in_the_way(self, pages: int, staying: Sequence[Any]) -> list[HeldQSACache]:
         """The chats that left and have to take rows of their own for ``pages`` to be free, the longest gone first.
         None when there is room, or when the pool would grow by fewer pages than they take along."""
@@ -8223,7 +8256,8 @@ class PagedBatchedQSACache(BatchedQSACache):
         step = _bucket_pool_cap(self._pool_used - len(self._free_pages) + pages) - self._pool_cap
         moving, refs = [], Counter()
         chats: dict[HeldQSACache, list[HeldQSACache]] = {}  # the saved states of a chat, under its longest one
-        for state, chat in _longest_states(c for c in list(self._held) if not any(c is s for s in staying)).items():
+        left = (c for c in list(self._held) if not any(c is s for s in staying) and not self.writes_on(c, staying))
+        for state, chat in _longest_states(left).items():
             chats.setdefault(chat, []).append(state)
         for chat, states in sorted(chats.items(), key=lambda item: min(state._since for state in item[1])):
             if len(chat._pids) > step:

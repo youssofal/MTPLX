@@ -2632,6 +2632,8 @@ class HistoryRows:
     of that chat the bank holds (``SessionBank._hold_rows_once``)."""
 
     nbytes: int
+    payer: int = 0  # the id of the entry that is charged for them
+    in_pages: int = 0  # the part of them in the pages an answer is written in
 
 
 @dataclass
@@ -2808,7 +2810,9 @@ class SessionBankEntry:
         live cache it pins until a restore takes the reference, and what it
         owns outright after that. The refused snapshot's size is the floor for
         a live lease whose cache objects cannot report their allocation.
-        What several states of one chat hold together counts once.
+        What several states of one chat hold together counts once, and rows
+        that the chat's running answer has in its group's pages not at all:
+        they stay when this entry goes.
         """
 
         if not self.live_ref_only:
@@ -2820,7 +2824,17 @@ class SessionBankEntry:
                 int(self.lease_pinned_nbytes) + int(self.lease_aux_nbytes),
                 int(self.oversized_nbytes),
             )
+        if self.rows is not None and self.rows.payer == id(self) and self._chat_writes_on():
+            held -= int(self.rows.in_pages)
         return max(0, held - int(self.shared_nbytes))
+
+    def _chat_writes_on(self) -> bool:
+        """Whether a running answer goes on in the very pages this state reads. Any thread may ask."""
+
+        layers = (self.cache_ref if self.live_ref_only else self.cache_snapshot.states) or ()
+        layer = layers[self.attention_layers[0]] if layers and self.attention_layers else None
+        pool = getattr(layer, "__dict__", {}).get("_pool")
+        return pool is not None and pool.writes_on(layer)
 
     def release_live_refs(self) -> None:
         """Drop the references to the live caches (eviction, clear).
@@ -10372,12 +10386,67 @@ class SessionBank:
             ]
             if len(draft) != len(own_draft) or any(state is None for state in draft):
                 draft = []  # a draft history that restarted keeps its own rows
-            self._read_rows_from(entry, head, rows, draft)
+            self._read_rows_from(entry, head.rows, rows, draft)
+
+    def rows_are_in_pages(
+        self, entry: SessionBankEntry, keep: Callable[[int, Any], Any | None]
+    ) -> bool:
+        """The answer to ``entry``'s prompt is being written, and the prompt's
+        rows are in the pages of its group too. The saved prompt, and every
+        older state that reads the same buffers, reads those pages from here
+        on, and the buffers go: five agents had each of their chats in memory
+        twice while they wrote, 11 GB on the 35B (26 December 2026).
+
+        ``keep(layer, rows)`` is the group's hold on one attention layer of
+        the prompt, or None when it has no page to spare. Then all stays.
+        """
+
+        if (
+            self._entries.get(entry.token_ids) is not entry
+            or entry.live_ref_only
+            or entry.rows is None
+            or entry.cache_snapshot_prefix_len is not None
+        ):
+            return False
+        holds: list[Any] = []
+        for index, state in zip(entry.attention_layers, _attention_states(entry)[0]):
+            plain = isinstance(state, (tuple, list)) and len(state) == 4 and state[2] is not None
+            hold = keep(index, state) if plain and _saved_rows(state) == entry.prefix_len else None
+            if hold is None:
+                return False
+            holds.append(hold)
+        if not holds:
+            return False
+        old, pages = entry.rows, _tree_nbytes(holds)
+        rows = HistoryRows(pages, payer=id(entry), in_pages=pages)
+        for state in [other for other in self._entries.values() if other.rows is old]:
+            own = _attention_states(state)[0]
+            theirs = holds if state is entry else [
+                _first_rows(hold, layer, entry.prefix_len, state.prefix_len) for hold, layer in zip(holds, own)
+            ]
+            if len(theirs) != len(holds) or any(layer is None for layer in theirs):
+                continue
+            # The draft history, one layer, stays in the buffer these states share already.
+            draft_nbytes = max(0, state.rows_nbytes - _tree_nbytes(own))
+            self._read_rows_from(state, rows, theirs, [])
+            state.rows_nbytes += draft_nbytes
+            if state is entry:
+                rows.nbytes += draft_nbytes
+        self._charge_shared_once(entry.session_id)
+        return True
+
+    def let_go_of_pages(self, entry: SessionBankEntry) -> None:
+        """Memory is short, and the chat that writes on from ``entry`` takes its
+        rows out of the group's pages. The states that read them there go, or
+        the pages would stay. The chat has everything and is saved at its end."""
+
+        for state in [other for other in self._entries.values() if other.rows is entry.rows]:
+            self._evict_entry(state, reason="memory_pressure", cancel_queued_persistence=True)
 
     @staticmethod
     def _read_rows_from(
         entry: SessionBankEntry,
-        head: SessionBankEntry,
+        shared: HistoryRows,
         rows: list[Any],
         draft: list[Any],
     ) -> None:
@@ -10413,7 +10482,7 @@ class SessionBank:
             entry.release_live_refs()
             # Pages are counted whole, and ``nbytes`` counts the rows alone.
             shared_nbytes = min(shared_nbytes, entry.rows_nbytes)
-        entry.rows, entry.rows_nbytes = head.rows, shared_nbytes
+        entry.rows, entry.rows_nbytes = shared, shared_nbytes
 
     def _charge_shared_once(self, session_id: str | None) -> None:
         """Charge what the states of one chat hold together to the newest of
@@ -10434,6 +10503,7 @@ class SessionBank:
                     shared += int(entry.rows_nbytes)
                 else:
                     charged.add(id(entry.rows))
+                    entry.rows.payer = id(entry)
                     shared -= max(0, int(entry.rows.nbytes) - int(entry.rows_nbytes))
             for record in entry.gdn_boundaries or ():
                 if id(record[1]) in charged:
