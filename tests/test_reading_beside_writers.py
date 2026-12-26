@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from mtplx.batching import layer_slices
+from mtplx.batching.admission import Qwen4PagedCapacity
 from mtplx.batching.layer_slices import LayerCosts, LayerSlices, PausedRead, current_slices, run_to_end, sliced_by
 from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import (
@@ -476,6 +477,41 @@ def test_when_more_chats_wait_than_write_they_get_most_of_the_gpu(_virtual_time)
     gaps = _gaps(gpu.round_ends["writer0"], arrived, _virtual_time())
     assert gaps[int(0.95 * (len(gaps) - 1))] <= 0.190 and gaps[-1] < 0.250
     assert sum(chat.tokens_generated for chat in writers) - wrote >= 4 * 10 * took  # everybody goes on
+
+
+def test_a_long_prompt_has_its_turn_in_a_stream_of_short_ones(_virtual_time):
+    """The same run: whoever had been served came back with a short tool result and went first again."""
+    gpu = Gpu(_virtual_time, tokens_per_s=2400.0)
+    gpu.round_s = lambda _writers: 0.060
+    sched = _scheduler(_virtual_time, gpu)
+    _chats_that_write(sched, 4)
+    long, started = _submit(sched, "long", 20_000, chat="long"), _virtual_time()
+    short, waited, n = [], [], 0
+    while long.first_token_s is None:
+        for slot in [s for s in short if s.first_token_s is not None]:
+            waited.append(slot.first_token_s - slot.submitted_s)
+            slot.cancel_event.set()  # it has its word, and the next one like it is there
+            short.remove(slot)
+        while len(short) < 5:
+            n += 1
+            short.append(_submit(sched, f"short{n}", 900, chat=f"short{n}"))
+        assert sched.step()
+    assert long.first_token_s - started <= 60.0  # it was 150
+    assert sum(waited[:20]) / 20 <= 8.0  # and until its turn comes the short ones go first
+
+
+@pytest.mark.parametrize("back", [{"tool_append": True}, {"_coalesced_prefix_tokens": 193}])
+def test_the_short_return_of_a_chat_goes_before_agents_that_have_waited_long(_virtual_time, back):
+    """His run of 25 December: its five agents had waited half a minute when the chat came back with 107 tokens."""
+    gpu = Gpu(_virtual_time)
+    sched = _scheduler(_virtual_time, gpu)
+    sched.qwen4_capacity = Qwen4PagedCapacity(bytes_per_row=2048, fixed_bytes=4096, budget_bytes=1 << 40, context_rows=8192)
+    agents = [_submit(sched, f"agent{i}", 900, agent="chat") for i in range(3)]
+    _virtual_time.advance(60.0)
+    chat = sched.submit(V3RequestSpec(request_id="chat", prompt_ids=[7] * 300, max_tokens=100, metadata={"session_id": "chat", **back}))
+    while chat.first_token_s is None:
+        assert sched.step()
+    assert all(agent.first_token_s is None for agent in agents)
 
 
 @pytest.mark.parametrize("writers", [1, 4])

@@ -130,6 +130,10 @@ _READ_PER_ROUND: float = 0.6
 #: of 30 ms, but no longer pause than agents have among themselves. With slow rounds a third of the GPU was left for
 #: them. They came back after 27 to 80 s, and the chat needs what they find.
 _READ_FOR_OWN_AGENTS: float = 1.5
+#: Short prompts go first, and with more agents than the Mac can serve there is always another short one: of 24, 17 had
+#: no first word after 80 s. So after this many seconds every further one counts as so many tokens less to read.
+_PATIENCE_S: float = 30.0
+_A_SECOND_OF_WAITING: int = 200
 #: A wide chunk. From this width on an M5 has the faster attention, at any depth.
 _WIDE_READ_TOKENS: int = 2048
 #: Beside writers, prompts share one chunk up to here. Past it they lose more by waiting for each
@@ -4491,6 +4495,8 @@ class V3ContinuousScheduler:
 
         The one being read has the least left of its equals, so prompts that start together are
         read one after the other. In turns all of them would start as late as the last one.
+        A long wait makes a prompt shorter, so no stream of short ones goes past it for ever. A chat
+        somebody watches that comes back with a few words still goes before every agent.
         """
         if self._draining is not None and self._draining in candidates:
             return self._draining
@@ -4503,20 +4509,30 @@ class V3ContinuousScheduler:
                 key=lambda s: ((self._eff_prio_locked(s) == top_prio) if mixed else False, s.submitted_s, s.slot_id),
             )
         chunk = min(self.config.prefill_chunk_tokens, _WIDE_READ_TOKENS)
+        now = self.clock()
 
-        def _score(slot: V3Slot) -> tuple[bool, int, int, tuple[int, int], float, int]:
+        def _left(slot: V3Slot) -> int:
+            if slot.warm_followup_hint and not slot.prefill_chunks_run and slot.known_uncached_tokens is None:
+                return 0  # Its chat is saved somewhere. The first step finds it and says how long it is.
+            return self._eff_rem_locked(slot)
+
+        short = self.config.short_prefill_fast_track_tokens
+        chat_returns = any(not s.agent and _left(s) <= short for s in candidates)
+
+        def _score(slot: V3Slot) -> tuple[bool, int, bool, tuple[int, int], int, float, int]:
             ssd_pending = bool(
                 isinstance(slot.metadata, Mapping) and slot.metadata.get("_ssd_prefetch_pending")
             )
-            prio = -self._eff_prio_locked(slot)
+            prio = -int(slot.priority)
             waiters = (
                 self.prefix_waiter.follower_count(slot.prefix_key)
                 if (slot.is_prefix_leader and not slot.prefix_published and slot.prefix_key is not None)
                 else 0
             )
-            eff_rem = self._eff_rem_locked(slot)
+            eff_rem = _left(slot)
             if waiters:  # What it reads for others counts for each of them.
                 eff_rem = min(eff_rem, max(0, slot.shared_prefix_tokens - slot.prompt_tokens_done) // (1 + waiters))
+            eff_rem -= int(_A_SECOND_OF_WAITING * max(0.0, now - slot.submitted_s - _PATIENCE_S))
             if self.qwen4_capacity is not None:
                 # Prompts that differ by a few tokens cost the same. They keep their arrival order.
                 rem_key = (
@@ -4526,7 +4542,8 @@ class V3ContinuousScheduler:
                 )
             else:
                 rem_key = (eff_rem, 0)
-            return (ssd_pending, prio, rem_key, 0 if waiters > 0 else 1, slot.submitted_s, slot.slot_id)
+            behind = chat_returns and bool(slot.agent)
+            return (ssd_pending, prio, behind, rem_key, 0 if waiters > 0 else 1, slot.submitted_s, slot.slot_id)
 
         return min(candidates, key=_score)
 
