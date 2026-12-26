@@ -43066,6 +43066,7 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.engine.contracts import StopReason
 
+        self.drop_table_rows(slot)
         stop_ids = self._resolve_stop_ids(slot)
         slot_state.extra["stop_token_ids"] = stop_ids
         vision = slot_state.extra.get("vision")
@@ -44634,6 +44635,13 @@ class _Qwen4BatchedExecutionDriver:
                     len(ids),
                 )
         return slot.table_rows or None
+
+    @staticmethod
+    def drop_table_rows(slot: Any) -> None:
+        """The prompt is read, or its client is gone. The scheduler keeps the last few thousand requests that ended."""
+        if getattr(slot, "table_rows", None):
+            slot.table_rows.close()
+        slot.table_rows = False
 
     def will_read_from(self, slot: Any, start: int) -> None:
         """``slot`` reads from ``start`` once it is its turn. By then its first table rows are there."""
@@ -46543,8 +46551,7 @@ class _ServerV3SchedulerHooks:
 
     def on_slot_released(self, slot: Any) -> bool:
         """Scheduler-facing slot release hook (wired for cancel/failure cleanup)."""
-        if getattr(slot, "table_rows", None):
-            slot.table_rows.close()
+        _Qwen4BatchedExecutionDriver.drop_table_rows(slot)
         slot_id = getattr(slot, "slot_id", None)
         if slot_id is None:
             return False

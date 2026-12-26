@@ -110,6 +110,19 @@ def test_the_writers_go_on_while_a_piece_waits_for_the_disk(model, monkeypatch):
     assert reader.error is None and len(reader.emitted_tokens) == 2
 
 
+@pytest.mark.parametrize("prompts", [1, 3])
+def test_a_request_that_ended_keeps_no_rows(model, monkeypatch, prompts):
+    """The scheduler keeps the last few thousand of them. Three prompts are read together, and never use theirs."""
+    monkeypatch.setattr(lookahead, "enabled", lambda: True)
+    monkeypatch.setattr(NGramEmbedding, "start_stage_overlap", lambda *a, **k: None)
+    machine = Machine(model, monkeypatch, width=2048)
+    machine.coordinator.will_read_from = machine.driver.will_read_from
+    slots = [machine.ask(f"a{i}", prompt(3 + i, 600), out=2) for i in range(prompts)]
+    machine.finish(*slots)
+    assert machine.forwards == [600 * prompts]
+    assert all(slot.error is None and not slot.table_rows for slot in slots)
+
+
 def test_text_that_repeats_itself_is_fetched_ahead_too(read, model, monkeypatch):
     """Half as many different rows as a part asks for, and the reader refuses it, because so few may be in a cache
     that only the model's own thread may use. Every other piece of his agents' prompts then waited 50 to 160 ms."""

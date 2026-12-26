@@ -69,6 +69,7 @@ class RowsAhead:
         self._forget(tuple(self._parts))
         for *_, rows in self._sources:
             rows.cancel()
+        self._piece, self._sources = (0, 0), []
 
     def ready(self, start: int, end: int) -> bool:
         """Whether the rows of the next piece are there. Nobody has to stand still until they are."""
@@ -95,6 +96,7 @@ class RowsAhead:
             yield
         finally:
             _ROWS_FOR_THIS_FORWARD.reset(token)
+            self._piece, self._sources = (0, 0), []
 
     def fetch_behind(self, forward: Generator[None, None, Any], end: int) -> Generator[None, None, Any]:
         """Run a forward that reads up to ``end``. Once it has its own rows, the next ones are fetched."""

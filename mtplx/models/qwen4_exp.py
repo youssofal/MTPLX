@@ -8110,7 +8110,7 @@ def _stable_pool_cap(needed: int, *, native_bucketed: bool = False) -> int:
     return cap
 
 
-# A pool gets at most this many pages early (about 3 GB on the 35B, four agents with 35,000 tokens), and
+# A pool gets at most this many pages early (3.6 GB on the 35B, four agents with 35,000 tokens), and
 # only as many as nobody has set aside for something else.
 _POOL_AHEAD_PAGES = 512
 
