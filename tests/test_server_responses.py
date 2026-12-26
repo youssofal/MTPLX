@@ -82,11 +82,11 @@ def test_representative_codex_default_converts_client_tools_then_rejects_web_onl
 def test_representative_codex_without_hosted_tool_reaches_inference_and_sdk_union(
     monkeypatch,
 ):
-    openai_sdk = pytest.importorskip("openai", minversion="2.52.0")
+    openai_sdk = pytest.importorskip("openai", minversion="3.76.1")
     from pydantic import TypeAdapter
     from openai.types.responses import Response, ResponseStreamEvent
 
-    assert openai_sdk.__version__ == "2.52.0"
+    assert openai_sdk.__version__ == "3.76.1"
     body = _without_hosted_tools(_fixture(DEFAULT_CODEX_FIXTURE))
     state = _fake_state()
     state.args.stats_footer = False
@@ -369,7 +369,7 @@ def test_parallel_namespace_continuation_uses_original_names_and_matching_output
 def test_namespace_stream_returns_official_namespace_qualified_output_item(
     monkeypatch,
 ):
-    openai_sdk = pytest.importorskip("openai", minversion="2.52.0")
+    openai_sdk = pytest.importorskip("openai", minversion="3.76.1")
     from pydantic import TypeAdapter
     from openai.types.responses import (
         Response,
@@ -380,7 +380,7 @@ def test_namespace_stream_returns_official_namespace_qualified_output_item(
         ResponseStreamEvent,
     )
 
-    assert openai_sdk.__version__ == "2.52.0"
+    assert openai_sdk.__version__ == "3.76.1"
     tools = [
         {
             "type": "namespace",
@@ -451,10 +451,10 @@ def test_namespace_stream_returns_official_namespace_qualified_output_item(
 def test_namespace_nonstream_restores_official_namespace_qualified_output_item(
     monkeypatch,
 ):
-    openai_sdk = pytest.importorskip("openai", minversion="2.52.0")
+    openai_sdk = pytest.importorskip("openai", minversion="3.76.1")
     from openai.types.responses import Response
 
-    assert openai_sdk.__version__ == "2.52.0"
+    assert openai_sdk.__version__ == "3.76.1"
     tools = [
         {
             "type": "namespace",
