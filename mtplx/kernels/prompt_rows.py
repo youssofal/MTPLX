@@ -8,9 +8,10 @@ that leaves 16 multiplying instructions among the 96 of its inner loop.  The oth
 weights (again for every 32 rows) and load both back, and two barriers every 32 inputs make the four wait for
 each other.
 
-Here one simdgroup holds 64 rows by 32 outputs in its registers and reads rows and weights where they lie.  64 of
-the 182 instructions of its loop multiply on the same M1, a weight is unpacked once for 64 rows, nothing is
-copied and nobody waits.
+Here one simdgroup holds 64 rows by 24 outputs in its registers and reads rows and weights where they lie.  48 of
+the 136 instructions of its loop multiply on the same M1, a weight is unpacked once for 64 rows, nothing is
+copied and nobody waits for another.  With 32 outputs the registers are full: the loop then cannot load ahead and
+waits for memory 20 times for 64 products, here 7 times for 48.
 
 The sums are the library's: its own 8 by 8 block product, over the inputs in ascending order, in 32 bits, rounded
 once at the end, on weights unpacked with its rounding.  So the bits are the same, and ``proven`` checks that on
@@ -40,8 +41,8 @@ log = logging.getLogger(__name__)
 
 CUT = "prompt_rows"
 _NAME = "mtplx_prompt_rows"
-#: One simdgroup's tile, in blocks of 8: 64 rows by 32 outputs.
-_ROW_BLOCKS, _COLUMN_BLOCKS = 8, 4
+#: One simdgroup's tile, in blocks of 8: 64 rows by 24 outputs.
+_ROW_BLOCKS, _COLUMN_BLOCKS = 8, 3
 _ROWS, _COLUMNS = 8 * _ROW_BLOCKS, 8 * _COLUMN_BLOCKS
 _LIBRARY_TILE = 32
 _BITS = (4, 8)
@@ -143,15 +144,16 @@ _SOURCE = r"""
     constexpr int C = COLUMN_BLOCKS;
     const int M = x_shape[0], K = x_shape[1], N = w_shape[0];
     const int row0 = int(threadgroup_position_in_grid.y) * 8 * F;
-    const size_t column0 = size_t(threadgroup_position_in_grid.x) * 8 * C;
+    const int column0 = int(threadgroup_position_in_grid.x) * 8 * C;
     const ushort2 at = ushort2(mtplx_prompt::Frag::get_coord(ushort(thread_index_in_simdgroup)));
     mtplx_prompt::Rows<T, F> row;
     #pragma unroll
     for (int f = 0; f < F; ++f) row.at[f] = x + size_t(min(row0 + 8 * f + int(at.y), M - 1)) * K + at.x;
     mtplx_prompt::Packs<T, T, C> pack;
+    size_t column[C];
     #pragma unroll
     for (int c = 0; c < C; ++c) {
-        const size_t n = column0 + 8 * c;
+        const size_t n = column[c] = min(column0 + 8 * c, N - 8);  // past the end the last block again, with the same sums
         pack.w[c] = reinterpret_cast<const device uint8_t*>(w) + n * (K * BITS / 8);
         pack.s[c] = scales + n * (K / GS);
         pack.b[c] = biases + n * (K / GS);
@@ -161,11 +163,11 @@ _SOURCE = r"""
     for (int f = 0; f < F; ++f) {
         const int r = row0 + 8 * f + int(at.y);
         if (r >= M) break;
-        device T* out = y + size_t(r) * N + column0 + at.x;
+        device T* out = y + size_t(r) * N + at.x;
         #pragma unroll
         for (int c = 0; c < C; ++c) {
-            out[8 * c] = static_cast<T>(acc[f][c].x);
-            out[8 * c + 1] = static_cast<T>(acc[f][c].y);
+            out[column[c]] = static_cast<T>(acc[f][c].x);
+            out[column[c] + 1] = static_cast<T>(acc[f][c].y);
         }
     }
 """
@@ -189,13 +191,13 @@ def _kernel():
 
 
 def product(x: mx.array, w: mx.array, scales: mx.array, biases: mx.array, *, bits: int, group: int) -> mx.array:
-    """``x @ W.T`` for contiguous rows ``x[M, K]`` and packed ``W[N, K]``, ``N`` a multiple of 32."""
+    """``x @ W.T`` for contiguous rows ``x[M, K]`` and packed ``W[N, K]``, ``N`` a multiple of 8."""
 
     rows, n = int(x.shape[0]), int(w.shape[0])
     return _kernel()(
         inputs=[x, w, scales, biases],
         template=[("T", x.dtype), ("BITS", bits), ("GS", group), ("ROW_BLOCKS", _ROW_BLOCKS), ("COLUMN_BLOCKS", _COLUMN_BLOCKS)],
-        grid=(32 * (n // _COLUMNS), -(-rows // _ROWS), 1),
+        grid=(32 * -(-n // _COLUMNS), -(-rows // _ROWS), 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(rows, n)],
         output_dtypes=[x.dtype],
@@ -291,7 +293,7 @@ def serves(rows: int, k: int, n: int, bits: int, group: int, dtype: mx.Dtype) ->
 
     return (
         rows > _LIBRARY_TILE and bits in _BITS and group in _GROUPS and dtype in _DTYPES
-        and k % max(group, _LIBRARY_TILE) == 0 and n % _COLUMNS == 0 and one_sum(rows, k, n, group)
+        and k % max(group, _LIBRARY_TILE) == 0 and n % _LIBRARY_TILE == 0 and one_sum(rows, k, n, group)
         and launch_cuts.requested(CUT) and proven(bits, group, dtype)
         and timed(bits, group, dtype)[1] < timed(bits, group, dtype)[0]
     )

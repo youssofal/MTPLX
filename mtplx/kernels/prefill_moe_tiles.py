@@ -1132,11 +1132,13 @@ _SOURCE = r"""
 """
 
 
-# The same tiles without tensor units, on the block product of ``prompt_rows``: one simdgroup owns up to 64 rows of one
-# expert by 32 weight rows, holds the sums in its registers and never waits.  Only the live blocks of 8 rows are
-# computed, because half of the experts a prompt uses hold 32 rows or fewer.  PAIR (gate/up with the activation): two
-# blocks of gate rows and the two of the matching up rows.  T, GS, BITS, KD, ND, UD, UOFF, OUTC, ED and MAPPED as above.
-_SIMD_ROWS = 64
+# The same tiles without tensor units, on the block product of ``prompt_rows``: one simdgroup owns up to 48 rows of one
+# expert by 32 weight rows, holds the sums in its registers and waits for no other.  Only the live blocks of 8 rows are
+# computed, because half of the experts a prompt uses hold 32 rows or fewer.  With 64 rows the registers of a real M1
+# are full: its loop cannot load ahead then, and waits for memory 21 times for 64 products instead of 5 times for 48.
+# PAIR (gate/up with the activation): two blocks of gate rows and the two of the matching up rows.  T, GS, BITS, KD, ND,
+# UD, UOFF, OUTC, ED and MAPPED as above.
+_SIMD_ROWS = 48
 _SIMD_COLUMNS = 32
 _SIMD_EXPERTS = r"""
 // Map is a template argument because Metal hands a list of fewer than 8 rows over as constant.
@@ -1186,8 +1188,8 @@ _SIMD_SOURCE = r"""
             hi = mid - 1;
         }
     }
-    const int row0 = row_start[lo] + (tile - tile_start[lo]) * 64;
-    const int live = min(64, row_start[lo + 1] - row0);
+    const int row0 = row_start[lo] + (tile - tile_start[lo]) * 48;
+    const int live = min(48, row_start[lo + 1] - row0);
     const int column0 = int(threadgroup_position_in_grid.x) * (PAIR ? 16 : 32);
     const ushort2 at = ushort2(mtplx_prompt::Frag::get_coord(ushort(thread_index_in_simdgroup)));
     mtplx_prompt::Packs<T, ST, C> pack;
@@ -1207,9 +1209,7 @@ _SIMD_SOURCE = r"""
         case 2: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 2, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
         case 3: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 3, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
         case 4: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 4, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
-        case 5:
-        case 6: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 6, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
-        default: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 8, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
+        default: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 6, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
     }
 """
 
