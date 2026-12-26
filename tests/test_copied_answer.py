@@ -12,6 +12,7 @@ import pytest
 from mtplx import generation
 from mtplx.block_draft import FastBlockDrafterRuntime, TargetHead, generate_block_draft, serve_loop
 from mtplx.block_draft.chain import Sampler
+from mtplx.block_draft.depth import context_bucket, get_shared_depth_stats
 from mtplx.engine import runtime as engine
 from mtplx.sampling import SamplerConfig
 from test_block_draft_serve import VOCAB, _build_widened_qwen4_runtime, _make_drafter
@@ -104,13 +105,21 @@ def test_a_penalty_at_temperature_zero_changes_no_word_of_a_copied_answer(runtim
     assert copied.extra["prompt_copy"]["context_copy_rounds"] > 0
 
 
-def test_a_chosen_seed_gives_the_same_answer_again(repeating, monkeypatch):
-    monkeypatch.setenv("MTPLX_BLOCK_DRAFT_WIDTH", "8")  # the drafter's own rounds choose their rows by the clock
+def test_a_chosen_seed_gives_the_same_answer_again(repeating):
+    """Whatever the clock said in between and whatever other answers taught the lane about 4 and 8 rows."""
     rt, drafter_rt = repeating
     sampler = Sampler(temperature=0.7, top_p=0.95, top_k=4)
-    first, second = (_answer(rt, drafter_rt, sampler, seed=7, seed_explicit=True) for _ in range(2))
-    assert first.tokens == second.tokens
-    assert first.extra["prompt_copy"]["context_copy_probes"] == second.extra["prompt_copy"]["context_copy_probes"]
+    first = _answer(rt, drafter_rt, sampler, seed=7, seed_explicit=True)
+    _answer(rt, drafter_rt, sampler, seed=8, seed_explicit=False)
+    learned = get_shared_depth_stats(rt, mode_tag="lossless", block_size=8, greedy=False)
+    assert learned.total_observations > 0
+    for dear, cheap in ((8, 4), (4, 8)):
+        for _ in range(60):
+            learned.costs.record(context_bucket(200), dear, 400.0, after_reject=False, now_ms=0.0)
+            learned.costs.record(context_bucket(200), cheap, 1.0, after_reject=False, now_ms=0.0)
+        again = _answer(rt, drafter_rt, sampler, seed=7, seed_explicit=True)
+        assert again.tokens == first.tokens and again.rounds == first.rounds
+        assert again.extra["prompt_copy"]["context_copy_probes"] == first.extra["prompt_copy"]["context_copy_probes"]
 
 
 def test_an_answer_may_end_inside_a_copied_stretch(repeating):

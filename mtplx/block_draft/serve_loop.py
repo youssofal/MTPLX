@@ -28,6 +28,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import mlx.core as mx
@@ -78,6 +79,7 @@ from .depth import (
     CausalDepthController,
     DEFAULT_BASE_M4_MS,
     DEFAULT_PER_ROW_MS,
+    SETTLE_CYCLES,
     _parse_depth_candidates_env,
     adaptive_width_enabled,
     causal_depth_controller_enabled,
@@ -9128,9 +9130,12 @@ def generate_block_draft(
     )
     depth_ctrl: CausalDepthController | None = None
     ema_width_sel: AcceptanceEmaWidthSelector | None = None
+    # A chosen seed can be asked for again. How many rows its rounds have comes from its own words then, at the prices
+    # every lane starts with: not from the clock, nor from other answers, nor from what the engine has recorded.
+    learns = not seed_explicit
     if dynamic_width_on and causal_drafter and causal_depth_controller_enabled():
         shared_stats = get_shared_depth_stats(
-            rt if walk is None else walk,
+            walk if walk is not None else rt if learns else SimpleNamespace(),
             mode_tag="smode" if smode_session is not None else "lossless",
             block_size=int(spec.block_size),
             greedy=draft_sampler.greedy,
@@ -9142,9 +9147,11 @@ def generate_block_draft(
             block_size=int(spec.block_size),
             candidates=(default_pin_width,) if default_pin_width is not None else None,
             fused_round=can_fused_round,
+            settle_cycles=SETTLE_CYCLES if learns else 1 << 30,  # no rounds only to time them
         )
         if (
             int(restored_length) > 0
+            and learns
             and len(depth_ctrl.candidates) >= 2
             and 4 in depth_ctrl.candidates
         ):
@@ -9165,7 +9172,7 @@ def generate_block_draft(
             per_row_ms=prior_per_row_ms,
         )
     width_ema_key = ("smode" if smode_session is not None else "lossless", ctx_bucket)
-    width_ema_store = getattr(rt, _WIDTH_EMA_ATTR, None)
+    width_ema_store = getattr(rt, _WIDTH_EMA_ATTR, None) if learns else {}
     if not isinstance(width_ema_store, dict):
         width_ema_store = {}
         try:
@@ -9325,7 +9332,7 @@ def generate_block_draft(
                 m8_seal_attempts = 0
                 seal_attempts: dict[int, int] = {}
                 seal_candidates: tuple[int, ...] = ()
-                if depth_ctrl is not None and len(depth_ctrl.candidates) >= 2:
+                if learns and depth_ctrl is not None and len(depth_ctrl.candidates) >= 2:
                     _sc: list[int] = []
                     order = (4, 8, block_size) if int(restored_length) > 0 else (block_size, 8, 4)
                     for _cw in order:
@@ -9403,10 +9410,10 @@ def generate_block_draft(
                             context_tokens=pos_val,
                             extra_draft_token=extra_tok,
                             emitted_token=next_tok,
-                            record_cost=(route_val == "native"),
+                            record_cost=learns and route_val == "native",
                             is_probe=probe_flag,
                         )
-                    elif dynamic_width_on and depth_ctrl is None and ema_width_sel is None and route_val == "native":
+                    elif learns and dynamic_width_on and depth_ctrl is None and ema_width_sel is None and route_val == "native":
                         rd_ms = dt_s * 1000.0
                         if vw == 4 and 4.0 <= rd_ms <= 45.0:
                             width_ema["r4"] = 0.85 * float(width_ema.get("r4", 14.5)) + 0.15 * rd_ms
@@ -9513,6 +9520,7 @@ def generate_block_draft(
                             verify_width < block_size
                             and remaining > block_size
                             and m8_seal_attempts < 4
+                            and learns
                             and adapter.should_seal_full_width_first(
                                 drafter_rt=drafter_rt,
                                 ring=ring,
@@ -9707,14 +9715,14 @@ def generate_block_draft(
                             context_tokens=position,
                             extra_draft_token=extra_draft_token,
                             emitted_token=next_token,
-                            record_cost=(_route == "native"),
+                            record_cost=learns and _route == "native",
                             is_probe=is_depth_probe,
                         )
                     elif ema_width_sel is not None:
                         ema_width_sel.observe(
                             verify_width=verify_width,
                             accepted=accepted,
-                            round_ms=(dt_rd * 1000.0) if _route == "native" else None,
+                            round_ms=(dt_rd * 1000.0) if learns and _route == "native" else None,
                         )
 
                     guard_steering_now = guard is not None and guard.steering_active
@@ -10604,7 +10612,7 @@ def generate_block_draft(
                                 context_tokens=position,
                                 extra_draft_token=extra_draft_tok_nf,
                                 emitted_token=int(outcome.next_token),
-                                record_cost=(step.route == "native"),
+                                record_cost=learns and step.route == "native",
                                 is_probe=is_depth_probe,
                             )
                         elif ema_width_sel is not None and not used_root_lookup:
@@ -10613,11 +10621,11 @@ def generate_block_draft(
                                 accepted=acc_int,
                                 round_ms=(
                                     (dt_prop + dt_ver + dt_com) * 1000.0
-                                    if step.route == "native"
+                                    if learns and step.route == "native"
                                     else None
                                 ),
                             )
-                        elif dynamic_width_on and step.route == "native" and not used_root_lookup:
+                        elif learns and dynamic_width_on and step.route == "native" and not used_root_lookup:
                             ver_ms = dt_ver * 1000.0
                             fixed_ms = (dt_prop + dt_com) * 1000.0
                             ver_max_4 = 30.0 if adapter.is_widened else 250.0

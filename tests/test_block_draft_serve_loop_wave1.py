@@ -1016,6 +1016,7 @@ def test_long_context_seals_both_w8_and_w4_candidates(monkeypatch: pytest.Monkey
         drafter_rt=_StubDrafterRuntime(spec),
         sampler=Sampler(temperature=1.0, top_p=0.95, top_k=20),
         max_tokens=40,
+        seed_explicit=False,
         stop_token_ids=frozenset(),
     )
     assert 4 in sealed and 8 in sealed
