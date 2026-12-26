@@ -521,10 +521,12 @@ def test_text_that_is_looked_up_keeps_to_the_widths_the_server_proves(tmp_path, 
     # (No draft step for a head this small, so the walk cannot call the drafted rounds proved. The copied ones have none.)
     assert not [pair for pair in invented.walk.unproved if pair[1] < 0]
     monkeypatch.setattr(LookupChainSlot, "propose", propose)
-    answer = _answer(rt, sampler=sampler, max_tokens=300)
-    assert len(answer.tokens) == 300 and len(asked) > 31
-    assert widths(answer) <= ready and max(widths(answer)) == max(copied - {24}), widths(answer)
-    assert _bank(answer)["fallback_calls"] == 0
+    met = set()
+    for seed in range(5):  # (Words that do not fit make the lane pause, so an answer looks up nine times.)
+        answer = _answer(rt, sampler=sampler, seed=seed, max_tokens=300)
+        met |= widths(answer)
+        assert len(answer.tokens) == 300 and _bank(answer)["fallback_calls"] == 0
+    assert len(asked) > 31 and met <= ready and max(met) == max(copied - {24}), (len(asked), met)
     assert max(asked) == max(copied - {24}) - 1  # the next ready length, not one short of it
 
 
