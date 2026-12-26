@@ -2044,8 +2044,10 @@ def load(
             runtime.qwen4_qproduct_report = install_qwen4_qproduct(runtime.model)
             logger.info("[qwen4-qproduct] %s", runtime.qwen4_qproduct_report)
             if moe_layers:
+                # A router nobody quantized (the original weights) has no scales: its weight is in the pack's own type.
+                gate = moe_layers[0].mlp.gate
                 runtime.qwen4_group_kernels_report = install_exact_kernels(
-                    moe_layers[0].mlp.gate.scales.dtype, proofs,
+                    getattr(gate, "scales", gate.weight).dtype, proofs,
                     # The whole-model comparison of the kernel that rounds differently ran on 4-bit experts.
                     scored=getattr(moe_layers[0].mlp.switch_mlp, "bits", None) == 4,
                 )
