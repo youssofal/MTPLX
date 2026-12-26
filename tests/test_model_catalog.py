@@ -228,6 +228,8 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-4b-optimized-speed-v2",
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
+        # Partly from the SSD, so behind everything that runs from memory.
+        "mistral5-nano-bare-speed",
     ]
     ids_32_mod = recommended_catalog_ids(memory_gib=32, chip_tier=MODERN_TIER)
     assert ids_32_mod[:7] == [
@@ -276,10 +278,13 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-4b-optimized-quality",
     ]
     # Mistral 5 Nano comes behind every Qwen 4 35B-A3B and Flash-Next pack and ahead of Inkling:
-    # three packs from 96 GB, where it is held whole, one below that, none under 48 GB.
+    # three packs from 96 GB, where it is held whole, one below that. A 36 GB Mac (M3 and later)
+    # gets it last, behind everything that runs from memory; under 36 GB nobody does.
     nano = ["mistral5-nano-optimized-speed", "mistral5-nano-bare-speed", "mistral5-nano-optimized-quality"]
+    for ram in (32, 36, 40):
+        assert recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER)[-1:] == (nano[1:2] if ram >= 36 else ["qwen35-4b-optimized-quality"])
     for tier, suffix in ((MODERN_TIER, ""), (LEGACY_TIER, "-fp16")):
-        for ram, packs in ((40, []), (48, nano[1:2]), (64, nano[1:2]), (96, nano), (128, nano), (512, nano)):
+        for ram, packs in ((32, []), (48, nano[1:2]), (64, nano[1:2]), (96, nano), (128, nano), (512, nano)):
             ids = recommended_catalog_ids(memory_gib=ram, chip_tier=tier)
             assert [i for i in ids if "mistral5" in i] == [pack + suffix for pack in packs]
             if packs:

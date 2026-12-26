@@ -1261,7 +1261,8 @@ _QWEN4_35B_IDS = (
 
 # Mistral 5 Nano trio (3.2), behind Qwen 4 35B-A3B and Flash-Next on every Mac. From 96 GiB,
 # where it is all in memory, the three packs; from 48 GiB, where part of the experts stays on
-# the SSD, Bare Speed alone. Mirrors MTPLXModelOption.nanoIDs.
+# the SSD, Bare Speed alone; on 36 GiB the same, behind everything that runs from memory.
+# Mirrors MTPLXModelOption.nanoIDs.
 _NANO_IDS = (
     "mistral5-nano-optimized-speed",
     "mistral5-nano-bare-speed",
@@ -1554,6 +1555,7 @@ def recommended_catalog_ids(
             quality27,
             "bonsai-2-27b-optimized-speed",
             *tiny_ids,
+            *(nano[1:2] if memory_gib >= 36 else []),
         ]
 
     # 48+ GiB: Qwen4-35B leads every tier (Opt-Speed at 48-64 GB, where 64 GB
