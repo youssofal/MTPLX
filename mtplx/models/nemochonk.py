@@ -4309,6 +4309,11 @@ def resolve_nemochonk_dflash_tap_mode(explicit: str | None = None) -> str:
     return "block_readout"
 
 
+#: A prompt step hands its first layer to the GPU alone and then every so many, while Python builds the next ones.
+#: It used to start there when Python had built all forty. Same graph, same bits. 0 waits for the last layer.
+_HAND_OVER_LAYERS = 2
+
+
 class NemoChonkModel(nn.Module):
     """40-block wide-residual hybrid GDP/DSA/Latent-MoE decoder trunk."""
 
@@ -4433,12 +4438,12 @@ class NemoChonkModel(nn.Module):
         next_attn_in: Optional[mx.array] = None
         next_shortcut_in: Optional[mx.array] = None
         h_final: Optional[mx.array] = None
-        slices = current_slices()
+        reading = current_attention_phase() == "prefill" and not in_compiled_step_body()
+        slices = current_slices() if reading else None
         if slices is not None:
-            if current_attention_phase() == "prefill" and not in_compiled_step_body():
-                slices.begin(streams.shape[1], self.prompt_layers)
-            else:
-                slices = None
+            slices.begin(streams.shape[1], self.prompt_layers)
+        early = _HAND_OVER_LAYERS if reading and self.expert_stream is None else 0
+        start = handed = 0  # the first layer of this stretch, and the first one the GPU has not been given
 
         for idx, (layer, layer_cache) in enumerate(zip(self.layers, layer_caches)):
             nxt_shortcut = None
@@ -4471,13 +4476,23 @@ class NemoChonkModel(nn.Module):
                     taps[idx] = fused_next
                 else:
                     taps[idx] = self._block_tap_readout(idx, streams, tap_mode)
-            if slices is not None and slices.ends_at(idx):
-                # Others write here, in the middle of this prompt (mtplx.batching.layer_slices).
+            pause = slices is not None and slices.ends_at(idx)
+            if pause or (early and idx + 1 < num_layers and (idx - start) % early == 0):
                 carried = (streams, next_attn_in, next_shortcut_in, last_dsa_topk)
-                read = [leaf for c in layer_caches[slices.first : idx + 1] if c is not None for leaf in c.state_leaves]
-                mx.eval(*(array for array in carried if array is not None), *read)
+                due = [array for array in carried if array is not None]
+                for c in layer_caches[handed : idx + 1]:
+                    if c is not None:
+                        due += c.state_leaves
+                        due += (leaf for state in getattr(c, "boundaries", {}).values() for leaf in state)
+                handed = idx + 1
+                if not pause:
+                    mx.async_eval(*due)
+                    continue
+                # Others write here, in the middle of this prompt (mtplx.batching.layer_slices).
+                mx.eval(*due)
                 for _ in slices.pause():
                     slices.give_turn()
+                start = idx + 1
 
         if h_final is not None:
             return h_final

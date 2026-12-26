@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from mtplx import generation, nax_detect, profiles
+from mtplx.attention_context import attention_phase
 from mtplx.backends import family_settings as fs
 from mtplx.kernels import nemochonk_dsa as dsa
 from mtplx.kernels import nemochonk_gdp as gdp
@@ -221,6 +222,39 @@ def test_a_saved_chat_reads_its_new_tokens_in_as_few_steps(model, monkeypatch, n
     assert len(cut_steps) > len(steps)
     assert kept == cut_kept and {len(prompt) - 5, len(prompt) - 1} <= set(kept)
     assert np.allclose(logits, cut_logits, atol=0.05)
+
+
+def test_a_step_starts_on_the_gpu_while_python_builds_the_rest(monkeypatch) -> None:
+    """Its first layer goes over alone and then every second one, each with the memory those layers leave."""
+    before, real, handed = mx.default_device(), mx.async_eval, []
+    monkeypatch.setattr(mx, "async_eval", lambda *arrays: (handed.append({id(a) for a in arrays}), real(*arrays)))
+    mx.set_default_device(mx.cpu)
+    try:
+        five_layers = _make_random_nano(_tiny_nano_args(pattern="M-*EM-M-*E"))
+        cache = five_layers.make_cache()
+        with nano.nemochonk_reference_mode():
+            with attention_phase("prefill"):
+                mx.eval(five_layers(mx.array([_prompt(40)]), cache=cache))
+            memory = [{id(leaf) for leaf in entry.state_leaves} for entry in cache]
+            assert len(handed) == 2 and memory[0] <= handed[0] and memory[1] | memory[2] <= handed[1]
+            handed.clear()
+            mx.eval(five_layers(mx.array([_prompt(3)]), cache=cache))  # a round, not a prompt
+            assert not handed
+    finally:
+        mx.set_default_device(before)
+
+
+def test_a_step_that_starts_early_keeps_every_bit(model, monkeypatch) -> None:
+    def read(layers: int) -> list[mx.array]:
+        monkeypatch.setattr(nano, "_HAND_OVER_LAYERS", layers)
+        _, cache, logits, sink = _cold(model, _prompt(130), stable=117)
+        kept = [leaf for _, snapshot, hidden in sink for leaf in (hidden, *(a for state in snapshot.states for a in state or ()))]
+        return [logits, *(leaf for entry in cache for leaf in entry.state_leaves), *kept]
+
+    late = read(0)
+    assert len(late) > 20
+    for layers in (1, 2):
+        assert all(np.array_equal(_bits(a), _bits(b)) for a, b in zip(read(layers), late, strict=True))
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
