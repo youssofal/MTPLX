@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mtplx"
-version = "3.2.0"
+version = "3.2.1"
 description = "MTPLX V3: native Metal inference engine for Apple Silicon running Qwen 4, Mistral 5 Nano, Inkling 2 Mini, and Flash-Next with exact speculative decoding at any temperature."
 readme = "README.md"
 requires-python = ">=3.11"
