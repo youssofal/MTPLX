@@ -5,6 +5,9 @@
 An answer often repeats its chat or itself. The lane finds the passage, spells out how the answer goes on with it, and
 says when checking that is a better bet than an ordinary round. This module only brings together what a lane starts
 with: the model's words as text, once a tokenizer, and what rounds cost here, as the last answer left it.
+
+Drafting from the prompt came to MTPLX with lBroth (#151), long copied blocks and the search after a small change with
+johninthewinter (#375).
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ def speller(tokenizer: Any) -> Any:
 
 def _make_speller(tokenizer: Any) -> Any:
     native = _engine.native_module()
-    if native is None or not hasattr(native, "CopySpeller"):
+    if native is None:
         return None
     inner = getattr(tokenizer, "_tokenizer", tokenizer)
     if hasattr(inner, "_vocab_bytes"):  # Tekken: control tokens first, then the pieces
@@ -100,7 +103,7 @@ def index_of(rt: Any, words: Sequence[int]) -> Any:
     same beginning, files only what is new. It goes when nobody keeps it. Nothing is made here."""
 
     native = _engine.native_module() if _engine.enabled() else None
-    if not hasattr(native, "copy_chat") or not native.copy_blocks():
+    if native is None or not native.copy_blocks():
         return None
     numbers = kept_token_array(words)
     spelled = getattr(getattr(rt, "tokenizer", None), "_mtplx_speller", None)

@@ -8755,9 +8755,8 @@ def _copy_lane(
     control = int(getattr(adapter.text_model.args, "eos_id", 0) or 0)
     if not control:
         return None, "token_range"
-    if not hasattr(_engine_runtime.native_module() if _engine_runtime.enabled() else None, "CopyLane"):
-        logging.getLogger(__name__).warning("Copied text is not looked up: the native engine is off or has no copy lane")
-        return None, "native_lane_unavailable"
+    if not _engine_runtime.enabled() or _engine_runtime.native_module() is None:
+        return None, "native_engine_unavailable"  # the engine itself has said so and why
     return copied_text.lane(rt, chat, widths, control=control, mode=mode, steady=steady), None
 
 
@@ -10495,13 +10494,17 @@ def generate_block_draft(
                     and exactness != "smode_extreme"
                     and walk is None
                 ):
+                    # At temperature 0 every round of a Lossless answer has the same rows, a copied one too, and no clock
+                    # decides anything: rounds of 4 and of 8 rows round their sums differently, and a close call may fall
+                    # the other way.
+                    one_width = not dynamic_width_on and explicit_draft_width is None
                     copy_lane, copy_disabled = _copy_lane(
                         rt,
                         adapter,
                         prompt_ids,
-                        early_depth_candidates,
+                        [int(spec.block_size)] if one_width else early_depth_candidates,
                         mode=exactness,
-                        steady=seed_explicit and not draft_sampler.greedy,
+                        steady=seed_explicit or draft_sampler.greedy,
                     )
                 if can_gpu_chain_propose and not draft_sampler.greedy:
                     _nf_nuc = 1.0 if (spec.head is not ProposalHead.PAIRWISE) else 0.0

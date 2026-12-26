@@ -50,6 +50,7 @@ REQUIRED_NATIVE_SYMBOLS: tuple[str, ...] = (
     "Engine",
     "command_buffer_limits",
     "TracedGraph",
+    "CopyLane",
     "write_history_rows",
     "write_history_rows_many",
     "commit_kv_pair",

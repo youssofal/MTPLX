@@ -64,6 +64,14 @@ def _qwen4(eos=248044):
     return SimpleNamespace(tokenizer=SimpleNamespace()), adapter
 
 
+def test_without_the_engine_an_answer_says_why_it_does_not_copy(monkeypatch):
+    from mtplx.block_draft import serve_loop
+
+    monkeypatch.setattr(generation, "_default_lossless_block_drafter_family", lambda rt: True)
+    monkeypatch.setattr(serve_loop._engine_runtime, "enabled", lambda: False)
+    assert _copy_lane(*_qwen4(), [1, 2, 3], (8,), mode="lossless", steady=False) == (None, "native_engine_unavailable")
+
+
 @pytest.mark.parametrize("why, switch, family, eos", [
     ("disabled", "0", True, 248044), ("model", "1", False, 248044), ("token_range", "1", True, None), (None, "1", True, 248044),
 ])
