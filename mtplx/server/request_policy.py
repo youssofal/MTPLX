@@ -702,8 +702,10 @@ def resolve_request_policy(
             messages_for_generation = srv._with_mtplx_pi_convergence_contract(
                 messages_for_generation
             )
+    # Only the repairs of a turn with tools ask for it.
     read_only_inspection_request = bool(
         chat
+        and tools_active
         and srv._is_read_only_inspection_request(
             srv._last_user_text(messages_for_generation)
         )

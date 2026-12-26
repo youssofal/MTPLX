@@ -17067,12 +17067,27 @@ def _copy_chat_message(message: ChatMessage, **updates: Any) -> ChatMessage:
         return ChatMessage(**data)
 
 
+def _short_form(
+    text: str, limit: int, pattern: str, written: str = "", trim: str | None = None
+) -> str:
+    """``text`` in lower case, every match of ``pattern`` as ``written``, trimmed.
+
+    The callers want it only up to ``limit`` characters. The beginning of a
+    text whose form is longer already tells: a coding agent's safety check
+    holds a transcript of 200,000 characters, and each caller rewrote it all
+    to learn that it is no short message.
+    """
+
+    text = (text or "").strip()
+    form = re.sub(pattern, written, text[: 4 * limit].lower()).strip(trim)
+    if len(form) <= limit and len(text) > 4 * limit:
+        form = re.sub(pattern, written, text.lower()).strip(trim)
+    return form
+
+
 def _retry_user_key(text: str) -> str | None:
-    key = re.sub(r"\s+", " ", (text or "").strip()).strip().lower()
-    key = key.strip(" \t\r\n")
-    if len(key) < 8 or len(key) > 4_000:
-        return None
-    return key
+    key = _short_form(text, 4_000, r"\s+", " ")
+    return key if 8 <= len(key) <= 4_000 else None
 
 
 _SIMPLE_CHITCHAT_COMPACT_CANONICAL: dict[str, str] = {
@@ -17107,7 +17122,7 @@ def _simple_chitchat_compact_key(text: str) -> str:
 
 
 def _collapse_repeated_simple_chitchat_text(text: str) -> str | None:
-    compact = _simple_chitchat_compact_key(text)
+    compact = _short_form(text, 160, r"[^a-z0-9]+")
     if not compact or len(compact) > 160:
         return None
     for key, canonical in sorted(
@@ -49386,8 +49401,7 @@ def _last_user_text(messages: list[ChatMessage] | list[dict[str, Any]]) -> str:
 
 
 def _is_simple_chitchat_text(text: str) -> bool:
-    normalized = re.sub(r"\s+", " ", text.strip().lower())
-    normalized = normalized.strip(" .!?")
+    normalized = _short_form(text, 80, r"\s+", " ", " .!?")
     if not normalized or len(normalized) > 80:
         return False
     if re.search(
