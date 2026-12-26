@@ -74412,23 +74412,19 @@ def create_app(state: ServerState) -> FastAPI:
                 else ""
             )
             # A tool call can itself be recovered from the thinking block.
-            # Return only the text left after the parser removed its markup,
-            # honoring thinking_enabled and suppress_visible_reasoning like the
-            # streaming and non-tool paths.
-            reasoning_text = (
-                extraction.cleaned_thinking
-                if (
-                    extraction is not None
-                    and thinking_enabled
-                    and not suppress_visible_reasoning
-                )
-                else ""
-            )
-            if reasoning_text.strip():
+            # Count and return only the text left after the parser removed its
+            # markup. Thinking the client did not ask for is counted and not
+            # shown, as in the streaming and non-tool paths (#782).
+            thought = extraction.cleaned_thinking if extraction is not None else ""
+            if thought.strip():
                 generated["stats"]["reasoning_tokens"] = _count_text_tokens(
                     state.runtime.tokenizer,
-                    reasoning_text,
+                    thought,
                 )
+            reasoning_text = (
+                thought if thinking_enabled and not suppress_visible_reasoning else ""
+            )
+            if reasoning_text.strip():
                 generated["stats"]["nonstream_reasoning_content_routed"] = True
             if qwen4_mt is not None and raw_reasoning_text:
                 _record_qwen4_stored_reasoning(

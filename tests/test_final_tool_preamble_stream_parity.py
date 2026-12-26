@@ -206,9 +206,9 @@ def test_nonstream_tool_call_in_thinking_filters_markup(monkeypatch, prefix):
 
 
 def test_nonstream_tool_call_respects_thinking_disabled(monkeypatch):
-    """Disabling thinking must not leak <think> text into reasoning_content."""
+    """Disabling thinking must not leak <think> text into reasoning_content. It is counted, as in a stream (#782)."""
     text = "<think>Hidden plan.</think>\n" + TOOL_MARKUP
-    _, client, headers = _clients(monkeypatch, text)
+    stream_client, client, headers = _clients(monkeypatch, text)
     body = {**_tool_body(text), "chat_template_kwargs": {"enable_thinking": False}}
     payload = client.post(
         "/v1/chat/completions", headers=headers, json=body
@@ -218,7 +218,12 @@ def test_nonstream_tool_call_respects_thinking_disabled(monkeypatch):
     assert choice["finish_reason"] == "tool_calls"
     assert [call["function"]["name"] for call in message["tool_calls"]] == ["write"]
     assert "reasoning_content" not in message
-    assert "completion_tokens_details" not in payload["usage"]
+    assert "Hidden plan" not in str(payload)
+    stream = {**body, "stream": True, "stream_options": {"include_usage": True}}
+    lines = stream_client.post("/v1/chat/completions", headers=headers, json=stream).text.splitlines()
+    usage = [json.loads(line[6:]).get("usage") for line in lines if line.startswith("data: {")][-1]
+    counted = usage["completion_tokens_details"]["reasoning_tokens"]
+    assert payload["usage"]["completion_tokens_details"]["reasoning_tokens"] == counted > 0
 
 
 def test_anthropic_nonstream_tool_call_keeps_thinking_block(monkeypatch):
