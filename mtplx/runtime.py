@@ -732,8 +732,6 @@ class MTPLXRuntime:
     compiled_verify_default: bool = field(default=False, kw_only=True)
     dense_round_default: bool = field(default=False, kw_only=True)
     kernel_proofs: Any = field(default=None, kw_only=True, repr=False)
-    #: The Qwen4 family's store: what its load checked, and the races that wait for an idle minute.
-    load_proofs: Any = field(default=None, kw_only=True, repr=False)
     routed_moe_lane: bool = field(default=False, kw_only=True)
     sampled_draft_chain_default: bool = field(default=False, kw_only=True)
     draft_vocabulary: str | None = field(default=None, kw_only=True)
@@ -1922,9 +1920,6 @@ def load(
     installed = verify_cut.install_hybrid(runtime, config, path, proofs=hybrid_proofs)
     if installed is not None:
         runtime.kernel_proofs = installed
-    from .kernels import one_read_rows
-
-    one_read_rows.settle(model, runtime.kernel_proofs)
     if dense_trunk and installed is not None:
         from .engine.dense_decode import qualified_default
 
@@ -2046,12 +2041,6 @@ def load(
                 for kernel, verdict in runtime.qwen4_group_kernels_report.items():
                     if "refused" in verdict:
                         logger.warning("[qwen4-kernels] checks keep a slower kernel, %s: %s", kernel, verdict["refused"])
-        # What won on every GPU we could time may lose on this Mac's: the idle server times it, a loss counts from the next start on.
-        from .kernels import gdn_rows_fused
-
-        gdn_rows_fused.settle(runtime.model, proofs)
-        one_read_rows.settle(runtime.model, proofs)
-        runtime.load_proofs = proofs
         # Decode steps on MLX's graph bind whole weight tensors, so MLX's
         # command-buffer size rule closes a buffer after nearly every launch;
         # prefill keeps the rule (mtplx/engine/buffer_limits.py).

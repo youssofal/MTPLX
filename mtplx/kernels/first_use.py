@@ -436,22 +436,7 @@ class ProofCache:
             self._write(name, shape, key, path, [plan, reason], timing)
         return self._memo[key]
 
-    def unless_slower(self, name, shape, race):
-        """True until this Mac has timed a kernel as the slower one. For kernels that keep the library's bits and won on every
-        GPU we could time: they serve from the first start on, the idle server times them beside what they replace
-        (:meth:`race_again`), and only a clear loss takes one out, from the next start on and for a week at a time."""
-        with self._lock:
-            key = _digest([name, shape, "unless slower"])
-            timing = (self._read(name, key, self._path(name, key)) or (None, None))[1]
-            if timing is None or time.time() >= timing.get("again_after", math.inf):
-                self._open[key] = name, shape, lambda: (True, None), race, True
-            if timing is None:
-                return True
-            self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
-            self.hits += 1
-            return timing["serves"]
-
-    def _race(self, name, shape, plan, race, unless_slower=False):
+    def _race(self, name, shape, plan, race):
         """Time a kernel whose bits are right beside the one it would replace, and say which of the two serves."""
         started, samples, decision, failed = time.perf_counter(), None, "inconclusive", None
         for _ in range(_RACE_TRIES):
@@ -468,14 +453,14 @@ class ProofCache:
                 break
             if decision != "inconclusive":
                 break
-        timing = {"cut": name, "shape": shape, "decision": decision, "confirmed": decision != "inconclusive", "serves": decision == "win" or unless_slower and decision != "loss",
+        timing = {"cut": name, "shape": shape, "decision": decision, "confirmed": decision != "inconclusive", "serves": decision == "win",
                   "measured_s": time.perf_counter() - started}
         if samples is not None:
             timing |= {"stock_gpu_ns": min(samples.stock), "candidate_gpu_ns": min(samples.candidate),
                        "apart": round(samples.apart, 4), **samples.receipt()}
         if failed:
             timing["race_error"] = failed
-        if decision == "inconclusive" and not unless_slower and (quiet := apart_when_quiet(name, shape)) is not None:
+        if decision == "inconclusive" and (quiet := apart_when_quiet(name, shape)) is not None:
             timing |= {"apart_when_quiet": quiet, "serves": quiet <= -_RACE_MARGIN}
         if not timing["serves"]:
             cost = f"{samples.apart:+.0%} against the older kernel" if samples is not None else failed
@@ -487,16 +472,16 @@ class ProofCache:
     def race_again(self, stop=lambda: False):
         """Run once more, while nobody waits, the races a busy Mac left open and those whose week is over. Returns how
         many stay open. What they say is saved for the next start: this one keeps the kernels its steps were recorded with."""
-        for key, (name, shape, prove, race, *unless_slower) in list(self._open.items()):
+        for key, (name, shape, prove, race) in list(self._open.items()):
             if stop():
                 break
             with self._lock:
-                before = self._races.setdefault(name, {}).get(key, {"serves": True})  # never timed: it serves
+                before = self._races[name][key]
                 try:
                     plan, reason = prove()
                     if plan is None:
                         raise ValueError(reason)
-                    timing = self._race(name, shape, plan, race, *unless_slower)
+                    timing = self._race(name, shape, plan, race)
                     result = list(_as_read_back(*((plan, None) if timing["serves"] else (None, timing["why"]))))
                 except Exception as exc:  # noqa: BLE001 - an idle minute changes nothing it cannot finish
                     log.warning("%s was not raced again: %s", name, exc)
@@ -603,20 +588,6 @@ def remembered(name, case):
             return proofs.decide(name, case(*args, **kwargs), prove)[1]
         return run
     return wrap
-
-
-def in_a_round(arm):
-    """``arm`` the way a recorded round runs it, for a race."""
-    import mlx.core as mx
-    from mtplx.attention_context import attention_phase
-    from mtplx.compile_state import compiled_step_body
-
-    traced = mx.compile(arm)
-
-    def call(*inputs):
-        with attention_phase("decode_verify"), compiled_step_body():
-            return traced(*inputs)
-    return call
 
 
 def gpu_minima(stock, candidate, inputs, *, pinned=(), include_encode=False, fresh_inputs=None):

@@ -60431,14 +60431,9 @@ def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]]
 
 
 def _race_kernels_again(state: Any, stop: Callable[[], bool]) -> bool:
-    """The idle plan's step for kernels whose race a busy Mac left open or a start left to it (``kernels/first_use.py``)."""
+    """The idle plan's step for kernels whose race a busy Mac left open (``kernels/first_use.py``)."""
 
-    return all([proofs.race_again(stop) == 0 for proofs in _open_races(state.runtime)])
-
-
-def _open_races(runtime: Any) -> list[Any]:
-    stores = getattr(runtime, "kernel_proofs", None), getattr(runtime, "load_proofs", None)
-    return [proofs for proofs in stores if getattr(proofs, "unsettled", 0)]
+    return state.runtime.kernel_proofs.race_again(stop) == 0
 
 
 def _dense_rehearsal_bytes(state: Any, chat_bytes: int) -> int:
@@ -60667,7 +60662,7 @@ class _BackgroundWarmup:
                 # they are programs of their own: those of a short chat with a small picture and with a screenshot.
                 near = [self._rows_of(300), self._rows_of(2000)] if self._shifted() else [self.steps[0]["rows"]]
                 self.steps += [{**s, "kind": "picture"} for s in self.steps if s["rows"] in near]
-        if _open_races(state.runtime):
+        if getattr(getattr(state.runtime, "kernel_proofs", None), "unsettled", 0):
             _rehearsal.add("kernel races", 90, _race_kernels_again)
         lanes = [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
