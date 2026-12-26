@@ -94,8 +94,8 @@ CHECKED_AT_LOAD = {kernel.CUT: kernel for kernel in (one_read_group, packed_prod
 
 
 APPROVED_ATTENTION = {"packed_verify_attention"}
-#: On M1 and M2 alone, so it registers when a model loads there and not on import.
-AT_LOAD = {"one_read_rows"}
+#: For some Macs only, so they register when a model loads on one and not on import.
+AT_LOAD = {"one_read_rows", "prompt_attention", "prompt_rows", "prompt_seen"}
 APPROVED_DRAFT = {"compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain"}
 
 
