@@ -515,8 +515,8 @@ def test_four_long_histories_keep_every_solo_bit_on_the_packed_stepped_lane(tmp_
                 assert leaves and len(leaves) == len(others)
                 assert all(mx.array_equal(a, b).item() for a, b in zip(leaves, others))
         assert max(result["stats"]["native_verify_widths"]) == 4
-    # Both lanes traced the packed route.
-    assert traced.get("q4_cap4096") and gqa_packed_route_engaged_counts["q4_cap4096"] > traced["q4_cap4096"]
+    # Both lanes traced the packed route. 4,095 words and an answer take the second whole step of 4,096 rows.
+    assert traced.get("q4_cap8192") and gqa_packed_route_engaged_counts["q4_cap8192"] > traced["q4_cap8192"]
 
 
 def test_row_stable_expert_binding_uses_one_row_plan_and_unwraps_panel_fence(monkeypatch):
