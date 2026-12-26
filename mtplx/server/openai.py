@@ -61100,7 +61100,10 @@ class _BackgroundWarmup:
             )
         if rows > 32768:  # gigabytes the next message has no use for
             _release_allocator_pool()
-        step["rounds"] = (generated.get("stats") or {}).get("verify_calls")
+        stats = generated.get("stats") or {}
+        step["rounds"] = stats.get("verify_calls")
+        if stats.get("finish_reason") == "cancelled" and stop.is_set():
+            raise _StreamCancelled()  # the block drafter ends its answer for a request, where the other lanes raise
         if rehearsal.context and not rehearsal.held:
             step["error"] = "this model's memory cannot be laid out for a longer chat"
             return False

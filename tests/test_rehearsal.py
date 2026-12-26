@@ -333,17 +333,25 @@ def test_the_first_message_after_ready_meets_no_rehearsal(sizes, ladder, waits, 
         assert ran
 
 
-def test_a_rehearsal_that_met_a_request_goes_on_later(monkeypatch):
+@pytest.mark.parametrize("raises", [True, False], ids=["a lane that raises", "the block drafter, which ends its answer"])
+def test_a_rehearsal_that_met_a_request_goes_on_later(monkeypatch, raises):
+    """On the block drafter's lane it stood at "incomplete" for good: the first question after a start left the 35B
+    without its sizes of 2,048 and 32,768 rows for the whole session."""
+
     monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048,)))
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
-    calls = []
+    calls, waiting = [], []
+    monkeypatch.setattr(server, "_request_waiting", lambda state: bool(waiting) and waiting.pop())
 
     def generate(state, prompt_ids, **kwargs):
         calls.append(1)
-        if len(calls) < 12:  # more interruptions than the prompt ladder forgives
+        rehearsal.active().walk = SimpleNamespace(proved=len(calls) == 12)  # more interruptions than the prompt ladder forgives
+        if len(calls) == 12:
+            return {"stats": {"finish_reason": "length"}}
+        if raises:
             raise server._StreamCancelled()
-        rehearsal.active().walk = SimpleNamespace(proved=True)
-        return {"stats": {}}
+        waiting.append(True)
+        return {"stats": {"finish_reason": "cancelled"}}
 
     monkeypatch.setattr(server, "_run_generation", generate)
     scheduler = FakeScheduler()
