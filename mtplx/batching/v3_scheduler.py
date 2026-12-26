@@ -4350,6 +4350,8 @@ class V3ContinuousScheduler:
 
     def _eff_rem_locked(self, slot: V3Slot) -> int:
         """Tokens ``slot`` has yet to read. A chunk under way counts as half read, so only a much shorter prompt goes in between."""
+        if slot.tokens_generated:
+            return 0  # Its first word is out, only its save is left.
         left = slot.remaining_prefill_tokens
         if not slot.prefill_chunks_run and slot.known_uncached_tokens is not None:
             left = slot.known_uncached_tokens

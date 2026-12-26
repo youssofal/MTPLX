@@ -257,6 +257,23 @@ def test_nobodys_first_word_waits_for_the_others_prompts_to_be_saved(machine):
     assert len({m.sent[f"a{i}"][0] for i in range(4)}) == 1
 
 
+def test_writers_get_a_round_between_a_prompts_first_word_and_its_save(machine):
+    m = machine(width=2048)
+    m.writer()
+    save = m.driver._materialize_cache_leaves
+
+    def slowly(*a, **kw):
+        m.now += 0.060
+        return save(*a, **kw)
+
+    m.driver._materialize_cache_leaves = slowly
+    reader = m.ask("reader", prompt(3, 1500))
+    m.finish(reader)
+    said = m.sent["reader"][0]
+    assert any(0 < at - said <= 0.021 for at in m.sent["writer"])
+    assert max(gaps(m.sent["writer"])) <= 0.110
+
+
 def test_three_agents_with_longer_rests_do_not_all_wait_for_the_last_one(machine):
     m = machine(width=2048, restore_s=0.005)
     rules = prompt(2, 300)

@@ -44775,18 +44775,20 @@ class _Qwen4BatchedExecutionDriver:
                             0, max(0, int(slot.prompt_len) - 1) - int(final_mtp_off)
                         )
                     self._set_slot_mtp_position_base(sid, mtp_cache, final_base)
-            return self._emit_prefill_first_token(
-                slot=slot,
-                slot_state=slot_state,
-                logits_row=logits[0, -1, :],
-                logits_last=logits[:, -1:, :],
-                widened_last=widened[:, -1:, :] if widened is not None else None,
-                cache=cache,
-                mtp_cache=mtp_cache,
-                tokens_consumed=len(chunk),
-                commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
-                compute_start_s=compute_start_s,
-                non_compute_elapsed_s=restore_non_compute_s,
+            return (
+                yield from self._prompt_end(
+                    slot=slot,
+                    slot_state=slot_state,
+                    logits_row=logits[0, -1, :],
+                    logits_last=logits[:, -1:, :],
+                    widened_last=widened[:, -1:, :] if widened is not None else None,
+                    cache=cache,
+                    mtp_cache=mtp_cache,
+                    tokens_consumed=len(chunk),
+                    commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
+                    compute_start_s=compute_start_s,
+                    non_compute_elapsed_s=restore_non_compute_s,
+                )
             )
         # The leader's prefix goes to the session bank at the boundary, so followers restore it
         # on their first step. Empty page payloads keep placeholders out of the shared store.
