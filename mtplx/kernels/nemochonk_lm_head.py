@@ -28,6 +28,9 @@ import mlx.core as mx
 
 from mtplx import nax_detect
 from mtplx.kernels.launch_params import launch_params
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
 
 __all__ = [
     "apply_native_sampling_probs",
@@ -161,19 +164,7 @@ def _kernel_lm_head_tiled(force_simd: bool):
         input_names=["x_in", "w_in", "params"],
         output_names=["logits_out"],
         header=_load_lm_header(force_simd),
-        source="""
-          threadgroup nemochonk_lm::LmPanelTgStorage tg;
-          nemochonk_lm::LmHeadDesc desc;
-          desc.M = params[0];
-          desc.V = params[1];
-          desc.K = params[2];
-          desc.io_is_bf16 = params[3];
-          nemochonk_lm::lm_head_f32_tiled_impl(
-              tg, x_in, w_in, logits_out, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
-        """,
+        source=_METAL["_kernel_lm_head_tiled.source"],
     )
 
 
@@ -184,23 +175,7 @@ def _kernel_shortlist_tile():
         input_names=["x_in", "w_packed", "scales", "biases", "params"],
         output_names=["tile_vals", "tile_ids"],
         header=_load_lm_header(True),
-        source="""
-          threadgroup nemochonk_lm::ShortlistTileTgStorage tg;
-          nemochonk_lm::ShortlistTileDesc desc;
-          desc.M = params[0];
-          desc.V = params[1];
-          desc.K = params[2];
-          desc.bits = params[3];
-          desc.group_size = params[4];
-          desc.top_r = params[5];
-          desc.num_tiles = params[6];
-          desc.io_is_bf16 = params[7];
-          nemochonk_lm::lm_head_shortlist_q24_tile_impl(
-              tg, x_in, w_packed, scales, biases, tile_vals, tile_ids, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
-        """,
+        source=_METAL["_kernel_shortlist_tile.source"],
     )
 
 
@@ -211,19 +186,7 @@ def _kernel_shortlist_merge():
         input_names=["tile_vals", "tile_ids", "params"],
         output_names=["out_ids", "out_vals"],
         header=_load_lm_header(True),
-        source="""
-          threadgroup nemochonk_lm::ShortlistMergeTgStorage tg;
-          nemochonk_lm::ShortlistMergeDesc desc;
-          desc.M = params[0];
-          desc.num_tiles = params[6];
-          desc.top_r = params[5];
-          desc._pad0 = 0u;
-          nemochonk_lm::lm_head_shortlist_merge_impl(
-              tg, tile_vals, tile_ids, out_ids, out_vals, desc,
-              threadgroup_position_in_grid.x,
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
-        """,
+        source=_METAL["_kernel_shortlist_merge.source"],
     )
 
 
@@ -234,20 +197,7 @@ def _kernel_exact_rerank():
         input_names=["x_in", "w_full", "cand_ids", "params"],
         output_names=["exact_logits"],
         header=_load_lm_header(True),
-        source="""
-          nemochonk_lm::ExactRerankDesc desc;
-          desc.M = params[0];
-          desc.V = params[1];
-          desc.K = params[2];
-          desc.top_r = params[3];
-          desc.io_is_bf16 = params[4];
-          desc._pad0 = 0u;
-          nemochonk_lm::lm_head_exact_rerank_impl(
-              x_in, w_full, cand_ids, exact_logits, desc,
-              uint2(threadgroup_position_in_grid.x, threadgroup_position_in_grid.y),
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
-        """,
+        source=_METAL["_kernel_exact_rerank.source"],
     )
 
 

@@ -74,6 +74,10 @@ from typing import Optional
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 
 # S-2.1 sliding-attention decode shape, baked.
 _N_Q_HEADS = 72
@@ -188,63 +192,7 @@ def _qk_rope_sliding_kernel(
 
     # One 32-lane simdgroup per head; lane `l` owns [4l, 4l+4).  simd_sum returns
     # the RMS statistic to every lane, so no threadgroup slot or barrier.
-    source = """
-        uint head = threadgroup_position_in_grid.x;
-        uint lane = thread_index_in_simdgroup;
-
-        const device T* input;
-        const device T* weight;
-        if (head < QUERY_HEADS) {
-            input = raw_queries + head * HEAD_DIM;
-            weight = query_weight;
-        } else {
-            input = raw_keys + (head - QUERY_HEADS) * HEAD_DIM;
-            weight = key_weight;
-        }
-
-        uint base = lane * 4;
-        thread T normalized[4];
-        float sum = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-            float value = float(input[base + i]);
-            sum += value * value;
-        }
-        sum = simd_sum(sum);
-        float inverse_rms = metal::precise::rsqrt(sum / float(HEAD_DIM) + RMS_EPS);
-
-        for (uint i = 0; i < 4; ++i) {
-            normalized[i] =
-                weight[base + i] *
-                static_cast<T>(float(input[base + i]) * inverse_rms);
-        }
-
-        // Full rotary: element `p + 64`, the partner of pair `p`, is 16 lanes
-        // away (base == lane*4, ROT_PAIRS == 64).
-        thread float paired[4];
-        for (uint i = 0; i < 4; ++i) {
-            paired[i] = simd_shuffle(float(normalized[i]), lane ^ 16);
-        }
-
-        device T* output =
-            head < QUERY_HEADS
-            ? queries + head * HEAD_DIM
-            : keys + (head - QUERY_HEADS) * HEAD_DIM;
-
-        // Every element rotates: lower 16 lanes own all 64 pairs [0, 64) and
-        // write both halves of each.
-        if (lane < HEAD_DIM / 8u) {
-            for (uint i = 0; i < 4; ++i) {
-                uint pair = base + i;
-                float first = float(normalized[i]);
-                float second = paired[i];
-                float cosine = angles[pair];
-                float sine = angles[pair + ROT_PAIRS];
-                output[pair] = static_cast<T>(first * cosine - second * sine);
-                output[pair + ROT_PAIRS] =
-                    static_cast<T>(first * sine + second * cosine);
-            }
-        }
-    """
+    source = _METAL["_qk_rope_sliding_kernel.source"]
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_laguna_qk_rope_sliding_hq{n_q_heads}_hkv{n_kv_heads}"

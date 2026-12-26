@@ -81,6 +81,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 
 # The router half is only wired for the exact Laguna S-2.1 routing shape.
 _EXPERTS = 256
@@ -160,96 +164,7 @@ def _residual_router_kernel(axis: int, experts: int, rows_per_group: int):
     # router GEMV never re-reads it from device. summed/normalized are written
     # once (tile 0); every tile recomputes the (cheap) norm and writes its own
     # disjoint slice of router_logits.
-    source = """
-        uint tg = threadgroup_position_in_grid.x;
-        uint lid = thread_position_in_threadgroup.x;
-        uint simd_lane = thread_index_in_simdgroup;
-        uint simd_group = simdgroup_index_in_threadgroup;
-
-        uint row = tg / TILES;
-        uint tile = tg - row * TILES;
-
-        threadgroup float local_inv_mean[1];
-        threadgroup float local_sums[SIMD_SIZE];
-        threadgroup T normalized_row[AXIS];
-
-        size_t row_offset = size_t(row) * size_t(AXIS);
-        uint base = lid * N_READS;
-
-        // --- residual add + FP32 RMS statistic (bit-exact vs _add_rmsnorm_exact) ---
-        T values[N_READS];
-        float acc = 0.0f;
-        for (uint i = 0; i < N_READS; ++i) {
-            T value = x[row_offset + base + i] + residual[row_offset + base + i];
-            values[i] = value;
-            float fv = float(value);
-            acc += fv * fv;
-        }
-
-        acc = simd_sum(acc);
-        if (simd_group == 0) {
-            local_sums[simd_lane] = 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd_lane == 0) {
-            local_sums[simd_group] = acc;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd_group == 0) {
-            acc = simd_sum(local_sums[simd_lane]);
-            if (simd_lane == 0) {
-                local_inv_mean[0] = metal::precise::rsqrt(acc / float(AXIS) + eps);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv = local_inv_mean[0];
-
-        // --- normalize + weight; stage in threadgroup, publish once (tile 0) ---
-        for (uint i = 0; i < N_READS; ++i) {
-            T normed_v = weight[base + i] *
-                static_cast<T>(float(values[i]) * inv);
-            normalized_row[base + i] = normed_v;
-            if (tile == 0) {
-                summed[row_offset + base + i] = values[i];
-                normalized[row_offset + base + i] = normed_v;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // --- router GEMV: one expert per active simdgroup (rows_per_thread==1) ---
-        if (simd_group < ROWS_PER_GROUP) {
-            uint expert = tile * ROWS_PER_GROUP + simd_group;
-            const device T* w_row = router_weight + size_t(expert) * size_t(AXIS);
-            float router_acc = 0.0f;
-            uint column = simd_lane * N_READS;
-            // 4x unrolled block loads; ROUTER_BLOCKS % 4 == 0 so no tail.
-            for (uint block = 0; block < ROUTER_BLOCKS; block += 4) {
-                vec<T, 4> rw[4];
-                for (uint u = 0; u < 4; ++u) {
-                    const device vec<T, 4>* wv =
-                        (const device vec<T, 4>*)(w_row + column + u * BLOCK_WIDTH);
-                    rw[u] = wv[0];
-                }
-                for (uint u = 0; u < 4; ++u) {
-                    uint col_u = column + u * BLOCK_WIDTH;
-                    for (uint i = 0; i < 4; ++i) {
-                        router_acc += float(rw[u][i]) *
-                            float(normalized_row[col_u + i]);
-                    }
-                }
-                column += 4 * BLOCK_WIDTH;
-            }
-            for (ushort delta = 16; delta >= 1; delta >>= 1) {
-                router_acc += metal::simd_shuffle_down(router_acc, delta);
-            }
-            if (simd_lane == 0) {
-                // Round to T then widen, exactly where the stock gemv rounds.
-                float logit = float(static_cast<T>(router_acc));
-                router_logits[size_t(row) * size_t(EXPERTS) + size_t(expert)] =
-                    logit;
-            }
-        }
-    """
+    source = _METAL["_residual_router_kernel.source"]
     return mx.fast.metal_kernel(
         name=f"mtplx_laguna_residual_router_a{axis}_e{experts}_r{rows_per_group}",
         input_names=["x", "residual", "weight", "router_weight", "eps"],

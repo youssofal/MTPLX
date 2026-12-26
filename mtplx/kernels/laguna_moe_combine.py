@@ -81,6 +81,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 # S-2.1 real combine shape (documentation).
 LAGUNA_S21_TOP_K = 10
 LAGUNA_S21_HIDDEN = 3072
@@ -166,28 +170,7 @@ def _moe_combine_kernel(top_k: int, hidden: int, with_residual: bool, with_scale
     # matching the challenge tail's `scaled -> +shared -> residual + r2` operand
     # order (bf16 add is round-symmetric, so `residual + r2 == r2 + residual`).
     source = (
-        """
-        uint idx = thread_position_in_grid.x;
-        uint row = idx / uint(HIDDEN);
-        uint c = idx - row * uint(HIDDEN);
-
-        const device T* base_ptr =
-            expert_out + (size_t)row * (size_t)(TOP_K * HIDDEN) + c;
-
-        T totals[TY];
-        for (int y = 0; y < TY; ++y) {
-            totals[y] = T(0);
-        }
-        for (int r = 0; r < TOP_K; ++r) {
-            T wv = static_cast<T>(weights[(size_t)row * TOP_K + r]);
-            T prod = base_ptr[(size_t)r * HIDDEN] * wv;
-            totals[r % TY] = prod + totals[r % TY];
-        }
-        T total = totals[0];
-        for (int y = 1; y < TY; ++y) {
-            total = totals[y] + total;
-        }
-"""
+        _METAL["_moe_combine_kernel.source"]
         + scale_line
         + "        T out = static_cast<T>(total + shared_in[idx]);\n"
         + residual_line

@@ -77,7 +77,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
 from .hc_prefill import device_threadgroup_cap
+
+_METAL = metal_beside(__file__)
 
 
 _GROUP = 3
@@ -137,107 +140,7 @@ def _grouped_gqa_sdpa_kernel(d: int, group: int, gqa: int, hq: int, hk: int, bn:
         constant constexpr int GROUPS_PER_BATCH = HQ / GROUP;
     """
 
-    source = """
-        typedef float U;
-        uint tg = threadgroup_position_in_grid.x;
-        uint simd_gid = simdgroup_index_in_threadgroup;   // 0..31, strides KV
-        uint simd_lid = thread_index_in_simdgroup;         // 0..31, over head_dim
-
-        threadgroup U outputs[BN * BD];
-        threadgroup U max_scores[BN];
-        threadgroup U sum_exp_scores[BN];
-
-        uint b = tg / uint(GROUPS_PER_BATCH);
-        uint hg = tg - b * uint(GROUPS_PER_BATCH);
-        uint q_head_base = hg * uint(GROUP);
-        uint kv_head = q_head_base / uint(GQA);
-
-        size_t k_base = ((size_t)(b * uint(HK) + kv_head) * (size_t)N) * (size_t)D;
-        const device T* kptr = keys + k_base
-            + (size_t)simd_gid * (size_t)D + simd_lid * QK_PER_THREAD;
-        const device T* vptr = values + k_base
-            + (size_t)simd_gid * (size_t)D + simd_lid * V_PER_THREAD;
-        int inner_stride = BN * D;
-
-        // Load GROUP query heads (scaled), zero GROUP output accumulators.
-        thread U q[GROUP][QK_PER_THREAD];
-        thread U o[GROUP][V_PER_THREAD];
-        U maxs[GROUP];
-        U sums[GROUP];
-        for (int g = 0; g < GROUP; ++g) {
-            const device T* qp = queries
-                + (size_t)(b * uint(HQ) + q_head_base + uint(g)) * (size_t)D
-                + simd_lid * QK_PER_THREAD;
-            for (int j = 0; j < QK_PER_THREAD; ++j) {
-                q[g][j] = static_cast<U>(scale) * static_cast<U>(qp[j]);
-            }
-            for (int j = 0; j < V_PER_THREAD; ++j) {
-                o[g][j] = 0;
-            }
-            maxs[g] = Limits<U>::finite_min;
-            sums[g] = 0;
-        }
-
-        // Scan KV: read k and v ONCE per key, reuse across all GROUP heads.
-        for (int i = simd_gid; i < N; i += BN) {
-            U k[QK_PER_THREAD];
-            U vv[V_PER_THREAD];
-            for (int j = 0; j < QK_PER_THREAD; ++j) {
-                k[j] = static_cast<U>(kptr[j]);
-            }
-            for (int j = 0; j < V_PER_THREAD; ++j) {
-                vv[j] = static_cast<U>(vptr[j]);
-            }
-            for (int g = 0; g < GROUP; ++g) {
-                U score = 0;
-                for (int j = 0; j < QK_PER_THREAD; ++j) {
-                    score += q[g][j] * k[j];
-                }
-                score = simd_sum(score);
-                U new_max = max(maxs[g], score);
-                U factor = fast::exp(maxs[g] - new_max);
-                U exp_score = fast::exp(score - new_max);
-                maxs[g] = new_max;
-                sums[g] = sums[g] * factor + exp_score;
-                for (int j = 0; j < V_PER_THREAD; ++j) {
-                    o[g][j] = o[g][j] * factor + exp_score * vv[j];
-                }
-            }
-            kptr += inner_stride;
-            vptr += inner_stride;
-        }
-
-        // Combine the BN simdgroup partials, once per head.
-        for (int g = 0; g < GROUP; ++g) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_lid == 0) {
-                max_scores[simd_gid] = maxs[g];
-                sum_exp_scores[simd_gid] = sums[g];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            U m = (simd_lid < uint(BN)) ? max_scores[simd_lid] : Limits<U>::finite_min;
-            U gmax = simd_max(m);
-            U factor = (simd_lid < uint(BN)) ? fast::exp(m - gmax) : U(0);
-            U gsum = simd_sum((simd_lid < uint(BN)) ? (sum_exp_scores[simd_lid] * factor) : U(0));
-            device T* out_head = out
-                + (size_t)(b * uint(HQ) + q_head_base + uint(g)) * (size_t)D;
-            for (int i = 0; i < V_PER_THREAD; ++i) {
-                outputs[simd_lid * uint(BN) + simd_gid] = o[g][i];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint d_sg = simd_gid; d_sg < uint(BD); d_sg += uint(BN)) {
-                    U val = (simd_lid < uint(BN)) ? (outputs[d_sg * uint(BN) + simd_lid] * factor) : U(0);
-                    U red = simd_sum(val);
-                    if (simd_lid == 0) {
-                        out_head[d_sg * uint(V_PER_THREAD) + uint(i)] =
-                            static_cast<T>(gsum == 0 ? red : red / gsum);
-                    }
-                }
-                if (i + 1 < V_PER_THREAD) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-            }
-        }
-    """
+    source = _METAL["_grouped_gqa_sdpa_kernel.source"]
     suffix = "" if int(bn) == 32 else f"_bn{int(bn)}"
     return mx.fast.metal_kernel(
         name=f"mtplx_laguna_gqa{gqa}_group{group}_sdpa_d{d}_hq{hq}{suffix}",

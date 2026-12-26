@@ -79,6 +79,10 @@ from typing import Optional
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 
 _HEAD_DIM = 128
 _BD = 32          # lanes per simdgroup (cooperate over head_dim)
@@ -151,134 +155,7 @@ def _steel_attention_kernel(hq: int, hk: int, gqa: int, window: int):
         constant constexpr int TG = BQ * BD;        // threads per threadgroup
     """
 
-    source = """
-        typedef float U;
-        uint tg = threadgroup_position_in_grid.x;
-        uint simd_gid = simdgroup_index_in_threadgroup;   // 0..BQ-1  -> query row in block
-        uint simd_lid = thread_index_in_simdgroup;         // 0..BD-1  -> head-dim lane
-
-        int qLi = qL;
-        int kLi = kL;
-        int offi = qL_off;
-
-        int NQ = (qLi + BQ - 1) / BQ;
-        uint per_batch = uint(HQ) * uint(NQ);
-        uint b  = tg / per_batch;
-        uint rem = tg - b * per_batch;
-        uint h  = rem / uint(NQ);
-        uint qb = rem - h * uint(NQ);
-
-        uint kv_head = h / uint(GQA);
-
-        int q_row = int(qb) * BQ + int(simd_gid);     // query index within [0, qL)
-        bool row_active = (q_row < qLi);
-        int q_pos = offi + q_row;                      // absolute query position
-
-        // KV staging tiles (row-major [BK][D]); shared by all BQ query rows.
-        threadgroup T Ks[BK * D];
-        threadgroup T Vs[BK * D];
-
-        // This simdgroup's query row: each lane owns ELEMS head-dim elements.
-        U qreg[ELEMS];
-        U acc[ELEMS];
-        for (int e = 0; e < ELEMS; ++e) { acc[e] = 0; }
-        U m = Limits<U>::finite_min;    // running max
-        U l = 0;                         // running denominator
-
-        if (row_active) {
-            size_t qbase =
-                ((size_t)(b * uint(HQ) + h) * (size_t)qLi + (size_t)q_row) * (size_t)D
-                + (size_t)(simd_lid * ELEMS);
-            const device T* qp = queries + qbase;
-            for (int e = 0; e < ELEMS; ++e) {
-                qreg[e] = static_cast<U>(scale) * static_cast<U>(qp[e]);
-            }
-        }
-
-        // Block-level KV bounds (uniform across the whole threadgroup so every
-        // thread runs the same number of tile iterations and hits every barrier).
-        int block_q0 = int(qb) * BQ;
-        int last_row = block_q0 + BQ - 1;
-        if (last_row > qLi - 1) last_row = qLi - 1;
-        int block_q_min = offi + block_q0;
-        int block_q_max = offi + last_row;
-        int kv_hi = block_q_max;                 // last key any row in block can see
-        if (kv_hi > kLi - 1) kv_hi = kLi - 1;
-        int kv_lo = 0;
-        if (WINDOW > 0) {
-            kv_lo = block_q_min - WINDOW + 1;
-            if (kv_lo < 0) kv_lo = 0;
-        }
-
-        int tid_in_tg = int(simd_gid) * BD + int(simd_lid);   // 0..TG-1
-
-        for (int tile_start = (kv_lo / BK) * BK;
-             tile_start <= kv_hi;
-             tile_start += BK) {
-
-            // Cooperatively stage K/V tile [BK][D] into threadgroup memory.
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int idx = tid_in_tg; idx < BK * D; idx += TG) {
-                int kk = idx / D;
-                int dd = idx - kk * D;
-                int kpos = tile_start + kk;
-                if (kpos < kLi) {
-                    size_t kvbase =
-                        ((size_t)(b * uint(HK) + kv_head) * (size_t)kLi
-                         + (size_t)kpos) * (size_t)D + (size_t)dd;
-                    Ks[idx] = keys[kvbase];
-                    Vs[idx] = values[kvbase];
-                } else {
-                    Ks[idx] = T(0);
-                    Vs[idx] = T(0);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (row_active) {
-                for (int kk = 0; kk < BK; ++kk) {
-                    int kpos = tile_start + kk;
-
-                    // Positional mask (uniform across the 32 lanes of this row's
-                    // simdgroup, so simd_sum stays in uniform control flow).
-                    bool valid = (kpos < kLi) && (kpos <= q_pos);
-                    if (WINDOW > 0) {
-                        valid = valid && ((q_pos - kpos) < WINDOW);
-                    }
-
-                    threadgroup const T* kp = Ks + kk * D + simd_lid * ELEMS;
-                    U partial = 0;
-                    for (int e = 0; e < ELEMS; ++e) {
-                        partial += qreg[e] * static_cast<U>(kp[e]);
-                    }
-                    U score = simd_sum(partial);   // full QK dot over head_dim
-
-                    if (valid) {
-                        U new_m = max(m, score);
-                        U corr  = fast::exp(m - new_m);
-                        U p     = fast::exp(score - new_m);
-                        m = new_m;
-                        l = l * corr + p;
-                        threadgroup const T* vp = Vs + kk * D + simd_lid * ELEMS;
-                        for (int e = 0; e < ELEMS; ++e) {
-                            acc[e] = acc[e] * corr + p * static_cast<U>(vp[e]);
-                        }
-                    }
-                }
-            }
-        }
-
-        if (row_active) {
-            U inv = (l > 0) ? (U(1) / l) : U(0);
-            size_t obase =
-                ((size_t)(b * uint(HQ) + h) * (size_t)qLi + (size_t)q_row) * (size_t)D
-                + (size_t)(simd_lid * ELEMS);
-            device T* op = out + obase;
-            for (int e = 0; e < ELEMS; ++e) {
-                op[e] = static_cast<T>(acc[e] * inv);
-            }
-        }
-    """
+    source = _METAL["_steel_attention_kernel.source"]
 
     return mx.fast.metal_kernel(
         name=f"mtplx_laguna_steel_attn_hq{hq}_hk{hk}_w{window}",

@@ -55,6 +55,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 
 def _on_metal_device() -> bool:
     if not mx.metal.is_available():
@@ -107,30 +111,7 @@ def _moe_combine_prefill_kernel(top_k: int, hidden: int):
     # it once: wv = T(w_f32[r] * routed_scaling), exactly the stock weight-scale
     # astype.  The reduction reproduces col_reduce_small; the two trailing adds
     # reproduce (block combine + shared) then (decoder residual).
-    source = """
-        uint idx = thread_position_in_grid.x;
-        uint row = idx / uint(HIDDEN);
-        uint c = idx - row * uint(HIDDEN);
-
-        const device T* base_ptr =
-            expert_out + (size_t)row * (size_t)(TOP_K * HIDDEN) + c;
-
-        T totals[TY];
-        for (int y = 0; y < TY; ++y) {
-            totals[y] = T(0);
-        }
-        for (int r = 0; r < TOP_K; ++r) {
-            float wf = weights[(size_t)row * TOP_K + r] * routed_scaling;
-            T wv = static_cast<T>(wf);
-            T prod = base_ptr[(size_t)r * HIDDEN] * wv;
-            totals[r % TY] = prod + totals[r % TY];
-        }
-        T total = totals[0];
-        for (int y = 1; y < TY; ++y) {
-            total = totals[y] + total;
-        }
-        combined[idx] = (total + shared_in[idx]) + residual_in[idx];
-    """
+    source = _METAL["_moe_combine_prefill_kernel.source"]
     return mx.fast.metal_kernel(
         name=f"mtplx_laguna_prefill_moe_combine_k{top_k}_h{hidden}",
         input_names=["expert_out", "weights", "shared_in", "residual_in", "routed_scaling"],

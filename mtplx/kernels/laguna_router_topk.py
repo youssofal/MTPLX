@@ -60,6 +60,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 # S-2.1 real router shape (documentation / default guard bounds).
 LAGUNA_S21_NUM_EXPERTS = 256
 LAGUNA_S21_TOP_K = 10
@@ -121,24 +125,7 @@ def is_router_bitonic_eligible(
     return True
 
 
-_BITONIC_HEADER = """
-    using namespace metal;
-
-    inline bool laguna_router_key_before(
-        float a, uint a_index, float b, uint b_index) {
-        bool a_nan = metal::isnan(a);
-        bool b_nan = metal::isnan(b);
-        if (a_nan || b_nan) {
-            if (a_nan != b_nan) {
-                return !a_nan;   // a non-NaN sorts before a NaN
-            }
-            return a_index < b_index;
-        }
-        if (a < b) { return true; }
-        if (b < a) { return false; }
-        return a_index < b_index;
-    }
-"""
+_BITONIC_HEADER = _METAL["_BITONIC_HEADER"]
 
 
 @lru_cache(maxsize=None)
@@ -152,79 +139,7 @@ def _router_bitonic_kernel(experts: int, top_k: int):
     # through the full bitonic network -- lane e ends holding rank-e, so lane
     # e's score is rank-e's score directly (no recompute needed in the
     # epilogue). `scale` / `normalize` are scalar inputs (MTPLX contract).
-    source = """
-        uint row  = threadgroup_position_in_grid.x;
-        uint lane = thread_position_in_threadgroup.x;
-
-        threadgroup float xchg_keys[NUM_EXPERTS];
-        threadgroup uint  xchg_indices[NUM_EXPERTS];
-        threadgroup float xchg_scores[NUM_EXPERTS];
-
-        float x = float(logits[row * NUM_EXPERTS + lane]);
-        float y = 1.0f / (1.0f + metal::exp(metal::abs(x)));
-        float my_score = x < 0.0f ? y : 1.0f - y;
-        float my_key   = -(my_score + correction_bias[lane]);
-        uint  my_index = lane;
-
-        for (uint sequence = 2; sequence <= NUM_EXPERTS; sequence <<= 1) {
-            for (uint stride = sequence >> 1; stride > 0; stride >>= 1) {
-                float other_key;
-                uint  other_index;
-                float other_score;
-                if (stride < 32) {
-                    other_key   = simd_shuffle_xor(my_key,   ushort(stride));
-                    other_index = simd_shuffle_xor(my_index, ushort(stride));
-                    other_score = simd_shuffle_xor(my_score, ushort(stride));
-                } else {
-                    xchg_keys[lane]    = my_key;
-                    xchg_indices[lane] = my_index;
-                    xchg_scores[lane]  = my_score;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    uint partner = lane ^ stride;
-                    other_key   = xchg_keys[partner];
-                    other_index = xchg_indices[partner];
-                    other_score = xchg_scores[partner];
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-
-                bool is_lower = (lane & stride) == 0;
-                float a_key   = is_lower ? my_key   : other_key;
-                uint  a_index = is_lower ? my_index : other_index;
-                float a_score = is_lower ? my_score : other_score;
-                float b_key   = is_lower ? other_key   : my_key;
-                uint  b_index = is_lower ? other_index : my_index;
-                float b_score = is_lower ? other_score : my_score;
-
-                bool lower_wants_better = (lane & sequence) == 0;
-                bool b_before_a = laguna_router_key_before(
-                    b_key, b_index, a_key, a_index);
-                bool a_before_b = laguna_router_key_before(
-                    a_key, a_index, b_key, b_index);
-                bool swap = lower_wants_better ? b_before_a : a_before_b;
-                if (swap) {
-                    my_key   = is_lower ? b_key   : a_key;
-                    my_index = is_lower ? b_index : a_index;
-                    my_score = is_lower ? b_score : a_score;
-                }
-            }
-        }
-
-        // Ranks 0..TOP_K-1 live in lanes 0..TOP_K-1 of simdgroup 0. Run the
-        // normalizing sum UNGUARDED so every simd_shuffle source lane is active;
-        // only lanes < TOP_K write. The left-fold operand order reproduces the
-        // stock `total = scores[i] + total` reduction.
-        float total = 0.0f;
-        if (normalize) {
-            for (uint i = 0; i < TOP_K; ++i) {
-                total = simd_shuffle(my_score, ushort(i)) + total;
-            }
-        }
-        if (lane < TOP_K) {
-            router_indices[row * TOP_K + lane] = my_index;
-            float w = normalize ? (my_score / total) : my_score;
-            router_scores[row * TOP_K + lane] = w * scale;
-        }
-    """
+    source = _METAL["_router_bitonic_kernel.source"]
 
     return mx.fast.metal_kernel(
         name=f"mtplx_laguna_router_bitonic_e{experts}_k{top_k}",

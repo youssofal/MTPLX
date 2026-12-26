@@ -47,6 +47,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 
 # Fixed by the port: 128 keys per histogram tile, 256 expert bins.
 _TILE = 128
@@ -81,21 +85,7 @@ def _hist_kernel(tile: int, experts: int):
         constant constexpr uint TILE = {tile};
         constant constexpr uint EXPERTS = {experts};
     """
-    source = """
-        uint t = threadgroup_position_in_grid.x;
-        uint lid = thread_position_in_threadgroup.x;
-        threadgroup atomic_uint counts[EXPERTS];
-        atomic_store_explicit(&counts[lid], 0u, memory_order_relaxed);
-        atomic_store_explicit(&counts[lid + TILE], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint key = keys[t * TILE + lid];
-        atomic_fetch_add_explicit(&counts[key], 1u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        tile_hist[t * EXPERTS + lid] =
-            atomic_load_explicit(&counts[lid], memory_order_relaxed);
-        tile_hist[t * EXPERTS + lid + TILE] =
-            atomic_load_explicit(&counts[lid + TILE], memory_order_relaxed);
-    """
+    source = _METAL["_hist_kernel.source"]
     return mx.fast.metal_kernel(
         name=f"mtplx_route_csort_hist_t{tile}_e{experts}",
         input_names=["keys"],
@@ -112,27 +102,7 @@ def _scan_kernel(experts: int):
         using namespace metal;
         constant constexpr uint EXPERTS = {experts};
     """
-    source = """
-        uint k = thread_position_in_threadgroup.x;
-        uint nt = uint(tiles);
-        uint total = 0;
-        for (uint t = 0; t < nt; ++t) {
-            total += tile_hist[t * EXPERTS + k];
-        }
-        threadgroup uint totals[EXPERTS];
-        totals[k] = total;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k == 0) {
-            uint acc = 0;
-            for (uint i = 0; i < EXPERTS; ++i) {
-                uint c = totals[i];
-                totals[i] = acc;
-                acc += c;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        base[k] = totals[k];
-    """
+    source = _METAL["_scan_kernel.source"]
     return mx.fast.metal_kernel(
         name=f"mtplx_route_csort_scan_e{experts}",
         input_names=["tile_hist", "tiles"],
@@ -150,22 +120,7 @@ def _scatter_kernel(tile: int, experts: int):
         constant constexpr uint TILE = {tile};
         constant constexpr uint EXPERTS = {experts};
     """
-    source = """
-        uint t = threadgroup_position_in_grid.x;
-        uint k = thread_position_in_threadgroup.x;
-        // Rank base for key k in tile t: global base + counts in earlier tiles.
-        uint off = base[k];
-        for (uint tp = 0; tp < t; ++tp) {
-            off += tile_hist[tp * EXPERTS + k];
-        }
-        // Walk this tile's slice in input order: stability by construction.
-        for (uint i = 0; i < TILE; ++i) {
-            uint idx = t * TILE + i;
-            if (keys[idx] == k) {
-                order[off++] = idx;
-            }
-        }
-    """
+    source = _METAL["_scatter_kernel.source"]
     return mx.fast.metal_kernel(
         name=f"mtplx_route_csort_scatter_t{tile}_e{experts}",
         input_names=["keys", "tile_hist", "base"],

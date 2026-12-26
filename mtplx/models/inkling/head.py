@@ -13,9 +13,12 @@ from threading import RLock
 from time import perf_counter
 
 import mlx.core as mx
+from mtplx.metal_files import metal_beside
 from . import launch_limits
 import numpy as np
 from mtplx.kernels.first_use import GpuRace, Incomplete, Mismatch, ProofCache
+
+_METAL = metal_beside(__file__)
 
 
 _results, _calls, _lock = {}, Counter(), RLock()
@@ -195,21 +198,7 @@ def measured_route(name, shape, stock, candidate, *, work_bytes, extra_bytes=0, 
         return use
 
 
-_PROJECT = """
-            uint lane = thread_index_in_simdgroup;
-            uint row = thread_position_in_grid.x / 32;
-            uint first = thread_position_in_grid.y * PANEL_ROWS;
-            float sums[PANEL_ROWS] = {};
-            for (uint column = lane; column < WIDTH; column += 32) {
-                float coefficient = float(weight[row * WIDTH + column]);
-                for (uint t = 0; t < PANEL_ROWS; ++t)
-                    sums[t] = fma(float(states[(first + t) * WIDTH + column]), coefficient, sums[t]);
-            }
-            for (uint t = 0; t < PANEL_ROWS; ++t) {
-                float score = simd_sum(sums[t]);
-                if (lane == 0) scores[(first + t) * VOCAB + row] = score;
-            }
-        """
+_PROJECT = _METAL["_PROJECT"]
 
 
 @lru_cache(maxsize=1)

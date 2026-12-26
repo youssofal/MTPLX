@@ -85,6 +85,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 
 _HIDDEN = 3072
 _HEAD_DIM = 128
@@ -227,78 +231,7 @@ def _gated_oproj_kernel(n_heads: int, bits: int, rows_per_thread: int):
         constant constexpr uint ROWS_PER_TILE = {spec.rows_per_tile};
     """
 
-    source = """
-        uint tile = threadgroup_position_in_grid.x;
-        uint lid = thread_position_in_threadgroup.x;
-        uint simd_lane = thread_index_in_simdgroup;
-        uint simd_group = simdgroup_index_in_threadgroup;
-
-        // Only the small per-head gate table lives in threadgroup memory; the
-        // gated input is recomputed inline per column and reused across the
-        // simdgroup's output rows, so occupancy is not throttled by staging the
-        // whole IN_VEC row (the challenge's affine-oproj layout).
-        threadgroup float gate_table[N_HEADS];
-        for (uint h = lid; h < N_HEADS; h += THREADS) {
-            float g = mtplx_softplus(float(gate_logits[h]));
-            gate_table[h] = float(static_cast<T>(g));  // bf16 rounding point
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // --- o_proj GEMV: each simdgroup owns ROWS_PER_THREAD output rows;
-        //     lane `l` walks strided columns {l, l+32, ...} of the IN_VEC row.
-        //     Column loop is OUTER so the gated input (bf16) is computed once per
-        //     column and shared by every output row this simdgroup owns. ---
-        uint block = tile * ROWS_PER_TILE + simd_group * ROWS_PER_THREAD;
-        uint rmax = (block < OUT_DIM)
-            ? metal::min(ROWS_PER_THREAD, OUT_DIM - block)
-            : 0u;
-
-        float dot[ROWS_PER_THREAD];
-        for (uint r = 0; r < ROWS_PER_THREAD; ++r) {
-            dot[r] = 0.0f;
-        }
-
-        for (uint kk = 0; kk < COLS_PER_LANE; ++kk) {
-            uint c = simd_lane + kk * SIMD_SIZE;
-            float gate = gate_table[c >> HEAD_SHIFT];
-            // gated input, rounded to bf16 exactly where stock rounds the
-            // `output * gate` product.
-            float gv = float(static_cast<T>(float(attention_output[c]) * gate));
-
-            // Contiguous LSB-first affine unpack (bits in {5, 8}); the offset
-            // within a row is the same for every output row.  A value straddles
-            // two words only mid-row (IN_VEC*BITS is a multiple of 32), so
-            // word+1 stays in-row.
-            uint bit_off = c * BITS;
-            uint word = bit_off >> 5;
-            uint shift = bit_off & 31u;
-            uint grp = c / GROUP_SIZE;
-
-            for (uint r = 0; r < rmax; ++r) {
-                uint out_row = block + r;
-                uint row_word_base = out_row * WORDS_PER_ROW;
-                uint lo = o_codes[row_word_base + word] >> shift;
-                uint hi = (shift + BITS > 32u)
-                    ? (o_codes[row_word_base + word + 1] << (32u - shift))
-                    : 0u;
-                uint code = (lo | hi) & CODE_MASK;
-                float scale = float(o_scales[out_row * N_GROUPS + grp]);
-                float bias = float(o_biases[out_row * N_GROUPS + grp]);
-                float w = float(code) * scale + bias;
-                dot[r] += w * gv;
-            }
-        }
-
-        for (uint r = 0; r < rmax; ++r) {
-            float d = dot[r];
-            for (ushort delta = 16; delta >= 1; delta >>= 1) {
-                d += metal::simd_shuffle_down(d, delta);
-            }
-            if (simd_lane == 0) {
-                projected[block + r] = static_cast<T>(d);
-            }
-        }
-    """
+    source = _METAL["_gated_oproj_kernel.source"]
     return mx.fast.metal_kernel(
         name=f"mtplx_laguna_gated_oproj_h{n_heads}_b{bits}_r{rows_per_thread}_v1",
         input_names=[

@@ -95,6 +95,10 @@ from typing import Optional
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 
 # S-2.1 full-attention decode shape, baked.
 _N_Q_HEADS = 48
@@ -219,71 +223,7 @@ def _qk_yarn_full_kernel(
     # One 32-lane simdgroup per head; lane `l` owns the contiguous block
     # [4l, 4l+4).  simd_sum returns the whole RMS statistic to every lane, so no
     # threadgroup slot or barrier is needed (the challenge's "barrier-elision").
-    source = """
-        uint head = threadgroup_position_in_grid.x;
-        uint lane = thread_index_in_simdgroup;
-
-        const device T* input;
-        const device T* weight;
-        if (head < QUERY_HEADS) {
-            input = raw_queries + head * HEAD_DIM;
-            weight = query_weight;
-        } else {
-            input = raw_keys + (head - QUERY_HEADS) * HEAD_DIM;
-            weight = key_weight;
-        }
-
-        uint base = lane * 4;
-        thread T normalized[4];
-        float sum = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-            float value = float(input[base + i]);
-            sum += value * value;
-        }
-        sum = simd_sum(sum);
-        float inverse_rms = metal::precise::rsqrt(sum / float(HEAD_DIM) + RMS_EPS);
-
-        for (uint i = 0; i < 4; ++i) {
-            normalized[i] =
-                weight[base + i] *
-                static_cast<T>(float(input[base + i]) * inverse_rms);
-        }
-
-        // Element `p + ROT_PAIRS` is the rotary partner of pair `p`.  With
-        // base == lane*4 and ROT_PAIRS == 32, the partner lives 8 lanes away.
-        thread float paired[4];
-        for (uint i = 0; i < 4; ++i) {
-            paired[i] = simd_shuffle(float(normalized[i]), lane ^ 8);
-        }
-
-        device T* output =
-            head < QUERY_HEADS
-            ? queries + head * HEAD_DIM
-            : keys + (head - QUERY_HEADS) * HEAD_DIM;
-
-        // Lanes 0..7 own elements [0, 32): every rotary pair (p, p+32).  They
-        // apply mscale (bf16), read the pure cos/sin from `angles`, and write
-        // BOTH halves of each pair.
-        if (lane < ROT_PAIRS / 4u) {
-            T rounded_mscale = static_cast<T>(YARN_MSCALE);
-            for (uint i = 0; i < 4; ++i) {
-                uint pair = base + i;
-                float first = float(static_cast<T>(normalized[i] * rounded_mscale));
-                float second =
-                    float(static_cast<T>(static_cast<T>(paired[i]) * rounded_mscale));
-                float cosine = angles[pair];
-                float sine = angles[pair + ROT_PAIRS];
-                output[pair] = static_cast<T>(first * cosine - second * sine);
-                output[pair + ROT_PAIRS] =
-                    static_cast<T>(first * sine + second * cosine);
-            }
-        } else if (lane >= HEAD_DIM / 8u) {
-            // Lanes 16..31 own the non-rotary tail [64, 128): normed, no mscale.
-            for (uint i = 0; i < 4; ++i) {
-                output[base + i] = normalized[i];
-            }
-        }
-    """
+    source = _METAL["_qk_yarn_full_kernel.source"]
     return mx.fast.metal_kernel(
         name=(
             f"mtplx_laguna_qk_yarn_full_hq{n_q_heads}_hkv{n_kv_heads}"

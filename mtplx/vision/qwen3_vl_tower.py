@@ -26,6 +26,10 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 # The head widths a tower pads its heads to for MLX's fused attention.
 _FUSED_SDPA_DIMS = (64, 80, 128)
 # Head widths the pinned MLX (0.32.2) serves as they are: the 72-wide heads
@@ -306,27 +310,7 @@ def _rotary_qkv_ops(packed: mx.array, freqs: mx.array, heads: int):
 # kernels and two transposed copies per layer become one (a 1500x1420
 # screenshot: 27 layers, 8,272 rows). Proven per process on the first call;
 # ``MTPLX_VISION_FUSED_ROTARY=0`` restores the ops.
-_ROTARY_SOURCE = """
-    #pragma clang fp contract(off)
-    uint e = thread_position_in_grid.x;
-    uint which = thread_position_in_grid.y;
-    uint n = packed_shape[0];
-    if (e >= H * n * D) return;
-    uint j = e % D;
-    uint t = (e / D) % n;
-    uint h = e / (D * n);
-    uint base = t * (3 * H * D) + which * (H * D) + h * D;
-    if (which == 2) { v_out[e] = packed[base + j]; return; }
-    uint jj = j < HALF ? j : j - HALF;
-    float c = cosv[t * HALF + jj];
-    float s = sinv[t * HALF + jj];
-    float x = float(packed[base + j]);
-    float r = j < HALF ? -float(packed[base + j + HALF]) : float(packed[base + j - HALF]);
-    float a = x * c;
-    float b = r * s;
-    float o = a + b;
-    if (which == 0) { q_out[e] = static_cast<T>(o); } else { k_out[e] = static_cast<T>(o); }
-"""
+_ROTARY_SOURCE = _METAL["_ROTARY_SOURCE"]
 _ROTARY_STATE: dict = {"passed": None, "detail": ""}
 _ROTARY_ENV = "MTPLX_VISION_FUSED_ROTARY"
 

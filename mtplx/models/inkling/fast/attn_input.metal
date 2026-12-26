@@ -1,0 +1,668 @@
+// Copyright 2026 MTPLX Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The Metal kernels of attn_input.py. Each piece between MARK and END reaches Metal exactly as written.
+
+// MARK: - _HEADER
+
+// Four consecutive values of the stream's 16-bit type as float from one 8-byte load: bf16 by its
+// bits (float(bf16) is the bf16 bits << 16), float16 through a half4 (exact either way).
+inline void load_x4(const device bfloat16_t* ptr, thread float* out) {
+    const uint2 b_ = *reinterpret_cast<const device uint2*>(ptr);
+    out[0] = as_type<float>(b_.x << 16);
+    out[1] = as_type<float>(b_.x & 0xffff0000u);
+    out[2] = as_type<float>(b_.y << 16);
+    out[3] = as_type<float>(b_.y & 0xffff0000u);
+}
+
+inline void load_x4(const device half* ptr, thread float* out) {
+    const half4 h_ = *reinterpret_cast<const device half4*>(ptr);
+    out[0] = static_cast<float>(h_.x);
+    out[1] = static_cast<float>(h_.y);
+    out[2] = static_cast<float>(h_.z);
+    out[3] = static_cast<float>(h_.w);
+}
+#define LOAD_X4(ptr, out) load_x4((ptr), (out))
+
+// Panel row r, columns col..col+3 of this threadgroup's input source, as float. T16 is the stream's
+// 16-bit type (bf16, or float16 on the FP16 packs).
+// NORMED: the normed input in T16. RAW: the norm applied here, as MLX's rms_single_row writes it
+// (gv holds the four gains of these columns), rounded to T16 as RC6 casts it.
+#define FETCH4(r, col, xv, gv)                                                          \
+    if (STAGE) {                                                                        \
+        for (uint t_ = 0; t_ < 4; ++t_) xv[t_] = static_cast<float>(stage_in[(r) * D + (col) + t_]); \
+    } else if (RAW) {                                                                   \
+        const size_t base_ = (size_t(r) * NS + src) * D + (col);                        \
+        const float inv_ = inv_rows[r];                                                 \
+        const float4 h_ = *reinterpret_cast<const device float4*>(hraw + base_);        \
+        for (uint t_ = 0; t_ < 4; ++t_) {                                               \
+            const float y_ = gv[t_] * (h_[t_] * inv_);                                  \
+            xv[t_] = static_cast<float>(static_cast<T16>(y_));                          \
+        }                                                                               \
+    } else {                                                                            \
+        LOAD_X4(normed + (size_t(r) * NS + src) * D + (col), xv);                       \
+    }
+
+// Four consecutive columns of panel row r of this threadgroup's source, staged in T16 at dst.
+#define STAGE4(r, c, dst)                                                               \
+    if (RAW) {                                                                          \
+        const device T16* gs_ = (src == 0 ? g0 : (src == 1 ? g1 : g2)) + (c);           \
+        const float4 h4_ = *reinterpret_cast<const device float4*>(                     \
+            hraw + (size_t(r) * NS + src) * D + (c));                                   \
+        const float iv_ = inv_rows[r];                                                  \
+        for (uint j_ = 0; j_ < 4; ++j_)                                                 \
+            (dst)[j_] = static_cast<T16>(static_cast<float>(gs_[j_]) * (h4_[j_] * iv_)); \
+    } else {                                                                            \
+        *reinterpret_cast<threadgroup uint2*>(dst) =                                    \
+            *reinterpret_cast<const device uint2*>(normed + (size_t(r) * NS + src) * D + (c)); \
+    }
+
+#define GAINS4(col, gv)                                                                 \
+    if (RAW && !STAGE) {                                                                \
+        const device T16* gp_ = (src == 0 ? g0 : (src == 1 ? g1 : g2)) + (col);         \
+        for (uint t_ = 0; t_ < 4; ++t_) gv[t_] = static_cast<float>(gp_[t_]);          \
+    }
+
+// An affine-coded matrix (MLX layout: uint32 codes, the first in the lowest bits; one bf16 scale
+// and bias per group) through affine_lane, the reference one-row product's lane arithmetic
+// (affine_lane.py). At K = 2,304 MLX 0.32.2's one-row kernel gives a lane 8 inputs per 256-column
+// block at 4 bits and at 8 bits. xv: the lane's 8 inputs, values of the stream's 16-bit type H held
+// as float; bits: 4 or 8. The inputs are scaled and totalled once per panel row, block and lane and
+// shared by every output row; the codes are unpacked once per output row and block and shared by
+// every panel row.
+template <typename H>
+inline void lane_round(const float xv[8], thread H* v) {
+    for (uint t = 0; t < 8; ++t) v[t] = static_cast<H>(xv[t]);
+}
+
+template <typename H>
+inline float lane_take(const float xv[8], thread float* xt, uint bits) {
+    H v[8];
+    lane_round(xv, v);
+    return bits == 4 ? affine_lane::take<8, 4>(v, xt) : affine_lane::take<8, 8>(v, xt);
+}
+
+template <typename H>
+inline float lane_total(const float xv[8], uint bits) {
+    H v[8];
+    lane_round(xv, v);
+    return bits == 4 ? affine_lane::total<8, 4>(v) : affine_lane::total<8, 8>(v);
+}
+
+template <typename H>
+inline void lane_scaled(const float xv[8], thread float* xt, uint bits) {
+    H v[8];
+    lane_round(xv, v);
+    if (bits == 4) {
+        affine_lane::scaled<8, 4>(v, xt);
+    } else {
+        affine_lane::scaled<8, 8>(v, xt);
+    }
+}
+
+inline void lane_unpack(const device uint32_t* words, thread float* wf, uint bits) {
+    if (bits == 4) {
+        affine_lane::unpack<8, 4>(words, wf);
+    } else {
+        affine_lane::unpack<8, 8>(words, wf);
+    }
+}
+
+inline float lane_term(const thread float* xt, const thread float* wf, float scale, float bias, float tot,
+                       uint bits) {
+    return bits == 4 ? affine_lane::term<8, 4>(xt, wf, scale, bias, tot)
+                     : affine_lane::term<8, 8>(xt, wf, scale, bias, tot);
+}
+
+// END _HEADER
+
+// MARK: - _PROJECT
+
+    // One input slot holds the normed sources in T16 (NORMED) or the float32 raw ones (RAW).
+    const device T16* normed = reinterpret_cast<const device T16*>(xin);
+    const device float* hraw = reinterpret_cast<const device float*>(xin);
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint NSG = THREADS / 32;
+    constexpr uint STEPS = D / 128;
+    constexpr uint FULL = D / 1024;            // bn8: whole 1,024-column blocks
+    constexpr uint OQ = HD + RD + 1;           // per panel row: q head, r head, sink
+    constexpr uint OK = HD + TAPS;             // per panel row: k (or v) head, its taps
+    constexpr uint OUTS = (OQ > OK ? OQ : OK) * W;
+
+    threadgroup float outs[OUTS];
+    threadgroup float inv_rows[W];
+    // Staged inputs, declared as uint2 so their 8-byte stores are aligned; read as T16.
+    threadgroup uint2 stage_u2[STAGE ? W * D / 4 : 1];
+    threadgroup uint2 chunk_u2[STAGE2 ? RCH * KC / 4 : 1];
+    threadgroup T16* stage_in = reinterpret_cast<threadgroup T16*>(stage_u2);
+    threadgroup T16* chunk_in = reinterpret_cast<threadgroup T16*>(chunk_u2);
+
+    // Units, heaviest first: query heads (with their relative head and sink row), key heads,
+    // value heads, then gate slices.
+    uint kind, h;
+    if (tg < QH) { kind = 0; h = tg; }
+    else if (tg < QH + KH) { kind = 1; h = tg - QH; }
+    else if (tg < QH + 2 * KH) { kind = 2; h = tg - QH - KH; }
+    else { kind = 3; h = tg - QH - 2 * KH; }
+    const uint src = (NS == 3) ? (kind == 1 ? 1u : (kind == 2 ? 2u : 0u)) : 0u;
+
+    if (RAW) {
+        // MLX rms_single_row, second level: simd_sum of the per-128 partials, zero padded. PARTS_IN:
+        // the partials come with the input; otherwise the first level runs here, one simdgroup a
+        // row: 4 values a lane fused-multiply-added from zero, simd_sum per 128 columns.
+        for (uint r = sg; r < W; r += NSG) {
+            float part = 0.0f;
+            if (PARTS_IN) {
+                part = lane < (D / 128) ? parts[(r * NS + src) * (D / 128) + lane] : 0.0f;
+            } else {
+                for (uint j = 0; j < D / 128; ++j) {
+                    const float4 h4 = *reinterpret_cast<const device float4*>(
+                        hraw + (size_t(r) * NS + src) * D + j * 128 + lane * 4);
+                    float acc = 0;
+                    for (uint i = 0; i < 4; ++i) acc += h4[i] * h4[i];
+                    acc = simd_sum(acc);
+                    if (lane == j) part = acc;
+                }
+            }
+            const float total = simd_sum(part);
+            if (lane == 0) {
+                inv_rows[r] = metal::precise::rsqrt(total / float(D) + as_type<float>(uint(NORM_EPS)));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (STAGE) {
+        // The whole panel's input in threadgroup memory: every simdgroup then reads it from there.
+        for (uint idx = thread_index_in_threadgroup; idx < W * (D / 4); idx += THREADS) {
+            const uint rr = idx / (D / 4), c = (idx % (D / 4)) * 4;
+            STAGE4(rr, c, &stage_in[rr * D + c]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // AFFSUM: the 4-bit input total (affine_lane::total) of every panel row, 256-column block and
+    // lane, once per threadgroup instead of once per output row.
+    threadgroup float asum[AFFSUM ? W * (D / 256) * 32 : 1];
+    if (AFFSUM) {
+        for (uint idx = thread_index_in_threadgroup; idx < W * (D / 256) * 32; idx += THREADS) {
+            const uint rr = idx / ((D / 256) * 32), cb = (idx / 32) % (D / 256), ll = idx % 32;
+            const uint col = cb * 256 + ll * 8;
+            float gv0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, gv1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            GAINS4(col, gv0);
+            GAINS4(col + 4, gv1);
+            float xv[8], xh[4];
+            FETCH4(rr, col, xv, gv0);
+            FETCH4(rr, col + 4, xh, gv1);
+            for (uint t_ = 0; t_ < 4; ++t_) xv[4 + t_] = xh[t_];
+            asum[idx] = lane_total<T16>(xv, 4);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // ------------------------------------------------------------------ products
+    // Each 4-row block belongs to one matrix: its 16-bit rows or its affine codes (bits 4 or 8, one
+    // scale and bias per group of gsize), per the matrix's compile-time format.
+    const device uchar* mat = reinterpret_cast<const device uchar*>(wq);
+    uint bits = 16, gsize = 64;
+    // sb: every affine matrix's scales then biases in one buffer; XSO, the element offset of X's scales.
+    const device T16* scl = sb;
+    const device T16* bia = sb;
+#define AS_T16(p) reinterpret_cast<const device T16*>(p)
+#define AS_CODES(p) reinterpret_cast<const device uint32_t*>(p)
+#define SB(OFF, ROWS, G) scl = sb + (OFF); bia = sb + (OFF) + (ROWS) * (D / (G));
+#define SELECT_BLOCK(blk)                                                                         \
+    if (kind == 0) {                                                                              \
+        if ((blk) < HD / 4) {                                                                     \
+            mat = reinterpret_cast<const device uchar*>(wq); bits = QB; gsize = QG;              \
+            SB(QSO, QH * HD, QG); m0 = h * HD + 4 * (blk); slot = 4 * (blk);                      \
+        } else {                                                                                  \
+            mat = reinterpret_cast<const device uchar*>(wr); bits = RB; gsize = RG;              \
+            SB(RSO, QH * RD, RG); m0 = h * RD + 4 * ((blk) - HD / 4);                             \
+            slot = HD + 4 * ((blk) - HD / 4);                                                     \
+        }                                                                                         \
+    } else if (kind == 1) {                                                                       \
+        mat = reinterpret_cast<const device uchar*>(wk); bits = KB; gsize = KG;                  \
+        SB(KSO, KN, KG); m0 = h * HD + 4 * (blk); slot = 4 * (blk);                               \
+    } else if (kind == 2) {                                                                       \
+        mat = reinterpret_cast<const device uchar*>(wv); bits = VB; gsize = VG;                  \
+        SB(VSO, KN, VG); m0 = h * HD + 4 * (blk); slot = 4 * (blk);                               \
+    } else {                                                                                      \
+        mat = reinterpret_cast<const device uchar*>(wg); bits = GB; gsize = GG;                  \
+        SB(GSO, GN, GG); m0 = h * GROWS + 4 * (blk); slot = 0;                                    \
+    }
+    uint nblocks = 0;
+    if (kind == 0) nblocks = HD / 4 + RD / 4;
+    else if (kind == 3) nblocks = GROWS / 4;
+    else nblocks = HD / 4;
+
+    if (STAGE2) {
+        // Panels too wide to stage whole: all simdgroups advance block by block in step and the
+        // input is staged KC columns at a time (each value written once per round instead of read
+        // or normed once per simdgroup). Same values, same per-row order as below.
+        const uint rounds = (nblocks + NSG - 1) / NSG;
+        for (uint rc = 0; rc < W; rc += RCH) {
+            for (uint round = 0; round < rounds; ++round) {
+                const uint blk = round * NSG + sg;
+                const bool active = blk < nblocks;
+                uint m0 = 0, slot = 0;
+                if (active) {
+                    SELECT_BLOCK(blk);
+                }
+                const device T16* wrow = AS_T16(mat) + size_t(m0) * D + lane * 4;
+                const device uint32_t* cw = AS_CODES(mat);
+                const uint wpr = D * bits / 32;
+                const uint gpr = D / gsize;
+                float acc[4][RCH];
+                for (uint ro = 0; ro < 4; ++ro)
+                    for (uint r = 0; r < RCH; ++r) acc[ro][r] = 0.0f;
+                for (uint c0 = 0; c0 < D; c0 += KC) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint idx = thread_index_in_threadgroup; idx < RCH * (KC / 4); idx += THREADS) {
+                        const uint rr = idx / (KC / 4), c = (idx % (KC / 4)) * 4;
+                        if (rc + rr < W && c0 + c < D) {
+                            STAGE4(rc + rr, c0 + c, &chunk_in[rr * KC + c]);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (AFFINE && active && bits != 16) {
+                        // Affine-coded matrix: blocks of 256 columns (KC is a multiple of 256 then).
+                        const uint b_end = (c0 + KC < D ? c0 + KC : D) / 256;
+                        for (uint b = c0 / 256; b < b_end; ++b) {
+                            const uint col = b * 256 + lane * 8;
+                            float sc[4], bi[4], wf[4][8];
+                            for (uint ro = 0; ro < 4; ++ro) {
+                                sc[ro] = static_cast<float>(scl[size_t(m0 + ro) * gpr + col / gsize]);
+                                bi[ro] = static_cast<float>(bia[size_t(m0 + ro) * gpr + col / gsize]);
+                                lane_unpack(cw + size_t(m0 + ro) * wpr + col * bits / 32, wf[ro], bits);
+                            }
+                            for (uint r = 0; r < RCH; ++r) {
+                                if (rc + r < W) {
+                                    float xv[8];
+                                    for (uint t_ = 0; t_ < 8; ++t_)
+                                        xv[t_] = static_cast<float>(chunk_in[r * KC + (col - c0) + t_]);
+                                    float xt[8];
+                                    float tot;
+                                    if (AFFSUM && bits == 4) {
+                                        lane_scaled<T16>(xv, xt, bits);
+                                        tot = asum[((rc + r) * (D / 256) + b) * 32 + lane];
+                                    } else {
+                                        tot = lane_take<T16>(xv, xt, bits);
+                                    }
+                                    for (uint ro = 0; ro < 4; ++ro)
+                                        acc[ro][r] += lane_term(xt, wf[ro], sc[ro], bi[ro], tot, bits);
+                                }
+                            }
+                        }
+                    } else if (active) {
+                        const uint i_end = (c0 + KC < D ? c0 + KC : D) / 128;
+                        for (uint i = c0 / 128; i < i_end; ++i) {
+                            float wt[4][4];
+                            for (uint ro = 0; ro < 4; ++ro) LOAD_X4(wrow + size_t(ro) * D + i * 128, wt[ro]);
+                            for (uint r = 0; r < RCH; ++r) {
+                                if (rc + r < W) {
+                                    float xv[4];
+                                    for (uint t_ = 0; t_ < 4; ++t_)
+                                        xv[t_] = static_cast<float>(chunk_in[r * KC + (i * 128 - c0) + lane * 4 + t_]);
+                                    for (uint ro = 0; ro < 4; ++ro)
+                                        for (uint co = 0; co < 4; ++co)
+                                            acc[ro][r] += wt[ro][co] * xv[co];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (active) {
+                    for (uint ro = 0; ro < 4; ++ro)
+                        for (uint r = 0; r < RCH; ++r) {
+                            if (AFFINE && bits != 16) {
+                                acc[ro][r] = simd_sum(acc[ro][r]);
+                            } else {
+                                for (ushort hop = 16; hop != 0; hop /= 2)
+                                    acc[ro][r] += simd_shuffle_down(acc[ro][r], hop);
+                            }
+                        }
+                    if (lane == 0) {
+                        for (uint r = 0; r < RCH && rc + r < W; ++r) {
+                            for (uint ro = 0; ro < 4; ++ro) {
+                                const T16 y = static_cast<T16>(acc[ro][r]);
+                                if (kind == 3) {
+                                    gate[size_t(rc + r) * GN + m0 + ro] = y;
+                                } else {
+                                    const uint stride = kind == 0 ? OQ : OK;
+                                    outs[(rc + r) * stride + slot + ro] = static_cast<float>(y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (uint blk = sg; !STAGE2 && blk < nblocks; blk += NSG) {
+        uint m0;        // first matrix row of this block
+        uint slot;      // where row ro of the block lands in outs, per panel row
+        SELECT_BLOCK(blk);
+        if (AFFINE && bits != 16) {
+            // Affine-coded matrix: MLX's one-row product per panel row (see lane_total, lane_term).
+            const device uint32_t* cw = AS_CODES(mat);
+            const uint wpr = D * bits / 32;          // code words a row
+            const uint gpr = D / gsize;              // groups a row
+            for (uint rc = 0; rc < W; rc += RCH) {
+                float acc[4][RCH];
+                for (uint ro = 0; ro < 4; ++ro)
+                    for (uint r = 0; r < RCH; ++r) acc[ro][r] = 0.0f;
+                for (uint b = 0; b < D / 256; ++b) {
+                    const uint col = b * 256 + lane * 8;
+                    float sc[4], bi[4], wf[4][8];
+                    for (uint ro = 0; ro < 4; ++ro) {
+                        sc[ro] = static_cast<float>(scl[size_t(m0 + ro) * gpr + col / gsize]);
+                        bi[ro] = static_cast<float>(bia[size_t(m0 + ro) * gpr + col / gsize]);
+                        lane_unpack(cw + size_t(m0 + ro) * wpr + col * bits / 32, wf[ro], bits);
+                    }
+                    float gv0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, gv1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    GAINS4(col, gv0);
+                    GAINS4(col + 4, gv1);
+                    for (uint r = 0; r < RCH; ++r) {
+                        if (rc + r < W) {
+                            float xv[8];
+                            FETCH4(rc + r, col, xv, gv0);
+                            float xh[4];
+                            FETCH4(rc + r, col + 4, xh, gv1);
+                            for (uint t_ = 0; t_ < 4; ++t_) xv[4 + t_] = xh[t_];
+                            float xt[8];
+                            float tot;
+                            if (AFFSUM && bits == 4) {
+                                lane_scaled<T16>(xv, xt, bits);
+                                tot = asum[((rc + r) * (D / 256) + b) * 32 + lane];
+                            } else {
+                                tot = lane_take<T16>(xv, xt, bits);
+                            }
+                            for (uint ro = 0; ro < 4; ++ro)
+                                acc[ro][r] += lane_term(xt, wf[ro], sc[ro], bi[ro], tot, bits);
+                        }
+                    }
+                }
+                for (uint ro = 0; ro < 4; ++ro)
+                    for (uint r = 0; r < RCH; ++r) acc[ro][r] = simd_sum(acc[ro][r]);
+                if (lane == 0) {
+                    for (uint r = 0; r < RCH && rc + r < W; ++r) {
+                        for (uint ro = 0; ro < 4; ++ro) {
+                            const T16 y = static_cast<T16>(acc[ro][r]);
+                            if (kind == 3) {
+                                gate[size_t(rc + r) * GN + m0 + ro] = y;
+                            } else {
+                                const uint stride = kind == 0 ? OQ : OK;
+                                outs[(rc + r) * stride + slot + ro] = static_cast<float>(y);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        const device T16* wrow = AS_T16(mat) + size_t(m0) * D + lane * 4;
+        for (uint rc = 0; rc < W; rc += RCH) {
+            float acc[4][RCH];
+            for (uint ro = 0; ro < 4; ++ro)
+                for (uint r = 0; r < RCH; ++r) acc[ro][r] = 0.0f;
+            for (uint i = 0; i < STEPS; ++i) {
+                const uint col = i * 128 + lane * 4;
+                float wt[4][4];
+                for (uint ro = 0; ro < 4; ++ro) LOAD_X4(wrow + size_t(ro) * D + i * 128, wt[ro]);
+                float gv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                GAINS4(col, gv);
+                for (uint r = 0; r < RCH; ++r) {
+                    if (rc + r < W) {
+                        float xv[4];
+                        FETCH4(rc + r, col, xv, gv);
+                        for (uint ro = 0; ro < 4; ++ro)
+                            for (uint co = 0; co < 4; ++co)
+                                acc[ro][r] += wt[ro][co] * xv[co];
+                    }
+                }
+            }
+            for (uint ro = 0; ro < 4; ++ro)
+                for (uint r = 0; r < RCH; ++r)
+                    for (ushort hop = 16; hop != 0; hop /= 2)
+                        acc[ro][r] += simd_shuffle_down(acc[ro][r], hop);
+            if (lane == 0) {
+                for (uint r = 0; r < RCH && rc + r < W; ++r) {
+                    for (uint ro = 0; ro < 4; ++ro) {
+                        const T16 y = static_cast<T16>(acc[ro][r]);
+                        if (kind == 3) {
+                            gate[size_t(rc + r) * GN + m0 + ro] = y;
+                        } else {
+                            const uint stride = kind == 0 ? OQ : OK;
+                            outs[(rc + r) * stride + slot + ro] = static_cast<float>(y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // bn8 rows: the sink row of a query unit, the four dynamic taps of a key or value unit.
+    // TSPREAD: tap row t is simdgroup t's (one row each, the same loop), instead of all of them on
+    // simdgroup 0 after its blocks (that simdgroup was the key and value units' long pole).
+    const bool bn8_sink = kind == 0 && sg == NSG - 1;
+    const bool bn8_taps = (kind == 1 || kind == 2) && TAPS > 0 && (TSPREAD ? sg < uint(TAPS) : sg == 0);
+    const uint tap0 = TSPREAD ? sg : 0u;      // first tap row of this simdgroup
+    if (bn8_sink || bn8_taps) {
+        const device T16* bm = bn8_sink ? wsink : (kind == 1 ? wkt : wvt);
+        const uint nr = bn8_sink ? 1u : (TSPREAD ? 1u : uint(TAPS));
+        const uint b0 = bn8_sink ? h : h * uint(TAPS) + tap0;
+        for (uint rc = 0; rc < W; rc += RCH) {
+            float total[4][RCH];
+            for (uint v = 0; v < 8; ++v) {
+                float p[4][RCH];
+                for (uint ro = 0; ro < 4; ++ro)
+                    for (uint r = 0; r < RCH; ++r) p[ro][r] = 0.0f;
+                for (uint b = 0; b <= FULL; ++b) {
+                    const uint col = b * 1024 + v * 128 + lane * 4;
+                    if (b == FULL && D == FULL * 1024) break;      // no leftover block
+                    for (uint ro = 0; ro < 4; ++ro) {
+                        if (ro >= nr) break;
+                        float wt[4];
+                        for (uint co = 0; co < 4; ++co)
+                            wt[co] = (col + co < D) ? static_cast<float>(bm[size_t(b0 + ro) * D + col + co]) : 0.0f;
+                        for (uint r = 0; r < RCH; ++r) {
+                            if (rc + r < W) {
+                                float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                if (col + 4 <= D) {
+                                    float gv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                    GAINS4(col, gv);
+                                    FETCH4(rc + r, col, xv, gv);
+                                }
+                                for (uint co = 0; co < 4; ++co) p[ro][r] += wt[co] * xv[co];
+                            }
+                        }
+                    }
+                }
+                for (uint ro = 0; ro < 4; ++ro)
+                    for (uint r = 0; r < RCH; ++r)
+                        for (ushort hop = 16; hop != 0; hop /= 2)
+                            p[ro][r] += simd_shuffle_down(p[ro][r], hop);
+                for (uint ro = 0; ro < 4; ++ro)
+                    for (uint r = 0; r < RCH; ++r)
+                        total[ro][r] = (v == 0) ? p[ro][r] : total[ro][r] + p[ro][r];
+            }
+            if (lane == 0) {
+                for (uint r = 0; r < RCH && rc + r < W; ++r) {
+                    for (uint ro = 0; ro < nr; ++ro) {
+                        const float y = static_cast<float>(static_cast<T16>(total[ro][r]));
+                        if (bn8_sink) outs[(rc + r) * OQ + HD + RD] = y;
+                        else outs[(rc + r) * OK + HD + tap0 + ro] = y;
+                    }
+                }
+            }
+        }
+    }
+
+    if (kind == 3) {
+        return;        // gate slices have no epilogue (uniform per threadgroup)
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ------------------------------------------------------------------ epilogues
+    for (uint r = sg; r < W; r += NSG) {
+        float tau = 1.0f;
+        if (GLOBAL) {
+            // RC6: pos = arange(rows) + offset + 1 (int32); tau = 1 + alpha * log(max(pos / floor, 1)).
+            const float p = static_cast<float>(int(pos[0]) + int(r) + 1);
+            const float d = p / as_type<float>(uint(LOG_FLOOR));
+            const float m = metal::isnan(d) ? d : (d > 1.0f ? d : 1.0f);
+            const float l = metal::precise::log(m);
+            const float a = as_type<float>(uint(LOG_ALPHA)) * l;
+            tau = 1.0f + a;
+        }
+        if (kind == 0) {
+            // Query head: clip_heads(x, threshold, scale), then the position scale.
+            float value[4];
+            float square[4];
+            for (uint j = 0; j < 4; ++j) {
+                const uint d = lane * 4 + j;
+                value[j] = outs[r * OQ + d] * static_cast<float>(q_scale[h * HD + d]);
+                square[j] = value[j] * value[j];
+            }
+            float part = 0.0f;
+            for (uint j = 0; j < 4; ++j) part = square[j] + part;
+            const float norm = metal::precise::sqrt(simd_sum(part));
+            const float denom = norm + as_type<float>(uint(CLIP_EPS));
+            const float ratio = as_type<float>(uint(QK_CLIP)) / denom;
+            const float factor = (1.0f < ratio) ? 1.0f : ratio;
+            for (uint j = 0; j < 4; ++j) {
+                const uint d = lane * 4 + j;
+                T16 y = static_cast<T16>(value[j] * factor);
+                if (GLOBAL) y = static_cast<T16>(static_cast<float>(y) * tau);
+                q[(size_t(r) * QH + h) * HD + d] = y;
+            }
+            if (lane == 0) {
+                // Relative head (16 wide): one thread, the library's sequential small-row sum.
+                float rv[RD];
+                float total = 0.0f;
+                for (uint j = 0; j < RD; ++j) {
+                    rv[j] = outs[r * OQ + HD + j] * static_cast<float>(r_scale[h * RD + j]);
+                    const float sq = rv[j] * rv[j];
+                    total = sq + total;
+                }
+                const float rnorm = metal::precise::sqrt(total);
+                const float rden = rnorm + as_type<float>(uint(CLIP_EPS));
+                const float rratio = as_type<float>(uint(REL_CLIP)) / rden;
+                const float rfactor = (1.0f < rratio) ? 1.0f : rratio;
+                for (uint j = 0; j < RD; ++j) {
+                    T16 y = static_cast<T16>(rv[j] * rfactor);
+                    if (GLOBAL) y = static_cast<T16>(static_cast<float>(y) * tau);
+                    rel[(size_t(r) * QH + h) * RD + j] = y;
+                }
+                sink[size_t(r) * QH + h] = static_cast<T16>(outs[r * OQ + HD + RD]);
+            }
+        } else {
+            // Key or value head: 4-tap convolution with the committed tail, then the key clip or
+            // the value norm. Lane l owns channels 4l .. 4l+3 of head h.
+            const bool keys = kind == 1;
+            const device float* tail = keys ? k_tail : v_tail;
+            const device float* cw = keys ? k_conv : v_conv;
+            // Tap t of channel ch: the weight arrives as stored, (KN, 4) channel-major for the
+            // window layers' static weight (CONV_CM), (4, KN) for the global layers'.
+            const uint cw0 = CONV_CM ? 1 : KN;
+            const uint cw1 = CONV_CM ? 4 : 1;
+            device float* conv_in = keys ? k_conv_in : v_conv_in;
+            device T16* rows_out = keys ? k_rows : v_rows;
+            float y[4];
+            for (uint j = 0; j < 4; ++j) {
+                const uint c = lane * 4 + j;
+                const uint ch = h * HD + c;
+                conv_in[size_t(r) * KN + ch] = outs[r * OK + c];
+                float hh[4];
+                for (uint t = 0; t < 4; ++t) {
+                    const uint i = r + t;
+                    if (i < 3) hh[t] = HAS_TAIL ? tail[i * KN + ch] : 0.0f;
+                    else hh[t] = outs[(i - 3) * OK + c];
+                }
+                float acc = 0.0f;
+                if (TAPS > 0) {
+                    // Dynamic: newest tap first; offset, product and sum each rounded alone.
+                    for (uint lag = 0; lag < 4; ++lag) {
+                        const float offset = outs[r * OK + HD + lag];
+                        const float coefficient = cw[lag * cw0 + ch * cw1] + offset;
+                        const float product = hh[3 - lag] * coefficient;
+                        acc = acc + product;
+                    }
+                } else if (FORM == 0) {
+                    for (uint t = 0; t < 4; ++t) {
+                        acc += hh[t] * cw[t * cw0 + ch * cw1];
+                    }
+                } else {
+                    for (uint t = 0; t < 4; ++t) {
+                        acc = metal::fma(hh[t], cw[t * cw0 + ch * cw1], acc);
+                    }
+                }
+                const float total = hh[3] + acc;
+                const float value = total / as_type<float>(uint(DIVISOR));
+                y[j] = static_cast<float>(static_cast<T16>(value));
+            }
+            if (keys) {
+                float square[4];
+                for (uint j = 0; j < 4; ++j) square[j] = y[j] * y[j];
+                float part = 0.0f;
+                for (uint j = 0; j < 4; ++j) part = square[j] + part;
+                const float norm = metal::precise::sqrt(simd_sum(part));
+                const float denom = norm + as_type<float>(uint(CLIP_EPS));
+                const float ratio = as_type<float>(uint(QK_CLIP)) / denom;
+                const float factor = (1.0f < ratio) ? 1.0f : ratio;
+                for (uint j = 0; j < 4; ++j)
+                    rows_out[(size_t(h) * W + r) * HD + lane * 4 + j] = static_cast<T16>(y[j] * factor);
+            } else if (VNORM) {
+                float acc = 0;
+                for (uint j = 0; j < 4; ++j) acc += y[j] * y[j];
+                acc = simd_sum(acc);
+                const float inverse = metal::precise::rsqrt(acc / float(HD) + as_type<float>(uint(NORM_EPS)));
+                for (uint j = 0; j < 4; ++j)
+                    rows_out[(size_t(h) * W + r) * HD + lane * 4 + j] = static_cast<T16>(y[j] * inverse);
+            } else {
+                for (uint j = 0; j < 4; ++j)
+                    rows_out[(size_t(h) * W + r) * HD + lane * 4 + j] = static_cast<T16>(y[j]);
+            }
+        }
+    }
+
+// END _PROJECT
+
+// MARK: - _NORM
+
+    // One threadgroup per (panel row, source) of a raw panel: the input norm as the projection
+    // launch computes it for raw sources (the per-128 partial sums given, or found here by one
+    // simdgroup; their simdgroup sum; precise::rsqrt), then each value gain * (h * inverse) rounded
+    // to bf16, as that launch stages it.
+    const uint g = threadgroup_position_in_grid.x;
+    const uint src = g % NS;
+    const uint lane = thread_index_in_simdgroup;
+    const device float* row = h + size_t(g) * D;
+    threadgroup float inverse[1];
+    if (simdgroup_index_in_threadgroup == 0) {
+        float part = 0.0f;
+        if (PARTS_IN) {
+            part = lane < (D / 128) ? parts[size_t(g) * (D / 128) + lane] : 0.0f;
+        } else {
+            for (uint j = 0; j < D / 128; ++j) {
+                const float4 h4 = *reinterpret_cast<const device float4*>(row + j * 128 + lane * 4);
+                float acc = 0;
+                for (uint i = 0; i < 4; ++i) acc += h4[i] * h4[i];
+                acc = simd_sum(acc);
+                if (lane == j) part = acc;
+            }
+        }
+        const float total = simd_sum(part);
+        if (lane == 0) inverse[0] = metal::precise::rsqrt(total / float(D) + as_type<float>(uint(NORM_EPS)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float iv = inverse[0];
+    const device T16* gs = src == 0 ? g0 : (src == 1 ? g1 : g2);     // T16: the stream's 16-bit type
+    for (uint c = thread_index_in_threadgroup * 4; c < D; c += THREADS * 4) {
+        const float4 h4 = *reinterpret_cast<const device float4*>(row + c);
+        for (uint j = 0; j < 4; ++j)
+            out[size_t(g) * D + c + j] = static_cast<T16>(static_cast<float>(gs[c + j]) * (h4[j] * iv));
+    }
+
+// END _NORM

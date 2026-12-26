@@ -4,8 +4,11 @@ from functools import lru_cache
 import mlx.core as mx
 import mlx.nn as nn
 
+from mtplx.metal_files import metal_beside
 from . import launch_cuts
 from .first_use import Mismatch
+
+_METAL = metal_beside(__file__)
 
 CUT = "verify_token_embedding"
 _ATTR = "_mtplx_verified_token_embedding"
@@ -15,23 +18,7 @@ _ATTR = "_mtplx_verified_token_embedding"
 def _kernel():
     return mx.fast.metal_kernel(
         name="mtplx_affine_token_embedding", input_names=["ids", "words", "scales", "biases"], output_names=["out"],
-        source=r"""
-            const uint col = thread_position_in_grid.x, r = thread_position_in_grid.y;
-            long id = long(ids[r]);
-            if (id < 0) id += VOCAB;
-            if (id < 0 || id >= VOCAB) {
-                out[r * D + col] = T(0);
-                return;
-            }
-            const uint bit = col * BITS, at = bit / 32, shift = bit % 32;
-            const device uint *row = words + ulong(id) * WORDS;
-            uint code = row[at] >> shift;
-            if (shift + BITS > 32) code |= row[at+1] << (32-shift);
-            const T value = T(code & ((1u << BITS) - 1));
-            const ulong group = ulong(id) * (D / GS) + col / GS;
-            // The affine product rounds to its element type before the bias.
-            out[r * D + col] = T(T(value * scales[group]) + biases[group]);
-        """,
+        source=_METAL["_kernel.source"],
     )
 
 

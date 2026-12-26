@@ -34,6 +34,7 @@ import mlx.nn as nn
 import numpy as np
 
 from mtplx.kernels.hc_prefill import device_threadgroup_cap
+from mtplx.metal_files import metal_beside
 from mtplx.quant_hadamard import (
     M1_THREADGROUP_LIMIT,
     SUPPORTED_BLOCK_SIZES,
@@ -45,6 +46,8 @@ from mtplx.quant_hadamard import (
     make_incoherence_signs,
     rotate_diagonal_imatrix,
 )
+
+_METAL = metal_beside(__file__)
 
 DEFAULT_VOCAB_SIZE = 248_320
 DEFAULT_HIDDEN_SIZE = 2048
@@ -674,22 +677,7 @@ def build_token_frequency_ranking(
 @lru_cache(maxsize=None)
 def _split_vocab_merge_kernel():
     """Single-dispatch Metal gather-merge removing concat + take DRAM traffic."""
-    source = """
-        uint col = thread_position_in_grid.x;
-        uint row = thread_position_in_grid.y;
-        uint num_rows = meta[0];
-        uint vocab_size = meta[1];
-        if (row >= num_rows || col >= vocab_size) {
-            return;
-        }
-        uint hot_count = meta[2];
-        uint cold_count = meta[3];
-        uint pos = row_positions[col];
-        T val = (pos < hot_count)
-            ? y_hot[size_t(row) * size_t(hot_count) + size_t(pos)]
-            : y_cold[size_t(row) * size_t(cold_count) + size_t(pos - hot_count)];
-        out[size_t(row) * size_t(vocab_size) + size_t(col)] = val;
-    """
+    source = _METAL["_split_vocab_merge_kernel.source"]
     return mx.fast.metal_kernel(
         name="mtplx_split_vocab_merge",
         input_names=["y_hot", "y_cold", "row_positions", "meta"],

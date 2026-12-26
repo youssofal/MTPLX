@@ -76,6 +76,9 @@ from functools import lru_cache
 import mlx.core as mx
 
 from mtplx import moe_sorted_gather
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
 
 
 _BITS = 4
@@ -166,53 +169,7 @@ def _grouped_gather_kernel(N: int, K: int, threads: int, row_tile: int):
     # column it dequantizes the expert's weight row ONCE per ROW_TILE-sized chunk
     # of the expert's sorted token rows and accumulates into RT row-accumulators,
     # so the weight read is amortized across RT tokens (the grouped-GEMM win).
-    source = """
-        uint e = threadgroup_position_in_grid.x;
-        uint lid = thread_position_in_threadgroup.x;
-
-        int cnt = row_count[e];
-        if (cnt == 0) {           // RUNSKIP: skip empty expert tile
-            return;
-        }
-        int rs = row_start[e];
-
-        size_t w_e = (size_t)e * N_OUT * KP;
-        size_t s_e = (size_t)e * N_OUT * KG;
-
-        for (uint n = lid; n < N_OUT; n += TG) {
-            const device uint*  wrow = w      + w_e + (size_t)n * KP;
-            const device float* srow = scales + s_e + (size_t)n * KG;
-            const device float* brow = biases + s_e + (size_t)n * KG;
-
-            for (int r0 = 0; r0 < cnt; r0 += RT) {
-                int rt = min((int)RT, cnt - r0);
-                float acc[RT];
-                for (uint i = 0; i < RT; ++i) acc[i] = 0.0f;
-
-                for (uint g = 0; g < KG; ++g) {
-                    float sc = srow[g];
-                    float bi = brow[g];
-                    uint kbase = g * WPG * 8u;
-                    uint wbase = g * WPG;
-                    for (uint wi = 0; wi < WPG; ++wi) {
-                        uint word = wrow[wbase + wi];
-                        uint k = kbase + wi * 8u;
-                        for (uint t = 0; t < 8u; ++t) {
-                            float wv = float((word >> (4u * t)) & 0xFu) * sc + bi;
-                            uint kk = k + t;
-                            for (int i = 0; i < rt; ++i) {
-                                float xv = float(x[(size_t)(rs + r0 + i) * K_IN + kk]);
-                                acc[i] += wv * xv;
-                            }
-                        }
-                    }
-                }
-                for (int i = 0; i < rt; ++i) {
-                    y[(size_t)(rs + r0 + i) * N_OUT + n] = acc[i];
-                }
-            }
-        }
-    """
+    source = _METAL["_grouped_gather_kernel.source"]
 
     return mx.fast.metal_kernel(
         name=f"mtplx_laguna_grouped_gather_gemm_n{N}_k{K}_t{threads}_r{row_tile}",

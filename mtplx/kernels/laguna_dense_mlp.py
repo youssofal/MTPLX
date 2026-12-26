@@ -74,6 +74,10 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 
 # Wired for the exact Laguna S-2.1 layer-0 dense geometry / quant.
 _HIDDEN = 3072
@@ -191,17 +195,7 @@ def is_dense_mlp_eligible(mlp, x: mx.array) -> bool:
 # always fits (group_size * BITS is a whole number of words), so `w0 + 1` never
 # leaves the row.  `off >= 1` in the straddle branch, so `32 - off <= 31` (no
 # undefined 32-shift).
-_UNPACK = """
-        // unpack value j of BITS bits from words[wbase + .], group-relative
-        #define UNPACK_Q(WPTR, J, OUTQ) {                                   \\
-            uint _bs = (J) * BITS;                                          \\
-            uint _w0 = _bs >> 5;                                            \\
-            uint _off = _bs & 31u;                                          \\
-            uint _lo = (WPTR)[_w0] >> _off;                                 \\
-            if (_off + BITS <= 32u) { OUTQ = _lo & MASK; }                  \\
-            else { OUTQ = (_lo | ((WPTR)[_w0 + 1u] << (32u - _off))) & MASK; } \\
-        }
-"""
+_UNPACK = _METAL["_UNPACK"]
 
 
 @lru_cache(maxsize=None)
@@ -223,46 +217,7 @@ def _gate_up_kernel(hidden: int, intermediate: int, bits: int, group_size: int, 
         {_UNPACK}
     """
 
-    source = """
-        uint gid = thread_position_in_grid.x;
-        uint total = ROWS * OUT_DIM;
-        if (gid >= total) return;
-
-        uint row = gid / OUT_DIM;
-        uint m = gid - row * OUT_DIM;
-
-        size_t g_wbase = (size_t)m * WORDS_ROW;
-        size_t sb_base = (size_t)m * NGROUPS;
-        size_t x_base  = (size_t)row * HIDDEN;
-
-        float gacc = 0.0f;
-        float uacc = 0.0f;
-        for (uint grp = 0; grp < NGROUPS; ++grp) {
-            float gsc = float(gate_s[sb_base + grp]);
-            float gbi = float(gate_b[sb_base + grp]);
-            float usc = float(up_s[sb_base + grp]);
-            float ubi = float(up_b[sb_base + grp]);
-            const device uint* gw = gate_w + g_wbase + (size_t)grp * WPG;
-            const device uint* uw = up_w   + g_wbase + (size_t)grp * WPG;
-            uint kbase = grp * GROUP;
-            for (uint j = 0; j < GROUP; ++j) {
-                float xv = float(x[x_base + kbase + j]);
-                uint gq; UNPACK_Q(gw, j, gq);
-                uint uq; UNPACK_Q(uw, j, uq);
-                gacc += (float(gq) * gsc + gbi) * xv;
-                uacc += (float(uq) * usc + ubi) * xv;
-            }
-        }
-
-        // Round each projection to T (bf16) exactly where stock's
-        // QuantizedLinear output rounds, then silu(gate) * up.
-        T gbf = static_cast<T>(gacc);
-        T ubf = static_cast<T>(uacc);
-        float gf = float(gbf);
-        float sig = 1.0f / (1.0f + metal::precise::exp(-gf));
-        float hv = gf * sig * float(ubf);
-        activated[gid] = static_cast<T>(hv);
-    """
+    source = _METAL["_gate_up_kernel.source"]
     # ROWS is templated per call via a constexpr injected in the source name;
     # bake it through an extra header constant so the grid can round up cleanly.
     return header, source, words_per_row, ngroups, wpg
@@ -287,32 +242,7 @@ def _down_kernel(intermediate: int, hidden: int, bits: int, group_size: int, thr
         {_UNPACK}
     """
 
-    source = """
-        uint gid = thread_position_in_grid.x;
-        uint total = ROWS * OUT_DIM;
-        if (gid >= total) return;
-
-        uint row = gid / OUT_DIM;
-        uint n = gid - row * OUT_DIM;
-
-        size_t d_wbase = (size_t)n * WORDS_ROW;
-        size_t sb_base = (size_t)n * NGROUPS;
-        size_t h_base  = (size_t)row * IN_DIM;
-
-        float acc = 0.0f;
-        for (uint grp = 0; grp < NGROUPS; ++grp) {
-            float sc = float(down_s[sb_base + grp]);
-            float bi = float(down_b[sb_base + grp]);
-            const device uint* dw = down_w + d_wbase + (size_t)grp * WPG;
-            uint kbase = grp * GROUP;
-            for (uint j = 0; j < GROUP; ++j) {
-                float hv = float(activated[h_base + kbase + j]);
-                uint q; UNPACK_Q(dw, j, q);
-                acc += (float(q) * sc + bi) * hv;
-            }
-        }
-        out[gid] = static_cast<T>(acc);
-    """
+    source = _METAL["_down_kernel.source"]
     return header, source, words_per_row, ngroups, wpg
 
 

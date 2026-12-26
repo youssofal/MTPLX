@@ -26,6 +26,10 @@ from threading import Lock
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
+
 _KERNELS = "mlx/backend/metal/kernels/"
 #: Every custom kernel's source already starts with this header and what it includes.
 _PRELUDE = _KERNELS + "utils.h"
@@ -40,23 +44,7 @@ _METAL_REMOVE_ADDRSPACE_T = re.compile(r"(?<![\w:])(?:::)?metal::remove_addrspac
 # it unconditionally even under -std=metal3.1. Keep the compat trait in a private namespace and
 # rebind only inside integral_constant.h so newer SDKs never hit redefinition or reserved-namespace
 # collisions, and Metal >= 3.2 compiles the compat namespace out completely.
-_METAL_31_REMOVE_ADDRSPACE_PRE = (
-    "#if !defined(__METAL_VERSION__) || __METAL_VERSION__ < 320\n"
-    "#ifndef MTPLX_METAL31_REMOVE_ADDRSPACE_POLYFILL\n"
-    "#define MTPLX_METAL31_REMOVE_ADDRSPACE_POLYFILL\n"
-    "namespace mtplx_metal31_compat {\n"
-    "template <typename T> struct remove_addrspace { using type = T; };\n"
-    "template <typename T> struct remove_addrspace<device T> { using type = T; };\n"
-    "template <typename T> struct remove_addrspace<constant T> { using type = T; };\n"
-    "template <typename T> struct remove_addrspace<threadgroup T> { using type = T; };\n"
-    "template <typename T> using remove_addrspace_t = typename remove_addrspace<T>::type;\n"
-    "}\n"
-    "#endif\n"
-    "#define MTPLX_METAL_REMOVE_ADDRSPACE_T ::mtplx_metal31_compat::remove_addrspace_t\n"
-    "#else\n"
-    "#define MTPLX_METAL_REMOVE_ADDRSPACE_T ::metal::remove_addrspace_t\n"
-    "#endif"
-)
+_METAL_31_REMOVE_ADDRSPACE_PRE = _METAL["_METAL_31_REMOVE_ADDRSPACE_PRE"]
 _METAL_31_REMOVE_ADDRSPACE_POST = "#undef MTPLX_METAL_REMOVE_ADDRSPACE_T"
 
 #: name -> (headers under the kernels folder, declarations the callers rely on).

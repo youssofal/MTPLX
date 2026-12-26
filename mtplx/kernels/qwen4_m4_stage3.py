@@ -30,9 +30,12 @@ from typing import Any, Callable
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
 from . import qwen4_m4_routed_down as _down
 from .moe_persistent_m27 import agx3_or_newer, stream_load_metal_header, stream_weight_hint_enabled
 from .qwen4_stream_dtype import kernel_suffix, specialize
+
+_METAL = metal_beside(__file__)
 
 
 ROWS = 4
@@ -176,30 +179,9 @@ def source(
     hidden_i = int(hidden)
     topk_i = int(top_k)
     if topk_i == 10:
-        reduce_block = """        // Match MLX col_reduce_small for a ten-row BF16 strided reduction:
-        // lanes 0 and 1 first fold rows 8 and 9, then lane 0 folds 1..7.
-        bfloat routed_value = bfloat(
-            float(routed_products[0]) + float(routed_products[8]));
-        bfloat second = bfloat(
-            float(routed_products[1]) + float(routed_products[9]));
-        routed_value = bfloat(float(second) + float(routed_value));
-        for (uint slot = 2; slot < 8; ++slot) {
-            routed_value = bfloat(
-                float(routed_products[slot]) + float(routed_value));
-        }"""
+        reduce_block = _METAL["source.reduce_block"]
     else:
-        reduce_block = """        // Match MLX col_reduce_small: 8 strided partial sums initialized to
-        // +0.0 (normalizing -0.0), then folded in ascending lane order.
-        bfloat routed_value = bfloat(0.0f);
-        for (uint first = 0; first < min(TOP_K, 8u); ++first) {
-            bfloat part = bfloat(0.0f);
-            for (uint slot = first; slot < TOP_K; slot += 8u) {
-                part = bfloat(float(routed_products[slot]) + float(part));
-            }
-            routed_value = (first == 0u)
-                ? part
-                : bfloat(float(part) + float(routed_value));
-        }"""
+        reduce_block = _METAL["source.reduce_block.2"]
     return f"""
         using namespace metal;
         constexpr uint ROWS = {rows_i};
@@ -380,19 +362,7 @@ def bind_residual_tail(
 # otherwise so Flash-Next (``k=640``) keeps its shipped sources byte for byte.
 # ---------------------------------------------------------------------------
 
-_COL_REDUCE_SMALL_FOLD = """    bfloat routed_value = bfloat(0.0f);
-    for (uint first = 0; first < min(TOP_K, 8u); ++first) {
-        bfloat part = bfloat(0.0f);
-        for (uint slot = first; slot < TOP_K; slot += 8u) {
-            bfloat down_value = bfloat(dots[slot][out]);
-            bfloat product = bfloat(
-                float(down_value) * float(route_scores[row * TOP_K + slot]));
-            part = bfloat(float(product) + float(part));
-        }
-        routed_value = (first == 0u)
-            ? part
-            : bfloat(float(part) + float(routed_value));
-    }"""
+_COL_REDUCE_SMALL_FOLD = _METAL["_COL_REDUCE_SMALL_FOLD"]
 
 _DOWN_NAIVE_FOLD = """    bfloat routed_value = bfloat(0.0f);
     for (uint order_index = 0; order_index < TOP_K; ++order_index) {

@@ -5,9 +5,12 @@ from functools import lru_cache
 import mlx.core as mx
 import mlx.nn as nn
 
+from mtplx.metal_files import metal_beside
 from . import launch_cuts
 from .expert_block import products, tables
 from .expert_block.geometry import DTYPES, Unfit, dense_product, pack
+
+_METAL = metal_beside(__file__)
 
 CUT = "ranked_draft_read"
 
@@ -18,29 +21,7 @@ def _kernel(product):
     header += f"constant int BITS = {product.packing.bits}, GROUP = {product.packing.group};\n"
     # A simdgroup scores two ranked rows. The affine dot and reduction have
     # the serving library's one-vector summation order for whole input tiles.
-    source = """
-        constexpr uint tile = 2u * get_pack_factor<BITS, 32>();
-        const uint lane = thread_index_in_simdgroup;
-        const uint first = 2u * (thread_position_in_grid.x / 32u);
-        const size_t row0 = size_t(ids[first]) * EB_HEAD_IN;
-        const size_t row1 = size_t(ids[first + 1]) * EB_HEAD_IN;
-        const device uchar *packed = reinterpret_cast<const device uchar *>(words);
-        float a = 0, b = 0;
-        for (uint column = lane * tile; column < uint(EB_HEAD_IN); column += 32u * tile) {
-            thread float activation[tile];
-            const float sum = load_vector<T, float, tile, BITS>(x + column, activation);
-            const size_t i = row0 + column, j = row1 + column;
-            a += qdot<float, tile, BITS>(packed + i / 8 * BITS, activation,
-                                        float(scales[i / GROUP]), float(biases[i / GROUP]), sum);
-            b += qdot<float, tile, BITS>(packed + j / 8 * BITS, activation,
-                                        float(scales[j / GROUP]), float(biases[j / GROUP]), sum);
-        }
-        const T left = T(simd_sum(a)), right = T(simd_sum(b));
-        if (lane == 0) {
-            out[first] = left;
-            out[first + 1] = right;
-        }
-    """
+    source = _METAL["_kernel.source"]
     return mx.fast.metal_kernel(
         name=products.named(CUT, header, source), header=header, source=source,
         input_names=["x", "words", "scales", "biases", "ids"], output_names=["out"],

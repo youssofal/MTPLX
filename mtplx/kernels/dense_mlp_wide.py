@@ -4,37 +4,14 @@ from functools import lru_cache
 
 import mlx.core as mx
 
+from mtplx.metal_files import metal_beside
 from .expert_block import products, tables
 from .expert_block.geometry import pack
 
+_METAL = metal_beside(__file__)
 
-_DOT = """
-template <typename T, int Bits, int Group, int Inputs, int Rows>
-inline void dense_dot_rows(const device uint *weights, const device T *scales,
-                           const device T *biases, const device T *x,
-                           uint channel, uint lane, thread float (&result)[Rows]) {
-    constexpr uint groups = Inputs / Group;
-    const device uchar *codes = reinterpret_cast<const device uchar *>(weights)
-                              + channel * (Inputs * Bits / 8);
-    for (uint group = lane % 8; group < groups; group += 8) {
-        const uint at = channel * groups + group;
-        const float scale = float(scales[at]), bias = float(biases[at]);
-        for (uint k = group * Group; k < (group + 1) * Group; k += 8) {
-            float dequantized[8];
-            dequantize<float, 8, Bits>(codes + k * Bits / 8, scale, bias, dequantized);
-            for (uint row = 0; row < Rows; ++row) {
-                float dot = 0;
-                for (uint i = 0; i < 8; ++i)
-                    dot += float(x[row * Inputs + k + i]) * dequantized[i];
-                result[row] += dot;
-            }
-        }
-    }
-    for (uint row = 0; row < Rows; ++row)
-        for (uint distance = 4; distance; distance >>= 1)
-            result[row] += simd_shuffle_down(result[row], distance);
-}
-"""
+
+_DOT = _METAL["_DOT"]
 
 
 @lru_cache(maxsize=None)

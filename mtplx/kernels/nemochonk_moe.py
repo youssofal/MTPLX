@@ -31,6 +31,9 @@ import mlx.core as mx
 
 from mtplx import moe_sorted_gather, nax_detect
 from mtplx.kernels.launch_params import launch_params
+from mtplx.metal_files import metal_beside
+
+_METAL = metal_beside(__file__)
 
 __all__ = [
     "clamped_relu2_metal",
@@ -167,24 +170,7 @@ def _kernel_router_topk():
         input_names=["router_logits", "router_biases", "params"],
         output_names=["topk_ids", "topk_weights"],
         header=_load_moe_header(True),
-        source="""
-          threadgroup nemochonk_moe::MoeRouterTgStorage tg;
-          nemochonk_moe::MoeRouterDesc desc;
-          desc.T = params[0];
-          desc.E = params[1];
-          desc.top_k = params[2];
-          desc.has_bias = params[3];
-          desc.bias_in_logit_space = params[4];
-          desc.routed_scale_bits = params[5];
-          desc._pad0 = 0u;
-          desc._pad1 = 0u;
-          nemochonk_moe::moe_router_topk_impl(
-              tg, router_logits, router_biases, topk_ids, topk_weights, desc,
-              threadgroup_position_in_grid.x,
-              thread_index_in_threadgroup,
-              simdgroup_index_in_threadgroup,
-              thread_index_in_simdgroup);
-        """,
+        source=_METAL["_kernel_router_topk.source"],
     )
 
 
