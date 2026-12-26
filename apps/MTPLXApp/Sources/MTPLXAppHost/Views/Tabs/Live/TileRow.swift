@@ -44,12 +44,12 @@ struct LiveTile: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Brand.typeTertiary)
                 }
-                Text(label.uppercased())
-                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(letterSpacing(2))
-                    .foregroundStyle(Brand.typeTertiary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                // Spaced out where there is room for it. In a narrow tile the
+                // gaps go first and then the size, before a word is cut.
+                ViewThatFits(in: .horizontal) {
+                    heading(spacing: 2)
+                    heading(spacing: 0).minimumScaleFactor(0.55)
+                }
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -99,6 +99,14 @@ struct LiveTile: View {
             )
         }
         .help(helpText ?? "")
+    }
+
+    private func heading(spacing: CGFloat) -> some View {
+        Text(label.uppercased())
+            .font(.system(size: 10, weight: .heavy, design: .monospaced))
+            .tracking(letterSpacing(spacing))
+            .foregroundStyle(Brand.typeTertiary)
+            .lineLimit(1)
     }
 }
 

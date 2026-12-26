@@ -57,6 +57,21 @@ final class WholeWordsTests: XCTestCase {
         }
     }
 
+    /// In a window 700 points wide a tile of the Live page has 79 points for
+    /// its heading. "MIN/MAX SUR 5 MIN" was cut in one of 860 already. The
+    /// tile shrinks a word a little further than this asks (0.55): Arabic
+    /// comes out wider on the screen than it measures here.
+    func testTheLiveTilesHeadingsFitANarrowWindow() {
+        let small = NSFont.monospacedSystemFont(ofSize: 10 * 0.6, weight: .heavy)
+        for language in AppLanguage.allCases {
+            L10n.activate(language)
+            for heading in ["Context", "Cached", "Memory", "5-min Min/Max", "Avg Prefill"] {
+                let text = tr(heading).uppercased() as NSString
+                XCTAssertLessThanOrEqual(text.size(withAttributes: [.font: small]).width, 79, "\(language.rawValue): \(text)")
+            }
+        }
+    }
+
     /// Hindi and Arabic letters join: a spaced-out heading pulled its words
     /// apart. Whoever spaces out translated words asks `letterSpacing`.
     func testSpacedHeadingsKeepJoinedLettersTogether() throws {
