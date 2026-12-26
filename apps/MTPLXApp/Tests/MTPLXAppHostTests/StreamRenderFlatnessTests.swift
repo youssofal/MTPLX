@@ -1143,6 +1143,32 @@ final class StreamRenderFlatnessTests: XCTestCase {
         }
     }
 
+    /// The bands hold the text, and only they. A chat opened while its
+    /// answer is being written showed all of it twice: once in the bands,
+    /// once in the view's own layer, blurred.
+    @MainActor
+    func testTheViewsOwnLayerNeverHoldsASecondCopyOfTheText() {
+        let surface = StreamingProseNSView(frame: NSRect(x: 0, y: 0, width: 400, height: 256))
+        StreamingProseTextSurface.apply(
+            blocks: [StreamingDocumentBlock(id: 0, text: "Already written when the chat was opened.", kind: .plain, finalized: true)],
+            to: surface,
+            coordinator: StreamingProseTextSurface.Coordinator()
+        )
+        let window = NSWindow(contentRect: surface.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = surface
+
+        window.displayIfNeeded()
+        CATransaction.flush()
+        XCTAssertNil(surface.layer?.contents)
+
+        surface.needsDisplay = true
+        window.displayIfNeeded()
+        CATransaction.flush()
+        XCTAssertNil(surface.layer?.contents)
+        XCTAssertEqual(surface.bandCount, 1, "the text is in its band")
+    }
+
     @MainActor
     func testWrappedWordAcross256PtBandBoundaryInvalidatesPreviousBandAndLeavesZeroGhostGlyphs() {
         // P1-10: When an appended character wraps an existing word from the

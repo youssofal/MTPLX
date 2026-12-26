@@ -1021,7 +1021,12 @@ final class StreamingProseNSView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layerContentsPlacement = .topLeft
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        // The bands hold the text. Under any other policy AppKit draws the
+        // view once into its own layer when it first appears, whatever
+        // `wantsUpdateLayer` says, and never again: that copy stayed under
+        // the bands at 1x, so everything written before a chat was opened
+        // read bold and smeared until the answer ended.
+        layerContentsRedrawPolicy = .never
         layer?.masksToBounds = false
         textContainer.lineFragmentPadding = 0
         textContainer.lineBreakMode = .byWordWrapping
