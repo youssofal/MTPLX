@@ -562,6 +562,43 @@ def test_start_and_serve_refuse_before_the_download(monkeypatch):
     _require_memory_to_run("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed")
 
 
+def test_the_terminal_says_what_this_mac_gets_before_the_download(monkeypatch, capsys):
+    """A person who types the name of a pack that runs partly from the SSD read that only after 57 GB."""
+
+    from types import SimpleNamespace
+
+    from mtplx.commands import public
+    from mtplx.model_catalog import catalog_model_with_id, fit_note
+
+    nano, sentence = "Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed", "Runs partly from the SSD on this Mac, at about 45% of full speed."
+    asked = []
+
+    def ask(ref, *_args, **_kwargs):
+        asked.append(capsys.readouterr())
+        raise OSError("no network in a test")
+
+    monkeypatch.setattr(public, "inspect_model", ask)
+    monkeypatch.setattr("mtplx.hf_loader.pull_model", ask)
+    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda *_a, **_k: (None, {"error": "not here"}))
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    public._quickstart_resolve_model(nano, cache_dir=None, download=True)
+    public.cmd_pull_public(SimpleNamespace(model=nano, cache_dir=None))
+    assert [sentence in said.out + said.err for said in asked] == [True, True]
+    # One sentence for every list: the app's words, for the same Macs.
+    bare, flash = catalog_model_with_id("mistral5-nano-bare-speed"), catalog_model_with_id("flash-next-bare-speed")
+    assert {gib: fit_note(bare, ram_gib=gib) for gib in (32, 36, 48, 64, 96)} == {
+        32: "Needs a Mac with 36 GB of memory or more.",
+        36: sentence,
+        48: sentence.replace("45", "65"),
+        64: sentence.replace("45", "75"),
+        96: None,
+    }
+    assert fit_note(flash, ram_gib=64) == sentence.replace("45", "40")
+    swift = (Path(__file__).parents[1] / "apps/MTPLXApp/Sources/MTPLXAppCore/Onboarding/ModelFeasibility.swift").read_text()
+    for words in ("Runs partly from the SSD on this Mac, at about %lld%% of full speed.", "Needs a Mac with %lld GB of memory or more."):
+        assert f'tr("{words}"' in swift
+
+
 def test_a_refusal_is_one_line_in_the_terminal_not_a_traceback(monkeypatch, capsys):
     from mtplx import cli, config
 

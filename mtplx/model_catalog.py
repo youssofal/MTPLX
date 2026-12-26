@@ -1698,6 +1698,19 @@ def evaluate_feasibility(
     return FeasibilityVerdict("recommended")
 
 
+def fit_note(model: CatalogModel, *, ram_gib: float, chip_tier: str = UNKNOWN_TIER) -> str | None:
+    """The one sentence a list or a download says first about a pack that does not simply run on
+    this Mac; None when it does. The same words as ``ModelFeasibility.note`` in the app."""
+
+    verdict = evaluate_feasibility(model, chip_tier=chip_tier, ram_gib=ram_gib)
+    if verdict.verdict == "streams_from_ssd":
+        return f"Runs partly from the SSD on this Mac, at about {verdict.speed_percent}% of full speed."
+    smallest = smallest_mac_gib(model)
+    if verdict.verdict == "insufficient_memory" and smallest:
+        return f"Needs a Mac with {smallest} GB of memory or more."
+    return None
+
+
 @dataclass(frozen=True)
 class InstalledModel:
     """A complete model directory found in the local cache."""
