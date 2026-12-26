@@ -320,6 +320,16 @@ def test_prewarm_qwen4_draft_programs_lifecycle_cancel_and_budget(
     assert any(c[0] == 4096 and c[3] == 0 for c in seen_calls)
     assert not any(c[0] == 8192 and c[3] == 0 for c in seen_calls)
 
+    # A trial has made sure of the memory: every depth down to the one an answer's last round has, for its kind of chat.
+    earlier = list(seen_calls)
+    for picture, shift in ((False, None), (True, 0)):
+        seen_calls.clear()
+        res = generation.prewarm_qwen4_draft_programs(
+            rt, depth=3, sampler=sampler, buckets=(8192,), memory_budget_bytes=1, picture=picture)
+        assert res["keys_live"] == res["keys_total"] == 12
+        assert {c[1:4] for c in seen_calls} == {(d, a, shift) for d in (1, 2, 3) for a in range(4)}
+    seen_calls[:] = earlier
+
     # Alternating distinct ratio-aligned offsets on repeated calls for the same key.
     offsets_1024_d2_a0 = [c[4] for c in seen_calls if c[:4] == (1024, 2, 0, None)]
     assert len(offsets_1024_d2_a0) == 3

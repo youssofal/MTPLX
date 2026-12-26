@@ -60288,14 +60288,11 @@ def _block_drafter_drafts(state: Any, runtime: Any) -> bool:
 
 
 def _qwen4_heads_draft(state: Any) -> bool:
-    """Whether a lone answer on this server is drafted by the heads built into the 35B:
-    on Macs too small for the block drafter, or because the user chose them."""
-
-    from mtplx.generation import _drafter_family
+    """Whether a lone answer on this server is drafted by the heads built into the model: Flash-Next, and
+    the 35B on Macs too small for the block drafter or because the user chose them."""
 
     return (
-        _drafter_family(state.runtime) == "qwen4_moe"
-        and bool(getattr(state.runtime, "qwen4_fixed_m4_compiled_verify", False))
+        bool(getattr(state.runtime, "qwen4_fixed_m4_compiled_verify", False))
         and bool(getattr(state.runtime, "mtp_enabled", False))
         and _effective_generation_mode(state, None) != "ar"
         and not _block_drafter_drafts(state, state.runtime)
@@ -60395,8 +60392,12 @@ def _prewarm_qwen4_draft_for_state(
     state: Any,
     *,
     cancel_event: Any | None = None,
+    rows: int = 0,
+    picture: bool = False,
 ) -> dict[str, Any]:
-    """Pre-seal Lossless ``qwen4.draft`` programs across ``adv_rows`` and coarse QSA buckets."""
+    """Pre-seal Lossless ``qwen4.draft`` programs across ``adv_rows`` and coarse QSA buckets.
+
+    ``rows``: only those of the chats, with a picture or without, that a bank of so many rows holds."""
     runtime = getattr(state, "runtime", None)
     args = getattr(state, "args", None)
     if runtime is None or args is None or not getattr(runtime, "mtp_enabled", False):
@@ -60428,7 +60429,11 @@ def _prewarm_qwen4_draft_for_state(
     mem_budget = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, Mapping) else None
     from mtplx.engine.sites import rehearsed
     from mtplx.generation import prewarm_qwen4_draft_programs
+    from mtplx.qwen4_mtp_advance import history_rows
 
+    of_size: dict[str, Any] = {}
+    if rows:  # a bank grows by 8,192 rows at most and keeps up to 1,024 free
+        of_size = {"picture": picture, "buckets": {history_rows(n) for n in range(max(1, rows - 9216), rows + 1, 256)}}
     lock = getattr(state, "lock", None)
     if not (hasattr(lock, "__enter__") and hasattr(lock, "__exit__")):
         lock = nullcontext()
@@ -60440,6 +60445,7 @@ def _prewarm_qwen4_draft_for_state(
             context_window=int(getattr(state, "context_window", 0) or 0) or None,
             memory_budget_bytes=mem_budget,
             cancel_event=cancel_event,
+            **of_size,
         )
 
 
@@ -60525,9 +60531,13 @@ class _BackgroundWarmup:
             opened_on = sizes[: sizes.index(max(sizes)) + 1]  # the rest is met on the way there
             sizes = dict.fromkeys((sizes[0], *map(self._rows_of, lengths), *sizes[1:]))
             self.steps += _rehearsal_steps(state, sizes)
-            if self.steps and _qwen4_heads_draft(state):
-                # Their drafts have a program for each number of words just accepted.
-                self.steps.insert(1, {**self.steps[0], "kind": "drafts"})
+            if _qwen4_heads_draft(state):
+                from mtplx.generation import _qwen4_fixed_m4_other_banks
+
+                other = [{**step, "bank": bank} for rows, *bank in _qwen4_fixed_m4_other_banks(state.runtime)
+                         for step in _rehearsal_steps(state, [rows])]
+                self.steps[2:2] = other[:3]  # a short question's
+                self.steps += other[3:]
             opening = max((i + 1 for i, step in enumerate(self.steps) if step["rows"] in opened_on), default=0)
             if self.steps and _server_vision_spec(state) is not None and not (_proves_itself(state) or self._shifted()):
                 # Its rounds run the same programs. What is new to it is the picture tower.
@@ -60858,12 +60868,6 @@ class _BackgroundWarmup:
 
         stop = _ForegroundYield(self.state)
         step["asked"] = self._asked()
-        if step["kind"] == "drafts":
-            made = _prewarm_qwen4_draft_for_state(self.state, cancel_event=stop)
-            if made.get("cancelled"):
-                raise _StreamCancelled()
-            self._draft_prewarm_done = True
-            return bool(made.get("ran")) and made["keys_live"] == made["keys_total"]
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
             return bool(lane.run(self.state, stop.is_set))
@@ -60889,7 +60893,8 @@ class _BackgroundWarmup:
         # As long as a chat gets before it opens on the next size: the rehearsal's own
         # prompt (280 tokens) and 1,024 of answer still have to fit. Long sizes lie close together.
         spare = max(rows // 8, 1400) if rows <= 32768 else 1400
-        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - spare) as rehearsal:
+        context, reserve, past = step.get("bank") or (0 if rows <= 2048 else rows - spare, 0, 0)
+        with _rehearsal.rehearsing(context, reserve=reserve, past=past) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
             )
@@ -60899,7 +60904,14 @@ class _BackgroundWarmup:
         if rehearsal.context and not rehearsal.held:
             step["error"] = "this model's memory cannot be laid out for a longer chat"
             return False
-        return rehearsal.walk is not None and rehearsal.walk.proved
+        proved = rehearsal.walk is not None and rehearsal.walk.proved
+        if _qwen4_heads_draft(self.state):
+            # Their drafts have a program for each number of words just accepted, and sizes of their own.
+            made = _prewarm_qwen4_draft_for_state(self.state, cancel_event=stop, rows=rows, picture=splice is not None)
+            if made.get("cancelled"):
+                raise _StreamCancelled()
+            proved = proved and bool(made.get("ran")) and made["keys_live"] == made["keys_total"]
+        return proved
 
     # Warming prefills must yield to real traffic quickly: the
     # foreground-yield abort only fires once per prefill chunk, and the

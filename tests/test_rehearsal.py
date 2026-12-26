@@ -578,14 +578,17 @@ def test_inkling_without_its_drafter_has_nothing_to_prove(inkling):
     assert inkling.written == [16] and not inkling.proved and not status["background"]["steps"]
 
 
-@pytest.mark.parametrize("model_type, heads", [("qwen4_moe", True), ("qwen4_exp", False)])
-def test_only_the_heads_built_into_the_35b_rehearse(model_type, heads, monkeypatch):
-    """Flash-Next drafts on the same lane, but nobody has run its rehearsal yet."""
+@pytest.fixture(params=[("qwen4_moe", 4096), ("qwen4_moe", 2048), ("qwen4_exp", 4096), ("qwen4_exp", 2048)], ids=lambda p: f"{p[0]}-{p[1]}")
+def heads(request, monkeypatch):
+    """The 35B on a Mac too small for its block drafter, and Flash-Next. From 4,096 tokens a round attends to selected
+    rows on M1 to M4, from 2,048 on M5. Returns (that length, a new server's state)."""
 
+    model_type, edge = request.param
     monkeypatch.setenv("MTPLX_QSA_GATHER", "1")
-    monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", "4096")  # M1 to M4
+    monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", str(edge))
     monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "1024")  # as on a GPU
     monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: False)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
     monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
     text = SimpleNamespace(args=SimpleNamespace(
         model_type=model_type + "_text", indexer_compress_ratio=4, indexer_budget=2048))
@@ -593,9 +596,53 @@ def test_only_the_heads_built_into_the_35b_rehearse(model_type, heads, monkeypat
     state.runtime = SimpleNamespace(
         model=SimpleNamespace(model_type=model_type, language_model=text), config={"model_type": model_type},
         mtp_enabled=True, qwen4_fixed_m4_compiled_verify=True, backend_id=None, model_path="/no/such/pack")
-    steps = [(s["kind"], s.get("rows")) for s in server._BackgroundWarmup(state, {}, [1]).steps if s["kind"] in ("rehearsal", "drafts")]
-    sizes = [2048, 16384, 24576, 32768, 8192, 3072, 4092, 5120]
-    assert steps == ([("rehearsal", 2048), ("drafts", 2048), *(("rehearsal", rows) for rows in sizes[1:])] if heads else [])
+    return edge, state
+
+
+def test_built_in_heads_rehearse_what_answers_open_on_and_a_long_one_grows_into(heads):
+    edge, state = heads
+    of = lambda steps: [(s["rows"], *s.get("bank", ())) for s in steps]
+    warming = server._BackgroundWarmup(state, {}, [1])
+    opened = lambda *sizes: [(rows,) for rows in sizes]
+    # An answer with a small limit, a chat's title, has the smallest bank of all. A short question's answer fills its
+    # 2,048 rows after a thousand words. The bank then grows, and at ``edge`` the answer goes over to selected rows in
+    # the bank it has. So does one of a chat that opened a little below ``edge``: only the rounds behind it count there.
+    if edge == 4096:
+        assert of(warming.steps) == [
+            *opened(2048, 16384), (1020, 0, 256, 0), (8192, 3096, 4096, 0), (8192, 4095, 4096, 4096),
+            *opened(24576, 32768, 8192, 3072, 4092, 5120), (5120, 4095, 1024, 4096), (6144, 3096, 2048, 0), (6144, 4095, 2048, 4096)]
+    else:
+        assert of(warming.steps) == [
+            *opened(2048, 16384), (1020, 0, 256, 0), (4092, 1048, 2048, 0), (4092, 2047, 2044, 2048),
+            *opened(24576, 32768, 8192, 3072), (3072, 2047, 1024, 2048)]
+
+
+def test_built_in_heads_prove_the_drafts_of_each_size_with_it(heads, monkeypatch):
+    """A draft step has a program for each number of words just accepted, and for each size of the draft history."""
+
+    from mtplx.qwen4_mtp_advance import history_rows
+
+    _, state = heads
+    asked, live = [], [False]
+
+    def prewarm(runtime, *, buckets, picture, **_):
+        asked.append((set(buckets), picture))
+        return {"ran": True, "keys_total": 8, "keys_live": 8 if live[0] else 7}
+
+    def answer(state, prompt, **_):
+        rehearsal.active().walk, rehearsal.active().held = SimpleNamespace(proved=True), rehearsal.active().context
+        return {"stats": {}}
+
+    monkeypatch.setattr("mtplx.generation.prewarm_qwen4_draft_programs", prewarm)
+    monkeypatch.setattr(server, "_run_generation", answer)
+    warming = server._BackgroundWarmup(state, {}, [1])
+    assert not warming._rehearse(warming.steps[0])  # one draft step is still to be learned
+    live[0], sizes = True, {}
+    for step in warming.steps:
+        assert warming._rehearse(step) and asked[-1][1] is False
+        sizes[step["rows"]] = asked[-1][0]
+    for tokens in range(1, 31_700, 61):
+        assert history_rows(tokens) in sizes[warming._rows_of(tokens)], tokens
 
 
 @pytest.mark.parametrize("dense, sizes", [

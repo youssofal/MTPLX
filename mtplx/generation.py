@@ -133,7 +133,9 @@ from .graphbank import (
     TensorOffsetQSACache,
     _float32_gdn_key_scale_head_dim,
     _compiled_verify_pack_refusal,
+    _fixed_m4_initial_growth_reserve,
     _float32_gdn_key_scale_why,
+    _next_fixed_m4_growth_tokens,
     cache_array_tree,
     compiled_verify_mode,
     ensure_eager_window_capacity,
@@ -972,6 +974,34 @@ def _qwen4_fixed_m4_bank_rows(
     ratio = max(1, int(getattr(args, "indexer_compress_ratio", 0) or 4))
     plan = capacity_plan or FixedM4CapacityPlan.for_request(None, runtime=rt)
     return plan.rows(prompt_tokens, ratio, TensorOffsetQSACache.step)
+
+
+def _qwen4_fixed_m4_other_banks(rt: Any) -> list[tuple[int, int, int, int]]:
+    """The banks a chat does not open on, as (rows, and for ``rehearsal.rehearsing``: context, reserve, past).
+
+    First the one of an answer with a small limit, a chat's title for example. Then those an answer grows into, a short
+    question's first, and those in which one goes over to selected rows: it does so in the bank it has, and a chat that
+    opens beyond that length has another."""
+
+    from .models.qwen4_exp import _qsa_gather_enabled, _qsa_gather_min_context
+
+    def rows(tokens: int, free: int) -> int:
+        plan = FixedM4CapacityPlan.for_request(None, runtime=rt)
+        plan.reserve_tokens = free
+        return _qwen4_fixed_m4_bank_rows(rt, tokens, plan)
+
+    first, edge = _fixed_m4_initial_growth_reserve(), _qsa_gather_min_context() if _qsa_gather_enabled() else 0
+    lengths = range(24, edge, 128)
+    opened, met = {rows(tokens, first) for tokens in lengths}, {}
+    for tokens in lengths:
+        free = first
+        while tokens + free < edge:  # its bank is full
+            tokens, free = tokens + free, _next_fixed_m4_growth_tokens(free)
+            if (bank := rows(tokens, free)) not in opened:
+                met.setdefault((bank, 0), (bank, tokens, free, 0))
+        bank = rows(tokens, free)
+        met.setdefault((bank, edge), (bank, edge - 1, bank - edge, edge))
+    return [(rows(0, 256), 0, 256, 0), *met.values()]
 
 
 def _qwen4_fixed_m4_adoption_rows(
@@ -13992,6 +14022,7 @@ def prewarm_qwen4_draft_programs(
     include_tail_depth1: bool = True,
     cancel_event: Any | None = None,
     max_calls_per_key: int = 10,
+    picture: bool | None = None,
 ) -> dict[str, Any]:
     """Seal ``ReplaySite("qwen4.draft")`` across ``adv_rows=0..depth`` and coarse QSA buckets.
 
@@ -13999,6 +14030,10 @@ def prewarm_qwen4_draft_programs(
     (zero trunk prefill), walking every geometry through the full ``ReplaySite``
     warm -> record -> seal -> bit-check lifecycle (including double bit-check
     ``checks_left=2`` on copy-settled pairs) until ``native_used`` is True.
+
+    ``picture`` comes from a rehearsal, which has made sure of the memory: only the
+    programs of a chat with a picture (True) or without one (False). None takes text
+    at every size and pictures up to 4,096 tokens, as far as the small budget goes.
     """
     started = time.perf_counter()
     depth_i = max(1, int(depth))
@@ -14047,15 +14082,16 @@ def prewarm_qwen4_draft_programs(
             out["reason"] = "ineligible"
             return out
         progs[depth_i] = prog_main
-        if include_tail_depth1 and depth_i > 1:
-            prog_d1 = _qwen4_draft_program.for_request(
+        # An answer that ends at its limit drafts fewer words in its last rounds.
+        for fewer in range(1, depth_i) if picture is not None else (1,) if include_tail_depth1 and depth_i > 1 else ():
+            prog = _qwen4_draft_program.for_request(
                 rt,
-                depth=1,
+                depth=fewer,
                 draft_sampler=sampler,
                 chain_plan=chain_plan,
             )
-            if prog_d1 is not None:
-                progs[1] = prog_d1
+            if prog is not None:
+                progs[fewer] = prog
         spec = _resolve_qwen4_mtp_widened_spec(prog_main)
         if spec is None:
             out["reason"] = "no_widened_spec"
@@ -14066,7 +14102,7 @@ def prewarm_qwen4_draft_programs(
             out["reason"] = "no_layers"
             return out
         dtype_bytes = 2 if act_dtype in (mx.float16, mx.bfloat16) else 4
-        max_bytes = _default_draft_prewarm_budget_bytes(memory_budget_bytes)
+        max_bytes = _default_draft_prewarm_budget_bytes(memory_budget_bytes) if picture is None else 1 << 40
         has_mrope = bool(
             include_vision_delta
             and any(
@@ -14123,10 +14159,11 @@ def prewarm_qwen4_draft_programs(
                 rope_variants: tuple[int | None, ...] = (
                     (None, 0) if (has_mrope and cap <= 4096) else (None,)
                 )
-                depth_variants = [depth_i] + ([1] if 1 in progs and 1 != depth_i else [])
+                if picture is not None:
+                    rope_variants = (0,) if picture and has_mrope else (None,)
                 for rd in rope_variants:
-                    for d_cur in depth_variants:
-                        if rd is not None and d_cur != depth_i:
+                    for d_cur in sorted(progs, reverse=True):
+                        if rd is not None and d_cur != depth_i and picture is None:
                             continue
                         prog = progs[d_cur]
                         for adv_rows in range(depth_i + 1):
@@ -22362,6 +22399,8 @@ def generate_mtpk(
     # One capacity plan per request, shared by the prefill (which sizes the
     # QSA buffers to the bank's rows), the fixed-M4 admission and the bank.
     fixed_m4_capacity_plan = FixedM4CapacityPlan.for_request(max_tokens, runtime=rt)
+    if (_rehearsing := _rehearsal.active()) is not None and _rehearsing.reserve:
+        fixed_m4_capacity_plan.reserve_tokens = _rehearsing.reserve
     one_copy_rows_target = prefill_rows_target(
         rt, len(prompt_ids), fixed_m4_capacity_plan
     )
@@ -22475,7 +22514,7 @@ def generate_mtpk(
         # becomes a fixed bank. The draft history stays as far behind as the prompt left it.
         _behind = len(prompt_ids) - _mtp_cache_offset(mtp_history_cache) if mtp_history_cache else 0
         _bank_rows = (
-            _qwen4_fixed_m4_bank_rows(rt, _rehearsing.context)
+            _qwen4_fixed_m4_bank_rows(rt, _rehearsing.context, fixed_m4_capacity_plan)
             if getattr(rt, "qwen4_fixed_m4_compiled_verify", False) else stepped_capacity(_rehearsing.context)
         )
         _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context, _bank_rows, abort_check)
@@ -22483,6 +22522,9 @@ def generate_mtpk(
             _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held, behind=_behind)
             # (An n-gram layer remembers the last two words it read: the invented chat ends with those.)
             prompt_ids = [*_rehearsal.invented_tokens(_rehearsing.held - 2), *prompt_ids[-2:]]
+            if getattr(vision_splice, "mrope_table", None) is not None:
+                # The table ends with the prompt that was read. Behind that a place is the word's index and the shift.
+                vision_splice = replace(vision_splice, mrope_table=None)
     prompt_eval_time = prompt_state.prompt_eval_time_s
     prompt_target_prefill_time = max(
         0.0, prompt_eval_time - prompt_state.prompt_mtp_history_time_s
@@ -25056,7 +25098,7 @@ def generate_mtpk(
     _v3_native_grammar_cb = _env_truthy("MTPLX_V3_NATIVE_GRAMMAR_CB")
     _v3_grammar_route_counts: Counter[str] = Counter()
     _pending_greedy_primary: tuple[Any, int] | None = None
-    _walk = _walk_width = _walk_mark = None
+    _walk = _walk_width = _walk_mark = _walk_counts = None
     if (_rehearsing := _rehearsal.active()) is not None:
         from .kernels.dense_causal_attention import LONG_ROWS
 
@@ -25093,13 +25135,14 @@ def generate_mtpk(
             _others_s += time.perf_counter() - _left
         if _walk is not None:
             _walk_now = (_draft_native_rounds, _round_coverage.native_rounds)
-            if _walk_width is not None:
+            if _walk_width is not None and _walk_counts:
                 _walk.saw(
                     _walk_width,
                     _walk_now[1] > _walk_mark[1]
                     and (_walk_now[0] > _walk_mark[0] or _walk_width < 0),
                 )
             _walk_mark, _walk_width = _walk_now, _walk.next()
+            _walk_counts = _rehearsing.held + max(0, len(tokens) - 1) >= _rehearsing.past  # (the last word has no row yet)
             if _walk_width is None:
                 break
             if _rehearsing.seconds is None:

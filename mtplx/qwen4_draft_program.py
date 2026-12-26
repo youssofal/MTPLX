@@ -344,6 +344,9 @@ def draft_site(rt: Any) -> ReplaySite:
             output_names=_output_name,
             split=0,
             settle_copies=True,
+            # 84 for the seven sizes up to 32,768 tokens (0 to 3 words accepted, 1 to 3 to draft), as many for chats
+            # with a picture and for temperature 0. Each takes 0.3 MB, and only what somebody uses is made.
+            program_limit=320,
         )
         site.pin_from(lambda: _pins(get_rt()))
         site.pin_before_each_recording(lambda: _live_pins(get_rt()))

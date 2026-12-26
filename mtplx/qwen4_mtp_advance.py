@@ -420,6 +420,12 @@ def _bucket_for_needed(need: int, *, quantum: int, history_step: int) -> int:
     return _align_up(need, long_step)
 
 
+def history_rows(tokens: int) -> int:
+    """The rows a draft history of ``tokens`` words takes on a pack of this family."""
+
+    return _bucket_for_needed(max(1, int(tokens)), quantum=256, history_step=_history_step())
+
+
 def _is_coarse_bucket(cap: int, *, quantum: int, history_step: int) -> bool:
     if cap <= 0 or cap % quantum != 0:
         return False

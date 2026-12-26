@@ -86,6 +86,8 @@ class Rehearsal:
     context: int = 0  # tokens of chat the memory is to be laid out for
     held: int = 0  # tokens it was laid out for: 0 on a lane that keeps it in another form
     seconds: float | None = None  # rounds stop after this long, whatever is left to prove
+    reserve: int = 0  # rows its bank has free behind them; 0: as many as a new chat's
+    past: int = 0  # only rounds that begin behind so many tokens count
     walk: Walk | None = None  # started by the lane that takes the answer: it knows the widths
     writing: float | None = None  # since its first word
 
@@ -124,10 +126,10 @@ def spare(holder: Any) -> None:
 
 
 @contextmanager
-def rehearsing(context: int = 0, seconds: float | None = None) -> Iterator[Rehearsal]:
+def rehearsing(context: int = 0, seconds: float | None = None, reserve: int = 0, past: int = 0) -> Iterator[Rehearsal]:
     from .engine.sites import rehearsed
 
-    rehearsal = Rehearsal(int(context), seconds=seconds)
+    rehearsal = Rehearsal(int(context), seconds=seconds, reserve=int(reserve), past=int(past))
     spared, token = list(_SPARED), _ACTIVE.set(rehearsal)
     try:
         for holder in spared:
