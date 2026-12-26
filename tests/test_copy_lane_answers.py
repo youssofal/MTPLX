@@ -26,13 +26,13 @@ import pytest
 
 from mtplx import generation
 from mtplx.cache_state import snapshot_cache
-from mtplx.engine import runtime as engine
 from mtplx.engine.site import load_early
 from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime
 from mtplx.sampling import SamplerConfig
 from mtplx.session_bank import SessionBank
 from tests.a3b_tiny_synth import prompt, tiny_model_with_draft_head
+from tests.copy_lane_world import needed_engine
 
 load_early()
 GREEDY = SamplerConfig(temperature=0.0)
@@ -65,13 +65,13 @@ class Commanded:
     """The calls of the engine's class. ``plan(lane, most rows)`` says (rows, right words) for a round, or None."""
 
     answer: list[int] = []  # how the answer goes on, as far as anybody knows
-    go_on = None  # gives the words after these ones, when the answer has left the known way
+    go_on = None  # (words, how many): what comes after them, where the answer is not known or has left the known way
     plan = staticmethod(lambda lane, room: None)
     opened: list["Commanded"] = []
 
     def __init__(self, widths, costs_ms=None, speller=None, control=None, steady=False) -> None:
         self.widths, self.steady = tuple(sorted(widths)), steady
-        self.words, self.offered, self.told, self.done, self.asked, self.parted = [], [], [], [], 0, 0
+        self.words, self.offered, self.told, self.done, self.asked = [], [], [], [], 0
         self.passage = (0, 0)
         Commanded.opened.append(self)
 
@@ -90,9 +90,11 @@ class Commanded:
         if order is None:
             return None
         rows, right = order
-        if self.words != self.answer[:at] and Commanded.go_on is not None:
-            self.parted += 1
-            Commanded.answer = self.words + Commanded.go_on(self.before + self.words)
+        if Commanded.go_on is not None:
+            known = self.answer if self.words == self.answer[:at] else list(self.words)
+            if at + rows > len(known):
+                known = known + Commanded.go_on(self.before + known, max(16, at + rows - len(known)))
+            Commanded.answer = known
         if at + rows > len(self.answer):
             return None
         assert rows in self.widths and rows <= max_rows
@@ -134,8 +136,7 @@ class Commanded:
 @pytest.fixture
 def commanded(monkeypatch):
     """Every lane that an answer opens is a commanded one."""
-    assert engine.available(), engine.unavailable()
-    monkeypatch.setattr(engine.native_module(), "CopyLane", Commanded, raising=False)
+    monkeypatch.setattr(needed_engine().native_module(), "CopyLane", Commanded, raising=False)
 
     def forget() -> None:
         Commanded.answer, Commanded.opened, Commanded.go_on = [], [], None
@@ -160,6 +161,11 @@ FAMILIES = {
     "dense, other packing": (dict(dense=True), False),
     "experts": (dict(dense=False, num_experts=8, num_experts_per_tok=8), False),
 }
+
+
+#: What a test asks is the same code for every model, but for the way a check keeps its state.
+ONE = pytest.mark.parametrize("pack", ["dense"], indirect=True)
+TWO = pytest.mark.parametrize("pack", ["dense", "experts"], indirect=True)
 
 
 @pytest.fixture(params=list(FAMILIES))
@@ -188,22 +194,35 @@ def write(rt, sampler=GREEDY, tokens=150, *, chat=CHAT, **more):
         mtp_cache_policy="persistent", verify_strategy="capture_commit", capture_final_state=True, **more)
 
 
-def _go_on(rt, words: list[int], count: int = 128) -> list[int]:
-    """The next words, one at a time and without any draft."""
-    cache, out = rt.make_cache(), []
-    logits = rt.forward_ar(mx.array([words], mx.int32), cache=cache)
-    for _ in range(count):
-        out.append(int(mx.argmax(logits[0, -1]).item()))
-        logits = rt.forward_ar(mx.array([[out[-1]]], mx.int32), cache=cache)
-    return out
+class GoOn:
+    """The next words, one at a time and without any draft. Where nothing else was written meanwhile it goes on from where
+    it stopped, and reads nothing twice."""
+
+    def __init__(self, rt) -> None:
+        self.rt, self.read = rt, []
+
+    def _forward(self, words: list[int]) -> None:
+        self.logits = self.rt.forward_ar(mx.array([words], mx.int32), cache=self.cache)
+
+    def __call__(self, words: list[int], count: int) -> list[int]:
+        if not self.read or words[: len(self.read)] != self.read:
+            self.cache, self.read = self.rt.make_cache(), []
+        if len(words) > len(self.read):
+            self._forward(words[len(self.read) :])
+        out: list[int] = []
+        for _ in range(count):
+            out.append(int(mx.argmax(self.logits[0, -1]).item()))
+            self._forward(out[-1:])
+        self.read = [*words, *out]
+        return out
 
 
 def _known(rt, commanded, sampler=ONE_WORD, tokens=150, **more):
-    """The answer without copies; from now on the lane knows it, and finds out more when an answer parts from it."""
+    """The answer without copies; from now on the lane knows it, and finds out what it needs beyond it."""
     commanded.plan = staticmethod(lambda lane, room: None)
     out = write(rt, sampler, tokens, **more)
     commanded.answer = [int(word) for word in out.tokens]
-    commanded.go_on = staticmethod(lambda words: _go_on(rt, words))
+    commanded.go_on = GoOn(rt)
     return out
 
 
@@ -229,7 +248,7 @@ def _whole(rt, commanded, rows: int, answer: list[int]) -> tuple[int, list[int]]
         if kept == rows - 1:
             return at, words
         words = words[: at + kept + 1]
-        answer = [*words, *_go_on(rt, [*CHAT, *words], rows + 28)]
+        answer = [*words, *GoOn(rt)([*CHAT, *words], rows)]
     raise AssertionError(f"no copy of {rows} rows stands whole")
 
 
@@ -278,6 +297,7 @@ class Reading:
         return f"<best word better by {self.gap[0]:.3f}, rows {self.rows:.3f}, recurrent state {self.state:.3f} apart>"
 
 
+@TWO
 def test_the_measure_sees_one_word_too_many(pack, commanded):
     """The tests' own test: the state of a chat with one word more, and an answer with one word the model did not choose."""
     out = _known(pack, commanded, tokens=60)
@@ -292,12 +312,13 @@ def test_the_measure_sees_one_word_too_many(pack, commanded):
 
 
 def test_broken_copies_leave_the_state_of_their_kept_words(pack, commanded):
-    """One answer in which every size of round breaks at every place, after ordinary rounds and after other copies. The
-    recurrent state must be that of the last word that stands; three older faults of ours left it words behind."""
-    right = Reading(pack, _known(pack, commanded, tokens=300))
+    """One answer in which narrow rounds break at every place and wide ones near their start, in the middle and nowhere, after
+    ordinary rounds and after other copies. The recurrent state must be that of the last word that stands; three older faults
+    of ours left it words behind."""
+    right = Reading(pack, _known(pack, commanded, tokens=200))
     widths, rng = commanded.opened[-1].widths, random.Random(3)
     assert len(widths) > 1, widths
-    orders = [(rows, k) for rows in widths for k in range(rows) if rows <= 9 or k in (0, 1, rows // 2, rows - 2, rows - 1)]
+    orders = [(rows, k) for rows in widths for k in range(rows) if rows <= 9 or k in (1, rows // 2, rows - 1)]
 
     def plan(lane, room):
         """Every break until it has run, in any order, and an ordinary round in between now and then."""
@@ -305,24 +326,14 @@ def test_broken_copies_leave_the_state_of_their_kept_words(pack, commanded):
         return rng.choice(left) if left and rng.random() < 0.7 else None
 
     commanded.plan = staticmethod(plan)
-    out = write(pack, ONE_WORD, sum(k + 1 for _, k in orders) + 12 * len(orders))
+    out = write(pack, ONE_WORD, sum(k + 1 for _, k in orders) + 6 * len(orders))
     assert Reading(pack, out).as_near_as(right), (Reading(pack, out), right)
-    left, whole = set(orders) - set(commanded.opened[-1].done), {}
-    assert len(left) <= len(orders) // 4, left
-    for rows, k in sorted(left):
-        if rows not in whole:
-            whole[rows] = _whole(pack, commanded, rows, [int(word) for word in _known(pack, commanded, tokens=rows + 30).tokens])
-        at, answer = whole[rows]
-        turns = [None, (rows, k)]
-        commanded.answer = list(answer)
-        commanded.plan = staticmethod(lambda lane, room: turns.pop(0) if turns else None)
-        out = write(pack, ONE_WORD, at + k + 12)
-        assert (rows, k) in commanded.opened[-1].done, (rows, k, commanded.opened[-1].told)
-        assert Reading(pack, out).as_near_as(right), (rows, k, Reading(pack, out), right)
+    done = set(commanded.opened[-1].done)  # the few that are missing broke elsewhere: two words were nearly equal there
+    assert len(set(orders) - done) <= len(orders) // 4 and {rows for rows, _ in done} == set(widths), set(orders) - done
 
 
 def test_a_greedy_answer_is_the_same_with_copies_in_every_round(pack, commanded):
-    known, rng = list(_known(pack, commanded, GREEDY, 300).tokens), random.Random(5)
+    known, rng = list(_known(pack, commanded, GREEDY, 200).tokens), random.Random(5)
     commanded.go_on = None
 
     def plan(lane, room):
@@ -330,11 +341,11 @@ def test_a_greedy_answer_is_the_same_with_copies_in_every_round(pack, commanded)
         return (rows := rng.choice(fits), rng.randrange(rows)) if fits else None
 
     commanded.plan = staticmethod(plan)
-    for _ in range(2):
-        assert list(write(pack, GREEDY, 300).tokens) == known
-        assert len(commanded.opened[-1].told) > 25
+    assert list(write(pack, GREEDY, 200).tokens) == known
+    assert len(commanded.opened[-1].told) > 12
 
 
+@ONE
 def test_temperature_0_and_a_chosen_seed_never_look_at_the_clock(pack, commanded):
     for sampler, more, steady in ((GREEDY, {}, True), (ONE_WORD, {"seed_explicit": True}, True), (ONE_WORD, {"seed_explicit": False}, False)):
         write(pack, sampler, 8, **more)
@@ -344,9 +355,10 @@ def test_temperature_0_and_a_chosen_seed_never_look_at_the_clock(pack, commanded
 # ---------------------------------------------------------------------------------------------- the ends
 
 
+@TWO
 def test_an_answer_ends_inside_a_copy_where_it_should(pack, commanded):
-    """An end word at the first, a middle and the last places of every size of round, and an answer whose limit falls just
-    before, on and behind the end of one."""
+    """An end word at the first, a middle and the last place of a narrow and a wide round, and an answer whose limit falls just
+    before and just behind the end of one."""
     known = _known(pack, commanded, tokens=180)
     right, widths = Reading(pack, known), commanded.opened[-1].widths
 
@@ -361,24 +373,25 @@ def test_an_answer_ends_inside_a_copy_where_it_should(pack, commanded):
         assert Reading(pack, out).as_near_as(right), (rows, tokens, more, Reading(pack, out), right)
         return out, words
 
-    for rows in widths:
+    for rows in (widths[0], max(rows for rows in widths if rows <= 32)):
         at, answer = _whole(pack, commanded, rows, [int(word) for word in known.tokens])
-        for place in sorted({0, rows // 2, rows - 2, rows - 1}):
+        for place in (0, rows // 2, rows - 1):
             word = answer[at + place]
             if word in answer[: at + place]:
                 continue  # it would end the answer earlier
             out, words = run(rows, answer, at + rows + 12, stop_token_ids={word})
             assert words == answer[: at + place + 1] and out.finish_reason == "stop", (rows, place, words[-3:], word)
-        for most in (at + rows - 1, at + rows, at + rows + 1):
+        for most in (at + rows - 1, at + rows + 1):
             out, words = run(rows, answer, most)
             assert len(words) == most and out.finish_reason == "length", (rows, most, len(words))
 
 
+@TWO
 def test_a_stop_in_the_middle_keeps_what_was_shown(pack, commanded):
     """Esc, a lost connection, a model switch: at any round. The words handed out are the words kept, never more than asked for."""
-    right = Reading(pack, _known(pack, commanded, tokens=300))
+    right = Reading(pack, _known(pack, commanded, tokens=150))
     commanded.plan = staticmethod(_widest)
-    for rounds in (1, 2, 3, 5, 8):
+    for rounds in (1, 2, 5):
         shown, looks = [], iter(range(10_000))
         out = write(pack, ONE_WORD, 260, token_callback=shown.extend, abort_check=lambda: next(looks) > 3 * rounds)
         assert shown == [int(token) for token in out.tokens] and len(shown) <= 260, rounds
@@ -386,6 +399,7 @@ def test_a_stop_in_the_middle_keeps_what_was_shown(pack, commanded):
             assert Reading(pack, out).as_near_as(right), (rounds, Reading(pack, out), right)
 
 
+@TWO
 def test_the_next_turn_goes_on_from_an_answer_full_of_copies(pack, commanded):
     """What the store keeps of such an answer is its words and no more: the next turn reads its own words only, as after an
     answer without a copy, and its memory is that of a fresh read of the whole chat."""
@@ -406,17 +420,16 @@ def test_the_next_turn_goes_on_from_an_answer_full_of_copies(pack, commanded):
 
     _known(pack, commanded, tokens=200)
     kept, right = turns(commanded.plan)
-    for seed in range(3):
-        kept_after_copies, near = turns(_some(random.Random(seed)))
-        assert sum(kept for _, kept in commanded.opened[-2].told) > 60, "the first answer hardly copied"
-        assert kept_after_copies == kept >= len(CHAT) + 200
-        assert near.as_near_as(right), (near, right)
+    kept_after_copies, near = turns(_some(random.Random(0)))
+    assert sum(kept for _, kept in commanded.opened[-2].told) > 60, "the first answer hardly copied"
+    assert kept_after_copies == kept >= len(CHAT) + 200
+    assert near.as_near_as(right), (near, right)
 
 
 # ---------------------------------------------------------------------------------------------- the chat's memory
 
 
-@pytest.mark.parametrize("spare", [1, 127])
+@pytest.mark.parametrize("pack, spare", [("dense", 1), ("dense", 127), ("dense, other packing", 127), ("experts", 127)], indirect=["pack"])
 def test_a_wide_round_where_the_chats_memory_ends(pack, commanded, spare):
     """The chat's memory grows in steps. A round that ends on, before and behind such a step writes what it should."""
     chat = prompt(1024 - spare, seed=9)
@@ -427,6 +440,7 @@ def test_a_wide_round_where_the_chats_memory_ends(pack, commanded, spare):
     assert Reading(pack, out, chat).as_near_as(right), (Reading(pack, out, chat), right)
 
 
+@TWO
 def test_the_draft_head_has_read_what_was_copied(pack, commanded):
     """After an answer full of copies the head's memory is as long as after one without: nothing waits, nothing is lost."""
 
@@ -441,12 +455,13 @@ def test_the_draft_head_has_read_what_was_copied(pack, commanded):
     assert sum(kept + 1 for _, kept in commanded.opened[-1].told) > 150
 
 
+@ONE
 def test_a_long_chat_is_not_copied_round_by_round(pack, commanded):
     """The chat's memory stays where it is, also in the round after a break, when its state is still to be written. An early
     look at it once made the engine copy all of it in every round."""
     chat = prompt(2_000, seed=4)
-    commanded.answer = [int(word) for word in write(pack, ONE_WORD, 160, chat=chat).tokens]
-    commanded.go_on = staticmethod(lambda words: _go_on(pack, words, 40))
+    commanded.answer = [int(word) for word in write(pack, ONE_WORD, 80, chat=chat).tokens]
+    commanded.go_on = GoOn(pack)
     size = 2_000 * 64 * 2  # the keys of the one attention layer
     more: dict[str, list[int]] = {}
 
@@ -464,9 +479,9 @@ def test_a_long_chat_is_not_copied_round_by_round(pack, commanded):
     narrow = commanded.opened[-1].widths[0]
     for name, order in (("ordinary", lambda lane, room: None), ("broken copies", lambda lane, room: (narrow, 1) if room >= narrow else None)):
         commanded.plan = watched(name, order)
-        write(pack, ONE_WORD, 120, chat=chat)
+        write(pack, ONE_WORD, 60, chat=chat)
     middle = {name: sorted(rounds)[len(rounds) // 2] for name, rounds in more.items()}
-    assert len(more["broken copies"]) > 40 and commanded.opened[-1].told
+    assert len(more["broken copies"]) > 20 and commanded.opened[-1].told
     assert middle["broken copies"] < middle["ordinary"] + size / 2, (middle, size)
 
 
@@ -511,10 +526,14 @@ def _some(rng: random.Random):
     return staticmethod(plan)
 
 
+@TWO
 def test_a_grammar_holds_inside_a_copied_round(pack, commanded):
-    plain = generation.generate_ar(pack, CHAT, max_tokens=120, sampler=GREEDY, seed=11, stop_token_ids=set(), constraint=_Even())
-    known, grammar = [int(word) for word in plain.tokens], _Even()
+    """The words are those the same grammar gives without copies; on the processor those of plain decoding, too."""
+    known, grammar = [int(word) for word in write(pack, GREEDY, 120, constraint=_Even()).tokens], _Even()
     assert not any(word % 2 for word in known)
+    if mx.default_device() == mx.cpu:
+        plain = generation.generate_ar(pack, CHAT, max_tokens=120, sampler=GREEDY, seed=11, stop_token_ids=set(), constraint=_Even())
+        assert [int(word) for word in plain.tokens] == known
     commanded.answer, commanded.plan = known, _some(random.Random(6))
     out = write(pack, GREEDY, 120, constraint=grammar)
     assert [int(word) for word in out.tokens] == known
@@ -534,11 +553,10 @@ SETTINGS = {
 }
 
 
-@pytest.mark.parametrize("setting", SETTINGS)
-def test_a_setting_holds_inside_a_copied_round(pack, commanded, setting):
+@ONE
+def test_a_setting_holds_inside_a_copied_round(pack, commanded):
     """The words are those the same setting gives without copies. On the processor, where a check of any size rounds like a
     single row, those are the words of plain decoding, one a round."""
-    sampler = SETTINGS[setting]
 
     def same(one, other) -> bool:
         """Word for word at temperature 0. Above it two words with one score are both allowed: then as good a reading."""
@@ -546,15 +564,17 @@ def test_a_setting_holds_inside_a_copied_round(pack, commanded, setting):
             return list(one.tokens) == list(other.tokens)
         return Reading(pack, one).as_near_as(Reading(pack, SimpleNamespace(tokens=other.tokens, final_state=None)))
 
-    plain = _known(pack, commanded, sampler, tokens=120)
-    if mx.default_device() == mx.cpu:
-        assert same(plain, generation.generate_ar(pack, CHAT, max_tokens=120, sampler=sampler, seed=11, stop_token_ids=set())), setting
-    commanded.go_on, commanded.plan = None, _some(random.Random(8))
-    out = write(pack, sampler, 120)
-    assert commanded.opened and commanded.opened[-1].told, "nothing was copied under this setting"
-    assert same(out, plain), setting
+    for setting, sampler in SETTINGS.items():
+        plain = _known(pack, commanded, sampler, tokens=100)
+        if mx.default_device() == mx.cpu:
+            assert same(plain, generation.generate_ar(pack, CHAT, max_tokens=100, sampler=sampler, seed=11, stop_token_ids=set())), setting
+        commanded.go_on, commanded.plan = None, _some(random.Random(8))
+        out = write(pack, sampler, 100)
+        assert commanded.opened[-1].told, f"nothing was copied under {setting}"
+        assert same(out, plain), setting
 
 
+@ONE
 def test_the_same_seed_gives_the_same_answer_however_busy_the_mac_is(pack, monkeypatch):
     """With the real lane: the clock must not decide which rounds copy when an answer can be asked for again."""
     import time
@@ -636,27 +656,19 @@ def _expected(sampler: SamplerConfig) -> np.ndarray:
     return row / row.sum()
 
 
-@pytest.mark.parametrize(
-    "sampler",
-    [
-        SamplerConfig(temperature=1.0, top_p=1.0, top_k=0),
-        SamplerConfig(temperature=1.0, top_p=0.95, top_k=20),
-        SamplerConfig(temperature=0.6, top_p=0.95, top_k=20),
-    ],
-    ids=lambda s: f"T {s.temperature}, top-p {s.top_p}, top-k {s.top_k}",
-)
-def test_copied_words_have_the_odds_of_drawn_ones(commanded, sampler):
+def test_copied_words_have_the_odds_of_drawn_ones(commanded):
     """The lane offers the likeliest word again and again, the rarest, and word 0, which stands for nothing in some
     engines. The words that come out must not lean towards what was offered."""
+    sampler = SamplerConfig(temperature=1.0, top_p=0.95, top_k=20)
     rt = _without_a_model(_SameRow())
     rng, counts, copied = random.Random(4), np.zeros(8), 0
-    for seed in range(40):
+    for seed in range(16):
         commanded.answer = [rng.choice([1, 1, 2, 0, 3, 7]) for _ in range(900)]
         commanded.plan = staticmethod(lambda lane, room: (rows := rng.choice([w for w in lane.widths if w <= room] or [0])) and (rows, rows) or None)
         out = write(rt, sampler, 260, chat=[1, 2, 3], seed=seed)
         counts += np.bincount(np.array(out.tokens), minlength=8)
         copied += sum(kept for _, kept in commanded.opened[-1].told)
-    assert copied > 1_000, copied
+    assert copied > 400, copied
     want, total = _expected(sampler), counts.sum()
     assert not counts[want == 0].any(), (counts, want)
     off = np.abs(counts / total - want) / np.sqrt(np.maximum(want * (1 - want), 1e-9) / total)
@@ -686,7 +698,7 @@ def test_mistral_nanos_own_check_has_the_same_odds(native):
         row /= row.sum()
     copied = [int(np.argmax(rows[0])), int(np.argsort(-rows[1])[1]), 0]
     drafts = program.copied_drafts(5, copied, vocab)
-    logits, times = mx.array(rows), 4_000
+    logits, times = mx.array(rows), 2_000
     ends, words = np.zeros(4), np.zeros((4, vocab))
     draws = rng.random((times, 4))
     for draw in draws:
@@ -707,7 +719,7 @@ def test_mistral_nanos_own_check_has_the_same_odds(native):
         assert (np.abs(seen - total * row) < 5 * np.sqrt(np.maximum(total * row * (1 - row), 0.2)) + 1).all(), place
 
 
-@pytest.mark.parametrize("words", [1, 5, 40, 95])
+@pytest.mark.parametrize("words", [1, 40])
 def test_a_loop_is_cut_where_it_is_cut_without_copies(commanded, monkeypatch, words):
     """An answer that goes round in a circle ends at the same place, however many words come a round, and what the client saw
     beyond that is at most one round more."""

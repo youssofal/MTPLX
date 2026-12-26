@@ -19,17 +19,26 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import pytest
+
 WIDTHS = (4, 8, 16, 32, 104)
 #: What a round costs in ms, by rows; 0 is an ordinary one. Between the hoped and the dear guess of the first measurements.
 COSTS = {0: 30.0, 4: 33.0, 8: 42.0, 16: 60.0, 32: 90.0, 104: 190.0}
 
 
-def engine_lane(widths: Sequence[int] = WIDTHS, costs_ms: dict[int, float] | None = None, **more: Any) -> Any:
-    """The engine's class. An engine without it is a fault, not a reason to skip: the app would run without the lane."""
+def needed_engine() -> Any:
+    """``mtplx.engine.runtime``. A checkout without a built engine skips, as with every test that needs it."""
     from mtplx.engine import runtime
 
-    lane = getattr(runtime.native_module(), "CopyLane", None)
-    assert lane is not None, f"the loaded engine has no CopyLane: {runtime.unavailable() or 'an older engine file'}"
+    if not runtime.available():
+        pytest.skip(f"needs the native engine: {runtime.unavailable()}")
+    return runtime
+
+
+def engine_lane(widths: Sequence[int] = WIDTHS, costs_ms: dict[int, float] | None = None, **more: Any) -> Any:
+    """The engine's class. An engine without it is a fault, not a reason to skip: the app would run without the lane."""
+    lane = getattr(needed_engine().native_module(), "CopyLane", None)
+    assert lane is not None, "the loaded engine has no CopyLane: an older engine file"
     return lane(tuple(widths), costs_ms, **more)
 
 

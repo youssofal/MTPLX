@@ -15,7 +15,7 @@ import mtplx
 from mtplx import copied_text, generation
 from mtplx.engine import runtime as engine
 from mtplx.sampling import SamplerConfig
-from tests.copy_lane_world import WIDTHS, engine_lane, settled
+from tests.copy_lane_world import WIDTHS, engine_lane, needed_engine, settled
 from tests.test_copy_lane_answers import _known, _SameRow, _some, _without_a_model, commanded, write  # noqa: F401
 
 CODE = Path(mtplx.__file__).resolve().parent
@@ -31,7 +31,7 @@ def _python(*folders: Path) -> dict[Path, str]:
 
 def test_an_engine_without_the_lane_is_refused(monkeypatch):
     """An older engine file beside newer Python must say so once. Otherwise copying is gone and nobody knows why."""
-    module = engine.native_module()
+    module = needed_engine().native_module()
     assert not engine._check_module(module)
     monkeypatch.delattr(module, "CopyLane")
     assert "CopyLane" in engine._check_module(module)
@@ -72,6 +72,7 @@ def test_every_added_word_is_a_control_word(tmp_path, kind):
     from transformers import PreTrainedTokenizerFast
 
     tokenizer = TokenizerWrapper(PreTrainedTokenizerFast(tokenizer_object=kind(tmp_path)))
+    needed_engine()
     speller = copied_text.speller(tokenizer)
     assert speller is not None
     added = tokenizer.get_added_vocab()

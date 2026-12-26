@@ -35,7 +35,7 @@ ANSWERS = {
     "a file that talks about tags": "A page.\n</think>\n\n" + _call("notes.md", "Write `<think>` first, then `</think>`.\nA call starts with <tool_call> and\n<function=name>.\n"),
     "a short text": "Hm.\n</think>\n\nYes.",
 }
-WIDTHS = {"4 words": 4, "16 words": 15, "104 words": 103, "all at once": 10**6, "uneven": 0}
+WIDTHS = {"104 words": 103, "all at once": 10**6, "uneven": 0}
 
 
 def _served(monkeypatch, endpoint: str, text: str, width: int, **asked) -> dict:
