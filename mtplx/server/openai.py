@@ -61217,6 +61217,8 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 #: message sent at that moment finds them: 1.0 s for the 35B, 1.6 s for Nano on an M5 Max. This
 #: is its limit on a Mac several times slower; what is left then is proved while idle.
 START_REHEARSAL_S = 8.0
+#: And for the sizes a first answer grows through.
+GROWTH_REHEARSAL_S = 1.5
 
 
 def _begin_background_warmup(state: ServerState, status: dict[str, Any], prompt_ids: list[int]) -> None:
@@ -61255,12 +61257,12 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         inkling = _proves_itself(state)
         rehearse = not inkling and _rehearsal_sizes(state) is not None
 
-        def warm() -> dict[str, Any]:
+        def warm(context: int = 0, seconds: float = START_REHEARSAL_S) -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
             # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
             nano = getattr(state.runtime, "backend_id", None) == "nemochonk"
-            with _rehearsal.rehearsing(0, seconds=START_REHEARSAL_S) if rehearse else nullcontext() as guard:
+            with _rehearsal.rehearsing(context, seconds=seconds) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
                     _rehearsal.invented_tokens(256 + 24 if nano else 24) if rehearse else prompt_ids,
@@ -61326,17 +61328,25 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         except Exception as exc:  # warming never blocks startup; the error is shown in /health
             status["gqa_packed_pipelines"] = {"warmed": False, "error": f"{type(exc).__name__}: {exc}"}
         status["gqa_packed_pipelines"]["elapsed_s"] = round(time.perf_counter() - prewarm_started, 3)
+
+        def prove(name: str, work: Callable[[], Any]) -> None:
+            step_started, receipt = time.perf_counter(), status.setdefault("before_ready", {}).setdefault(name, {})
+            try:
+                _submit_foreground_model_work(state, work, batch_key="startup.before_ready").result()
+            except Exception as exc:  # as above
+                receipt["error"] = f"{type(exc).__name__}: {exc}"
+            receipt["elapsed_s"] = round(time.perf_counter() - step_started, 3)
+
+        if rehearse and _block_drafter_drafts(state, state.runtime):
+            # People ask the moment the server is ready, before it was ever idle. After a thousand words such a chat goes
+            # over 2,048 tokens and later over 4,096. Its check has a step of its own for each: the bank doubles.
+            until = time.perf_counter() + GROWTH_REHEARSAL_S
+            for rows in [step["rows"] for step in _rehearsal_steps(state, (4096, 8192))]:
+                if (left := until - time.perf_counter()) > 0:
+                    prove(f"an answer up to {rows} tokens", partial(warm, rows - 1400, left))
         for step in _rehearsal.STEPS:
             if step.before_ready is not None:
-                step_started = time.perf_counter()
-                receipt = status.setdefault("before_ready", {})[step.name] = {}
-                try:
-                    _submit_foreground_model_work(
-                        state, lambda step=step: step.before_ready(state), batch_key="startup.before_ready"
-                    ).result()
-                except Exception as exc:  # as above
-                    receipt["error"] = f"{type(exc).__name__}: {exc}"
-                receipt["elapsed_s"] = round(time.perf_counter() - step_started, 3)
+                prove(step.name, partial(step.before_ready, state))
         if _background_warmup_enabled():
             _begin_background_warmup(state, status, prompt_ids)
         else:
