@@ -11983,15 +11983,23 @@ def _unknown_tool_name_from_reason(reason: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _no_tools_unexecuted_call_notice(names: list[str]) -> str:
-    """Visible truth for a no-tools turn whose tool markup was suppressed."""
+def _no_tools_unexecuted_call_notice(names: list[str], *, own_chat: bool = False) -> str:
+    """Visible truth for a no-tools turn whose tool markup was suppressed. That
+    the chat can never read files is true of MTPLX's own only: a coding agent asks
+    without tools too, for the summary it goes on from."""
     called = ", ".join(f'"{name}"' for name in names) if names else "a tool"
     return (
         f"[MTPLX: this reply tried to call {called}, but no tools are active "
-        "on this request, so nothing was executed — there was no output and "
-        "no error. This chat cannot read files or run terminal commands. For "
-        "file and terminal access, connect a coding agent (Claude Code, "
-        "OpenCode, or the Hermes agent in the MTPLX app) to MTPLX.]"
+        "on this request, so nothing was executed. There was no output and "
+        "no error."
+        + (
+            " This chat cannot read files or run terminal commands. For "
+            "file and terminal access, connect a coding agent (Claude Code, "
+            "OpenCode, or the Hermes agent in the MTPLX app) to MTPLX."
+            if own_chat
+            else ""
+        )
+        + "]"
     )
 
 
@@ -61970,6 +61978,14 @@ _MTPLX_FOOTER_UI_HINTS = {
 }
 
 
+def _is_own_chat(headers: Mapping[str, str], metadata: Mapping[str, Any]) -> bool:
+    """A person reads the answer in a chat of MTPLX's own, the app's or the browser's."""
+    hint = _app_managed_client_hint(headers, metadata)
+    return hint is not None and (
+        hint in _MTPLX_FOOTER_UI_HINTS or hint.startswith("mtplx_")
+    )
+
+
 def _stats_footer_allowed(
     state: ServerState,
     headers: Mapping[str, str],
@@ -61992,10 +62008,7 @@ def _stats_footer_allowed(
     scope = str(os.environ.get("MTPLX_STATS_FOOTER_SCOPE", "owned")).strip().lower()
     if scope == "all":
         return True
-    hint = _app_managed_client_hint(headers, metadata)
-    if hint is None:
-        return False
-    return hint in _MTPLX_FOOTER_UI_HINTS or hint.startswith("mtplx_")
+    return _is_own_chat(headers, metadata)
 
 
 def _stats_footer_text(state: ServerState, generated: dict[str, Any]) -> str:
@@ -74631,12 +74644,15 @@ def create_app(state: ServerState) -> FastAPI:
                                 # session bank byte-identical with what the
                                 # client replays next turn.
                                 no_tools_notice = _no_tools_unexecuted_call_notice(
-                                    _tool_markup_call_names(raw_generated_text)
+                                    _tool_markup_call_names(raw_generated_text),
+                                    own_chat=_is_own_chat(headers, metadata),
                                 )
-                                if no_tools_notice not in "".join(
-                                    history_content_chunks
-                                ):
-                                    delta = {"content": no_tools_notice}
+                                said = "".join(history_content_chunks)
+                                if no_tools_notice not in said:
+                                    delta = {
+                                        "content": ("\n\n" if said else "")
+                                        + no_tools_notice
+                                    }
                                     remember_stream_delta(delta)
                                     yield mark_sse_sent(delta_payload_chunk(delta))
                                     stats["unexecuted_tool_call_notice"] = True
@@ -75905,7 +75921,8 @@ def create_app(state: ServerState) -> FastAPI:
                         display_text = _append_unexecuted_tool_notice(
                             display_text,
                             _no_tools_unexecuted_call_notice(
-                                _tool_markup_call_names(pre_strip_text)
+                                _tool_markup_call_names(pre_strip_text),
+                                own_chat=_is_own_chat(headers, metadata),
                             ),
                         )
                         generated["stats"]["unexecuted_tool_call_notice"] = True

@@ -173,5 +173,17 @@ def test_every_route_keeps_the_words_and_says_of_a_real_call_that_it_did_not_run
     for name in ("in backticks", "a list of the tags", "a whole example in a block, qwen xml"):
         assert _said(monkeypatch, KEPT[name], path, body).strip() == KEPT[name].strip()
     said = _said(monkeypatch, "I will look.\n\n" + CALLS["qwen xml"], path, body)
-    assert said.startswith("I will look.") and "<" not in said
-    assert 'tried to call "read", but no tools are active' in said
+    assert said.startswith('I will look.\n\n[MTPLX: this reply tried to call "read", but no tools are active')
+    assert "<" not in said
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("client, own", [("mtplx_app", True), ("mtplx_browser", True), ("codex", False), ("pi", False), (None, False)])
+def test_only_our_own_chat_says_that_it_cannot_read_files(monkeypatch, client, own, stream):
+    """An agent asks without tools too, for the summary it goes on from. There
+    the sentence was wrong, and its next turn read it."""
+    path = "/v1/chat/completions"
+    headers = {"x-mtplx-client": client} if client else {}
+    said = _said(monkeypatch, CALLS["json"], path, {**ROUTES[path], "stream": stream}, headers)
+    assert "nothing was executed" in said
+    assert ("This chat cannot read files" in said) is own
