@@ -115,6 +115,7 @@ DEFAULT_ON = frozenset(
         "packed_products",
         "prompt_attention",
         "prompt_rows",
+        "prompt_seen",
         "recurrent_projections",
         "qsa_block_topk",
         "qsa_epilogue",

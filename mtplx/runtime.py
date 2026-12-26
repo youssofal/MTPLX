@@ -2162,13 +2162,14 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
     rows_samples = (256 * top_k, 4096 * top_k, 8192 * top_k)
 
     # Group distinct lut4_lm and affine MoE geometries from module metadata only.
-    from .kernels import gdn_chunked_wy_nax, prefill_moe_tiles, qsa_indexer_prefill_proof
+    from .kernels import gdn_chunked_wy_nax, prefill_moe_tiles, prompt_seen, qsa_indexer_prefill_proof
 
     fused_h32_on = prefill_moe_tiles.fused_out_h32_enabled()
     lut4_groups: dict[tuple, dict[str, Any]] = {}
     affine_groups: dict[tuple, dict[str, Any]] = {}
     qsa_geoms: set[tuple[int, int, int, int]] = set()
     gdn_geoms: set[tuple[int, int, int, int]] = set()
+    heads_a_key: set[int] = set()
     for layer in layers:
         mlp = getattr(layer, "mlp", None)
         sw = getattr(mlp, "switch_mlp", None)
@@ -2254,6 +2255,8 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
             topk_b = int(getattr(attn, "indexer_topk", 512) or 512)
             if nh > 0 and hd > 0 and ratio > 0 and topk_b > 0:
                 qsa_geoms.add((nh, hd, ratio, topk_b))
+            if int(getattr(attn, "head_dim", 0) or 0) == 256:
+                heads_a_key.add(int(attn.n_heads) // int(attn.n_kv_heads))
 
     t0 = time.perf_counter()
     lut4_verified = 0
@@ -2322,6 +2325,13 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
         except Exception as exc:
             errors.append(f"qsa_proof:{type(exc).__name__}:{exc}")
             logger.warning("[prefill-warmup] qsa_indexer_prefill_proof warmup skipped: %s", exc)
+
+    for heads in sorted(heads_a_key):
+        try:
+            qsa_proofs_warmed += int(prompt_seen.ready(heads, act_dtype))
+        except Exception as exc:
+            errors.append(f"prompt_seen:{type(exc).__name__}:{exc}")
+            logger.warning("[prefill-warmup] short reads' attention warmup skipped: %s", exc)
 
     if gdn_chunked_wy_nax.enabled():
         for hk, dk, hv, dv in sorted(gdn_geoms):

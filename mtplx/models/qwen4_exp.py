@@ -13577,7 +13577,15 @@ class Attention(nn.Module):
         else:
             mask = None
 
-        if _prefill_dense_float32_applies(q, mask):
+        seen = None
+        if sel_mask is not None and mask is not None and self.indexer.ratio == 4 and current_attention_phase() == "prefill" and not in_compiled_step_body():
+            # A short piece in a long chat: its rows see 512 blocks and their own open one, and only those are multiplied.
+            from mtplx.kernels import prompt_seen
+
+            seen = prompt_seen.prompt(q, k, v, scale=self.scale, mask=mask, most_blocks=self.indexer.block_topk + 1)
+        if seen is not None:
+            parts = [seen]
+        elif _prefill_dense_float32_applies(q, mask):
             # Diagnostic only, never a product setting: the dense lane with
             # float32 scores and probabilities, the yardstick both prefill
             # lanes are measured against (MTPLX_QWEN4_PREFILL_DENSE_F32).
