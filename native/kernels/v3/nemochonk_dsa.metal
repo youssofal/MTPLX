@@ -2074,7 +2074,8 @@ inline void dsa_sparse_mqa_prefill_impl(
         simdgroup_multiply_accumulate(c_s, a_q, b_k, c_s);
       }
       simdgroup_store(c_s, &tg.sp.s_f32[(tm * 8u) * kPrefillLDS + tn * 8u], kPrefillLDS, ulong2(0, 0), false);
-      simdgroup_barrier(mem_flags::mem_threadgroup);
+      // The whole group waits: on an M2 a thread can read past a matrix store that only a simdgroup_barrier follows.
+      threadgroup_barrier(mem_flags::mem_threadgroup);
       // Apply dynamic scales & invalid-slot masking across the 8x8 block (2 elems/lane).
       #pragma unroll
       for (uint32_t e = 0u; e < 2u; ++e) {
@@ -2257,7 +2258,7 @@ inline void dsa_sparse_mqa_prefill_impl(
           simdgroup_multiply_accumulate(c_pv, (tm == 0u) ? p00 : p10, v0, c_pv);
           simdgroup_multiply_accumulate(c_pv, (tm == 0u) ? p01 : p11, v1, c_pv);
           simdgroup_store(c_pv, &tg.sp.s_f32[sg * 64u], 8u, ulong2(0, 0), false);
-          simdgroup_barrier(mem_flags::mem_threadgroup);
+          threadgroup_barrier(mem_flags::mem_threadgroup);
           #pragma unroll
           for (uint32_t e = 0u; e < 2u; ++e) {
             const uint32_t flat = lane + e * 32u;
@@ -2265,7 +2266,7 @@ inline void dsa_sparse_mqa_prefill_impl(
             const float pv_val = tg.sp.s_f32[sg * 64u + flat];
             o_acc[tm][tn][e] = fma(o_acc[tm][tn][e], tg.alpha_row[row_h], v_tile_max * pv_val);
           }
-          simdgroup_barrier(mem_flags::mem_threadgroup);
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);

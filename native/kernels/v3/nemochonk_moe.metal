@@ -883,8 +883,8 @@ inline void moe_weighted_sum_rmsnorm_impl(
 // One SIMD group owns 32 outputs of a tile. It unpacks 32 weights of each output once, with
 // their shared exponent already in: E2M1 times a power of two is exact in bfloat and in float.
 // Then the products are added up in FP32 for all rows of the tile: by the matrix unit where the
-// Mac has one (up to 64 rows), else as 8 x 8 matrices (up to 32 rows). SIMD groups share nothing,
-// so none ever waits for another.
+// Mac has one (up to 64 rows), else as 8 x 8 matrices (up to 32 rows). SIMD groups share nothing:
+// with tensor units none ever waits for another, with 8 x 8 matrices the two of a group wait together.
 // ---------------------------------------------------------------------------
 // Eight weights of a word times their scales, in order.
 template <bool Coded, typename W>
@@ -914,21 +914,29 @@ struct NcSlice {
   }
 };
 
+// A wait for what the other threads wrote. On an M2 a matrix load behind a simdgroup_barrier can still find what stood there
+// before, and a thread can read past a matrix store: the kernels with 8 x 8 matrices wait for the whole group.
+template <bool Group>
+inline void nc_settle() {
+  if (Group) threadgroup_barrier(mem_flags::mem_threadgroup);
+  else simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // Unpacks such a block, shared exponents in, for the whole SIMD group.
-template <bool Coded, bool Columns, typename W>
+template <bool Coded, bool Columns, bool Group, typename W>
 inline void nc_stage_block(threadgroup W* block, threadgroup float* scale, uint4 words, float unit, uint lane) {
   threadgroup vec<W, 4>* dst = reinterpret_cast<threadgroup vec<W, 4>*>(block + lane * 32u);
   if (Columns) {
     threadgroup float4* scale4 = reinterpret_cast<threadgroup float4*>(scale);
     scale[lane] = unit;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    nc_settle<Group>();
     #pragma unroll
     for (uint j = 0; j < 4u; ++j) nc_unpack_word<Coded>(dst + 2u * j, words[j], scale4[2u * j], scale4[2u * j + 1u]);
   } else {
     #pragma unroll
     for (uint j = 0; j < 4u; ++j) nc_unpack_word<Coded>(dst + 2u * j, words[j], float4(unit), float4(unit));
   }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  nc_settle<Group>();
 }
 
 // Every Mac. Grid: ceil(N / 64) x tiles, 64 threads.
@@ -940,7 +948,7 @@ inline void moe_prompt_blocks_impl(
     uint2 tgid, uint sg, uint lane) {
   const int expert = tiles[tgid.y * 3u];
   const uint n0 = tgid.x * 64u + sg * 32u;
-  if (expert < 0 || n0 >= N) return;
+  if (expert < 0) return;  // the whole group together; a SIMD group past the last output adds up zeros
   const uint first = uint(tiles[tgid.y * 3u + 1u]), rows = uint(tiles[tgid.y * 3u + 2u]);
   const device uint4* w = reinterpret_cast<const device uint4*>(weights);
   const device ushort4* from = reinterpret_cast<const device ushort4*>(x) + ulong(first + lane) * (K / 4u);
@@ -963,7 +971,7 @@ inline void moe_prompt_blocks_impl(
       const ushort4 raw = used ? from[g * 8u + i] : ushort4(0u);
       mine[i] = BF ? as_type<float4>(uint4(raw) << 16) : float4(as_type<half4>(raw));
     }
-    nc_stage_block<Coded, Columns>(block, scales + sg * 32u, now.words, now.unit, lane);
+    nc_stage_block<Coded, Columns, true>(block, scales + sg * 32u, now.words, now.unit, lane);
     #pragma unroll
     for (uint k = 0; k < 4u; ++k) {
       simdgroup_float8x8 b[4], a;
@@ -981,12 +989,12 @@ inline void moe_prompt_blocks_impl(
       if (rows > 24u) { NC_ROWS(3u) }
 #undef NC_ROWS
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    nc_settle<true>();
   }
 
   #pragma unroll
   for (uint i = 0; i < 16u; ++i) simdgroup_store(y[i], input + (i / 4u) * 256u + (i % 4u) * 8u, 32);
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  nc_settle<true>();
   if (n0 + lane >= N) return;
   #pragma clang loop unroll(disable)
   for (uint m = 0; m < rows; ++m) {
@@ -1037,7 +1045,7 @@ inline void moe_prompt_panel_impl(
   for (uint g = 0u; g < K / 32u; ++g) {
     now = next;
     next.load(w, exponents, uint(expert), n0, g + 1u, lane);
-    nc_stage_block<Coded, Columns>(block, scales + sg * 32u, now.words, now.unit, lane);
+    nc_stage_block<Coded, Columns, false>(block, scales + sg * 32u, now.words, now.unit, lane);
     left_t a0 = a.template slice<32, 16>(int(g * 32u), int(first));
     multiply.run(a0, b, y0);
     if (rows > 16u) {
