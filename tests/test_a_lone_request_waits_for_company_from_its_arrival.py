@@ -34,10 +34,14 @@ def _request(age_s):
     return {"request_observability": {"request_id": "r1"}}
 
 
-def test_a_request_older_than_the_window_does_not_wait(gate):
+def test_a_request_older_than_the_window_waits_only_for_who_is_not_counted_yet(gate):
+    """The server's loop counts nobody while it tokenizes a request. Agents that start together come right then."""
     state = SimpleNamespace(_http_active_generation_requests=1)
     assert gate.enter_if_concurrent(state, ADAPTER, _request(age_s=0.4)) is False
-    assert gate.waits == [] and gate.waiting == 0
+    assert gate.waits == [0.002] and gate.waiting == 0
+    wait = gate._cond.wait
+    gate._cond.wait = lambda timeout: setattr(state, "_http_active_generation_requests", 2) or wait(timeout)
+    assert gate.enter_if_concurrent(state, ADAPTER, _request(age_s=0.4)) is True
 
 
 def test_a_new_request_waits_for_the_rest_of_it_and_finds_its_company(gate):
