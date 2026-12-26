@@ -259,19 +259,18 @@ def _release_mlx_thread_state() -> None:
         pass
 
 
-def _give_owner_thread_its_class() -> int | None:
-    """Rank the thread that drives the GPU above the ordinary work beside it.
+def _rank_above_ordinary_work() -> None:
+    """Rank the thread that drives the GPU, and all that share the interpreter with it, above a build.
 
-    A user's agents run builds and tests while the model writes. Between two rounds the GPU waits for
-    this thread, so it must not stand in line with the compilers. Returns the priority it really has.
+    A user's agents compile and test while the model writes. Between two rounds the GPU waits for
+    Python, so Python must not stand in line with the compilers.
 
     MTPLX_GENERATION_QOS: another class (user_initiated, default, utility, background) or off, to
     compare. Nobody has to set it.
     """
     name = os.environ.get("MTPLX_GENERATION_QOS", "").strip().lower() or thread_class.ROUND
-    if name not in thread_class.CLASSES:
-        return thread_class.priority()
-    return thread_class.give_this_thread(name)
+    if name in thread_class.CLASSES:
+        thread_class.give_every_new_thread(name)
 
 
 @dataclass
@@ -483,6 +482,7 @@ class ModelWorkScheduler:
         self._prefill_preemptions: int = 0
         self._prefill_preemption_wait_s: float = 0.0
         self.owner_priority: int | None = None
+        _rank_above_ordinary_work()
         self._thread = Thread(
             target=self._run,
             name=f"{self.name}-owner",
@@ -1373,7 +1373,14 @@ class ModelWorkScheduler:
 
     def _run_loop(self) -> None:
         self._owner_thread_id = get_ident()
-        self.owner_priority = _give_owner_thread_its_class()
+        self.owner_priority = thread_class.priority()
+        if self.owner_priority is not None and self.owner_priority < thread_class.ORDINARY:
+            LOGGER.warning(
+                "macOS runs this process at priority %d, below every ordinary program: whoever started it asked "
+                "for that, and beside other work the model writes slowly. A login service needs "
+                "ProcessType Interactive in its plist.",
+                self.owner_priority,
+            )
         _OWNER_SCHEDULER.scheduler = self
         try:
             while True:

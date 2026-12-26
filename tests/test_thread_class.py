@@ -47,3 +47,49 @@ def test_the_models_thread_ranks_above_a_compiler_and_says_so() -> None:
         "owner.shutdown()"
     )
     assert out == "46 46"
+
+
+def test_every_thread_that_shares_pythons_lock_ranks_with_the_models() -> None:
+    """A lower one that loses its core while it holds the lock would hold up the model. Pools and the web server's workers too."""
+
+    out = _run(
+        "import anyio.to_thread, asyncio\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "from mtplx.model_scheduler import ModelWorkScheduler\n"
+        "owner = ModelWorkScheduler(name='check')\n"
+        "seen = []\n"
+        "threading.Thread(target=lambda: seen.append(tc.priority())).start()\n"
+        "threading.Timer(0, lambda: seen.append(tc.priority())).start()\n"
+        "seen.append(ThreadPoolExecutor(1).submit(tc.priority).result(20))\n"
+        "async def web():\n"
+        "    return [await anyio.to_thread.run_sync(tc.priority), await asyncio.to_thread(tc.priority)]\n"
+        "seen += asyncio.run(web())\n"
+        "time.sleep(0.2)\n"
+        "print(seen)\n"
+        "owner.shutdown()"
+    )
+    assert out == "[46, 46, 46, 46, 46]"
+
+
+def test_a_finished_thread_is_not_kept_alive() -> None:
+    out = _run(
+        "import gc, weakref\n"
+        "tc.give_every_new_thread('user_interactive')\n"
+        "gc.disable()\n"
+        "thread = threading.Thread(target=int)\n"
+        "thread.start(); thread.join()\n"
+        "gone = weakref.ref(thread)\n"
+        "del thread\n"
+        "print(gone())"
+    )
+    assert out == "None"
+
+
+def test_a_process_that_its_starter_holds_back_says_so() -> None:
+    """Such a cap cannot be lifted from inside, so the server must not be slow in silence."""
+
+    code = START + "from mtplx.model_scheduler import ModelWorkScheduler\nModelWorkScheduler(name='check').shutdown()"
+    for capped, words in ((["taskpolicy", "-c", "utility"], "at priority 20, below every ordinary program"), ([], "")):
+        done = subprocess.run([*capped, sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr[-2000:]
+        assert (words in done.stderr) if words else ("priority" not in done.stderr)

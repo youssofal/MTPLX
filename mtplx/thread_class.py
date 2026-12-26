@@ -1,10 +1,14 @@
-"""The processor class of the threads a round passes through.
+"""The processor class of the threads beside a round, so that a build on the same Mac does not slow the model.
 
 macOS lets a thread's class count only in a process that has a role. A process that another program
 starts (the app, a terminal, a coding agent) has none, and there the two upper classes are treated like
 the ordinary one: the thread that drives the GPU then waits its turn among all the compilers of a build.
 So a process that serves a model first says that it is an application. The app in front still ranks
 above it, so its display and typing keep the right of way.
+
+The model's thread alone is not enough. Python threads share one lock, and one that loses its core to a
+compiler while it holds the lock holds up the model until it runs again: 15 to 90 ms, measured while a
+finished chat was being saved. So all of them rank alike.
 """
 
 from __future__ import annotations
@@ -22,7 +26,8 @@ CLASSES = {
     "utility": 0x11,
     "background": 0x09,
 }
-ROUND = "user_interactive"  # every thread between two rounds: the model's own and those that hand its words on
+ROUND = "user_interactive"
+ORDINARY = 31  # what the kernel gives a program that asks for nothing
 _TASK_CATEGORY_POLICY = 1
 _TASK_DEFAULT_APPLICATION = 7
 _PROC_PIDTHREADID64INFO = 15
@@ -44,6 +49,7 @@ class _ThreadInfo(ctypes.Structure):  # struct proc_threadinfo, <sys/proc_info.h
     ]
 
 
+@functools.cache
 def _system() -> ctypes.CDLL:
     return ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 
@@ -79,4 +85,24 @@ def give_this_thread(name: str) -> int | None:
     return priority()
 
 
-__all__ = ["CLASSES", "ROUND", "give_this_thread", "priority"]
+@functools.cache
+def give_every_new_thread(name: str) -> None:
+    """From now on every Python thread of this process starts in class ``name``, a library's too."""
+
+    start = threading.Thread.start
+
+    def start_in_class(thread: threading.Thread) -> None:
+        run = thread.run
+
+        def run_in_class() -> None:
+            del thread.run  # or the thread would keep itself alive
+            give_this_thread(name)
+            run()
+
+        thread.run = run_in_class
+        start(thread)
+
+    threading.Thread.start = start_in_class
+
+
+__all__ = ["CLASSES", "ORDINARY", "ROUND", "give_every_new_thread", "give_this_thread", "priority"]
