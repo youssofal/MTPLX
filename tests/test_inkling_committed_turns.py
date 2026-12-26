@@ -912,3 +912,17 @@ def test_a_turns_start_is_the_one_a_walk_back_finds():
         for at in range(len(stream) + 1):
             floor = rng.randint(0, at)
             assert protocol._turn_start(stream, headers, at, floor, words) == walk_back(stream, at, floor)
+
+
+def test_clearing_the_cache_forgets_what_the_answers_said():
+    from mtplx.chat_encode_cache import clear_piece_memos
+
+    tok = InklingTokenizer()
+    committed, prompt = long_chat(4, model=True), long_chat(4, model=False)
+    before = protocol.splice_committed(prompt, committed, tok, substitute_reasoning=True)
+    turns = protocol.dialect(tok).turns
+    held = len(turns._turns)
+    assert held == 8 and turns._tokens > 0
+    assert clear_piece_memos() >= held
+    assert not turns._turns and turns._tokens == 0
+    assert protocol.splice_committed(prompt, committed, tok, substitute_reasoning=True) == before

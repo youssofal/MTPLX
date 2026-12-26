@@ -8,6 +8,7 @@ from collections import OrderedDict
 
 import numpy as np
 
+from mtplx.chat_encode_cache import _PIECE_MEMOS
 from mtplx.token_ids import TokenList, TokenTuple, as_token_list, token_array, token_numbers
 
 CONTROL = re.compile(
@@ -407,6 +408,14 @@ class ReadTurns:
 
     def __init__(self):
         self._turns, self._tokens, self._lock = OrderedDict(), 0, threading.Lock()
+        _PIECE_MEMOS.add(self)
+
+    def clear(self):
+        """Emptied with the other models' memories of read chats when the user clears the cache."""
+        with self._lock:
+            cleared, self._tokens = len(self._turns), 0
+            self._turns.clear()
+            return cleared
 
     def read(self, numbers, stream, start, stop, words, tokenizer):
         """``_read_turn`` of ``stream[start:stop]``; ``numbers`` is the stream's ``token_array``."""

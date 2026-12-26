@@ -443,7 +443,8 @@ class TurnTextMemo:
             return cleared
 
 
-_PIECE_MEMOS: "weakref.WeakSet[PieceMemo | TurnTextMemo]" = weakref.WeakSet()
+# Every memory of what chats said, Inkling's too (``protocol.ReadTurns``): "Clear cache" empties them.
+_PIECE_MEMOS: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
 
 def clear_piece_memos() -> int:
