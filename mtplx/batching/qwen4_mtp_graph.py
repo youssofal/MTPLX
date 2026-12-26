@@ -1014,8 +1014,8 @@ class RoundGraph:
         for allowed in flat:  # behind everything else: the tokens each stream's grammar allows
             scores = apply_grammar_bitmask_gpu(scores, allowed)
         mine = penalties.apart(draws, ids.shape[0], 0)
-        (raw, final), _ = sampler_law.accept(
-            scores, ids, None, None, mine.law, mine.shapes(logits.shape[-1]), None, mine.final)
+        (raw, final), *_ = sampler_law.accept(
+            scores, ids, None, None, mine.law, mine.shapes(logits.shape[-1], ids[:, 0]), None, mine.final)
         _, packet, positions = _commit_packet(cursor, ids, raw, final, meta)
         nxt = mx.contiguous(wide[:, :1, :])
         out = [packet, positions, nxt, logits]
@@ -1094,8 +1094,8 @@ class RoundGraph:
                 self.lm.model._last_widened = None
 
         mine = penalties.apart(draws, ids.shape[0], self.depth)
-        (raw, final), _ = sampler_law.accept(
-            logits.reshape(-1, logits.shape[-1]), ids, q_ids, q_probs, mine.law, mine.shapes(logits.shape[-1]),
+        (raw, final), *_ = sampler_law.accept(
+            logits.reshape(-1, logits.shape[-1]), ids, q_ids, q_probs, mine.law, mine.shapes(logits.shape[-1], ids[:, 0]),
             mine.accept, mine.final,
         )
         keep, packet, positions = _commit_packet(cursor, ids, raw, final, meta)

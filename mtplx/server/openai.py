@@ -41491,8 +41491,10 @@ class _Qwen4BatchedExecutionDriver:
         last: Sequence[int | None],
     ) -> list[int]:
         import mlx.core as mx
+        from mtplx.batching.penalties import laws
         from mtplx.constrained import allowed_next
         from mtplx.fast_sampling import apply_grammar_bitmask_gpu
+        from mtplx.kernels import sampler_law
 
         vocab = int(logits_2d.shape[-1])
         ids = [[vocab if tok is None else int(tok)] for tok in last]  # past the vocabulary: no token
@@ -41500,16 +41502,19 @@ class _Qwen4BatchedExecutionDriver:
         allowed = allowed_next([st.extra.get("grammar") for st in slot_states], vocab)
         if allowed is not None:
             scores = apply_grammar_bitmask_gpu(scores, mx.array(allowed))
-        samplers = [slot.metadata.get("sampler") for slot in slots]
-        u = self._draw_slot_uniforms(slots, slot_states, count=1)
-        tok_mx, _, _ = _gpu_batched_sample_tokens(scores, samplers, u)
-        bad = mx.logical_or(mx.any(mx.isnan(scores), axis=-1), mx.isinf(mx.max(scores, axis=-1)))
-        mx.eval(tok_mx, bad)
-        if any(bad.tolist()):
+        # The compiled round's own draw, so the same number means the same word here.
+        law = laws([slot.metadata.get("sampler") for slot in slots])[0]
+        law[:, 4:] = 0.0, 0.0, 1.0, 0.0  # the penalties are in the scores already
+        decision, sound, *_ = sampler_law.accept(
+            scores, mx.zeros((len(slots), 1), dtype=mx.int32), None, None, mx.array(law), None, None,
+            self._draw_slot_uniforms(slots, slot_states, count=1)[:, None],
+        )
+        mx.eval(decision, sound)
+        if not all(sound.tolist()):
             from mtplx.sampling import NonFiniteLogitsError
 
             raise NonFiniteLogitsError("non-finite logits in batched GPU decode", vocab_size=vocab)
-        return [int(t) for t in tok_mx.tolist()]
+        return decision[1].tolist()
 
     def _maybe_extend_hc_verify_width(self, rows: int) -> None:
         if rows < 2 or rows in self._hc_extended_widths:

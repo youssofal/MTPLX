@@ -118,6 +118,7 @@ def test_a_round_reads_back_what_was_laid_beside_its_draws() -> None:
     samplers = SamplerConfig(temperature=0.7, top_p=0.9, top_k=50, min_p=0.05), None, SamplerConfig(**T1, **ALL)
     states, slots = zip(*(_stream(sampler, [1, 1, 5], [4, 4]) for sampler in samplers))
     draws = mx.random.uniform(shape=(4, 3, 3), key=mx.random.key(1))  # the last lane is nobody's
+    pending = mx.array([9, 9, 4, 0])  # what each stream said last, which no table knows yet
     for n, shaped in ((2, False), (3, True)):
         numbers = penalties.beside(draws, penalties.laws(samplers[:n]), states[:n], slots[:n], V)
         mine = penalties.apart(numbers, 4, 2)
@@ -127,10 +128,10 @@ def test_a_round_reads_back_what_was_laid_beside_its_draws() -> None:
         np.testing.assert_allclose(law[0], [1 / 0.7, 0.9, -np.log(0.05), 50, 0, 0, 1, 0], rtol=1e-6)
         np.testing.assert_allclose(draft_law[0], law[0])
         assert law[1].tolist()[:4] == [1, 1, np.inf, 1] and law[3].tolist() == law[0].tolist()
-        assert (mine.shapes(V) is not None) is shaped
+        assert (mine.shapes(V, pending) is not None) is shaped
     assert law[2].tolist()[4:] == pytest.approx([0.7, 0.3, 1.3, 1]) and draft_law[2].tolist()[4:] == [0, 0, 1, 0]
-    alone = penalties.sampler_law.Shape(samplers[2], [1, 1, 5], V).told([4, 4])
-    assert mx.array_equal(mine.shapes(V)[2:3], alone) and not mx.any(mine.shapes(V)[:2]).item()
+    alone = penalties.sampler_law.Shape(samplers[2], [1, 1, 5], V).told([4, 4, 4])
+    assert mx.array_equal(mine.shapes(V, pending)[2:3], alone)
     # A sampler that keeps every word still names at most ``SUPPORT`` behind a draft.
     assert penalties.laws([SamplerConfig(temperature=1.0, top_p=1.0, top_k=0)])[:, 0, 3].tolist() == [0, penalties.SUPPORT]
 

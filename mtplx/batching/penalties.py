@@ -131,15 +131,19 @@ class Numbers(NamedTuple):
     draft_law: mx.array  # [lanes, LAW]
     table: mx.array | None  # [lanes, 3, 1 + room]
 
-    def shapes(self, vocab: int) -> mx.array | None:
-        """The tables spread over the vocabulary, ``[lanes, 2, vocab]``, as ``sampler_law`` reads them."""
+    def shapes(self, vocab: int, pending: mx.array) -> mx.array | None:
+        """The tables spread over the vocabulary, ``[lanes, 2, vocab]``, as ``sampler_law`` reads them.
+
+        The word each stream ends on, ``pending [lanes]``, is counted here: it is written, and no table knows it yet.
+        """
 
         if self.table is None:
             return None
         lanes, _, columns = self.table.shape
         at = mx.broadcast_to(self.table[:, :1, 1:].astype(mx.int32), (lanes, 2, columns - 1))
-        whole = mx.zeros((lanes, 2, vocab + 1))
-        return mx.contiguous(mx.put_along_axis(whole, at, self.table[:, 1:, 1:], axis=-1)[..., :vocab])
+        whole = mx.put_along_axis(mx.zeros((lanes, 2, vocab + 1)), at, self.table[:, 1:, 1:], axis=-1)
+        whole = whole.at[mx.arange(lanes), 0, pending].maximum(1.0).at[mx.arange(lanes), 0, pending].add(1.0)
+        return mx.contiguous(whole[..., :vocab])
 
 
 def beside(draws: mx.array, mine: np.ndarray, states: Sequence[Any], slots: Sequence[Any], vocab: int) -> mx.array:
