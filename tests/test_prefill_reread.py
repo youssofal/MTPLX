@@ -672,37 +672,37 @@ def _register(state, request_id: str) -> None:
 def test_the_server_explains_estimates_and_carries_the_reread_forward():
     state = _fake_state()
     state.dashboard.prefill_history.record_chunk(4096, 2.0)  # 2,048 tok/s measured
-    _register(state, "req-1")
+    _register(state, "explained-1")
     facts = reread_facts(
         session_bank=_bank(), session_id="s", bank_ids=IDS[:200],
         restore_point=0, source="none",
     )
     facts["prompt_tokens"] = facts["recompute_tokens"] = 20_480
     openai._dashboard_publish_prefill(
-        state, request_id="req-1", session_id="s",
+        state, request_id="explained-1", session_id="s",
         payload={"phase": "chunk", "tokens_done": 0, "tokens_total": 20_480,
                  "cached_tokens": 0, "reread": facts},
     )
-    reread = state.dashboard.in_flight.get("req-1").prefill_state["reread"]
+    reread = state.dashboard.in_flight.get("explained-1").prefill_state["reread"]
     assert reread["cause"] == "new_conversation"
     assert reread["eta_s"] == 10.0
     assert reread["text"].endswith("Re-reading 20,480 tokens, about 10 s.")
     # A later chunk replaces the prefill state and still carries it.
     openai._dashboard_publish_prefill(
-        state, request_id="req-1", session_id="s",
+        state, request_id="explained-1", session_id="s",
         payload={"phase": "chunk", "tokens_done": 4096, "tokens_total": 20_480,
                  "chunk_size": 4096, "chunk_elapsed_s": 2.0, "elapsed_s": 2.0},
     )
-    assert state.dashboard.in_flight.get("req-1").prefill_state["reread"] == reread
+    assert state.dashboard.in_flight.get("explained-1").prefill_state["reread"] == reread
     openai._dashboard_publish_prefill(
-        state, request_id="req-1", session_id="s",
+        state, request_id="explained-1", session_id="s",
         payload={"phase": "completed", "tokens_total": 20_480},
     )
-    assert state.dashboard.in_flight.get("req-1").prefill_state is None
+    assert state.dashboard.in_flight.get("explained-1").prefill_state is None
     # The receipt keeps it; the ledger lets go.
-    openai._record_request_metrics(state, {"request_id": "req-1"})
+    openai._record_request_metrics(state, {"request_id": "explained-1"})
     assert state.last_metrics[-1]["reread"] == reread
-    assert state.dashboard.rereads.get("req-1") is None
+    assert state.dashboard.rereads.get("explained-1") is None
 
 
 def test_served_before_is_the_engine_sessions_committed_history():
