@@ -351,7 +351,7 @@ def test_a_client_opened_from_another_agents_shell_starts_without_that_agents_se
 ):
     """25 Dec: started from a shell inside another coding agent, MTPLX handed that agent's
     CLAUDE_CONFIG_DIR and CLAUDE_CODE_AUTO_COMPACT_WINDOW on to the Claude app it opened."""
-    from mtplx import deepseek_harness
+    from mtplx import deepseek_harness, opencode
     from mtplx.commands import public
 
     for name in list(os.environ):
@@ -368,6 +368,7 @@ def test_a_client_opened_from_another_agents_shell_starts_without_that_agents_se
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", run)
     base = "http://127.0.0.1:8000"
     assert co.open_script(tmp_path / "open-pi.command", None)["ok"]
     assert ac.open_claude_desktop(
@@ -379,8 +380,9 @@ def test_a_client_opened_from_another_agents_shell_starts_without_that_agents_se
         instance_timeout_s=0, user_codex_config=None,
     )["ok"]
     assert public._launch_hermes_app("/Applications/Hermes.app")["ok"]
+    assert opencode.launch_opencode_app()["ok"]
     whose_session = {"HOME", "LANG", "LC_CTYPE", "LOGNAME", "SHELL", "TMPDIR", "USER"}
-    assert [set(env or os.environ) for env in handed] == [whose_session] * 4
+    assert [set(env or os.environ) for env in handed] == [whose_session] * 5
 
     # A client MTPLX runs as its own child keeps the user's shell, not the agent's session.
     child = deepseek_harness._child_env({"env": {"DSH_HOME": "/h"}, "unset_env": ["DEEPSEEK_API_KEY"]})

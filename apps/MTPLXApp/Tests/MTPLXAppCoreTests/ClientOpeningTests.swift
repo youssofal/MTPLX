@@ -159,24 +159,26 @@ final class ClientOpeningTests: XCTestCase {
         XCTAssertEqual(process.environment, environment.openedApp)
     }
 
-    /// `open` hands on the environment it is run with, so the app runs it in
-    /// one place only.
-    func testNothingElseInTheAppRunsOpen() throws {
+    /// `open` hands on the environment it is run with, and NSWorkspace the
+    /// app's own whatever it is told, so a client is opened in one place only.
+    func testNothingElseInTheAppOpensAClient() throws {
         var builders: [String] = []
         let files = FileManager.default.enumerator(at: sourcesURL, includingPropertiesForKeys: nil)
         while let url = files?.nextObject() as? URL {
             guard url.pathExtension == "swift" else { continue }
             let text = try String(contentsOf: url, encoding: .utf8)
             if text.contains("fileURLWithPath: \"/usr/bin/open\"")
-                || text.contains("fileURLWithPath: plan.argv[0]") {
+                || text.contains("fileURLWithPath: plan.argv[0]")
+                || text.contains("NSWorkspace.shared.openApplication(")
+                || text.contains("NSWorkspace.OpenConfiguration(") {
                 builders.append(url.lastPathComponent)
             }
         }
         XCTAssertEqual(builders, ["ClientOpening.swift"])
     }
 
-    /// The engine, the tools the app runs and the apps NSWorkspace opens all
-    /// start in the app's own environment.
+    /// The engine, the tools the app runs and the pages it opens in the
+    /// browser all start in the app's own environment.
     func testTheAppLeavesTheAgentSessionItWasStartedInBeforeItStartsAnything() throws {
         let shell = try loadFixture().environment.agentShell
         let before = ProcessInfo.processInfo.environment.filter { ClientOpenings.isAgentSessionVariable($0.key) }

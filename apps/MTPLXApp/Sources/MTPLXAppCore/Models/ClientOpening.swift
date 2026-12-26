@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Where each agent client opens: a terminal app the user picks, or an app.
@@ -347,10 +348,30 @@ extension ClientOpenings {
         return process
     }
 
+    /// Opens a client's own desktop app and returns the running copy, nil when
+    /// it did not open. `NSWorkspace.openApplication` would hand on the app's
+    /// whole environment: its configuration only adds to that.
+    @MainActor
+    static func openApplication(at url: URL) async -> NSRunningApplication? {
+        guard await runOpen(["-a", url.path]),
+              let bundleID = Bundle(url: url)?.bundleIdentifier
+        else { return nil }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { !$0.isTerminated }
+            .max { ($0.launchDate ?? .distantPast) < ($1.launchDate ?? .distantPast) }
+    }
+
+    private nonisolated static func runOpen(_ arguments: [String]) async -> Bool {
+        let process = openProcess(arguments: arguments)
+        let watchdog = SubprocessWatchdog(process)
+        guard (try? process.run()) != nil else { return false }
+        return watchdog.wait(for: process, timeout: 30) && process.terminationStatus == 0
+    }
+
     /// Takes this process out of the agent session whose shell started it.
-    /// The engine, the tools the app runs and the apps it opens through
-    /// NSWorkspace all start in the app's own environment, so the app calls
-    /// this once, before it starts anything.
+    /// The engine, the tools the app runs and the pages it opens in the
+    /// browser all start in the app's own environment, so the app calls this
+    /// once, before it starts anything.
     public static func leaveAgentSession() {
         for name in ProcessInfo.processInfo.environment.keys where isAgentSessionVariable(name) {
             unsetenv(name)

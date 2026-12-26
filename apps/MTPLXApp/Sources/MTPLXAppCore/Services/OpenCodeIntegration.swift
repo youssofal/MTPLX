@@ -461,14 +461,14 @@ public struct OpenCodeIntegration: Sendable {
             .map { reconcileDesktopModelSelection(servedModelID: $0) }
         guard isCurrent?() ?? true else { return staleDesktopHandoffResult() }
 
-        let opened = await openDesktopApplication()
+        let opened = await ClientOpenings.openApplication(at: desktopApplicationURL)
+        let didOpen = opened != nil
         let launchedDesktopIdentity: MTPLXDesktopHandoffIdentity?
-        if opened.didOpen,
-           let processID = opened.processID,
+        if let opened,
            let launchDate = opened.launchDate,
-           !preexistingProcessIDs.contains(processID) {
+           !preexistingProcessIDs.contains(Int(opened.processIdentifier)) {
             launchedDesktopIdentity = MTPLXDesktopHandoffIdentity(
-                processID: processID,
+                processID: Int(opened.processIdentifier),
                 launchDate: launchDate
             )
         } else {
@@ -479,9 +479,9 @@ public struct OpenCodeIntegration: Sendable {
         }
         let action: OpenCodeDesktopAction
         if wasRunning {
-            action = opened.didOpen ? .relaunched : .unavailable
+            action = didOpen ? .relaunched : .unavailable
         } else {
-            action = opened.didOpen ? .opened : .unavailable
+            action = didOpen ? .opened : .unavailable
         }
 
         var detailParts = [
@@ -504,7 +504,7 @@ public struct OpenCodeIntegration: Sendable {
             action: action,
             wasRunning: wasRunning,
             didTerminateExistingInstance: wasRunning ? terminatedExisting : false,
-            didOpen: opened.didOpen,
+            didOpen: didOpen,
             detail: detailParts.joined(separator: "; "),
             launchedProcessID: launchedDesktopIdentity?.processID,
             launchedDesktopIdentity: launchedDesktopIdentity
@@ -2135,31 +2135,6 @@ public struct OpenCodeIntegration: Sendable {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         return applications.allSatisfy(\.isTerminated)
-    }
-
-    @MainActor
-    private func openDesktopApplication() async -> (
-        didOpen: Bool,
-        processID: Int?,
-        launchDate: Date?
-    ) {
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-
-        return await withCheckedContinuation { continuation in
-            NSWorkspace.shared.openApplication(
-                at: desktopApplicationURL,
-                configuration: configuration
-            ) { application, error in
-                continuation.resume(
-                    returning: (
-                        error == nil,
-                        application.map { Int($0.processIdentifier) },
-                        application?.launchDate
-                    )
-                )
-            }
-        }
     }
 
     /// OpenCode's terminal UI on the MTPLX model, in the terminal picked for

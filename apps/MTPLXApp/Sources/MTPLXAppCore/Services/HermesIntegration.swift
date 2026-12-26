@@ -1239,29 +1239,13 @@ public struct HermesIntegration: Sendable {
                 .filter { !$0.isTerminated }
                 .map(\.processIdentifier)
         )
-        let openConfiguration = NSWorkspace.OpenConfiguration()
-        openConfiguration.activates = true
-        let opened = await withCheckedContinuation { (continuation: CheckedContinuation<(Bool, Int?, Date?), Never>) in
-            NSWorkspace.shared.openApplication(
-                at: appURL,
-                configuration: openConfiguration
-            ) { application, error in
-                continuation.resume(
-                    returning: (
-                        error == nil,
-                        application.map { Int($0.processIdentifier) },
-                        application?.launchDate
-                    )
-                )
-            }
-        }
+        let opened = await ClientOpenings.openApplication(at: appURL)
         let desktopHandoffIdentity: MTPLXDesktopHandoffIdentity?
-        if opened.0,
-           let processID = opened.1,
-           let launchDate = opened.2,
-           !preexistingDesktopPIDs.contains(pid_t(processID)) {
+        if let opened,
+           let launchDate = opened.launchDate,
+           !preexistingDesktopPIDs.contains(opened.processIdentifier) {
             desktopHandoffIdentity = MTPLXDesktopHandoffIdentity(
-                processID: processID,
+                processID: Int(opened.processIdentifier),
                 launchDate: launchDate
             )
         } else {
@@ -1276,7 +1260,7 @@ public struct HermesIntegration: Sendable {
                 desktopHandoffIdentity: desktopHandoffIdentity
             )
         }
-        guard opened.0 else {
+        guard opened != nil else {
             return HermesLaunchResult(
                 action: .unavailable,
                 command: command,
