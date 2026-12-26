@@ -102,7 +102,8 @@ class LayerCosts:
             chunks, rest = divmod(unread, rows)
             return (chunks * seconds(rows) if chunks else 0.0) + (seconds(rest) if rest else 0.0)
 
-        return min(range(narrowest, widest + 1, 64), key=all_of_it)
+        # A width nobody timed counts as no cheaper than it can be, so of two that come out equal the wide one is better.
+        return min(range(narrowest, widest + 1, 64), key=lambda rows: (round(all_of_it(rows), 6), -rows))
 
 
 class LayerSlices:

@@ -44238,11 +44238,24 @@ class _Qwen4BatchedExecutionDriver:
         return LayerSlices(context.read_budget_s, costs) if costs is not None else None
 
     @staticmethod
-    def _restore_held_writers(context: Any, seconds: float) -> bool:
+    def _writers_wait(context: Any) -> bool:
+        """Whether somebody writes beside this reader and gets a round when it pauses."""
+        ask = getattr(context, "writers_wait", None)
+        return callable(ask) and ask()
+
+    def _beside_writers(self, context: Any, steps: Any) -> Any:
+        """Run ``steps``, which pause to let others write. With nobody writing they go straight on."""
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+            if self._writers_wait(context):
+                yield
+
+    def _restore_held_writers(self, context: Any, seconds: float) -> bool:
         """Whether restoring for ``seconds`` used up the writers' pause, so they get a round before the read."""
-        budget_s = getattr(context, "read_budget_s", None)
-        budget = float(budget_s()) if callable(budget_s) else 0.0
-        return budget > 0.0 and seconds > 0.25 * budget
+        return self._writers_wait(context) and seconds > 0.25 * context.read_budget_s()
 
     def prefill_packed_fn(
         self,
@@ -44396,7 +44409,8 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.generation import _PrefillCoverage, _record_process_prefill_steps
 
         batch_coverage = _PrefillCoverage()
-        slices = self._layer_slices(compute_items[0]["context"])
+        context = compute_items[0]["context"]
+        slices = self._layer_slices(context)
         with attention_phase("prefill"):
             with sliced_by(slices), batch_coverage.forward():
                 logits_by_span = yield from self.model.forward_packed_prefill(
@@ -44574,10 +44588,10 @@ class _Qwen4BatchedExecutionDriver:
                 # The shared part is over. This prompt's sampler, checkpoint, client or save is its own.
                 results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
         for nth, (sid, end_of_prompt) in enumerate(ends.items()):  # Everybody has a first word. Now the saves.
-            if nth:
+            if nth and self._writers_wait(context):
                 yield
             try:
-                results[sid] = yield from end_of_prompt
+                results[sid] = yield from self._beside_writers(context, end_of_prompt)
             except Exception as exc:
                 results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
         return results
@@ -44598,13 +44612,13 @@ class _Qwen4BatchedExecutionDriver:
 
     def _table_rows_ahead(self, slot: Any) -> Any:
         """The rows of the model's table on disk for this prompt, ahead of the GPU. None without such a table."""
-        if slot.table_rows is None:
+        if getattr(slot, "table_rows", None) is None:
             import numpy as np
 
             from mtplx.batching.rows_ahead import RowsAhead
             from mtplx.ple_prefill_lookahead import early_enabled, prepare_sidecar_span_rows
 
-            trunk, slot.table_rows = self.lm.model, False
+            trunk, slot.table_rows = getattr(self.lm, "model", None), False
             ids = np.asarray(slot.prompt_ids, dtype=np.int64)
             offered = getattr(trunk, "ple_prefill_lookahead", None)
             if callable(offered) and offered(ids, [(0, len(ids))]) is not None:
@@ -44788,21 +44802,20 @@ class _Qwen4BatchedExecutionDriver:
                             0, max(0, int(slot.prompt_len) - 1) - int(final_mtp_off)
                         )
                     self._set_slot_mtp_position_base(sid, mtp_cache, final_base)
-            return (
-                yield from self._prompt_end(
-                    slot=slot,
-                    slot_state=slot_state,
-                    logits_row=logits[0, -1, :],
-                    logits_last=logits[:, -1:, :],
-                    widened_last=widened[:, -1:, :] if widened is not None else None,
-                    cache=cache,
-                    mtp_cache=mtp_cache,
-                    tokens_consumed=len(chunk),
-                    commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
-                    compute_start_s=compute_start_s,
-                    non_compute_elapsed_s=restore_non_compute_s,
-                )
+            end_of_prompt = self._prompt_end(
+                slot=slot,
+                slot_state=slot_state,
+                logits_row=logits[0, -1, :],
+                logits_last=logits[:, -1:, :],
+                widened_last=widened[:, -1:, :] if widened is not None else None,
+                cache=cache,
+                mtp_cache=mtp_cache,
+                tokens_consumed=len(chunk),
+                commit_prompt_boundary=not bool(slot_state.extra.get("_restored_exact")),
+                compute_start_s=compute_start_s,
+                non_compute_elapsed_s=restore_non_compute_s,
             )
+            return (yield from self._beside_writers(context, end_of_prompt))
         # The leader's prefix goes to the session bank at the boundary, so followers restore it
         # on their first step. Empty page payloads keep placeholders out of the shared store.
         bank_entry = None
@@ -44852,7 +44865,8 @@ class _Qwen4BatchedExecutionDriver:
             if leader_hidden is not None:
                 extra_eval.append(leader_hidden)
             self._materialize_cache_leaves(cache, mtp_cache, extra_eval)
-            yield
+            if self._writers_wait(context):
+                yield
             commit_started = time.perf_counter()
             bank_entry = self._commit_slot_cache_to_bank(
                 bank=mid_bank,
@@ -44888,8 +44902,9 @@ class _Qwen4BatchedExecutionDriver:
             )
             cow_pub = None
             if can_publish_cow:
-                yield
-                cow_pub = yield from self._build_qwen4_cow_checkpoint(
+                if self._writers_wait(context):
+                    yield
+                copy = self._build_qwen4_cow_checkpoint(
                     slot=slot,
                     cache=cache,
                     mtp_cache=mtp_cache,
@@ -44899,6 +44914,7 @@ class _Qwen4BatchedExecutionDriver:
                     vision=vision,
                     matched_tokens=matched_tokens,
                 )
+                cow_pub = yield from self._beside_writers(context, copy)
             if cow_pub is not None:
                 prefix_payloads, prefix_aux = cow_pub
             else:

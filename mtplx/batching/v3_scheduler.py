@@ -514,6 +514,7 @@ class RoundContext:
     owner_work_pending: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
     read_budget_s: Callable[[], float] | None = field(default=None, compare=False, repr=False)
     read_costs: LayerCosts | None = field(default=None, compare=False, repr=False)
+    writers_wait: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
     solo_reserved_rows: int | Callable[[], int] = 0
     solo_agent: bool = False
 
@@ -4141,6 +4142,11 @@ class V3ContinuousScheduler:
                     return _WRITER_GAP_S
             return 0.0
 
+    def writers_wait(self) -> bool:
+        """Whether somebody writes, so that a reader's next pause is a round for them."""
+        with self._lock:
+            return self._has_any_active_decoder_locked()
+
     def _note_read_rate_locked(self, tokens: int, seconds: float) -> None:
         """A chunk was read without a pause. A narrow tail says little about the next one."""
         if tokens >= _MIN_READ_TOKENS and seconds > 0.0:
@@ -4668,6 +4674,7 @@ class V3ContinuousScheduler:
             ),
             read_budget_s=self.read_budget_s,
             read_costs=self.read_costs,
+            writers_wait=self.writers_wait,
         )
 
     def _next_read_locked(self) -> _ReadInFlight | None:
