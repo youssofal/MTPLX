@@ -7,7 +7,7 @@ All notable user-facing changes to MTPLX. The format is based on
 ## [3.2.0] - 2026-12-26
 
 - **Mistral 5 Nano.** A new model with pictures and drafting, in Bare Speed, Optimized Speed and Optimized Quality. Writing, reading prompts and checking drafts run in compiled Metal. A Mac with 36, 48 or 64 GB keeps the experts in use in memory and reads the rest from the SSD; a Mac that is too small for a pack hears it before the download. Several chats write in turns. Offered from 48 GB, behind Qwen4-35B and Flash-Next, with FP16 builds for M1 and M2.
-- **One Qwen3.8 Flash-Next chat fills the whole 256K window on a 128 GB Mac,** where 3.1.0 refused the same chat at 102,280 tokens. It takes 6 to 8 GB less memory, most of it because a part of its n-gram table is read from the SSD now.
+- **One Qwen3.8 Flash-Next chat of 250,000 tokens fits on a 128 GB Mac,** where 3.1.0 refused the same chat at 102,280. It takes 6 to 8 GB less memory, most of it because a part of its n-gram table is read from the SSD now.
 - **Builds and other work beside the model slow it down less.** The thread that drives the GPU ranks above them now, right below the app in front.
 - **The first answer is as fast as the next** with Qwen4-35B, Flash-Next, Qwen 3.5 4B and 9B, Qwen 3.6 and 3.8 27B, Qwen 3.6 35B-A3B, Inkling 2 Mini and Mistral 5 Nano. The server tries the compiled rounds out while the model loads and whenever it is idle. A message always goes first. The first start after an update builds its Metal kernels on all cores.
 - **New text is written about 10% faster with Qwen4-35B Optimized Quality on an M5 Max:** each round checks as many words as the drafter is sure of. A file written back comes more than twice as fast: 579 tokens a second instead of 258 with Bare Speed.
