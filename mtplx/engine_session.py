@@ -3517,12 +3517,15 @@ class EngineSessionManager:
         # rows pin snapshots for minutes while starving foreground decode.
         cancelled = 0
         cold_tier = getattr(self.bank, "cold_tier", None)
-        cancel_pending = getattr(cold_tier, "cancel_pending", None)
-        if callable(cancel_pending):
-            try:
-                cancelled = int(cancel_pending())
-            except BaseException:
-                cancelled = 0
+        for cancel in (
+            getattr(self.bank, "cancel_queued_saves", None),
+            getattr(cold_tier, "cancel_pending", None),
+        ):
+            if callable(cancel):
+                try:
+                    cancelled += int(cancel())
+                except BaseException:
+                    pass
         # Bounded wait for the (at most one) in-flight encode to finish so
         # the response reflects a genuinely idle writer.
         flushed = self.flush_cold_tier(timeout_s=10.0)

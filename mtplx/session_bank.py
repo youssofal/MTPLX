@@ -12185,6 +12185,14 @@ class SessionBank:
             raise QueuedPersistenceCancelError(failures, cancelled=cancelled, keys=keys)
         return cancelled, keys
 
+    def cancel_queued_saves(self) -> int:
+        """The cache is being cleared. Each save that waits for a quiet moment holds its chat's rows until then: 1.5 GB
+        of two chats on the 35B were still there after a clear."""
+
+        with self._persistence_pending_lock:
+            waiting = [entry for ref in self._persistence_pending.values() if (entry := ref()) is not None]
+        return self._cancel_queued_persistence({id(entry) for entry in waiting})[0]
+
     def _queued_holders(self) -> list[dict[str, Any]]:
         """Entries out of RAM that a queued job still holds, one row each."""
 

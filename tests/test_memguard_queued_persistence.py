@@ -18,7 +18,9 @@ release finds holders by the queue.
 
 from __future__ import annotations
 
+import gc
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -146,6 +148,23 @@ class TestTheBank:
         _age(bank, "old")
         assert bank.shrink_to_bytes(0, reason="memory_pressure_critical") == 1
         assert lane.pending == {}
+
+    def test_clearing_the_cache_lets_go_of_what_waits_to_be_written(self):
+        """"Clear prompt cache" emptied the bank and left the queued encodes, each with its whole chat in memory."""
+
+        lane = _Lane()
+        bank = _bank(lane, max_bytes=5_000_000)
+        _put(bank, range(0, 1_000), session_id="pushed out", row_bytes=4_000)
+        _age(bank, "pushed out")
+        _put(bank, range(5_000, 6_000), session_id="there", row_bytes=4_000)
+        chats = [bank._persistence_pending[key] for key in lane.pending]
+        assert len(chats) == 2 and all(chat() is not None for chat in chats)
+        manager = EngineSessionManager(bank=bank)
+        assert manager.quiesce()["ssd_writes_cancelled"] == 2
+        manager.clear_all()
+        gc.collect()
+        assert lane.pending == {} and [chat() for chat in chats] == [None, None]
+        assert bank.queued_persistence_bytes == 0
 
     def test_a_budget_eviction_keeps_the_encode_and_accounts_for_it(self):
         """The SSD tier still gets an entry the budget pushed out of RAM; the
