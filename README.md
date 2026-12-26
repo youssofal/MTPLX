@@ -109,13 +109,13 @@ How MTPLX compares with other Apple Silicon local inference engines, with a vers
 
 ## Qwen 4 35B-A3B on a Mac
 
-Qwen 4 35B-A3B is MTPLX 3.0's flagship coding and vision model for Macs with 36 GB or more (and fits tightly on 32 GB). Every official pack keeps the full-precision 333-tensor vision tower intact, uses Hadamard-rotated 4-bit weights, GPTQ and 8-bit sensitive layers depending on tier, and streams its 12.8 GB n-gram table from SSD by default so only the active model weights stay resident in RAM. Lossless DFlash2 block drafting runs by default across M1 through M5 Macs (36 GB and up).
+Qwen 4 35B-A3B is MTPLX 3.0's flagship coding and vision model for Macs with 36 GB or more. With 32 GB Bare Speed starts, but has room for only about 4,000 tokens, too few for a coding agent; take [Inkling 2 Mini](#inkling-2-mini-on-a-mac) there. Every official pack keeps the full-precision 333-tensor vision tower intact, uses Hadamard-rotated 4-bit weights, GPTQ and 8-bit sensitive layers depending on tier, and streams its 12.8 GB n-gram table from SSD by default so only the active model weights stay resident in RAM. Lossless DFlash2 block drafting runs by default across M1 through M5 Macs (36 GB and up).
 
 | Pack (`Youssofal/...`) | 12K KL vs BF16 (Lossless / S-Mode) | Top-1 Match (12K) | Resident / Download | Fits |
 |---|---:|---:|---:|---|
 | [Qwen4-35B-A3B-MTPLX-Optimized-Quality](https://huggingface.co/Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality) | 0.0213 / 0.0218 | 95.2% (97.5% on 40 coding chats, 0.009 KL) | 43 GiB / 52.2 GB | 96 GB+ (tight fit on 64 GB) |
 | [Qwen4-35B-A3B-MTPLX-Optimized-Speed](https://huggingface.co/Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed) | 0.0339 / S-Mode opt-in | 94.0% | 26 GiB / 38.3 GB | 48 GB+ (64 GB lead) |
-| [Qwen4-35B-A3B-MTPLX-Bare-Speed](https://huggingface.co/Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed) | 0.0381 / 0.0394 | 93.5% | 24 GiB / 35.7 GB | 36 GB+ (tight fit on 32 GB) |
+| [Qwen4-35B-A3B-MTPLX-Bare-Speed](https://huggingface.co/Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed) | 0.0381 / 0.0394 | 93.5% | 24 GiB / 35.7 GB | 36 GB+ (32 GB: room for about 4,000 tokens only) |
 
 Each pack ships with a matching `-FP16` build for M1 and M2 Macs (`Qwen4-35B-A3B-MTPLX-{Bare-Speed,Optimized-Speed,Optimized-Quality}-FP16`) that the app and CLI select automatically. Measured on MTPLX 3.0.0 at native sampling (`temperature=1.0`, `top_p=0.95`, `top_k=20`): up to **274 tok/s lossless** (**235 tok/s** sustained across a 34K-token answer, **300 tok/s** S-Mode, **10,000 tok/s** prefill) on M5 Ultra, and **203.4 tok/s lossless** (**226 tok/s** at 26K context in S-Mode) on M5 Max. Full guide and receipts: [mtplx.com/models/qwen4-35b-a3b](https://mtplx.com/models/qwen4-35b-a3b/).
 
@@ -198,14 +198,14 @@ The app and `mtplx start` read your chip and memory and offer only the packs tha
 | 24 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | none | 28,672 tokens |
 | 32 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 163,840 tokens |
 | 36 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 245,760 tokens |
-| 48 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 434,176 tokens |
-| 64 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 749,568 tokens |
+| 48 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 438,272 tokens |
+| 64 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 753,664 tokens |
 | 96 GB to 512 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 1,048,576 tokens |
 | 8 GB, M1 or M2 | None fits. |  |  |
 | 16 GB, M1 or M2 | None fits. MTPLX recommends Qwen 3.5 9B Optimized Speed FP16. |  |  |
 | 24 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | none | 28,672 tokens |
 | 32 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 163,840 tokens |
-| 64 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 749,568 tokens |
+| 64 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 753,664 tokens |
 | 96 GB to 192 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 1,048,576 tokens |
 
 Three packs, each with an FP16 build for M1 and M2 Macs that the app and the CLI pick automatically:
@@ -237,7 +237,7 @@ The catalog lists MTPLX packs under [Youssofal](https://huggingface.co/Youssofal
 
 | Model (`Youssofal/...`) | Fits | What it is for | Preset |
 |---|---|---|---|
-| `Qwen4-35B-A3B-MTPLX-Bare-Speed` | 36 GB and up (tight fit on 32 GB), peaks at 36.0 GiB (~24 GiB SSD-streamed) | Hadamard-rotated 4-bit Qwen 4 35B with full vision. Quickest Qwen 4 speeds (up to 274 tok/s M5 Ultra, 203.4 tok/s M5 Max lossless). | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
+| `Qwen4-35B-A3B-MTPLX-Bare-Speed` | 36 GB and up (32 GB: room for about 4,000 tokens only), peaks at 36.0 GiB (~24 GiB SSD-streamed) | Hadamard-rotated 4-bit Qwen 4 35B with full vision. Quickest Qwen 4 speeds (up to 274 tok/s M5 Ultra, 203.4 tok/s M5 Max lossless). | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-Optimized-Speed` | 48 to 64 GB lead, peaks at 48.0 GiB (~26 GiB SSD-streamed) | Hadamard-rotated 4-bit GPTQ with 8-bit sensitive layers and full vision (0.0339 12K KL). Balanced V3 coding lead. | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-Optimized-Quality` | 96 GB and up (tight fit on 64 GB), peaks at 64.0 GiB (~43 GiB SSD-streamed) | 8-bit dynamic quant with full vision (0.0213 12K KL, 0.009 KL on 40 real coding chats). Closest to BF16. | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-{Bare-Speed,Optimized-Speed,Optimized-Quality}-FP16` | 36 / 48 / 64 GB and up on M1 and M2 | Matching FP16 siblings for M1 and M2 Macs, selected automatically. | Lossless DFlash2 (M=4) |
