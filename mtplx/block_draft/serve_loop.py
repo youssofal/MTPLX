@@ -9990,7 +9990,7 @@ def generate_block_draft(
                             opening = walk.opening
                             verify_width, is_depth_probe = walk.next(), False
                             if verify_width is None:
-                                if walk.copied and walk.proved and len(rehearsed_in) == 1:  # all of it in the same memory
+                                if walk.copies_proved and len(rehearsed_in) == 1:  # all of it in the same memory
                                     adapter.wide_rounds_ready().update(rehearsed_in)
                                 break
                             rehearsed_copy, verify_width = verify_width < 0, abs(verify_width)

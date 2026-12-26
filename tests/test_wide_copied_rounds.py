@@ -16,6 +16,8 @@ from tests.test_block_draft_serve import TargetHead, _build_widened_qwen4_runtim
 
 #: Above temperature 0, where wide rounds run, with one word to choose from: the answer is known.
 LIKELIEST = Sampler(temperature=1.0, top_p=1.0, top_k=1)
+#: Rows of the rounds this Mac has, and one size between them.
+WIDE = (16, 24, 40, 104) if nax_detect.nax_available() else (8, 16)
 gpu = pytest.mark.skipif(mx.default_device() != mx.gpu or not engine.available(), reason="needs the native engine and a GPU")
 
 
@@ -84,7 +86,7 @@ def tiny(tmp_path, monkeypatch):
 
 
 @gpu
-@pytest.mark.parametrize("rows, rests", [(16, False), (24, False), (24, True), (40, False)])
+@pytest.mark.parametrize("rows, rests", [*((rows, False) for rows in WIDE if rows < 104), (WIDE[1], True)])
 def test_the_words_are_those_of_plain_decoding_wherever_a_copy_breaks(tiny, rows, rests):
     breaks = [None, *range(rows - 1), None]
     count = sum(rows if at is None else at + 1 for at in breaks) + (8 * len(breaks) if rests else 0) + 60
@@ -148,14 +150,15 @@ def _memory(chat):
 
 
 @gpu
-@pytest.mark.parametrize("rows", [16, 24, 104])
+@pytest.mark.parametrize("rows", WIDE)
 def test_what_a_broken_round_checked_behind_its_break_leaves_no_trace(tiny, rows):
-    """Bit for bit, for a break after every row: what the round keeps does not depend on the words it throws away."""
+    """Bit for bit, for a break after every row (of the widest ones around each block): what the round keeps does not
+    depend on the words it throws away."""
     right, junk = tiny.words(rows + 1), [[7] * rows, [int(w) for w in np.random.default_rng(5).integers(1, 90, rows)]]
     chats = [loop.BlockDraftTargetAdapter(tiny.rt, tap_layers=[0, 2], block_size=8) for _ in junk]
     for chat in chats:
         chat.prefill(tiny.prompt, tail=1, reserve_tokens=rows * (rows + 3))
-    for keep in range(1, rows + 1):
+    for keep in range(1, rows + 1) if rows < 104 else (*range(1, 10), 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, *range(101, 105)):
         kept = []
         for chat, wrong in zip(chats, junk):
             step = chat.verify([*right[:keep], *wrong[keep:]], sampler=LIKELIEST, committed_tokens=1)

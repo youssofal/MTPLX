@@ -73,6 +73,17 @@ def test_a_copied_round_that_takes_open_rows_over_is_proven_after_each_width_and
     assert walk.proved and (-8, -8) in order and (4, -8) in order and order.count((-8, 4)) <= 1
 
 
+@pytest.mark.parametrize("refused, ready", [((4, 2), True), ((2, None), True), ((8, -8), False), ((-24, -24), False)], ids=str)
+def test_copied_rounds_are_ready_when_only_a_drafted_one_is_refused(refused, ready):
+    """A check of two rows that the engine declines is slower for its own rounds. It says nothing about the copied ones."""
+
+    walk = rehearsal.Walk((8, 4, 2), copied=(8, 24), block=8)
+    while (width := walk.next()) is not None:
+        walk.saw(width, (None if walk.opening else walk._last, width) not in (refused, refused[::-1]))
+    assert not walk.proved and walk.copies_proved == ready
+    assert not rehearsal.Walk((8, 4)).copies_proved  # nothing was to be copied
+
+
 def test_a_walk_gives_up_on_a_round_the_engine_refuses():
     walk, order = _walk((8, 4), compiled_after=99)
     assert not walk.proved and len(walk.unproved) == 6

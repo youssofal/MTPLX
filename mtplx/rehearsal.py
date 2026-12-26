@@ -81,6 +81,12 @@ class Walk:
     def proved(self) -> bool:
         return not self.left and not self.unproved
 
+    @property
+    def copies_proved(self) -> bool:
+        """Every round before or after which words are copied is, whatever became of the others."""
+
+        return bool(self.copied) and not any(min(before or 0, width) < 0 for before, width in (*self.left, *self.unproved))
+
 
 @dataclass
 class Rehearsal:
