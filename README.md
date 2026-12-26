@@ -22,6 +22,7 @@ MTPLX is the project that brought native multi-token prediction (MTP) to the Mac
 - **Several agents on Qwen4-35B share one Mac better.** They join and leave without copying anybody's text, keep writing while another one reads, and more of their chats stay in memory.
 - **One Qwen3.8 Flash-Next chat fills the whole 256K window** on a 128 GB Mac. 3.1.0 refused the same chat at 102,280 tokens.
 - **The Mac app opens its menus on the click** and starts a model without freezing the window. The chat remembers all of itself, attached documents included.
+- **M1 to M4 read long prompts faster** with the 35B models and Flash-Next, and the FP16 builds of Qwen 3.5 4B and 9B run in compiled Metal on M1 and M2.
 - **Several agents of Claude Code start much sooner,** because the context they share is read once.
 - **Claude Code stays connected** through long files, what it writes is not read a second time, and a chat that outgrows the Mac's memory compacts by itself.
 
