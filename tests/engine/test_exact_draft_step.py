@@ -147,6 +147,70 @@ def test_sampled_chain_replays_changed_draws_and_preserves_the_committed_prefix(
     assert any(e.native_runs for e in site._entries.values()), (site.counters, [(e.state, e.refused, e.detail) for e in site._entries.values()])
 
 
+def test_a_chat_that_grows_past_1024_and_4096_rows_meets_three_sizes(tmp_path, monkeypatch):
+    """A program is recorded for the rows it reads. A chain that crosses into another attention class reads the later
+    one's rows for all its words, so no round has a size of its own; the first proof of a class waits for a round inside it."""
+    import numpy as np
+    from mtplx import qwen4_draft_device_chain as sampling
+    from mtplx.kernels import proposal_chain
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_draft_step,+exact_proposal_chain,+draft_input_norms,+verify_qk_norm,+verify_qk_rotary,+verify_history_rows,+residual_norm")
+    if not engine.available():
+        pytest.skip(engine.unavailable())
+    head, rt = make_runtime(tmp_path, mx.float16)
+    plan = sampling.SampledChainPlan(head, np.asarray(head._ids), head._ids, 128, 256, 8, 0.6, 0.95)
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
+    monkeypatch.setattr(draft_step, "_room_for", lambda nbytes: True)
+    draft_step.install(rt, ProofCache(None, None))
+    chat, library = KVCache(), KVCache()
+    chat.keys, chat.values = [mx.random.normal((1, 1, 4100, 128), key=mx.random.key(s)).astype(mx.float16)[:, :, :1012] for s in (17, 18)]
+    chat.offset = 1012
+    library.keys, library.values, library.offset = private_copy(chat.keys), private_copy(chat.values), 1012
+    mx.eval(chat.keys, chat.values)
+    refused = []
+
+    def step(cache, hidden, token):
+        """The answer loop's single step, through the library's own; its compact row is taken, as a reader does."""
+        logits, after = rt.model.mtp_forward(hidden, token, mtp_cache=[cache], return_hidden=True,
+                                             mtp_hidden_variant="post_norm", concat_order=rt.contract.concat_order)
+        assert head.take_prescatter_row(logits) is not None
+        mx.eval(logits, after)
+
+    def grow_to(rows):
+        """Rounds of two drafts, one or two of them kept, beside the library's own steps."""
+        i = 0
+        while chat.offset < rows:
+            draft_step.reserve_draft_history([chat], chat.offset + 2)
+            h = mx.random.normal((1, 1, 256), key=mx.random.key(chat.offset)).astype(mx.float16)
+            t = mx.array([[chat.offset % 97]], mx.int32)
+            start = chat.offset
+            chain = proposal_chain.run(rt, plan, h, t, [chat], [0.3, 0.7], [None] * 2, "post_norm")
+            if chain is None:
+                refused.append(start)
+                step(chat, h, t)
+            step(library, h, t)
+            if chain is not None:
+                step(library, chain[0][4], chain[0][3].reshape(1, 1))
+            assert chat.offset == library.offset
+            assert launch_cuts.bits_equal(chat.keys[:, :, start:chat.offset], library.keys[:, :, start:chat.offset])
+            assert launch_cuts.bits_equal(chat.values[:, :, start:chat.offset], library.values[:, :, start:chat.offset])
+            chat.trim(i % 2 if chat.offset - start > 1 else 0)
+            library.trim(library.offset - chat.offset)
+            i += 1
+
+    grow_to(1040)
+    # The class of 1,025 to 4,095 rows is not proven at 1,023, where the chain's first word still belongs to the one before.
+    assert refused and all(1021 <= start <= 1023 for start in refused)
+    chat.keys, chat.values = [mx.concatenate([a, mx.random.normal((1, 1, 4100, 128), key=mx.random.key(9)).astype(mx.float16)], axis=2)[:, :, :4096]
+                              for a in (chat.keys[:, :, :chat.offset], chat.values[:, :, :chat.offset])]
+    chat.offset = library.offset = 4085
+    library.keys, library.values = private_copy(chat.keys), private_copy(chat.values)
+    mx.eval(chat.keys, chat.values)
+    grow_to(4110)
+    met = {key[1:] for key in rt._mtplx_exact_draft.chains}
+    assert met == {(4096, (1023, 1023)), (4096, (4095, 4095)), (8192, (8192, 8192))}, met
+
+
 def test_draft_site_pins_activation_tables_and_settles_seed_const_and_ranked_head(tmp_path, monkeypatch):
     """Fix B regression: qwen35.draft pins expert_block activation/gate tables,
     enables settle_copies (preventing seed-vs-const refusals), and accepts

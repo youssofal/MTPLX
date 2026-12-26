@@ -7,6 +7,7 @@ No real model weights, Metal GPU execution, fans, network, or live services.
 
 from __future__ import annotations
 
+import random
 import sys
 from collections import Counter
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ from mtplx.dense_mrope import DenseMRopeAdapter, DenseMRopeState, dense_mrope_sc
 from mtplx.engine import runtime as engine_runtime
 from mtplx.frspec_draft import _full_vocab_head
 from mtplx.generation import generate_mtpk
-from mtplx.graphbank import dense_attention_class
+from mtplx.graphbank import dense_attention_class, stepped_size
 from mtplx.kernels import draft_step, launch_cuts, proposal_chain, verify_cut
 from mtplx.kernels.first_use import ProofCache
 from mtplx.kernels.ranked_draft_read import _RankedDraftHead
@@ -314,12 +315,12 @@ def test_draft_extent_and_reserve_draft_history(monkeypatch):
     for live in (1, 128, 255, 256):
         assert draft_step._draft_extent(live, 256) == 256
     for live in (1, 16, 126, 255, 256, 257, 512, 1023):
-        ext = draft_step._draft_extent(live, 1024)
+        ext = draft_step._draft_extent(live, 4096)
         assert ext == 1023 and dense_attention_class(ext) == dense_attention_class(live)
     for live, cap, expected in (
-        (1024, 1024, 1024), (1025, 2048, 2048), (2048, 2048, 2048),
-        (2049, 4096, 4095), (4095, 4096, 4095), (4096, 4096, 4096),
-        (4097, 8192, 8192), (8192, 8192, 8192),
+        (1025, 4096, 4095), (4095, 4096, 4095), (4097, 8192, 8192), (8192, 8192, 8192), (8193, 12288, 12288),
+        (12289, 16384, 16383), (16383, 16384, 16383), (16385, 20480, 20480), (32768, 32768, 32768), (32769, 36864, 36864),
+        (1025, 1280, 1280), (1024, 1024, 1024), (4096, 4096, 4096),  # no room to grow: what the library gave
     ):
         ext = draft_step._draft_extent(live, cap)
         assert ext == expected and dense_attention_class(ext) == dense_attention_class(live)
@@ -333,18 +334,20 @@ def test_draft_extent_and_reserve_draft_history(monkeypatch):
     before_v = np.array(entry.values[:, :, :126, :].astype(mx.float32))
 
     assert draft_step.reserve_draft_history([entry], 129) is True
-    assert entry.keys.shape == (1, 4, 1024, 128) and entry.values.shape == (1, 4, 1024, 128) and entry.offset == 126
+    assert entry.keys.shape == (1, 4, 4096, 128) and entry.values.shape == (1, 4, 4096, 128) and entry.offset == 126
     assert np.array_equal(np.array(entry.keys[:, :, :126, :].astype(mx.float32)), before_k)
     assert np.array_equal(np.array(entry.values[:, :, :126, :].astype(mx.float32)), before_v)
-    assert draft_step.reserve_draft_history([entry], 512) is False and entry.keys.shape[2] == 1024
+    assert draft_step.reserve_draft_history([entry], 4095) is False and entry.keys.shape[2] == 4096
 
-    for need, expected_cap in ((1025, 2048), (2049, 4096), (4097, 8192), (8193, 16384), (16385, 24576)):
+    for need, expected_cap in ((4096, 8192), (8193, 12288), (12289, 16384), (16384, 20480), (20481, 24576)):
         assert draft_step.reserve_draft_history([entry], need) is True and entry.keys.shape[2] == expected_cap
     assert np.array_equal(np.array(entry.keys[:, :, :126, :].astype(mx.float32)), before_k)
     assert draft_step.reserve_draft_history([entry], 128) is False and entry.keys.shape[2] == 24576
 
     trimmed = _kv(125, 125)
-    assert draft_step.reserve_draft_history([trimmed], 128) is True and trimmed.keys.shape[2] == 1024
+    assert draft_step.reserve_draft_history([trimmed], 128) is True and trimmed.keys.shape[2] == 4096
+    left_by_the_library = _kv(4351, 4200)
+    assert draft_step.reserve_draft_history([left_by_the_library], 4202) is True and left_by_the_library.keys.shape[2] == 8192
     borrowed = _kv(256, 10)
     held_ref = borrowed.keys
     assert draft_step.reserve_draft_history([borrowed], 20) is False and borrowed.keys is held_ref
@@ -354,6 +357,24 @@ def test_draft_extent_and_reserve_draft_history(monkeypatch):
     assert draft_step.reserve_draft_history([low_mem], 20) is False and low_mem.keys.shape[2] == 256
     assert draft_step.reserve_draft_history([], 10) is False
     assert draft_step.reserve_draft_history([low_mem, trimmed], 10) is False
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_the_drafts_of_a_growing_chat_meet_the_sizes_of_its_checks_and_no_other(monkeypatch, depth):
+    """A draft's program is recorded for the rows of its history and the rows it reads. Chats that cross every edge up to
+    40,000 tokens, any part of each chain kept: they meet the check's size on either side, never one that only the crossing has."""
+
+    monkeypatch.setattr(draft_step, "_room_for", lambda nbytes: True)
+    chance, checks = random.Random(depth), {stepped_size(end, True) for end in range(2, 40_000) if end != 1024}
+    for edge in (1024, *range(4096, 36_865, 4096)):
+        for start in range(edge - 40, edge - 30):
+            history, met = _kv(-(-start // 256) * 256, start, heads=1, dim=1), []
+            while history.offset < edge + 30:
+                draft_step.reserve_draft_history([history], history.offset + depth)
+                rows = history.keys.shape[2]
+                met.append((rows, draft_step._draft_extent(history.offset + depth, rows)))
+                history.offset += chance.randint(1, depth + 1)
+            assert len(set(met)) == 2 and set(met) <= checks, (start, set(met) - checks)
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
@@ -468,7 +489,7 @@ def test_generate_mtpk_sampled_chain_cold_start_then_native_and_warm_100pct(monk
 
     res1 = _run_generate(_make_runtime(site=site, kv_cap=256, kv_offset=0), max_tokens=36, seed=77)
     assert list(res1.tokens) == list(base_res.tokens)
-    assert observed_caps and all(cap == 1024 for cap in observed_caps)
+    assert observed_caps and all(cap == 4096 for cap in observed_caps)
     s1 = res1.stats
     if engine_runtime.available():
         assert s1.decline_counters.get("permanent_eager", 0) == s1.verify_total_rounds
@@ -480,7 +501,7 @@ def test_generate_mtpk_sampled_chain_cold_start_then_native_and_warm_100pct(monk
     observed_caps.clear()
     res2 = _run_generate(_make_runtime(site=site, kv_cap=125, kv_offset=120), max_tokens=30, seed=78)
     s2 = res2.stats
-    assert observed_caps and all(cap == 1024 for cap in observed_caps)
+    assert observed_caps and all(cap == 4096 for cap in observed_caps)
     assert s2.draft_total_rounds > 0 and s2.draft_native_rounds == s2.draft_total_rounds
     assert s2.draft_native_pct == 100.0 and _draft_declines(s2) == {}
     assert "draft_site_lifecycle" not in s2.v3_runtime_receipt
@@ -488,7 +509,7 @@ def test_generate_mtpk_sampled_chain_cold_start_then_native_and_warm_100pct(monk
 
 def test_generate_mtpk_multi_round_cold_to_native_preserves_sole_kv_ownership(monkeypatch):
     """Cold-round eval in generate_mtpk must release mtp_cache K/V refs so round 2+
-    passes reserve_draft_history growth (1024 -> 2048) and sole-owned proposal_chain."""
+    passes reserve_draft_history growth (4096 -> 8192) and sole-owned proposal_chain."""
     monkeypatch.setattr(draft_step, "_room_for", lambda nbytes: True)
     site = _FakeDraftSite(schedule=["warming", "recording", "verifying"])
     observed_caps: list[int] = []
@@ -496,9 +517,9 @@ def test_generate_mtpk_multi_round_cold_to_native_preserves_sole_kv_ownership(mo
 
     before_pc = launch_cuts.report()[proposal_chain.CUT]["declined"].get("draft history arrays are borrowed", 0)
     before_ds = launch_cuts.report()[draft_step.CUT]["declined"].get("draft history arrays are borrowed", 0)
-    res = _run_generate(_make_runtime(site=site, kv_cap=1024, kv_offset=1018), prompt_ids=[1, 2, 3], max_tokens=28, seed=77)
+    res = _run_generate(_make_runtime(site=site, kv_cap=4096, kv_offset=4086), prompt_ids=[1, 2, 3], max_tokens=28, seed=77)
     s = res.stats
-    assert observed_caps[0] == 1024 and 2048 in observed_caps
+    assert observed_caps[0] == 4096 and 8192 in observed_caps
     assert launch_cuts.report()[proposal_chain.CUT]["declined"].get("draft history arrays are borrowed", 0) == before_pc
     assert launch_cuts.report()[draft_step.CUT]["declined"].get("draft history arrays are borrowed", 0) == before_ds
     assert s.draft_total_rounds > 3 and s.draft_native_rounds == s.draft_total_rounds - 3
@@ -560,7 +581,7 @@ def test_generate_mtpk_expected_value_policy_sampled_and_greedy(monkeypatch):
         adaptive_policy=_StubEVPolicy(stop_at=None), seed=5,
     )
     sg = res_g.stats
-    assert seen_caps and all(cap == 1024 for cap in seen_caps)
+    assert seen_caps and all(cap == 4096 for cap in seen_caps)
     assert sg.draft_total_rounds > 1 and sg.draft_native_rounds == sg.draft_total_rounds - 1
     assert _draft_declines(sg) == {"native_site:warming": 1}
     assert sg.v3_runtime_receipt["draft_site_lifecycle"] == {"warming": 3}

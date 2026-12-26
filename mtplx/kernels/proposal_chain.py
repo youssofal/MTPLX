@@ -6,7 +6,7 @@ from functools import lru_cache
 import mlx.core as mx
 
 from mtplx import draft_program, draft_replay, qwen4_draft_device_chain as sampling
-from mtplx.graphbank import _dense_lane_rows, dense_attention_class
+from mtplx.graphbank import dense_attention_class
 from . import draft_step, launch_cuts
 from .first_use import Incomplete, gpu_minima
 
@@ -136,7 +136,7 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
     order = rt.contract.concat_order
     if variant in (None, "auto", "contract"):
         variant = rt.contract.hidden_variant
-    extents = tuple(draft_step._draft_extent(start + j + 1, cap) for j in range(depth))
+    extents = (draft_step._draft_extent(start + depth, cap),) * depth
     contract = (order, variant, positions[0] is None, depth, plan.rows, plan.vocab_rows,
                 plan.top_k, plan.temperature, plan.top_p, plan.ascending, str(plan.ids_mx.dtype))
     binding, checks = step.qualification(CUT, head, project, contract)
@@ -146,6 +146,8 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
     if key not in step.chains:
         body = _body(step, plan, project, extents, order, variant)
         classes = tuple(dense_attention_class(extent) for extent in extents)
+        if classes not in checks and dense_attention_class(start + 1) != classes[0]:
+            return decline(draft_step.CROSSING)
         def qualify_classes():
             if not draft_step._room_for(6 * (entry.keys.nbytes + entry.values.nbytes) + 4 * depth * plan.rows):
                 return None, Incomplete("memory admission for proving the proposal chain")

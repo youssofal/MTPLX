@@ -14,10 +14,8 @@ from .first_use import Incomplete, gpu_minima
 from .hc_prefill import device_threadgroup_cap
 
 CUT = "exact_draft_step"
-_MIN_HISTORY_BUCKET = 1024
-_MAX_POW2_HISTORY_BUCKET = 16384
-_LONG_HISTORY_STEP = 8192
-_DENSE_CLASS_ENDS: tuple[int, ...] | None = None
+#: The first proof of a class compares bits with the library's step, which reads the exact history.
+CROSSING = "the first proof of an attention class waits for a round inside it"
 _KV_CACHE_TYPE = None
 
 
@@ -35,42 +33,31 @@ def _room_for(nbytes):
     return admission_shortfall_bytes(read_system_memory(), growth_bytes=nbytes, floor="shed") == 0
 
 
-def _draft_extent(live: int, cap: int) -> int:
-    """Round ``live`` up inside its dense attention class so ReplaySite keys
-    stay constant across long spans instead of re-keying every 256 tokens."""
-    global _DENSE_CLASS_ENDS
-    live = int(live)
-    if live <= 0:
-        return min(cap, 0)
-    if _DENSE_CLASS_ENDS is None:
-        from mtplx.graphbank import _dense_class_ends
+def _draft_extent(last: int, cap: int) -> int:
+    """Rows a draft attends over whose last word is written as row ``last``: one number for all its words.
 
-        _DENSE_CLASS_ENDS = _dense_class_ends(1)
-    bucket = _MIN_HISTORY_BUCKET if live <= _MIN_HISTORY_BUCKET else 1 << (live - 1).bit_length()
-    for upper in _DENSE_CLASS_ENDS:
-        if live <= upper:
-            return min(cap, bucket if bucket < upper else upper)
-    return min(cap, bucket)
+    A program is recorded for one number, so there is one for each size of the history and one for
+    a chat under 1,024 tokens. Inside an attention class (``graphbank.dense_attention_class``) it
+    gives the library's bits. In the round that crosses into the next class the words before the
+    crossing are rounded as the later ones are. That moves a proposal's last bits, never what an
+    answer may say: the check accepts or redraws each word by the target's own distribution.
+    """
+    from mtplx.graphbank import dense_attention_class
 
-
-def _draft_history_bucket_capacity(live: int) -> int:
-    """Attention-class-aligned MTP KV capacity (1 layer: 4 KiB/row on 4-head dense)."""
-    need = max(1, int(live))
-    if need <= _MIN_HISTORY_BUCKET:
-        return _MIN_HISTORY_BUCKET
-    if need <= _MAX_POW2_HISTORY_BUCKET:
-        return 1 << (need - 1).bit_length()
-    return ((need + _LONG_HISTORY_STEP - 1) // _LONG_HISTORY_STEP) * _LONG_HISTORY_STEP
+    if last < 1024 <= cap:
+        return 1023
+    return max(last, cap - (dense_attention_class(cap)[0] == cap))
 
 
 def reserve_draft_history(cache, live: int) -> bool:
-    """Pre-allocate a sole-owned single-layer KVCache to an attention-class bucket.
+    """Give a sole-owned single-layer KVCache whole steps of memory: the check's own (``graphbank.stepped_size``),
+    so that one rehearsed chat proves both.
 
-    Avoids 256-row KVCache boundary declines mid-round (``start + depth > cap``)
-    and reduces per-capacity ReplaySite re-recording from 32x per 8K tokens to ~4x.
-    Never shrinks or alters an already-sufficient ``>= 1024`` buffer (preserving
-    ``round_program`` / ``DenseDecode`` allocations) and fails closed under low RAM.
+    Avoids 256-row KVCache boundary declines mid-round (``start + depth > cap``). Never
+    shrinks a buffer and fails closed under low RAM.
     """
+    from mtplx.graphbank import stepped_size
+
     if not cache or len(cache) != 1 or type(cache[0]) is not _kv_cache_type():
         return False
     entry = cache[0]
@@ -86,7 +73,7 @@ def reserve_draft_history(cache, live: int) -> bool:
     batch, heads, current, width = entry.keys.shape
     if batch != 1:
         return False
-    target = _draft_history_bucket_capacity(max(entry.offset, int(live)))
+    target = stepped_size(max(entry.offset, int(live), current - 1), True)[0]
     if target <= current:
         return False
     if sys.getrefcount(entry.keys) > 2 or sys.getrefcount(entry.values) > 2:
@@ -567,6 +554,8 @@ class Step:
                                table=self.table, project=projection)
 
             category = dense_attention_class(extent)
+            if category not in checks and dense_attention_class(entry.offset + 1) != category:
+                return decline(CROSSING)
             def qualify_class():
                 desc = _project_descriptor(project)
                 out_rows = desc[1] if desc is not None else int(project.weight.shape[0])
