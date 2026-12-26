@@ -213,13 +213,7 @@ if [[ -z "$GENERATE_APPCAST" ]]; then
   echo "error: Sparkle generate_appcast not found under $APP_ROOT/.build (build the app first)" >&2
   exit 1
 fi
-APPCAST_ARGS=()
-if "$GENERATE_APPCAST" --help 2>&1 | /usr/bin/grep -q -- '--download-url-prefix'; then
-  APPCAST_ARGS+=(--download-url-prefix "$ASSET_BASE/")
-fi
-if "$GENERATE_APPCAST" --help 2>&1 | /usr/bin/grep -q -- '--full-release-notes-url'; then
-  APPCAST_ARGS+=(--full-release-notes-url "$ASSET_BASE/notes/v$TEST_VERSION.html")
-fi
+APPCAST_ARGS=(--download-url-prefix "$ASSET_BASE/" --full-release-notes-url "$ASSET_BASE/notes/v$TEST_VERSION.html")
 if [[ -n "$SPARKLE_PRIVATE_KEY" ]]; then
   printf '%s' "$SPARKLE_PRIVATE_KEY" | "$GENERATE_APPCAST" --ed-key-file - "${APPCAST_ARGS[@]}" "$SPARKLE_ARCHIVES"
 elif [[ -n "$SPARKLE_PRIVATE_KEY_FILE" ]]; then

@@ -287,7 +287,7 @@ else
   exit 1
 fi
 
-if ! /usr/bin/otool -l "$BUNDLE_DIR/Contents/MacOS/$APP_NAME" | /usr/bin/grep -q '@executable_path/../Frameworks'; then
+if ! /usr/bin/grep -q '@executable_path/../Frameworks' <<<"$(/usr/bin/otool -l "$BUNDLE_DIR/Contents/MacOS/$APP_NAME")"; then
   /usr/bin/install_name_tool -add_rpath '@executable_path/../Frameworks' "$BUNDLE_DIR/Contents/MacOS/$APP_NAME"
 fi
 # No rpath into this Mac's toolchains ships (Xcode 27 adds two).
@@ -575,7 +575,7 @@ PLIST
 
   while IFS= read -r nested_executable; do
     [[ -n "$nested_executable" ]] || continue
-    if /usr/bin/file "$nested_executable" | /usr/bin/grep -q 'Mach-O'; then
+    if /usr/bin/grep -q 'Mach-O' <<<"$(/usr/bin/file "$nested_executable")"; then
       sign_release_code "$nested_executable"
     fi
   done < <(/usr/bin/find "$BUNDLE_DIR/Contents/Frameworks" -type f -perm +111 -print)
@@ -592,7 +592,7 @@ PLIST
   if [[ -d "$BUNDLE_DIR/Contents/Resources/PythonRuntime" ]]; then
     while IFS= read -r python_macho; do
       [[ -n "$python_macho" ]] || continue
-      if /usr/bin/file "$python_macho" | /usr/bin/grep -q 'Mach-O'; then
+      if /usr/bin/grep -q 'Mach-O' <<<"$(/usr/bin/file "$python_macho")"; then
         case "$python_macho" in
           "$BUNDLE_DIR/Contents/Resources/PythonRuntime/bin/"*)
             sign_python_interpreter "$python_macho"

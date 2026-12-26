@@ -264,6 +264,19 @@ def test_mac_app_red_v3_badge_gating_and_13_locales():
                 assert table[key] != key, f"{lang}.lproj left {key!r} untranslated"
 
 
+def test_no_release_script_pipes_into_grep_q():
+    """grep -q leaves at the first hit. The program before it is then cut off, and with pipefail a hit counts, now and then, as none:
+    on 26 December a wheel that carries its engine was called one without, on a busy Mac."""
+    scripts = ("scripts/release_macos_v1.sh", "scripts/sign_update_feed.sh", "scripts/sparkle_rehearsal_kit.sh", "apps/MTPLXApp/script/build_and_run.sh")
+    found = [
+        (name, line.strip())
+        for name in scripts
+        for line in (REPO_ROOT / name).read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
+        if re.search(r"\|\s*(?:/usr/bin/)?grep\b[^|]*? -\w*q", line)
+    ]
+    assert not found
+
+
 def test_release_script_keeps_bundled_python_clean_and_versions_aligned():
     release_script = (REPO_ROOT / "scripts" / "release_macos_v1.sh").read_text(encoding="utf-8")
     assert 'MTPLX_GITHUB_REPO:-youssofal/MTPLX' in release_script

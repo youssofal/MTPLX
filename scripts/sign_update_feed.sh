@@ -75,13 +75,7 @@ fi
 [[ "$VERB" == "sign" ]] || exit 0
 
 /bin/rm -f "$SPARKLE_ARCHIVES"/*.xml  # a feed from an earlier try would only be updated
-APPCAST_ARGS=()
-if "$GENERATE_APPCAST" --help 2>&1 | /usr/bin/grep -q -- '--download-url-prefix'; then
-  APPCAST_ARGS+=(--download-url-prefix "$GITHUB_ASSET_BASE/")
-fi
-if "$GENERATE_APPCAST" --help 2>&1 | /usr/bin/grep -q -- '--full-release-notes-url'; then
-  APPCAST_ARGS+=(--full-release-notes-url "$RELEASE_NOTES_URL")
-fi
+APPCAST_ARGS=(--download-url-prefix "$GITHUB_ASSET_BASE/" --full-release-notes-url "$RELEASE_NOTES_URL")
 
 if [[ -n "$SPARKLE_PRIVATE_KEY" ]]; then
   printf '%s' "$SPARKLE_PRIVATE_KEY" | "$GENERATE_APPCAST" --ed-key-file - "${APPCAST_ARGS[@]}" "$SPARKLE_ARCHIVES"

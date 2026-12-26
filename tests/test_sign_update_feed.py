@@ -14,7 +14,6 @@ pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="uses macOS too
 
 KEYS = '#!/bin/bash\n[[ -n "${KEYCHAIN_KEY:-}" ]] && echo "$KEYCHAIN_KEY" || { echo "no key" >&2; exit 1; }\n'
 APPCAST = """#!/bin/bash
-[[ "$*" == *--help* ]] && { echo "--download-url-prefix --full-release-notes-url"; exit 0; }
 echo "$*" >> "$CALLS"
 folder="${@: -1}"
 [[ -n "${REFUSED:-}" ]] && echo "key not found in the Keychain"
@@ -83,7 +82,8 @@ def test_the_feed_is_signed_and_leads_to_the_notes(release):
     assert done.returncode == 0, done.stderr
     feed = (release.out / "site/releases/appcast.xml").read_text()
     assert "sparkle:edSignature" in feed and "https://mtplx.com/releases/notes/v9.8.7.html" in feed
-    assert "/releases/download/v9.8.7/" in release.calls.read_text() and "--ed-key-file /a/key" in release.calls.read_text()
+    call = release.calls.read_text()
+    assert "--download-url-prefix https://github.com/youssofal/MTPLX/releases/download/v9.8.7/ " in call and "--ed-key-file /a/key" in call
 
 
 def test_an_unsigned_feed_is_an_error(release):

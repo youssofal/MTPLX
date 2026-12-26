@@ -355,9 +355,8 @@ PYTHON_BIN_DIR="$APP_BUNDLE/Contents/Resources/PythonRuntime/bin"
 ENTITLED=0
 for candidate in "$PYTHON_BIN_DIR"/python3*; do
   [[ -f "$candidate" && ! -L "$candidate" ]] || continue
-  /usr/bin/file "$candidate" | /usr/bin/grep -q 'Mach-O' || continue
-  if /usr/bin/codesign -d --entitlements - "$candidate" 2>/dev/null \
-    | /usr/bin/grep -q 'disable-library-validation'; then
+  /usr/bin/grep -q 'Mach-O' <<<"$(/usr/bin/file "$candidate")" || continue
+  if /usr/bin/grep -q 'disable-library-validation' <<<"$(/usr/bin/codesign -d --entitlements - "$candidate" 2>/dev/null)"; then
     ENTITLED=1
   else
     echo "error: $candidate lacks com.apple.security.cs.disable-library-validation; wheels will not load on macOS 15" >&2
