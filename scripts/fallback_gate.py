@@ -95,7 +95,7 @@ def ledger(lines: int, start: int = 0) -> str:
 
 class Client:
     def __init__(self, port: int, timeout: float, key: str | None = None) -> None:
-        self.port, self.timeout, self.model = port, timeout, None
+        self.port, self.timeout, self.model, self.settings = port, timeout, None, {}
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
 
     def get(self, path: str) -> dict:
@@ -108,7 +108,7 @@ class Client:
 
     def ask(self, session: str, messages: list, limit: int, tools: list | None = None, stop_after: int | None = None) -> dict:
         body = {"model": self.model, "messages": messages, "max_tokens": limit, "stream": True,
-                "stream_options": {"include_usage": True}}
+                "stream_options": {"include_usage": True}, **self.settings}
         if tools:
             body["tools"] = tools
         link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=self.timeout)
@@ -302,6 +302,7 @@ def main() -> int:
     p.add_argument("--only", help="comma list of " + ", ".join(STEPS) + "; or none")
     p.add_argument("--flag", action="append", default=[], help="one more server flag, repeat as needed")
     p.add_argument("--env", action="append", default=[], help="NAME=VALUE for the server, repeat as needed")
+    p.add_argument("--ask", action="append", default=[], help="NAME=VALUE in every request, for example temperature=0")
     p.add_argument("--settle", type=float, default=0, help="seconds between the ready line and the first request; "
                    "below 0: until the idle server has rehearsed all it wants, at most that many seconds")
     p.add_argument("--boot-s", type=float, default=300)
@@ -381,6 +382,7 @@ def main() -> int:
             time.sleep(0.25)
         ready = time.time()
         client.model = client.get("/v1/models")["data"][0]["id"]
+        client.settings = {name: json.loads(value) for name, value in (pair.split("=", 1) for pair in args.ask)}
         print(f"ready after {ready - began:.1f} s: {client.model}, started as {args.start}", flush=True)
         time.sleep(max(args.settle, 0))
         while time.time() - ready < -args.settle and server.poll() is None:

@@ -66,7 +66,7 @@ class Server(BaseHTTPRequestHandler):
     def do_GET(self):
         self.answer(json.dumps({"ok": True, "data": [{"id": "pack"}]}).encode())
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        assert json.loads(self.rfile.read(int(self.headers["Content-Length"])))["temperature"] == 0
         self.answer(b'data: {"choices": [{"delta": {"content": "a"}}]}\\n\\ndata: [DONE]\\n\\n')
         with open(os.environ["MTPLX_REQUEST_LOG_JSONL"], "a") as log:
             log.write(json.dumps({**json.loads(os.environ["ROW"]), "served_model_id": "pack", "logged_at_s": time.time()}) + "\\n")
@@ -79,7 +79,7 @@ def test_a_run_keeps_its_logs_beside_its_result_and_out_of_the_users_folder(tmp_
     server.write_text(f"#!{sys.executable}\n{SERVER}")
     server.chmod(0o755)
     ran = subprocess.run(
-        [sys.executable, gate.__file__, "--python", server, "--model", "pack", "--port", "18791", "--only", "chat",
+        [sys.executable, gate.__file__, "--python", server, "--model", "pack", "--port", "18791", "--only", "chat", "--ask", "temperature=0",
          "--json", tmp_path / "out/gate.json", "--env", f"ROW={json.dumps(row(DENSE))}"],
         env={"HOME": str(tmp_path / "home"), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60)
     assert ran.returncode == 0 and "PASS: 1 requests" in ran.stdout, ran.stdout + ran.stderr
