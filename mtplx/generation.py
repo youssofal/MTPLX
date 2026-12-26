@@ -143,7 +143,9 @@ from .graphbank import (
     promote_kv_cache_offsets,
     set_paged_offsets_context_ok,
     stamp_rope_delta,
+    stepped_capacity,
     verify_max_width,
+    widths_of_one_size,
 )
 from .batching.layer_slices import current_slices
 from .native_mlp import set_native_mlp_context
@@ -4617,6 +4619,19 @@ def _resolve_v3_compute_mode(rt: MTPLXRuntime, compute_mode: Any = None):
     if env_mode:
         return parse_compute_mode(env_mode)
     return ComputeMode.LOSSLESS
+
+
+def _ready_length(words: int, widths: Sequence[int]) -> int:
+    """How long a copied passage to ask for instead of ``words``: its check, with the word before it, fills the
+    next of ``widths`` rows (ascending). No widths: any number will do."""
+
+    return next((w - 1 for w in widths if w >= words), words)
+
+
+def _cut_to_widths(block: list[int], widths: Sequence[int]) -> list[int]:
+    """The longest start of ``block`` whose check has one of ``widths`` rows."""
+
+    return block[: max((w - 1 for w in widths if w <= len(block) + 1), default=0)] if widths else block
 
 
 def _v3_lookup_chain_enabled(*, verify_strategy: str | None = None) -> bool:
@@ -22732,9 +22747,11 @@ def generate_mtpk(
         # An invented chat (mtplx/rehearsal.py) gets its length here, before its cache
         # becomes a fixed bank. The draft history stays as far behind as the prompt left it.
         _behind = len(prompt_ids) - _mtp_cache_offset(mtp_history_cache) if mtp_history_cache else 0
-        _rehearsing.held = _rehearsal.stretch(
-            cache, _rehearsing.context, _qwen4_fixed_m4_bank_rows(rt, _rehearsing.context), abort_check
+        _bank_rows = (
+            _qwen4_fixed_m4_bank_rows(rt, _rehearsing.context)
+            if getattr(rt, "qwen4_fixed_m4_compiled_verify", False) else stepped_capacity(_rehearsing.context)
         )
+        _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context, _bank_rows, abort_check)
         if _rehearsing.held:
             _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held, behind=_behind)
             prompt_ids = _rehearsal.invented_tokens(_rehearsing.held)
@@ -24621,6 +24638,16 @@ def generate_mtpk(
         )
         else frozenset()
     )
+    # On a bank that grows in steps (the older Qwen packs) every width of a check is a program of its own at every
+    # length of a chat. Text that is copied or looked up keeps to the drafts' own widths and these, which the server
+    # proves ahead; any other would be learned inside the answer. A block is cut before anything is drawn, so what an
+    # answer may say, and how likely, stays. In eights: the kernels for few rows end at 8 and 16, on an M1 above all.
+    # (A greedy answer checks 8 rows at most: row_stable_verify.)
+    _stepped_widths: tuple[int, ...] = ()
+    if compiled_verify_bank is not None and compiled_verify_bank.dense_capacity_step and copy_bank_enabled:
+        _copy_widths = (8,) if sampler.temperature <= 0 and row_stable_verify_enabled() else (8, 16, 24)
+        _stepped_widths = tuple(sorted({*range(2, speculative_depth + 2), *_copy_widths}))
+    _widths_here = ()  # of them, those a round may take where the chat stands
     # Phase-3 QSA/MTP staging stays explicitly dark until the fused selector
     # and compiled indexer pass their deferred model/MTP gates.  The disabled
     # branch below preserves v2.10's original rollback/reappend behavior.
@@ -25416,18 +25443,26 @@ def generate_mtpk(
     if (_rehearsing := _rehearsal.active()) is not None:
         # An invented answer (mtplx/rehearsal.py): it proves the rounds people will need,
         # drafted ones and copied ones, and nothing but the walk ends it.
-        _walk = _rehearsing.start(
-            # Fewer drafts than usual: the last round of an answer that reaches its limit.
-            range(speculative_depth + 1, 1, -1) if _nemochonk_verify else [speculative_depth + 1],
-            # The widest first: nearly every looked-up or copied round takes it.
-            range(compiled_verify_bank.max_verify_len, 1, -1)
-            if _nemochonk_verify and ccopy_active and copy_bank_enabled and compiled_verify_bank is not None else (),
-        )
+        # Fewer drafts than usual: the last round of an answer that reaches its limit, or one that
+        # promised little. Copied and looked-up text: nearly every round of Nano's takes its most rows.
+        _drafted, _copied = range(speculative_depth + 1, 1, -1), ()
+        if _nemochonk_verify:
+            if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None:
+                _copied = range(compiled_verify_bank.max_verify_len, 1, -1)
+        elif not _stepped_widths or _rehearsing.seconds is not None:
+            # The 35B's own heads check four rows whatever they draft. And before the server is
+            # ready these packs prove only what every first answer needs: the rest takes an M1 seconds.
+            _drafted = [speculative_depth + 1]
+        elif ccopy_active:
+            # The one a copy starts with, then those it grows into.
+            _copied = [w for w in _stepped_widths if w not in _drafted]
+        _walk = _rehearsing.start(_drafted, _copied)
         stop_token_ids, _v3_lookup_active = set(), False
+        if not qwen4_fixed_m4_compiled_verify:  # there every round is four rows wide, whatever the drafts
+            adaptive_policy = None
         # It ends as an answer does, with the step that puts the chat away.
         capture_final_state = capture_final_state or not _rehearsing.context
         if _nemochonk_verify:
-            adaptive_policy = None
             _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context, stop=abort_check)
             _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
@@ -25636,6 +25671,11 @@ def generate_mtpk(
         if _walk is not None and _walk_width > 0:
             planned_depth = _walk_width - 1
         planned_depth = max(1, min(int(planned_depth), int(speculative_depth)))
+        if _stepped_widths:
+            _widths_here = widths_of_one_size(
+                len(prompt_ids) + len(tokens) - 1, _stepped_widths, bool(getattr(rt, "dense_verify_default", False)))
+            _depths = [w - 1 for w in _widths_here if w <= speculative_depth + 1]
+            planned_depth = max((d for d in _depths if d <= planned_depth), default=min(_depths, default=planned_depth))
         correction_cache_enabled = online_correction_cache or prompt_correction_cache
         event = _init_round_event(
             event_dicts_enabled=_event_dicts_enabled,
@@ -25888,6 +25928,7 @@ def generate_mtpk(
                     # so SDPA stays in MLX's bit-exact sdpa_vector kernel instead
                     # of crossing into steel_attention at L_q >= 9.
                     _cc_klen = min(_cc_klen, 7)
+                _cc_klen = _ready_length(_cc_klen, _widths_here)
                 if _cc_gate is not None:
                     _cc_klen = _cc_gate.plan(_cc_klen)  # _cc_gate: 0 means no copy round this cycle
                 _cc_block = [int(t) for t in prompt_ids[_cc_pos:_cc_pos + _cc_klen]]
@@ -25910,6 +25951,7 @@ def generate_mtpk(
                     )
                     if len(_cc_block) > _nc_cc_max_d:
                         _cc_block = _cc_block[:_nc_cc_max_d]
+                _cc_block = _cut_to_widths(_cc_block, _widths_here)
             _cc_bank_route = (
                 _cc_block
                 and compiled_verify_bank is not None
@@ -26644,6 +26686,7 @@ def generate_mtpk(
                     remaining_tokens=max_tokens - len(tokens),
                     row_stable_max_rows=_lc_row_cap,
                 )
+            _lc_cap = min(_ready_length(_lc_cap, _widths_here), max(1, max_tokens - len(tokens)))
             _lc_prop = _lookup_slot.propose(max_draft_len=_lc_cap)
             if _lookup_esc_gate is not None and (_lc_prop is None or not _lc_prop.tokens):
                 _lookup_esc_gate.observe_probe_miss()
@@ -26697,6 +26740,7 @@ def generate_mtpk(
                     )
                     if len(_lc_block) > _nc_lc_max_d:
                         _lc_block = _lc_block[:_nc_lc_max_d]
+                _lc_block = _cut_to_widths(_lc_block, _widths_here)
                 if _lc_block:
                     if (
                         _round_lane is not None

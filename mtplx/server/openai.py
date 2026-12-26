@@ -60264,6 +60264,16 @@ def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]]
             if rows(100) != rows(101):  # banks cut to the token: no two chats share a program
                 return None
             return rows, tuple(dict.fromkeys(map(rows, (100, 12_000, 20_000, 24_000, 5_000, 1_500, 2_500, 3_500))))
+        from mtplx.graphbank import _grows_in_steps, stepped_rows
+
+        if (
+            _grows_in_steps(runtime)
+            and getattr(runtime, "mtp_enabled", False)
+            and _effective_generation_mode(state, None) != "ar"
+        ):
+            rows = partial(stepped_rows, runtime)
+            # (Most chats here open short and grow through the sizes one by one.)
+            return rows, tuple(dict.fromkeys(map(rows, (100, 2_000, *range(6_000, 34_000, 4_000)))))
     except Exception as exc:  # an odd runtime starts without rehearsals, never not at all
         LOGGER.warning("No rehearsal on this server: %s", exc)
     return None
@@ -60433,8 +60443,12 @@ class _BackgroundWarmup:
                 self.steps.insert(1, {**self.steps[0], "kind": "drafts"})
             opening = max((i + 1 for i, step in enumerate(self.steps) if step["rows"] in opened_on), default=0)
             if self.steps and _server_vision_spec(state) is not None and not _proves_itself(state):
-                # Its rounds run the same programs. What is new to it is the picture tower.
-                self.steps.append({**self.steps[0], "kind": "picture"})
+                from mtplx.graphbank import _grows_in_steps
+
+                # What is new to it is the picture tower: its rounds run the same programs. Not on the older
+                # Qwen packs, where a round takes the picture's shift as an input: there it has its own at every size.
+                shifted = _grows_in_steps(state.runtime)
+                self.steps += [{**s, "kind": "picture"} for s in (self.steps if shifted else self.steps[:1])]
         lanes = [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS

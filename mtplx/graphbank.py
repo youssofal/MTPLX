@@ -893,7 +893,6 @@ class TensorOffsetKVCache(RotaryOrigin):
         # of a long answer meet the same few capacities. ``step`` stays the
         # stock cache's own: ``demote`` hands it back unchanged.
         self.capacity_step = 0
-        self.answer_capacity: int | None = None
         # A large physical reserve must preserve the short attention kernel's
         # arithmetic. Traces bake in the read length for that reduction class.
         self.class_bound = False
@@ -902,7 +901,6 @@ class TensorOffsetKVCache(RotaryOrigin):
     @classmethod
     def from_kv_cache(
         cls, entry: Any, *, reserve_tokens: int, capacity_step: int = 0,
-        answer_rows: int | None = None,
     ) -> "TensorOffsetKVCache":
         cache = cls(
             entry.keys,
@@ -911,7 +909,6 @@ class TensorOffsetKVCache(RotaryOrigin):
             step=getattr(entry, "step", 256),
         )
         cache.capacity_step = int(capacity_step)
-        cache.limit_answer(int(entry.offset), answer_rows)
         cache.ensure_capacity(int(entry.offset) + reserve_tokens)
         return cache
 
@@ -971,11 +968,6 @@ class TensorOffsetKVCache(RotaryOrigin):
             self.growth_after_grant = True
         unit = self.capacity_step or self.step
         new_capacity = ((needed + unit - 1) // unit) * unit
-        if self.answer_capacity is not None and new_capacity > self.answer_capacity:
-            # The final slab only needs to span the remaining answer and its
-            # speculative lookahead. An extended copy window may still ask
-            # for additional rows and must remain on the same compiled lane.
-            new_capacity = max(needed, self.answer_capacity)
         extra = new_capacity - capacity
         k_shape = (*self.keys.shape[:2], extra, self.keys.shape[3])
         v_shape = (*self.values.shape[:2], extra, self.values.shape[3])
@@ -989,10 +981,6 @@ class TensorOffsetKVCache(RotaryOrigin):
         )
         self._granted = True
         self._mtplx_mask_epoch += 1
-
-    def limit_answer(self, offset: int, additional_rows: int | None) -> None:
-        """Reserve the exact final answer and lookahead rows from this prompt's offset."""
-        self.answer_capacity = None if additional_rows is None else offset + additional_rows
 
     def _concrete_offset(self):
         """The host-int offset when it is a materialized value, else None.
@@ -2130,9 +2118,8 @@ def promote_kv_cache_offsets(
     qsa_capacity_plan: FixedM4CapacityPlan | None = None,
     qsa_kv_int8: bool = False,
     dense_capacity_step: int = 0,
+    whole_steps: bool = False,
     class_bound: bool = False,
-    dense_answer_rows: int | None = None,
-    new_dense_answer: bool = False,
 ) -> tuple[int, dict[str, int]]:
     """Replace stock full-attention KV caches with tensor-offset adapters.
 
@@ -2151,7 +2138,16 @@ def promote_kv_cache_offsets(
     other caller leaves it 0. ``dense_capacity_step`` is a stepped bank's
     capacity step for the dense KV leaves it promotes
     (``TensorOffsetKVCache.capacity_step``); 0 keeps the stock rounding.
+    With ``whole_steps`` it gets the rows ``stepped_size`` names: a leaf that
+    already has the room, in some other number of rows, is rounded up too.
     """
+
+    def rows_for(entry: Any, needed: int) -> int:
+        if not whole_steps:
+            return needed
+        held = int(entry.keys.shape[2])
+        return max(needed + (class_bound and needed in _DENSE_CLASS_FROM), held + 1 if held % dense_capacity_step else 0)
+
     promoted = 0
     failures: dict[str, int] = {}
     if cache is None:
@@ -2204,9 +2200,7 @@ def promote_kv_cache_offsets(
             end = offset + reserve_tokens
             if dense_capacity_step:
                 entry.capacity_step = dense_capacity_step
-                if new_dense_answer:
-                    entry.limit_answer(offset, dense_answer_rows)
-            entry.ensure_capacity(end)
+            entry.ensure_capacity(rows_for(entry, end))
             if class_bound:
                 entry.class_bound = True
                 entry.attention_rows = entry._read_capacity(end)
@@ -2309,19 +2303,15 @@ def promote_kv_cache_offsets(
         ):
             failures["unsupported_kv_shape"] = failures.get("unsupported_kv_shape", 0) + 1
             continue
+        # First promotion may grant extra growth headroom so the compiled
+        # verify graph keeps a stable leaf shape for the whole span of a
+        # typical agent round; steady-state re-promotion calls above only
+        # top up by `reserve_tokens` (the verify length).
+        grant = initial_reserve_tokens if initial_reserve_tokens is not None else reserve_tokens
         cache[idx] = TensorOffsetKVCache.from_kv_cache(
             entry,
-            # First promotion may grant extra growth headroom so the compiled
-            # verify graph keeps a stable leaf shape for the whole span of a
-            # typical agent round; steady-state re-promotion calls above only
-            # top up by `reserve_tokens` (the verify length).
-            reserve_tokens=(
-                initial_reserve_tokens
-                if initial_reserve_tokens is not None
-                else reserve_tokens
-            ),
+            reserve_tokens=rows_for(entry, offset + grant) - offset,
             capacity_step=dense_capacity_step,
-            answer_rows=dense_answer_rows,
         )
         if class_bound:
             added = cache[idx]
@@ -3021,6 +3011,41 @@ def _grows_in_steps(runtime: Any) -> bool:
         or sites_qwen35.serves(runtime)
         or sites_qwen35.serves_dense(getattr(runtime, "model", None))
     )
+
+
+def stepped_size(end: int, dense: bool) -> tuple[int, int]:
+    """Rows of a stepped bank, and rows its rounds attend over, for a check that ends on row ``end``.
+
+    A step program is recorded for this pair. The attention reads all of the bank, or on a dense
+    model what its class holds (``_dense_lane_rows``). Where a class begins on the bank's last row
+    (4,096 and 16,384) the bank is a step longer: full, it would serve that one row."""
+
+    rows = -(-(end + (dense and end in _DENSE_CLASS_FROM)) // DENSE_CAPACITY_STEP) * DENSE_CAPACITY_STEP
+    return rows, _dense_lane_rows(end, 1, rows) if dense else rows
+
+
+def stepped_capacity(context: int) -> int:
+    """Rows of the bank a chat of ``context`` tokens has, on such a runtime."""
+
+    return stepped_size(int(context) + verify_max_width(), False)[0]
+
+
+def stepped_rows(runtime: Any, context: int) -> int:
+    """Rows the rounds of a chat of ``context`` tokens attend over."""
+
+    return stepped_size(int(context) + verify_max_width(), bool(getattr(runtime, "dense_verify_default", False)))[1]
+
+
+def widths_of_one_size(offset: int, widths: Sequence[int], dense: bool) -> tuple[int, ...]:
+    """Those of ``widths`` (ascending) whose checks, behind ``offset`` rows, have the size of the narrowest.
+
+    A wider one would open the next size early, and the narrow ones after it would attend over a
+    part of that longer bank as no other answer does. None ends on 1,024 or 65,536 rows, which are
+    attention classes of one length. So an answer only ever meets the sizes ``stepped_rows`` counts through."""
+
+    alone = set(_DENSE_CLASS_FROM) & set(_DENSE_CLASS_UP_TO) if dense else ()
+    sizes = {w: stepped_size(offset + w, dense) for w in widths if offset + w not in alone}
+    return tuple(w for w, size in sizes.items() if size == next(iter(sizes.values())))
 
 
 def _fixed_m4_initial_growth_reserve() -> int:
@@ -8164,21 +8189,18 @@ class CompiledVerifyBank:
                             and offset + length > int(keys.shape[2])
                         ):
                             return "block_window_capacity"
-        answer_rows = (
-            self.request_max_tokens + self.speculative_headroom
-            if dense and self.request_max_tokens is not None else None
-        )
         promoted, failures = promote_kv_cache_offsets(
             cache,
             reserve_tokens=length,
             preserve_paged=True,
-            initial_reserve_tokens=max(length, self.growth_reserve_tokens),
+            # (A stepped bank grows by its step inside an answer. With a reserve, a turn that
+            # begins just below a step would open on another capacity than one that grew there.)
+            initial_reserve_tokens=length if self.dense_capacity_step else max(length, self.growth_reserve_tokens),
+            whole_steps=bool(self.dense_capacity_step),
             qsa_capacity_bucket=self.fixed_m4_capacity_bucket,
             qsa_capacity_plan=self.capacity_plan,
             dense_capacity_step=self.dense_capacity_step,
             class_bound=dense,
-            dense_answer_rows=answer_rows,
-            new_dense_answer=dense and self._spec is None,
             qsa_kv_int8=self.qsa_kv_int8,
         )
         if dense:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import threading
 import time
 from types import SimpleNamespace
@@ -536,6 +537,54 @@ def test_only_the_heads_built_into_the_35b_rehearse(model_type, heads, monkeypat
     steps = [(s["kind"], s.get("rows")) for s in server._BackgroundWarmup(state, {}, [1]).steps if s["kind"] in ("rehearsal", "drafts")]
     sizes = [2048, 16384, 24576, 32768, 8192, 3072, 4092, 5120]
     assert steps == ([("rehearsal", 2048), ("drafts", 2048), *(("rehearsal", rows) for rows in sizes[1:])] if heads else [])
+
+
+@pytest.mark.parametrize("dense, sizes", [
+    (True, [1023, 4095, 8192, 12288, 16383, 20480, 24576, 28672, 32768]),
+    (False, [4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768])])
+def test_the_older_qwen_packs_rehearse_where_their_banks_grow_in_steps(dense, sizes, monkeypatch):
+    """A dense model attends no further than its attention class; the experts of the 3.6 35B-A3B over the whole bank."""
+
+    from mtplx.engine import sites_qwen35
+
+    monkeypatch.setattr(sites_qwen35, "serves", lambda runtime: not dense)
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: False)
+    state = make_state(FakeScheduler(), generation_mode="mtp")
+    state.runtime = SimpleNamespace(
+        model=None, config={}, mtp_enabled=True, backend_id=None, model_path="/no/such/pack", dense_verify_default=dense)
+    warming = server._BackgroundWarmup(state, {}, [1])
+    assert [(s["kind"], s["rows"]) for s in warming.steps if "rows" in s] == [("rehearsal", rows) for rows in sizes]
+    for rows in sizes:  # what the rehearsal lays out for a size is a chat of that size
+        assert warming._rows_of(24 if rows <= 2048 else rows - max(rows // 8, 1400)) == rows
+    # A picture shifts what follows it, and there a round takes the shift as an input: another program at every size.
+    monkeypatch.setattr(server, "_server_vision_spec", lambda state: object())
+    warming = server._BackgroundWarmup(state, {}, [1])
+    assert [(s["kind"], s["rows"]) for s in warming.steps if "rows" in s] == [
+        (kind, rows) for kind in ("rehearsal", "picture") for rows in sizes]
+
+
+@pytest.mark.parametrize("dense", [True, False], ids=["dense", "experts"])
+@pytest.mark.parametrize("drafts", [1, 2, 3])
+def test_a_chat_on_an_older_qwen_pack_meets_only_the_sizes_the_plan_counts_through(dense, drafts):
+    """Chats that cross every edge up to 70,000 tokens, with drafts and copies of any length, of which any part is kept."""
+
+    from mtplx.graphbank import stepped_rows, stepped_size, widths_of_one_size
+
+    runtime, chance = SimpleNamespace(dense_verify_default=dense), random.Random(drafts)
+    planned = {stepped_rows(runtime, tokens) for tokens in range(2, 70_000) if tokens + 6 not in (1024, 65536)}
+    assert len(planned) == (19 if dense else 18)
+    widths = tuple(sorted({*range(2, drafts + 2), 8, 16, 24}))
+    for start in (*range(960, 1000, 7), *range(4030, 4070, 7), 8150, 12250, *range(16320, 16360, 7), 32700, 65470):
+        tokens, held, met = start, 0, []
+        while tokens < start + 160:
+            here = widths_of_one_size(tokens, widths, dense)
+            width = chance.choice(here)
+            size = stepped_size(tokens + width, dense)
+            held = max(held, size[0])
+            assert held == size[0], (tokens, width)  # never a longer bank than this check needs
+            met.append(size)
+            tokens += chance.randint(1, width)
+        assert len(set(met)) == (2 if dense or start > 1024 else 1) and {rows for _, rows in met} <= planned
 
 
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):

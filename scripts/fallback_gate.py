@@ -313,7 +313,7 @@ def main() -> int:
     began = time.time()
     server = subprocess.Popen(command, env=env, stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd="/", start_new_session=False)
     key = command[command.index("--api-key") + 1] if "--api-key" in command else None
-    client, steps, ready, whole = Client(args.port, args.timeout, key), [], None, False
+    client, steps, ready, whole, plan = Client(args.port, args.timeout, key), [], None, False, {}
 
     def verdict() -> int:
         table, bad = report(read_rows(log, ready, offset), steps)
@@ -321,7 +321,8 @@ def main() -> int:
         if args.json:
             args.json.parent.mkdir(parents=True, exist_ok=True)
             args.json.write_text(json.dumps({"command": command[1:], "ready_s": round(ready - began, 1), "settle_s": args.settle,
-                                             "whole": whole, "rows": table, "steps_without_a_row": missing}, indent=1))
+                                             "whole": whole, "rows": table, "steps_without_a_row": missing,
+                                             "plan_before_the_first_request": plan.get("steps")}, indent=1))
         if not whole:
             print("FAIL: cut short, what is above is all that ran")
         if missing:
@@ -350,10 +351,14 @@ def main() -> int:
         print(f"ready after {ready - began:.1f} s: {client.model}, started as {args.start}", flush=True)
         time.sleep(max(args.settle, 0))
         while time.time() - ready < -args.settle and server.poll() is None:
-            idle = ((client.get("/health").get("warmup") or {}).get("background") or {}).get("state")
-            if idle not in (None, "pending", "running"):
+            plan = (client.get("/health").get("warmup") or {}).get("background") or {}
+            if plan.get("state") not in (None, "pending", "running"):
                 break
             time.sleep(1)
+        if plan:
+            done = [s for s in plan["steps"] if s["state"] not in ("pending", "running", "waiting_idle")]
+            print(f"idle for {time.time() - ready:.0f} s: {len(done)} of {len(plan['steps'])} steps of the plan done, "
+                  f"up to {max((s.get('rows') or 0 for s in done), default=0)} rows", flush=True)
         session(client, args, picked, steps)
         time.sleep(1.5)  # the last row reaches the log
         whole = True

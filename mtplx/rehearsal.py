@@ -185,7 +185,7 @@ def stretch(
     """Lay ``cache``, filled by a few real tokens, out like a chat of ``context`` tokens.
 
     The rows added repeat the rows there, so every value is one the model made. Attention
-    layers of the 35B get arrays of ``room`` rows at once, the size the chat's bank opens on,
+    layers of the Qwen models get arrays of ``room`` rows at once, the size the chat's bank opens on,
     so that nothing is copied when the chat goes on, and leave their last ``behind`` tokens
     open. ``stop`` is asked before each layer. Returns the tokens the cache now has rows for:
     0 when it was stopped, or, with nothing changed, when a layer keeps its history in a form
@@ -193,6 +193,7 @@ def stretch(
     """
 
     import mlx.core as mx
+    from mlx_lm.models.cache import KVCache
 
     from .models.nemochonk import NemoChonkDSACache, NemoChonkGDPCache
     from .models.qwen4_exp import QSACache
@@ -203,7 +204,7 @@ def stretch(
     def known(entry: Any) -> bool:
         if isinstance(entry, QSACache):
             return entry.kv.keys is not None and entry.pooled is not None and entry.pooled_len > 0 and entry.kv_i8 is None
-        return isinstance(entry, NemoChonkGDPCache) or (
+        return isinstance(entry, NemoChonkGDPCache) or (type(entry) is KVCache and entry.keys is not None) or (
             isinstance(entry, NemoChonkDSACache) and entry.kv_cache is not None and not entry.tensor_offset_active)
 
     growing = [entry for entry in cache if hasattr(entry, "offset")]
@@ -222,6 +223,10 @@ def stretch(
             entry.pooled = rows(entry.pooled, 1, int(entry.pooled_len), room // ratio)
             entry.pooled_len, entry.pooled_f32_t = entry.kv.offset // ratio, None
             mx.eval(entry.kv.keys, entry.kv.values, entry.raw_keys, entry.pooled)
+        elif type(entry) is KVCache:
+            entry.keys, entry.values = (rows(a, 2, have, room) for a in (entry.keys, entry.values))
+            entry.offset = want - behind
+            mx.eval(entry.keys, entry.values)
         elif isinstance(entry, NemoChonkDSACache):
             entry.kv_cache = rows(entry.kv_cache, 1, have, want)
             if entry.idx_k_cache is not None:

@@ -490,35 +490,104 @@ def test_dense_copy_window_crosses_a_4096_row_grant_without_demoting(tmp_path):
 
 
 @gpu
-def test_dense_short_answer_reserves_its_last_slab_to_the_request_budget(tmp_path):
-    model = tiny_model_with_draft_head(tmp_path, dense=True)
-    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
-    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=256)
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
+@pytest.mark.parametrize("sampler,copied", [(FAMILY, {8, 16, 24}), (GREEDY, {8})], ids=["sampled", "greedy"])
+def test_text_that_is_looked_up_keeps_to_the_widths_the_server_proves(tmp_path, monkeypatch, sampler, copied):
+    """Every width of a check is a program of its own. Lookups of any length, one after the other: the answer
+    checks no width that an idle server does not prove, and never one that the drafts and copies do not need."""
+
+    from mtplx import rehearsal
+    from mtplx.draft_lookup_chain import LookupChainSlot, LookupProposal
+
+    rt = MTPLXRuntime(tiny_model_with_draft_head(tmp_path, dense=True), _Tokenizer(), tmp_path, True, MTPContract(),
+                      dense_verify_default=True)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
+    asked = []
+
+    def propose(self, max_draft_len=None, **_):
+        asked.append(max_draft_len)
+        length = min(max_draft_len, len(asked) % 31 + 1)
+        return LookupProposal(tuple(prompt(length)), "prompt", 0, 4)
+
+    def widths(result):
+        return {int(key[1:key.index(":")]) for key in _bank(result)["compiled_keys"]}
+
+    ready = {2, 3, 4} | copied  # three drafts and the token before them
+    monkeypatch.setattr(rehearsal, "invented_tokens", prompt)  # the tiny model knows 256 words
+    with rehearsal.rehearsing(100) as invented:
+        walked = _answer(rt, sampler=sampler, max_tokens=4000)
+    assert invented.walk.proved and widths(walked) == ready
+    monkeypatch.setattr(LookupChainSlot, "propose", propose)
+    answer = _answer(rt, sampler=sampler, max_tokens=300)
+    assert len(answer.tokens) == 300 and len(asked) > 31
+    assert widths(answer) <= ready and max(widths(answer)) == max(copied - {24}), widths(answer)
+    assert _bank(answer)["fallback_calls"] == 0
+    assert max(asked) == max(copied - {24}) - 1  # the next ready length, not one short of it
+
+
+@pytest.mark.parametrize("start,sizes", [
+    (985, [(4096, 1023), (4096, 4095)]), (4055, [(4096, 4095), (8192, 8192)])], ids=["across 1,024", "across 4,096"])
+def test_an_answer_goes_from_one_size_to_the_next_and_meets_no_other(tmp_path, monkeypatch, start, sizes):
+    """A check's program is recorded for the rows of the bank and the rows it attends over. Where an answer crosses
+    from one size into the next, no round makes a pair that only it would ever ask for: the bank grows when the
+    narrowest check needs it, and none ends on a length that is an attention class of its own."""
+
+    from mtplx.draft_lookup_chain import LookupChainSlot, LookupProposal
+
+    rt = MTPLXRuntime(tiny_model_with_draft_head(tmp_path, dense=True), _Tokenizer(), tmp_path, True, MTPContract(),
+                      dense_verify_default=True)
+    met: list[tuple[int, int]] = []
+    dispatch = graphbank.CompiledVerifyBank.forward_ar_capture
+
+    def note(self, ids, *args, cache, **kwargs):
+        out = dispatch(self, ids, *args, cache=cache, **kwargs)
+        met.append(next((e.keys.shape[2], e.attention_rows) for e in cache if isinstance(e, graphbank.TensorOffsetKVCache)))
+        return out
+
+    rounds = iter(range(1, 10**6))
+    monkeypatch.setattr(graphbank.CompiledVerifyBank, "forward_ar_capture", note)
+    monkeypatch.setattr(LookupChainSlot, "propose", lambda self, max_draft_len=None, **_: LookupProposal(
+        tuple(prompt(min(max_draft_len, n % 31 + 1))), "prompt", 0, 4) if (n := next(rounds)) % 3 == 0 else None)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
+    for seed in range(3):
+        met.clear()
+        answer = _answer(rt, seed=seed, prompt_tokens=start + seed, max_tokens=90)
+        assert len(answer.tokens) == 90 and _bank(answer)["fallback_calls"] == 0
+        assert list(dict.fromkeys(met)) == sizes
+
+
+@pytest.mark.parametrize("dense", [True, False], ids=["dense", "experts"])
+@pytest.mark.parametrize("limit", [100, 256, None], ids=["100 tokens", "256 tokens", "no limit"])
+@pytest.mark.parametrize("prompt_rows,held", [(3, 256), (2900, 3072), (4092, 4096)], ids=["short", "long", "at the edge"])
+def test_a_bank_that_grows_in_steps_holds_whole_ones(tmp_path, dense, limit, prompt_rows, held):
+    """A step program is recorded for one capacity. What the prompt left (rows in 256s) and what the client lets an
+    answer write must not make capacities of their own: no other answer would ever meet them again."""
+
+    model = tiny_model_with_draft_head(tmp_path, dense=dense)
+    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=dense)
+    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=limit)
+    assert bank.dense_capacity_step == 4096
     cache = model.make_cache()
     seed = mx.array([[2, 3, 4]], dtype=mx.int32)
     mx.eval(model(seed, cache=cache), [entry.state for entry in cache])
     for entry in cache:
         if hasattr(entry, "keys"):
-            shape = (*entry.keys.shape[:2], 4096, entry.keys.shape[-1])
+            shape = (*entry.keys.shape[:2], held, entry.keys.shape[-1])
             entry.keys, entry.values = mx.zeros(shape, entry.keys.dtype), mx.zeros(shape, entry.values.dtype)
-            entry.offset = 4095
-    assert bank._fallback_reason(seed, cache, True) is None
-    banks = [e for e in cache if isinstance(e, graphbank.TensorOffsetKVCache)]
-    final_rows = 4095 + 256 + bank.max_verify_len
-    assert banks and all(e.capacity_step == 4096 and e.keys.shape[2] == final_rows for e in banks)
-    for entry in banks:
-        entry.offset = final_rows - 3
-    copy = mx.zeros((1, 17), dtype=mx.int32)
-    assert bank._fallback_reason(copy, cache, True, extended_window=True) is None
-    assert all(e.keys.shape[2] == final_rows + 14 for e in banks)
+            entry.offset = prompt_rows
 
-    # A second caller can hand the bank already promoted leaves.
-    # Its long answer gets full middle slabs again.
-    next_bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=8192)
-    for entry in banks:
-        entry.offset = final_rows + 13
-    assert next_bank._fallback_reason(seed, cache, True) is None
-    assert all(e.keys.shape[2] == 8192 for e in banks)
+    def rows():
+        return {e.keys.shape[2] for e in cache if isinstance(e, graphbank.TensorOffsetKVCache)}
+
+    assert bank._fallback_reason(seed, cache, True) is None and rows() == {4096}
+    assert bank.stats["dense_capacity_steps"] == 0  # opened on it, not grown into it
+    for entry in cache:
+        if isinstance(entry, graphbank.TensorOffsetKVCache):
+            entry.offset = 4090
+    copy = mx.zeros((1, 17), dtype=mx.int32)
+    assert bank._fallback_reason(copy, cache, True, extended_window=True) is None and rows() == {8192}
+    assert bank.stats["dense_capacity_steps"] == 1
 
 
 @gpu
