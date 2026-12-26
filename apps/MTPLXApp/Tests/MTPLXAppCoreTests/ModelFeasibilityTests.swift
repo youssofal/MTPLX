@@ -200,8 +200,8 @@ final class ModelFeasibilityTests: XCTestCase {
         for (mac, limits) in expected {
             XCTAssertEqual(ModelFeasibility.memoryLimitChoices(for: nano, ramGiB: mac), limits, "\(mac)")
         }
-        // Flash-Next needs 78 GB: nothing below is offered.
-        XCTAssertEqual(ModelFeasibility.memoryLimitChoices(for: try model("flash-next-bare-speed"), ramGiB: 128), [80, 96, 112])
+        // Flash-Next: the limits of the 64 GB and the 96 GB Mac, then what holds all of it.
+        XCTAssertEqual(ModelFeasibility.memoryLimitChoices(for: try model("flash-next-bare-speed"), ramGiB: 128), [48, 72, 80, 96, 112])
         // A limit set before, at any amount, stays on the list.
         XCTAssertEqual(ModelFeasibility.memoryLimitChoices(for: nano, ramGiB: 48, current: 40), [27, 40])
         // A model the catalog does not know gets every step the Mac allows.
@@ -214,9 +214,10 @@ final class ModelFeasibilityTests: XCTestCase {
         XCTAssertNil(ModelMemoryNote(model: nano, ramGiB: 128))
         XCTAssertEqual(ModelMemoryNote(model: nano, ramGiB: 128, limitGB: 36)?.runs, true)
         XCTAssertEqual(ModelMemoryNote(model: nano, ramGiB: 32)?.runs, false)
-        XCTAssertEqual(ModelMemoryNote(model: flashNext, ramGiB: 64)?.text, "Needs a Mac with 96 GB of memory or more.")
-        XCTAssertEqual(ModelMemoryNote(model: flashNext, ramGiB: 64)?.runs, false)
-        XCTAssertNil(ModelMemoryNote(model: flashNext, ramGiB: 96))
+        XCTAssertEqual(ModelMemoryNote(model: flashNext, ramGiB: 48)?.text, "Needs a Mac with 64 GB of memory or more.")
+        XCTAssertEqual(ModelMemoryNote(model: flashNext, ramGiB: 64)?.text, "Runs partly from the SSD on this Mac, at about 40% of full speed.")
+        XCTAssertEqual(ModelMemoryNote(model: flashNext, ramGiB: 48)?.runs, false)
+        XCTAssertNil(ModelMemoryNote(model: flashNext, ramGiB: 128))
         // A dense model the Mac is small for still starts, with a short window.
         XCTAssertNil(ModelMemoryNote(model: quality, ramGiB: 24))
         XCTAssertNil(ModelMemoryNote(model: flashNext, ramGiB: 0), "nothing is known about the Mac yet")

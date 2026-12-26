@@ -23,6 +23,7 @@ MTPLX is the project that brought native multi-token prediction (MTP) to the Mac
 - **Coding agents read a tenth as much twice,** in recorded sessions of Claude Code, OpenCode, Codex, Hermes and Pi.
 - **Several agents on Qwen4-35B share one Mac better.** They join and leave without copying anybody's text, keep writing while another one reads, and more of their chats stay in memory.
 - **A Qwen3.8 Flash-Next chat of 250,000 tokens fits on a 128 GB Mac.** 3.1.0 refused the same chat at 102,280.
+- **Qwen3.8 Flash-Next Bare Speed runs on a 64 GB Mac** (M3 and later), with part of it on the SSD, at about 40% of full speed. See [Qwen 3.8 Flash Next on a Mac](#qwen-38-flash-next-on-a-mac).
 - **The Mac app opens its menus on the click** and starts a model without freezing the window. The chat remembers all of itself, attached documents included.
 - **M1 to M4 read long prompts faster** with the 35B models and Flash-Next. M1 and M2 write faster with Qwen4-35B too, and run the FP16 builds of Qwen 3.5 4B and 9B in compiled Metal.
 - **Several agents of Claude Code start much sooner,** because the context they share is read once.
@@ -78,7 +79,7 @@ How MTPLX compares with other Apple Silicon local inference engines, with a vers
 
 **The Mac app** is the easiest way in. Download the DMG at [mtplx.com](https://mtplx.com/download), drag it to Applications, and the app takes care of everything else: it checks your hardware, recommends a model that actually fits your memory, downloads it, sets up its own Python engine (no Homebrew needed), installs fan control, puts `mtplx` on your PATH, and then measures your machine to pick the fastest decoding depth.
 
-**Recommended for coding:** Qwen 4 35B-A3B leads on Macs with 36 GB and up: Bare Speed from 36 GB, Optimized Speed from 48 GB, and Optimized Quality from 64 GB (each with an FP16 build for M1 and M2 Macs). Mistral 5 Nano follows with Bare Speed from 48 GB and all three packs from 96 GB. Inkling 2 Mini Bare Speed leads from 24 to 35 GB, Ternary Bonsai 2 27B and the 9B class lead at 16 to 23 GB, and Qwen 3.5 4B leads below 16 GB. Qwen 3.8 Flash Next 125B joins from 96 GB (Bare Speed), 128 GB (Optimized Speed) and 192 GB+ (Optimized Quality). Qwen 3.8 27B and Qwen 3.6 remain available in the catalog below them.
+**Recommended for coding:** Qwen 4 35B-A3B leads on Macs with 36 GB and up: Bare Speed from 36 GB, Optimized Speed from 48 GB, and Optimized Quality from 64 GB (each with an FP16 build for M1 and M2 Macs). Mistral 5 Nano follows with Bare Speed from 48 GB and all three packs from 96 GB. Inkling 2 Mini Bare Speed leads from 24 to 35 GB, Ternary Bonsai 2 27B and the 9B class lead at 16 to 23 GB, and Qwen 3.5 4B leads below 16 GB. Qwen 3.8 Flash Next 125B joins from 64 GB (Bare Speed on M3 and later, partly from the SSD below 96 GB), 128 GB (Optimized Speed) and 192 GB+ (Optimized Quality). Qwen 3.8 27B and Qwen 3.6 remain available in the catalog below them.
 
 **The CLI** on its own:
 
@@ -135,13 +136,13 @@ Sampling follows Mistral: temperature 1.0, top-p 1.0, min-p 0.005. The packs nee
 
 ## Qwen 3.8 Flash Next on a Mac
 
-Qwen 3.8 Flash Next is Qwen's 125B-A6B preview of the Qwen4 architecture: a hybrid GatedDeltaNet mixture of experts with Qwen Sparse Attention and a 51B-parameter n-gram table. MTPLX 2.10.0 was the first Apple Silicon backend for the family, and it runs the model's own MTP head as an exact speculative decoder. Bare Speed is offered from 96 GB of unified memory and Optimized Speed from 128 GB. MTPLX 2.12.0 adds Optimized Quality for Macs with 256 GB or more:
+Qwen 3.8 Flash Next is Qwen's 125B-A6B preview of the Qwen4 architecture: a hybrid GatedDeltaNet mixture of experts with Qwen Sparse Attention and a 51B-parameter n-gram table. MTPLX 2.10.0 was the first Apple Silicon backend for the family, and it runs the model's own MTP head as an exact speculative decoder. Bare Speed is offered from 64 GB of unified memory on M3 and later, where part of it runs from the SSD, and Optimized Speed from 128 GB. MTPLX 2.12.0 adds Optimized Quality for Macs with 256 GB or more:
 
 - `Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed`: dynamic 4-bit with the sparse-attention projections at 8-bit. 115.1 GB download including the 32 GB n-gram table, about 83 GB resident.
-- `Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed`: flat 4-bit, the quickest build. 106.3 GB download, about 74 GB resident.
+- `Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed`: flat 4-bit, the quickest build. 106.3 GB download, about 74 GB resident on Macs with 96 GB and up.
 - `Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Quality`: 8-bit group-64 body and MTP head, BF16 structural tensors, and a 4-bit group-32 n-gram table. 169.96 GB download (169,958,537,520 bytes); the weights need about 128.5 GiB. It has not yet been run on a 256 GB Mac, and its speed has not been measured.
 
-The n-gram table streams from SSD on every Mac, so only the weights stay in memory. Context window 262,144 tokens; 261,120-token prompts decode. Image input works. In the app, pick "Qwen 3.8 Flash-Next Optimized Speed"; from the terminal:
+The n-gram table streams from SSD on every Mac, so only the weights stay in memory. A 64 GB Mac keeps the experts in use there too and reads the others from the SSD when Bare Speed needs them. It answers the same, only slower: an M5 Max held to 64 GB wrote 51 tokens a second against 133 with everything in memory, and read a new text of 32,000 tokens in 34 seconds. One chat at a time writes there, and a chat holds up to about 130,000 tokens. Context window 262,144 tokens; 261,120-token prompts decode. Image input works. In the app, pick "Qwen 3.8 Flash-Next Optimized Speed"; from the terminal:
 
 ```bash
 mtplx serve --model Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed
@@ -251,7 +252,7 @@ The catalog lists MTPLX packs under [Youssofal](https://huggingface.co/Youssofal
 | `Inkling-2-Mini-MTPLX-Bare-Speed-FP16` | 32 GB and up on M1 and M2, peaks at 18.2 GiB | The Bare Speed pack for M1 and M2: same weights, every 16-bit tensor cast to fp16. | Sustained, the engine prices the draft depth each round |
 | `Inkling-2-Mini-MTPLX-Optimized-Speed-FP16` | 32 GB and up on M1 and M2, peaks at 19.9 GiB | The Optimized Speed pack for M1 and M2. | Sustained, the engine prices the draft depth each round |
 | `Inkling-2-Mini-MTPLX-Optimized-Quality-FP16` | 32 GB and up on M1 and M2, peaks at 23.5 GiB | The Optimized Quality pack for M1 and M2. | Sustained, the engine prices the draft depth each round |
-| `Qwen3.8-Flash-Next-MTPLX-Bare-Speed` | 96 GB and up, peaks at 78 GiB | The 125B MoE at flat 4-bit, the quickest Flash Next build and the Flash Next pick for 96 GB Macs. Its 32 GB n-gram table streams from SSD. | Turbo, depth 3 |
+| `Qwen3.8-Flash-Next-MTPLX-Bare-Speed` | 96 GB and up, peaks at 78 GiB; 64 GB (M3 and later) with part of it on the SSD | The 125B MoE at flat 4-bit, the quickest Flash Next build and the Flash Next pick for 64 and 96 GB Macs. Its 32 GB n-gram table streams from SSD. | Turbo, depth 3 |
 | `Qwen3.8-Flash-Next-MTPLX-Optimized-Speed` | 128 GB and up, peaks at 87 GiB | The 125B MoE, dynamic 4-bit with 8-bit attention. Its 32 GB n-gram table streams from SSD. 125.8 tok/s on an OpenCode request on an M5 Max. The first recommendation from 256 GB. | Turbo, depth 3. This family accepts up to depth 5 |
 | `Qwen3.8-Flash-Next-MTPLX-Optimized-Quality` | 256 GB and up, peaks at 136.4 GiB | 8-bit body and MTP head, BF16 structural tensors, 4-bit n-gram table. The highest-fidelity Flash Next build, listed second from 256 GB. | Turbo, depth 3 |
 | `Gemma4-MTPLX-Optimized-Speed` | 32 GB and up, peaks at 18.0 GiB | High quality, moderate speeds. Runs as an assistant pair, so the tuned control is the draft block size rather than depth. | Sustained |

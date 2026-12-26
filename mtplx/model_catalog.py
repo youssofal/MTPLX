@@ -95,7 +95,7 @@ class CatalogModel:
     # A pack that can keep part of its experts on the SSD: (Mac memory in GB, about what
     # percent of its full speed it reaches there), from the smallest Mac that runs it to the
     # first that holds all of it. The engine decides the same way
-    # (``memory_plan.nano_placement``; a test compares them).
+    # (``memory_plan.expert_placement``; a test compares them).
     streamed_speed: tuple[tuple[int, int], ...] | None = None
     gpu_pinned_memory_gib: float | None = None
 
@@ -575,8 +575,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
     # Qwen4-generation preview (GDN hybrid MoE + Qwen Sparse Attention +
     # n-gram memory sidecar). The 32 GB n-gram table streams from SSD by
     # default, so resident peak is weights + MTP + working set, not the full
-    # download size. Big-Mac exclusive: the peak-memory filter hides both
-    # entries below ~96 GB unified memory. Mirrors MTPLXModelOption.
+    # download size. 96 GB hold all of Bare Speed; a 64 GB Mac reads part of its
+    # experts from the SSD too. Mirrors MTPLXModelOption.
     CatalogModel(
         id="flash-next-bare-speed",
         display_name="Qwen 3.8 Flash-Next Bare Speed",
@@ -590,6 +590,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         peak_memory_gib=78.0,
         ssd_resident_memory_gib=78.0,
         gpu_pinned_memory_gib=110.0,
+        streamed_speed=((64, 40), (96, 100)),
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-flash-next-bare-speed",
@@ -1557,8 +1558,9 @@ def recommended_catalog_ids(
 
     # 48+ GiB: Qwen4-35B leads every tier (Opt-Speed at 48-64 GB, where 64 GB
     # keeps 48 GiB usable GPU RAM so 43 GiB Opt-Quality is a tight fit;
-    # Opt-Quality leads from 96+ GB), with Flash-Next joining on modern M3-M5
-    # Macs from 96 GiB and pairing right beside Qwen4-35B Opt-Quality from 192 GiB.
+    # Opt-Quality leads from 96+ GB). On modern M3-M5 Macs Flash-Next follows from
+    # 64 GiB, moves up from 96 GiB, which hold all of it, and pairs right beside
+    # Qwen4-35B Opt-Quality from 192 GiB.
     # Behind that lead every Mac shares one tail, Mistral 5 Nano first: see _NANO_IDS.
     tail_common = [
         *(nano if memory_gib >= 96 else nano[1:2]),
@@ -1579,7 +1581,9 @@ def recommended_catalog_ids(
         return [qwen4_opt_s, qwen4_bare, *tail_common]
 
     if memory_gib < 96:
-        return [qwen4_opt_s, qwen4_bare, qwen4_opt_q, *tail_common]
+        # Flash-Next runs partly from the SSD there; no FP16 build exists for M1 and M2.
+        flash_next = [] if chip_tier == LEGACY_TIER else ["flash-next-bare-speed"]
+        return [qwen4_opt_s, qwen4_bare, qwen4_opt_q, *flash_next, *tail_common]
 
     if memory_gib < 192:
         if chip_tier == LEGACY_TIER:

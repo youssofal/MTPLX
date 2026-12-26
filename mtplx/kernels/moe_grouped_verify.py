@@ -821,6 +821,9 @@ def _block_contract_reason(block: Any, layer: Any = None, *, rows: int = 4) -> O
         return f"unsupported geometry/packing ({geom}, {packing}, rows={rows}, dtype={dtype})"
 
     routed = block.switch_mlp
+    stream = getattr(routed, "stream", None)
+    if stream is not None and not stream.serves_round(rows * geom.top_k):
+        return f"{rows} rows can pick more experts than the {stream.slots} this layer keeps in memory"
     if str(getattr(block.gate, "mode", "")) != "affine":
         return "gate is not affine quantized"
     for name, owner, allowed_modes in (
@@ -835,11 +838,12 @@ def _block_contract_reason(block: Any, layer: Any = None, *, rows: int = 4) -> O
         if getattr(owner, "bias", None) is not None:
             return f"{name} has an additive bias"
 
-    h, e, inter = geom.hidden, geom.num_experts, geom.inter
+    h, inter, routes = geom.hidden, geom.inter, geom.num_experts
+    e = routes if stream is None else stream.slots  # experts that lie in memory
     checks: list[tuple[str, Any, tuple[int, ...], Any]] = [
-        ("gate.weight", block.gate.weight, (e, h * packing.router_bits // 32), mx.uint32),
-        ("gate.scales", block.gate.scales, (e, h // packing.router_group), dtype),
-        ("gate.biases", block.gate.biases, (e, h // packing.router_group), dtype),
+        ("gate.weight", block.gate.weight, (routes, h * packing.router_bits // 32), mx.uint32),
+        ("gate.scales", block.gate.scales, (routes, h // packing.router_group), dtype),
+        ("gate.biases", block.gate.biases, (routes, h // packing.router_group), dtype),
     ]
     if packing.routed_mode == "lut4_lm":
         if getattr(routed, "gu_weight", None) is not None:
@@ -8111,9 +8115,13 @@ def forward(
     allow_staged_nax: bool = True,
     force_staged_nax: bool = False,
     allow_wide_fused_route: Optional[bool] = None,
+    likely_next: Optional[mx.array] = None,
     live_rows: Optional[mx.array] = None,
 ) -> mx.array:
     """Run an MoE block (plus optional hyper-connection residual write).
+
+    ``likely_next``: for a block with part of its experts on the SSD, what the next layer will
+    probably pick, by row and best first; the reader orders those behind this layer's own.
 
     ``live_rows``: an int32 for each row, 0 for one that does not count. It reads no experts and gets zero from
     them; every bit of the others stays. Where that is not served all rows are computed.
@@ -8135,6 +8143,10 @@ def forward(
     rows = int(x.size // geom.hidden)
     flat_x = x.reshape(rows, geom.hidden)
     silu_tbl, gate_tbl = _tables_for_context(dtype, context)
+    # Part of the experts on the SSD (mtplx.expert_stream): the kernels below get slots for expert
+    # numbers, so the picks are made in a launch of their own and only the exact kernels serve.
+    stream = getattr(block.switch_mlp, "stream", None)
+    allow_staged_nax = allow_staged_nax and stream is None
 
     router_pack = (block.gate.weight, block.gate.scales, block.gate.biases)
     rgu_pack, rdown_pack = _cached_routed_views(block, use_one_expert_view=use_one_expert_view)
@@ -8197,6 +8209,7 @@ def forward(
     # via indirect staged NAX below.
     if (
         down_mode == "auto"
+        and stream is None
         and not has_unfused_shared
         and not packing.has_lut4
         and _m27.persistent_moe_available(
@@ -8590,6 +8603,9 @@ def forward(
             col_tiles_gu=gu_col_tiles,
             col_tiles_dn=dn_col_tiles,
         )
+        if stream is not None:
+            jobs, expert_ids = stream.place(groups.unique_experts, expert_ids, likely_next)
+            groups = groups._replace(unique_experts=jobs)
         routed_h = grouped_routed_glu(
             flat_x,
             rgu_pack[0],
@@ -8674,7 +8690,7 @@ def forward(
 
         # Narrow widths M <= 3 in fused mode: fold per-row softmax + top-k directly into gate+up!
         groups: Optional[ExpertGroups] = None
-        if resolved == "fused" and can_fold_route(rows, geom.num_experts):
+        if resolved == "fused" and stream is None and can_fold_route(rows, geom.num_experts):
             routed_h, expert_ids, route_scores, shared_h, shared_factor = folded_route_glu_shared(
                 flat_x,
                 logits,
@@ -8704,6 +8720,9 @@ def forward(
                 norm_topk_prob=geom.norm_topk_prob,
                 live_rows=live_rows,
             )
+            if stream is not None:
+                jobs, expert_ids = stream.place(groups.unique_experts, expert_ids, likely_next)
+                groups = groups._replace(unique_experts=jobs)
             # Launch 3: coalesced paired routed gate/up + SwiGLU + appended shared expert TGs.
             routed_h, shared_h = grouped_routed_glu_shared(
                 flat_x,
@@ -8769,6 +8788,8 @@ def forward(
                 shared_group=packing.shared_group,
             )
 
+    if stream is not None:
+        out = stream.ran(out)
     if has_unfused_shared:
         shared_y = _stock_shared_fallback(block, x, context)
         if has_residual:
@@ -8782,6 +8803,16 @@ def forward(
 
     launch_cuts.engaged(CUT)
     return out if has_residual else out.reshape(*x.shape)
+
+
+def likely_picks(block: Any, x: mx.array) -> mx.array:
+    """The experts ``block`` would pick for ``x``, by row and best first: a guess for the SSD reader."""
+
+    geom, packing = geometry_of(block), packing_of(block)
+    router = (block.gate.weight, block.gate.scales, block.gate.biases)
+    logits, _shared = route_logits(x.reshape(-1, geom.hidden), router, packing=packing, geom=geom)
+    picks = route_tail_grouped(logits, None, None, top_k=geom.top_k, norm_topk_prob=geom.norm_topk_prob)[0]
+    return picks[:, ::-1]  # the kernel keeps its best pick last
 
 
 def _fwht32_pre_f32(x: mx.array, signs: Optional[mx.array]) -> mx.array:
@@ -8966,10 +8997,12 @@ def _in_steps(reference, block: Any, x: mx.array, hyper: Optional[mx.array], inj
         step = rows if nax_detect.nax_available() else one_read_group.ANY
     if rows <= step:
         return reference(block, x, hyper, inject)
-    parts = [
-        reference(block, *(a if a is None else a[:, first : first + step] for a in (x, hyper, inject)))
-        for first in range(0, rows, step)
-    ]
+    parts: list[mx.array] = []
+    for first in range(0, rows, step):
+        part = [a if a is None else a[:, first : first + step] for a in (x, hyper, inject)]
+        if parts:  # a layer that reads experts from the SSD hears one question at a time
+            part[0] = mx.depends(part[0], parts[-1])
+        parts.append(reference(block, *part))
     return mx.concatenate(parts, axis=1)
 
 
@@ -9392,10 +9425,14 @@ def install(
                 and getattr(block, "shared_expert", None) is not None
             )
 
+            streamed = getattr(block.switch_mlp, "stream", None) is not None
+
             def schedule(m: int) -> tuple:
-                return can_fold_route(m, geom.num_experts), _resolve_down_mode(down_mode, m, packing, geom, dtype, has_hc)
+                folded = can_fold_route(m, geom.num_experts) and not streamed
+                return folded, _resolve_down_mode(down_mode, m, packing, geom, dtype, has_hc)
 
             kind = (packing, geom, str(dtype), has_hc, has_unfused_shared, str(down_mode), tuple(contract_ok_rows))
+            kind += ("streamed",) * streamed
             verdicts = _Verdicts(passing_rows, staged_nax_rows, wide_fused_route_rows, (row_failures, snax_failures, wfr_failures))
             name = [len(layers_t), index, *map(str, kind)]
             for m in _widths_to_check(contract_ok_rows, schedule, kinds.get(kind), verdicts, name):

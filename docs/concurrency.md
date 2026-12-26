@@ -109,6 +109,11 @@ decode work. For end-to-end aggregate throughput, divide the sum of
 completion tokens by the time from the first submission to the last
 completion, including any time in the queue.
 
+## Qwen 3.8 Flash-Next on a 64 GB Mac
+
+That Mac reads part of the experts from the SSD, and chats are answered one after the other: a group
+picks more experts at once than it can hold, and each chat would push out the others'.
+
 ## Mistral 5 Nano
 
 Several chats write in turns: each writes one round, then the next one does.

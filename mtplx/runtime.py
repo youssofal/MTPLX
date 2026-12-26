@@ -14,6 +14,7 @@ import sys
 import weakref
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -2001,7 +2002,8 @@ def load(
             residual_tail_enabled,
             routed_glu_enabled,
         ) = qwen4_m4_stage3_flags()
-        if m4_stage3_enabled:
+        # Its kernels bind all of a layer's experts. Where some are on the SSD the grouped ones below serve every width.
+        if m4_stage3_enabled and getattr(model, "expert_stream", None) is None:
             qwen4_m4_stage3_report = install_qwen4_m4_stage3(
                 runtime,
                 routed_down_reduce_enabled=routed_reduce_enabled,
@@ -2099,6 +2101,8 @@ def load(
     from .kernels.prompt_rows import prove_at_load as _prove_prompt_rows
 
     _prove_prompt_rows(runtime.model)  # M1 and M2
+    if getattr(model, "expert_stream", None) is not None:
+        model.expert_stream.rehearse(False)
     return runtime
 
 
@@ -2187,7 +2191,9 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
                 bits = int(getattr(sw, "bits", 4) or 4)
                 if bits in (4, 8) and gs in (32, 64):
                     pack_factor = 32 // bits
-                    experts = int(gu_w.shape[0])
+                    # Kernels for a layer's slots are built for the whole count of its experts (mtplx.expert_stream_qwen4).
+                    slots = getattr(sw, "stream", None)
+                    experts = int(gu_w.shape[0]) if slots is None else slots.stream.table.experts
                     inter = int(gu_w.shape[1]) // 2
                     hidden = int(gu_w.shape[2]) * pack_factor
                     if hidden >= 256 and inter >= 64:
@@ -2642,7 +2648,14 @@ def _load_base_model(
                 "quantization": module_quantization,
                 "quantization_config": module_quantization,
             }
+        stream = _expert_stream_for(path, config)
+        if stream is not None:
+            model_class, args_class = model_classes
+            load_kwargs["get_model_classes"] = lambda config: (partial(model_class, expert_stream=stream), args_class)
         model, _loaded_config = load_model(path, **load_kwargs)
+        if stream is not None:
+            stream.fill()
+            stream.rehearse(True)  # until the kernel checks of this load, on invented rows, are through
         # In-tree models with SSD-resident sidecars (e.g. the qwen4_exp
         # n-gram table) finish wiring here — after weights, before serving.
         effective_ple_decision = (
@@ -2662,6 +2675,24 @@ def _load_base_model(
     model, tokenizer = mlx_lm_load(str(_mtp_alias_load_path(path, config)))
     _refuse_double_shifted_trunk_norms(model, config)
     return model, tokenizer
+
+
+def _expert_stream_for(path: Path, config: dict[str, Any]) -> Any | None:
+    """The reader of a Flash-Next pack this Mac cannot hold (``mtplx.expert_stream``), None when it can.
+
+    A Mac too small to run it at all is refused here, before any weight is read."""
+
+    from . import expert_stream
+    from .expert_stream_qwen4 import RoutedStream
+
+    shards = [shard for shard in sorted(path.glob("*.safetensors")) if shard.name != "ngram-table.safetensors"]
+    slots = expert_stream.slots_for_this_mac(config, shards)
+    if not slots:
+        return None
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    # One prompt can read more experts than such a Mac has memory: through the page cache
+    # they would push out everything else that lies there.
+    return expert_stream.open_stream(shards, slots, int(text["num_experts_per_tok"]), kind=RoutedStream, uncached=True)
 
 
 def _refuse_double_shifted_trunk_norms(model: Any, config: dict[str, Any]) -> None:

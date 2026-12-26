@@ -2048,6 +2048,30 @@ def down(
     return first if first is not None else ours()
 
 
+def product(x, row_map, weight, idx, *, experts: int, paired: bool, group_size, bits):
+    """One product of a prompt pass that takes its experts in groups (``mtplx.expert_stream_qwen4``).
+
+    The rows of a group are a few of the pass's, so MLX, which picks its way to multiply by rows an
+    expert, could take the other way here and round differently. These kernels keep the sorted way at
+    any number of rows. ``weight``: planes ``[places, N, K]``; ``idx``: the place of every sorted row,
+    below ``experts``. ``paired``: ``silu(gate) * up`` of a ``[gate | up]`` weight, over ``x[row_map]``.
+    """
+
+    w, scales, biases = weight
+    rows, path = int(idx.shape[0]), _path()
+    if path == "tensor_units":
+        return _launch(
+            x, row_map, w, scales, biases, idx, group_size=int(group_size), bits=int(bits), paired=paired,
+            tiling=plan(rows, experts, paired=paired, bits=int(bits)), _experts_override=experts,
+        )
+    if path == "simd":
+        return _launch_simd(
+            x, row_map, w, scales, biases, idx, group_size=int(group_size), bits=int(bits), paired=paired,
+            _experts_override=experts,
+        )
+    raise RuntimeError("Reading a prompt with experts on the SSD needs MLX's kernel headers; reinstall MTPLX")
+
+
 def _prefill_forward() -> bool:
     """A prefill chunk's eager forward: never a decode or verify round, never
     the body of a compiled step (whose trace cannot run the first-use check)."""

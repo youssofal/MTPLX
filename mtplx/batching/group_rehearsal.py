@@ -181,6 +181,8 @@ def _lane(state: Any) -> tuple[Any, Any, int, int, SamplerConfig] | None:
     driver = getattr(getattr(getattr(adapter, "scheduler", None), "hooks", None), "qwen4_driver", None)
     if driver is None or not driver._has_mtp():
         return None
+    if getattr(getattr(getattr(state, "runtime", None), "model", None), "expert_stream", None) is not None:
+        return None  # experts from the SSD: one chat at a time
     runner = qwen4_mtp.runner_of(driver)
     if runner.disabled:
         return None

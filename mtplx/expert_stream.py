@@ -1,16 +1,17 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Run Mistral 5 Nano on Macs that cannot hold all of its experts.
+"""Run Mistral 5 Nano and Flash-Next on Macs that cannot hold all of their experts.
 
-Nano's weights are nine tenths experts: 28 layers of 512, ten picked per token.
-A streamed model keeps some of them in memory, more in layers that spread their
-picks widely, and reads the rest from the pack's own files as they are picked. The expert kernels are the
-resident model's, handed slot numbers for expert numbers, so the answer is bit
-for bit the same.
+Their weights are nine tenths experts, 512 a layer, ten picked per token. A streamed
+model keeps some of them in memory, more in layers that spread their picks widely,
+and reads the rest from the pack's own files as they are picked. The expert kernels
+are the resident model's, handed slot numbers for expert numbers, so the answer is
+bit for bit the same.
 
-Decode (up to 32 rows): the layer routes before its attention, the reads run
-behind the attention, and the native service (``native/engine/expert_stream.mm``)
-answers inside the round's one command buffer. No Python runs per round.
+Decode (up to 32 rows): the native service (``native/engine/expert_stream.mm``) answers
+a layer's picks inside the round's one command buffer. No Python runs per round. Nano
+routes before its attention, so its reads run behind it; Flash-Next routes after its
+own (``mtplx.expert_stream_qwen4``).
 
 Prompts touch nearly every expert, so a wide pass goes through a layer's experts
 in groups. The reads start as soon as the picks are known and run behind the
@@ -42,16 +43,21 @@ from .kernels import nemochonk_moe as _moe
 from .rehearsal import spare
 
 PARTS = (("w1", "weight"), ("w1", "weight_scale"), ("w2", "weight"), ("w2", "weight_scale"))
+# A pack that stacks a layer's experts stores nine planes; the kernels read gate over up as one matrix.
+PLANES = (
+    ("gate_proj", "weight"), ("up_proj", "weight"), ("gate_proj", "scales"), ("up_proj", "scales"),
+    ("gate_proj", "biases"), ("up_proj", "biases"), ("down_proj", "weight"), ("down_proj", "scales"), ("down_proj", "biases"),
+)
 # How much of an expert's use count survives a round. Best of six on recorded
 # coding and prose answers at every slot count from 25% to 80%.
 KEEP = 0.98
-# How many of a row's picks are read early when a layer is only guessed, best first.
-NAMED = 6
 # Experts of one read of a wide prompt pass, how many such reads the stage holds, and
 # the most picks the GPU gets at once (8 KB of scratch each).
 GROUP = 32
 STAGE = 4
 _PICKS_AT_ONCE = 8192
+# From so many rows on, a pass needs nearly every expert of every layer.
+_NEARLY_ALL_ROWS = 2048
 # Rows of one step of a long prompt. The whole model takes twice as many on tensor units,
 # for the sake of its experts; here those are shared by the steps anyway.
 STEP = 2048
@@ -60,9 +66,11 @@ _PASS_BYTES = 512 << 20
 _PASS_ROW_BYTES = 128 << 10
 _MAX_PICKS = 320  # one turn of the native service
 _EXPERT = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
+_PLANE = re.compile(r"^language_model\.model\.layers\.(\d+)\.mlp\.switch_mlp\.(\w+)\.(weight|scales|biases)$")
 # How often one round of ordinary text uses each expert, [layer, expert]. All tiers
 # carry the same experts, so one table serves them.
 _USE_FILE = Path(__file__).parent / "data" / "nano_expert_use.npy"
+_USE_FILE_STACKED = Path(__file__).parent / "data" / "flash_next_expert_use.npy"
 
 
 class ExpertTable(NamedTuple):
@@ -75,28 +83,47 @@ class ExpertTable(NamedTuple):
     files: list[str]
     file_of: np.ndarray  # [layer, expert, part]
     offset_of: np.ndarray
+    slot_shapes: list[tuple[tuple[int, ...], Any]]  # one expert's share of each array a layer keeps, and its type
+    array_of: list[int]  # the array each part goes to
+    layout: tuple[int, int] = (0, 0)  # outputs and channels when a slot holds Nano's kernel layout
+    use_file: Path = _USE_FILE
 
     @property
     def expert_bytes(self) -> int:
         return sum(self.part_bytes)
 
 
-def read_table(shards: list[Path]) -> ExpertTable:
-    """Read the safetensors headers of ``shards``; no weight is touched."""
+def _headers(shards: list[Path]) -> Iterator[tuple[int, int, dict[str, Any]]]:
+    """Every shard's number, where its weights begin, and its safetensors header; no weight is touched."""
 
-    found: dict[tuple[int, int, int], tuple[int, int, int, tuple[int, ...]]] = {}
     for number, shard in enumerate(shards):
         with open(shard, "rb") as handle:
             length = struct.unpack("<Q", handle.read(8))[0]
-            header = json.loads(handle.read(length))
+            yield number, 8 + length, json.loads(handle.read(length))
+
+
+def read_table(shards: list[Path]) -> ExpertTable:
+    """The table of a pack that stores its experts one by one, or stacks each layer's."""
+
+    found: dict[tuple[int, int, int], tuple[int, int, int, tuple[int, ...]]] = {}
+    planes: dict[tuple[int, int], tuple[int, int, int, tuple[int, ...], str]] = {}
+    for number, start, header in _headers(shards):
         for key, row in header.items():
             match = _EXPERT.match(key)
+            plane = None if match else _PLANE.match(key)
+            if plane:
+                begin, end = row["data_offsets"]
+                planes[int(plane[1]), PLANES.index((plane[2], plane[3]))] = (
+                    number, start + begin, end - begin, tuple(row["shape"]), row["dtype"]
+                )
             if match:
                 part = PARTS.index((match[3], match[4]))
                 begin, end = row["data_offsets"]
                 found[int(match[1]), int(match[2]), part] = (
-                    number, 8 + length + begin, end - begin, tuple(row["shape"])
+                    number, start + begin, end - begin, tuple(row["shape"])
                 )
+    if planes:
+        return _stacked_table(shards, planes)
     layers = sorted({layer for layer, _expert, _part in found})
     experts = 1 + max((expert for _layer, expert, _part in found), default=-1)
     if len(found) != len(layers) * experts * len(PARTS) or not layers:
@@ -108,17 +135,56 @@ def read_table(shards: list[Path]) -> ExpertTable:
         [[[found[layer, e, p][:2] for p in range(len(PARTS))] for e in range(experts)] for layer in layers],
         dtype=np.int64,
     )
+    # The reader stores an expert as ``moe_gpu_layout`` does at load, or in the
+    # pack's own order when the kernels have no layout for its size.
+    inner, outer = (int(v) for v in (first[2][3][0], first[0][3][0]))
+    if outer % 1024 == 0 and inner % 256 == 0:
+        layout = (inner, outer)
+        shapes = [
+            (outer, inner // 32, 4), (outer, inner // 32), (inner // 256, outer, 32), (inner // 256, outer // 32, 256),
+        ]
+    else:
+        layout = (0, 0)
+        shapes = [(rows, last // 4 if leaf == "weight" else last)
+                  for (rows, last), (_proj, leaf) in zip((row[3] for row in first), PARTS)]
     return ExpertTable(
         layers, experts, [row[2] for row in first], [row[3] for row in first],
         [str(shard) for shard in shards], where[..., 0].astype(np.int32), where[..., 1],
+        [(shape, mx.uint32 if leaf == "weight" else mx.uint8) for shape, (_proj, leaf) in zip(shapes, PARTS)],
+        list(range(len(PARTS))), layout,
+    )
+
+
+def _stacked_table(shards: list[Path], planes: dict[tuple[int, int], tuple]) -> ExpertTable:
+    """Of a pack with one ``[experts, rows, columns]`` tensor a plane and layer."""
+
+    layers = sorted({layer for layer, _plane in planes})
+    first = [planes.get((layers[0], plane)) for plane in range(len(PLANES))]
+    if len(planes) != len(layers) * len(PLANES) or None in first:
+        raise ValueError("This pack does not hold gate, up and down experts in quantized planes, so they cannot be streamed")
+    if any(planes[key][2:] != first[key[1]][2:] for key in planes):
+        raise ValueError("The experts of this pack differ in size, so they cannot be streamed")
+    experts = first[0][3][0]
+    part_bytes = [size // experts for _file, _at, size, _shape, _dtype in first]
+    ranks = np.arange(experts, dtype=np.int64)[:, None]
+    file_of = np.array([[planes[layer, p][0] for p in range(len(PLANES))] for layer in layers], np.int32)
+    offset_of = np.array([[planes[layer, p][1] for p in range(len(PLANES))] for layer in layers], np.int64)
+    dtypes = {"U32": mx.uint32, "BF16": mx.bfloat16, "F16": mx.float16}
+    gate, down = first[0::2][:3], first[6:]
+    return ExpertTable(
+        layers, experts, part_bytes, [row[3][1:] for row in first], [str(shard) for shard in shards],
+        np.repeat(file_of[:, None], experts, 1), offset_of[:, None] + ranks * np.array(part_bytes, np.int64),
+        [((2 * shape[1], shape[2]), dtypes[dtype]) for _f, _a, _s, shape, dtype in gate]
+        + [(shape[1:], dtypes[dtype]) for _f, _a, _s, shape, dtype in down],
+        [0, 0, 1, 1, 2, 2, 3, 4, 5], use_file=_USE_FILE_STACKED,
     )
 
 
 def is_trunk_expert(key: str) -> bool:
-    return _EXPERT.match(key) is not None
+    return _EXPERT.match(key) is not None or _PLANE.match(key) is not None
 
 
-def share_slots(average: int) -> list[int]:
+def share_slots(average: int, use_file: Path = _USE_FILE) -> list[int]:
     """Slots for every layer, ``average`` in the mean.
 
     Some layers send most text to the same hundred experts, others spread it over
@@ -127,7 +193,7 @@ def share_slots(average: int) -> list[int]:
     experts in memory, and more than half with three quarters of them.
     """
 
-    use = -np.sort(-np.load(_USE_FILE).astype(np.float32), axis=1)
+    use = -np.sort(-np.load(use_file).astype(np.float32), axis=1)
     floor = min(average, max(96, average // 2))
     rest = use[:, floor:]
     given = np.zeros(rest.size, bool)
@@ -153,6 +219,7 @@ class _Read(NamedTuple):
     places: np.ndarray
     arrays: tuple  # the layer's own or the stage
     after: Optional[int]  # the read whose output frees the places, 0: the experts that leave
+    begun: bool = False  # by the layer before, which guessed them
 
 
 def _cut(names: np.ndarray, counts: np.ndarray, pieces: int) -> deque[np.ndarray]:
@@ -166,26 +233,24 @@ def _cut(names: np.ndarray, counts: np.ndarray, pieces: int) -> deque[np.ndarray
 class ExpertStream:
     """The streamed experts of one loaded model."""
 
+    # Reads a wide pass begins for the next layer behind its own. Only for a model that routes after
+    # its attention, during which the SSD would stand still.
+    reads_ahead = 0
+    # Whether the service stays awake between a round's layers: nothing hides the answers of such a model.
+    awake = False
+    # How many of a row's picks are read early when a layer is only guessed, best first.
+    named = 6
+    # The most words a round checks at once when the answer copies a passage.
+    copied_words = 24
+
     def __init__(self, table: ExpertTable, slots: Sequence[int], *, uncached: bool, row_picks: int = 10) -> None:
         native = _engine.native_module()
         self.table, self.slots = table, [int(count) for count in slots]
-        # The reader stores an expert as ``moe_gpu_layout`` does at load, or in the
-        # pack's own order when the kernels have no layout for its size.
-        inner, outer = (int(v) for v in (table.part_shapes[2][0], table.part_shapes[0][0]))
-        if outer % 1024 == 0 and inner % 256 == 0:
-            layout = (inner, outer)
-            shapes = [
-                (outer, inner // 32, 4), (outer, inner // 32), (inner // 256, outer, 32), (inner // 256, outer // 32, 256),
-            ]
-        else:
-            layout = (0, 0)
-            shapes = [(rows, last // 4 if leaf == "weight" else last)
-                      for (rows, last), (_proj, leaf) in zip(table.part_shapes, PARTS)]
         self.arrays = [
-            mx.zeros((count, *shape), dtype=mx.uint32 if leaf == "weight" else mx.uint8)
-            for count in (*self.slots, GROUP * STAGE) for shape, (_proj, leaf) in zip(shapes, PARTS)
+            mx.zeros((count, *shape), dtype=dtype)
+            for count in (*self.slots, GROUP * (STAGE + self.reads_ahead)) for shape, dtype in table.slot_shapes
         ]
-        self.stage = tuple(self.arrays[-len(PARTS) :])
+        self.stage = tuple(self.arrays[-len(table.slot_shapes) :])
         # What a layer that names no experts ahead says. One array for all, so a recorded round
         # meets it as an input and not as a constant of its own.
         self.nobody = mx.full((_MAX_PICKS,), -1, mx.int32)
@@ -194,13 +259,15 @@ class ExpertStream:
         # What the layers of the last pass gave out. Not a compiled round's: MLX traces that once
         # and runs it often, and the round after it cannot start before the host has read it.
         self.running: list[mx.array] = []
+        # A layer and its experts that are being read onto the stage's last places before it picked any.
+        self.coming: Optional[tuple["LayerExperts", np.ndarray]] = None
         self.rehearsing = False
         spare(self)
         mx.eval(self.arrays, self.nobody)
         self.bank = native.ExpertBank(
-            len(table.sublayers), table.experts, table.part_bytes, table.files,
+            len(table.sublayers), table.experts, table.part_bytes, table.array_of, table.files,
             table.file_of.ravel().tolist(), table.offset_of.ravel().tolist(),
-            self.arrays, *layout, uncached, KEEP, row_picks, min(NAMED, row_picks),
+            self.arrays, *table.layout, uncached, KEEP, row_picks, min(self.named, row_picks), self.awake,
         )
 
     @property
@@ -210,9 +277,10 @@ class ExpertStream:
     def fill(self) -> None:
         """Load the experts most text uses, so the first answer does not start cold."""
 
-        use = np.load(_USE_FILE).astype(np.float32) / (1 - KEEP)
+        use = np.load(self.table.use_file).astype(np.float32) / (1 - KEEP)
         for layer, row in enumerate(use):
-            chosen = np.argsort(row, kind="stable")[-self.slots[layer] :]
+            # In their own order: in a layer with room for all, expert e then lies in slot e.
+            chosen = np.sort(np.argsort(row, kind="stable")[-self.slots[layer] :])
             for start in range(0, len(chosen), GROUP):
                 group = chosen[start : start + GROUP]
                 self.bank.load(layer, group.tolist(), row[group].tolist(), [])
@@ -231,6 +299,9 @@ class ExpertStream:
             raise RuntimeError(why)
         running, self.running = self.running, []
         mx.eval(running)
+        if self.coming is not None:  # the last prompt was given up between two layers
+            self.bank.await_(self.coming[0].index, self.coming[1].tolist())
+            self.coming = None
 
     def prompt_rows(self) -> int:
         """How much of a long prompt the model is given at once, memory permitting; 0: the usual chunk.
@@ -259,8 +330,16 @@ class ExpertStream:
 
         return _PASS_BYTES + rows * _PASS_ROW_BYTES
 
+    share = staticmethod(share_slots)
+
     def layer(self, sublayer: int) -> "LayerExperts":
         return LayerExperts(self, self.table.sublayers.index(sublayer))
+
+    def own(self, index: int) -> tuple[mx.array, ...]:
+        """The slot arrays of the ``index``-th routed layer."""
+
+        kinds = len(self.table.slot_shapes)
+        return tuple(self.arrays[kinds * index : kinds * (index + 1)])
 
     def report(self) -> dict[str, Any]:
         stats = dict(self.bank.stats())
@@ -289,9 +368,11 @@ class LayerExperts:
         # How the next routed layer would route from a given state (set by the model).
         self.guess_next: Optional[Any] = None
         self.is_last = index + 1 == len(stream.slots)
+        # The next layer that lacks experts, where a wide pass reads them ahead (``reads_ahead``).
+        self.follower: Optional["LayerExperts"] = None
         # Steps of a prompt that wait to go through the experts together; None: each on its own.
         self.waiting: Optional[list[tuple]] = None
-        self.own = tuple(stream.arrays[4 * index : 4 * index + 4])
+        self.own = stream.own(index)
 
     def begin(self, route: tuple, streams: Optional[mx.array] = None) -> Ahead:
         """``streams``: the state in front of this layer. The next routed layer names most
@@ -341,7 +422,7 @@ class LayerExperts:
         if ahead.ids.shape[0] <= 32:
             mx.async_eval(z, *after)
             return self._split_rows(z, ahead, norm, eps, output_signs, settings)
-        picks = self._wide([(z, *after)], ahead, settings)
+        picks = self._in_rows([(z, *after)], ahead.ids, ahead.order, settings)
         return _moe.moe_weighted_sum_rmsnorm(picks, ahead.weights, norm, eps=eps, output_signs=output_signs)
 
     @contextmanager
@@ -362,7 +443,7 @@ class LayerExperts:
 
         ids, order = self._sorted(mx.concatenate([step[1].ids for step in steps]))
         fronts = [(step[0], *step[2]) for step in steps]
-        picks, start = self._wide(fronts, Ahead(ids, None, None, None, order, False), steps[0][-1]), 0
+        picks, start = self._in_rows(fronts, ids, order, steps[0][-1]), 0
         for z, ahead, _after, later, norm, eps, output_signs, _settings in steps:
             end = start + z.shape[0]
             later.set(out := _moe.moe_weighted_sum_rmsnorm(
@@ -373,9 +454,11 @@ class LayerExperts:
     def _sorted(self, ids: mx.array) -> tuple[mx.array, mx.array]:
         """A wide pass's picks and their order by expert: the reads need no more than this."""
 
-        if self.stream.rehearsing:
-            here = np.flatnonzero(np.array(self.stream.bank.resident(self.index)) >= 0)
-            ids = mx.array(here[np.array(ids) % len(here)], dtype=ids.dtype)
+        if self.stream.rehearsing:  # as the native service answers then: whatever lies in slot `expert % slots`
+            slot_of, picked = np.array(self.stream.bank.resident(self.index)), np.array(ids)
+            here = np.flatnonzero(slot_of >= 0)
+            lies_in = here[np.argsort(slot_of[here])]
+            ids = mx.array(np.where(slot_of[picked] >= 0, picked, lies_in[picked % len(here)]), dtype=ids.dtype)
         order = mx.argsort(ids.reshape(-1).astype(mx.uint32)).astype(mx.uint32)
         mx.async_eval(ids, order)
         return ids, order
@@ -410,19 +493,27 @@ class LayerExperts:
         mx.eval(out[-1])
         return mx.concatenate(out)
 
-    def _wide(self, fronts: list[tuple[mx.array, ...]], ahead: Ahead, settings: dict) -> mx.array:
-        """Every pick's output ``[rows, top_k, 768]``, one group of experts at a time.
+    def _in_rows(self, fronts: list[tuple[mx.array, ...]], ids: mx.array, order: mx.array, settings: dict) -> mx.array:
+        """Every pick's output, ``[rows, top_k, 768]``."""
+
+        out, back = self._wide(fronts, ids, order, settings)
+        return out[back].reshape(*ids.shape, -1)
+
+    def _wide(
+        self, fronts: list[tuple[mx.array, ...]], ids: mx.array, order: mx.array, settings: Any
+    ) -> tuple[mx.array, mx.array]:
+        """Every pick's output, one group of experts at a time, and where each pick's lies.
 
         ``fronts``: what each step computes ahead of its experts, their input first.
         A group keeps each of its experts' whole pick list in the resident
         kernel's order, so every tile is the tile the resident model runs.
         """
 
-        stream, bank, rows, top_k = self.stream, self.stream.bank, *ahead.ids.shape
+        stream, bank, rows, top_k = self.stream, self.stream.bank, *ids.shape
         mx.async_eval(*fronts[0])
         mx.eval(stream.on_stage)
-        order = np.array(ahead.order)
-        by_expert = np.array(ahead.ids).reshape(-1)[order]
+        order = np.array(order)
+        by_expert = np.array(ids).reshape(-1)[order]
         counts = np.bincount(by_expert, minlength=stream.table.experts)
         first = np.cumsum(counts) - counts
         turns = rows // 2
@@ -434,15 +525,25 @@ class LayerExperts:
         used = (experts.tolist(), ((average + recent) / 2)[experts].tolist(), turns)
         score = np.array(bank.note(self.index, *(([], [], 0) if stream.rehearsing else used)))
         slot_of = np.array(bank.resident(self.index))
+        owner, coming = stream.coming or (None, None)
+        early = coming if owner is self else np.empty(0, np.int64)
+        stream.coming = None
 
         here, picked, stay = slot_of >= 0, counts > 0, np.zeros(len(counts), bool)
-        best = np.argsort(np.where(here | picked, -score, np.inf), kind="stable")
+        absent = ~here
+        absent[early] = False  # they lie on the stage and leave after this pass
+        best = np.argsort(np.where(here | (picked & absent), -score, np.inf), kind="stable")
         stay[best[: self.slots]] = True
-        new, visiting = (best[(picked & ~here & which)[best]] for which in (stay, ~stay))
+        new, visiting = (best[(picked & absent & which)[best]] for which in (stay, ~stay))
         leaving, staying = (np.flatnonzero(picked & here & which) for which in (~stay, stay))
         # A slot is free now, or once the GPU has run the experts that leave.
         free = np.setdiff1d(np.arange(self.slots), slot_of[here & (stay | picked)])
         reads: deque[_Read] = deque()
+        for i in range(0, len(early), GROUP):
+            names, places = early[i : i + GROUP], GROUP * STAGE + np.arange(i, min(i + GROUP, len(early)))
+            if picked[names].any():
+                reads.append(_Read(names[picked[names]], places[picked[names]], stream.stage, None, True))
+        begun = len(reads)
         for i in range(0, min(len(new), len(free)), GROUP):
             names = new[: len(free)][i : i + GROUP]
             reads.append(_Read(names, free[i : i + len(names)], self.own, None))
@@ -468,7 +569,8 @@ class LayerExperts:
                         return
                     mx.eval(outputs[after])
                 read = reads.popleft()
-                bank.fetch(self.index, read.names.tolist(), read.places.tolist(), read.arrays is stream.stage)
+                if not read.begun:
+                    bank.fetch(self.index, read.names.tolist(), read.places.tolist(), read.arrays is stream.stage)
                 ordered.append(read)
 
         def run(names: np.ndarray, places: np.ndarray, arrays: tuple) -> mx.array:
@@ -478,9 +580,7 @@ class LayerExperts:
             picks = np.concatenate([order[first[e] : first[e] + counts[e]] for e in names])
             offsets = np.zeros(arrays[0].shape[0] + 1, np.uint32)
             offsets[places + 1] = counts[names]
-            parts.append(self._group(
-                z, picks // top_k, np.cumsum(offsets, dtype=np.uint32), arrays, settings
-            ))
+            parts.append(self._group(z, picks, top_k, np.cumsum(offsets, dtype=np.uint32), arrays, settings))
             mx.async_eval(parts[-1])
             ran.append(picks)
             return parts[-1]
@@ -493,11 +593,21 @@ class LayerExperts:
             mx.eval(front)  # no more than two steps' working memory
         z = mx.concatenate([front[0] for front in fronts])
         outputs.append(run(leaving, slot_of[leaving], self.own) if len(leaving) else None)
-        while pieces or reads or ordered:
+        handed_on = False
+        while pieces or reads or ordered or not handed_on:
             if pieces:
                 names = pieces.popleft()
                 run(names, slot_of[names], self.own)
             start_reads(wait=True)
+            if not handed_on and not reads and len(outputs) > begun:
+                # All of this layer's reads are ordered: the SSD goes on to the next one's, and so do the
+                # stage's last places, once what lay there has arrived, picked or not, and has been used.
+                if begun:
+                    mx.eval(outputs[begun])
+                bank.await_(self.index, early.tolist())
+                if self.follower is not None and rows >= _NEARLY_ALL_ROWS and not stream.rehearsing:
+                    stream.coming = (self.follower, self.follower.read_ahead())
+                handed_on = True
             if ordered:
                 read = ordered.popleft()
                 bank.await_(self.index, read.names.tolist())
@@ -508,14 +618,25 @@ class LayerExperts:
             stream.on_stage = ()
         back = np.empty(rows * top_k, np.uint32)
         back[np.concatenate(ran)] = np.arange(rows * top_k, dtype=np.uint32)
-        return mx.concatenate(parts)[mx.array(back)].reshape(rows, top_k, -1)
+        return mx.concatenate(parts), mx.array(back)
 
-    def _group(self, z, rows: np.ndarray, offsets: np.ndarray, arrays: tuple, settings: dict) -> mx.array:
-        """Outputs of picks sorted by their expert's place in ``arrays``. ``rows``: the input row of each."""
+    def read_ahead(self) -> np.ndarray:
+        """Begin to read experts this layer lacks and will most likely need, before it has picked."""
 
-        count = len(rows)
+        bank = self.stream.bank
+        lacking = np.flatnonzero(np.array(bank.resident(self.index)) < 0)
+        score = np.array(bank.note(self.index, [], [], 0))
+        # Its most used ones may move into its slots after this pass: those it orders itself.
+        likely = lacking[np.argsort(-score[lacking], kind="stable")][GROUP : GROUP * (1 + self.stream.reads_ahead)]
+        bank.fetch(self.index, likely.tolist(), list(range(GROUP * STAGE, GROUP * STAGE + len(likely))), True)
+        return likely
+
+    def _group(self, z, picks: np.ndarray, top_k: int, offsets: np.ndarray, arrays: tuple, settings: dict) -> mx.array:
+        """Outputs of ``picks``, sorted by their expert's place in ``arrays``; pick ``p`` is of row ``p // top_k``."""
+
+        count = len(picks)
         plan = _moe.PromptPlan(
-            mx.array(np.pad(rows, (0, 16)).astype(np.uint32)), mx.arange(count, dtype=mx.uint32),
+            mx.array(np.pad(picks // top_k, (0, 16)).astype(np.uint32)), mx.arange(count, dtype=mx.uint32),
             _moe.moe_prompt_tiles(mx.array(offsets), arrays[0].shape[0], count),
         )
         return _moe.moe_prompt_experts(z, *arrays, plan, **settings)
@@ -528,9 +649,9 @@ def slots_for_this_mac(config: dict, shards: list[Path]) -> Optional[int]:
     """
 
     from .errors import ModelTooLargeError
-    from .memory_plan import nano_placement
+    from .memory_plan import expert_placement
 
-    placement = nano_placement(config, sum(shard.stat().st_size for shard in shards))
+    placement = expert_placement(config, sum(shard.stat().st_size for shard in shards))
     if placement is None or placement.mode == "memory":
         return None
     if placement.mode == "refuse":
@@ -538,9 +659,14 @@ def slots_for_this_mac(config: dict, shards: list[Path]) -> Optional[int]:
     return placement.slots
 
 
-def open_stream(shards: list[Path], slots: int, row_picks: int) -> ExpertStream:
+def open_stream(
+    shards: list[Path], slots: int, row_picks: int, *, kind: type[ExpertStream] = ExpertStream, uncached: bool = False
+) -> ExpertStream:
+    """``uncached``: read around the page cache, whatever the Mac's size."""
+
     from .memory_plan import GIB, effective_planning_ram_bytes
 
     # A Mac this small has no room for a second copy of the experts in the page cache.
-    uncached = (effective_planning_ram_bytes() or 0) <= 48 * GIB
-    return ExpertStream(read_table(shards), share_slots(slots), uncached=uncached, row_picks=row_picks)
+    uncached = uncached or (effective_planning_ram_bytes() or 0) <= 48 * GIB
+    table = read_table(shards)
+    return kind(table, kind.share(slots, table.use_file), uncached=uncached, row_picks=row_picks)

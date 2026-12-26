@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HYGIENE_SCAN = ROOT / "scripts" / "hygiene_scan.sh"
@@ -49,12 +50,13 @@ def test_hygiene_scan_flags_public_model_residue(tmp_path: Path) -> None:
     assert "Private workspace residue found" in result.stdout
 
 
-def test_hygiene_scan_allows_pinned_nano_expert_table_and_blocks_tampered(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["nano_expert_use.npy", "flash_next_expert_use.npy"])
+def test_hygiene_scan_allows_the_pinned_expert_tables_and_blocks_tampered(tmp_path: Path, name: str) -> None:
     _init_repo(tmp_path)
     data_dir = tmp_path / "mtplx" / "data"
     data_dir.mkdir(parents=True)
-    table = data_dir / "nano_expert_use.npy"
-    table.write_bytes((ROOT / "mtplx" / "data" / "nano_expert_use.npy").read_bytes())
+    table = data_dir / name
+    table.write_bytes((ROOT / "mtplx" / "data" / name).read_bytes())
 
     clean = _run_hygiene(tmp_path)
     assert clean.returncode == 0, clean.stdout

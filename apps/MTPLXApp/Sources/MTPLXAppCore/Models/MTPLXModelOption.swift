@@ -186,7 +186,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
     /// to about what percent of its full speed it reaches there, from the
     /// smallest Mac that runs it to the first that holds all of it (100). nil
     /// when the pack has no streamed form. The engine decides the same way
-    /// (`nano_placement` in mtplx/memory_plan.py). Mirrors
+    /// (`expert_placement` in mtplx/memory_plan.py). Mirrors
     /// CatalogModel.streamed_speed.
     public var streamedSpeed: [Int: Int]?
     /// Which Mac tiers the model is recommended for. Drives the green
@@ -2628,6 +2628,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             // Weights 72.6 GB + MTP 1.7 GB resident (n-gram on SSD) plus
             // KV/working headroom at the default profile.
             peakMemoryGiB: 78.0,
+            streamedSpeed: [64: 40, 96: 100],
             recommendedFor: [.modernApple]
         ),
         MTPLXModelOption(
@@ -3462,9 +3463,10 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             return [qwen4Speed, qwen4Bare] + tail
         }
         if hardware.unifiedMemoryGiB < 96 {
-            return [qwen4Speed, qwen4Bare, qwen4Quality] + tail
+            // Flash-Next runs partly from the SSD there; no FP16 build exists for M1 and M2.
+            return [qwen4Speed, qwen4Bare, qwen4Quality] + (legacy ? [] : ["flash-next-bare-speed"]) + tail
         }
-        // Flash-Next joins on M3 and later from 96 GiB; no FP16 build exists.
+        // From 96 GiB Flash-Next sits further up, on M3 and later.
         guard !legacy else {
             return qwen4Lead + tail
         }

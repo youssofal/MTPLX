@@ -5222,18 +5222,18 @@ def _resident_floor_margin_bytes(total_ram_bytes: int | None) -> int:
     return int(max(2 * 1024**3, total_ram_bytes // 32))
 
 
-def _nano_floor_bytes(nano: Any) -> int:
-    """What Mistral 5 Nano keeps in memory, with the working margin of the Mac it runs as.
+def _streamed_floor_bytes(placement: Any) -> int:
+    """What a pack of streamable experts keeps in memory, with the working margin of the Mac it runs as.
 
     A limit runs the pack as the Mac does that gives it by itself
-    (``memory_plan.nano_placement``), so the margin is that Mac's too: the 6 GiB
+    (``memory_plan.expert_placement``), so the margin is that Mac's too: the 6 GiB
     of a 128 GB Mac refused 36 GiB, with which a 48 GB Mac loads the same pack.
     """
     ram_bytes, _ = _detect_total_ram_bytes_for_metal_caps()
     limit = _explicit_memory_limit_bytes()
     if limit and ram_bytes:
         ram_bytes = min(ram_bytes, limit * 4 // 3)
-    return nano.resident_bytes + _resident_floor_margin_bytes(ram_bytes)
+    return placement.resident_bytes + _resident_floor_margin_bytes(ram_bytes)
 
 
 def _apply_metal_memory_caps(
@@ -6038,6 +6038,8 @@ class ServerState:
             else None
         )
         self.rate_limiter = _RateLimiter(args.rate_limit)
+        from mtplx.engine_session import expert_placement_of
+
         startup_backend = descriptor_for_backend_id(getattr(args, "backend_id", None))
         minimum_resident_bytes = None
         resident_floor_label = "The model"
@@ -6048,7 +6050,7 @@ class ServerState:
 
             minimum_resident_bytes = LAGUNA_S_2_1_MIN_RESIDENT_BYTES
             resident_floor_label = "Laguna-S-2.1"
-        elif _served_model_type_is_qwen4_exp(args):
+        elif _served_model_type_is_qwen4_exp(args) and expert_placement_of(getattr(args, "model", None)) is None:
             # The default wired cap (60% of RAM) sits BELOW this family's
             # working set: on a 128G M5 Max the cap landed at ~82G against a
             # ~99G resident set (the n-gram table was then resident) and
@@ -6072,18 +6074,17 @@ class ServerState:
             except OSError:
                 minimum_resident_bytes = None
         else:
-            from mtplx.engine_session import nano_placement_of
             from mtplx.errors import ModelTooLargeError
 
-            nano = nano_placement_of(getattr(args, "model", None))
-            if nano is not None and nano.mode == "refuse":
-                raise ModelTooLargeError(nano.describe())
-            if nano is not None:
-                # The default wired cap (60% of RAM) is below what this family
-                # keeps in memory on a 96 GB Mac and on every smaller one that
+            placement = expert_placement_of(getattr(args, "model", None))
+            if placement is not None and placement.mode == "refuse":
+                raise ModelTooLargeError(placement.describe())
+            if placement is not None:
+                # The default wired cap (60% of RAM) is below what these models
+                # keep in memory on a 96 GB Mac and on every smaller one that
                 # streams: macOS would take back experts the GPU is about to read.
-                minimum_resident_bytes = _nano_floor_bytes(nano)
-                resident_floor_label = "Mistral 5 Nano"
+                minimum_resident_bytes = _streamed_floor_bytes(placement)
+                resident_floor_label = placement.name
         self.metal_memory_caps = _apply_metal_memory_caps(
             minimum_resident_bytes=minimum_resident_bytes,
         )
@@ -6221,9 +6222,7 @@ class ServerState:
             "      This is the long step; MTPLX is mapping the model into MLX."
         )
         _startup_line("      Model load in progress (this may take a minute).")
-        from mtplx.engine_session import nano_placement_of
-
-        _placement = nano_placement_of(args.model)
+        _placement = expert_placement_of(args.model)
         if _placement is not None and _placement.mode == "stream":
             _startup_line("[5/6] " + _placement.describe())
         load_heartbeat = _startup_heartbeat("Model still loading")
@@ -7160,6 +7159,8 @@ class ServerState:
                 f"compute_mode={self.v3_scheduler.config.compute_mode.wire_name} "
                 f"kv_layout={self.v3_scheduler.config.kv_layout.wire_name}"
             )
+            if getattr(getattr(self.runtime, "model", None), "expert_stream", None) is not None:
+                _startup_line("[5/6] Chats: one at a time (this Mac reads the experts from the SSD)")
         self.last_metrics: list[dict[str, Any]] = []
         # Bumped whenever a row of last_metrics is added or updated in place
         # (_note_metrics_rows_changed): a metrics stream opened with
@@ -37744,6 +37745,9 @@ class _Qwen4ConcurrencyGate:
         if not _qwen4_concurrent_batch_enabled():
             return False
         if int(getattr(adapter, "max_lanes", 1) or 1) <= 1:
+            return False
+        if getattr(getattr(getattr(state, "runtime", None), "model", None), "expert_stream", None) is not None:
+            # A group picks more experts at once than a small Mac holds, and each chat's push out the others'.
             return False
         obs = kwargs.get("request_observability") or {}
         splice = kwargs.get("vision_splice")

@@ -36,7 +36,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 GIB = 1024**3
 
@@ -778,25 +778,48 @@ def _nemochonk_geometry(config: dict | None) -> dict[str, int | bool] | None:
     }
 
 
-# -- Mistral 5 Nano on Macs that cannot hold its experts ----------------------
+# -- Packs that keep part of their experts on the SSD -------------------------
 
-# Fewest experts a layer may keep in memory on average, of 512. With a quarter of
-# them one round already waits for about 80 reads.
-NANO_MIN_SLOTS = 125
 # Room for the conversation comes before slots: this many tokens per GiB of
 # engine budget (about 200K on a 64 GB Mac, 110K on a 36 GB Mac).
-NANO_STREAM_TOKENS_PER_GIB = 4096
-_MAC_MEMORY_GIB = (16, 18, 24, 32, 36, 48, 64, 96, 128)
-# (experts per layer in memory, of 512; percent of the speed with all of them there).
-# An M5 Max held to 36, 48 and 64 GB wrote 30, 49 and 54 tokens a second with Bare Speed against 72
-# (26 Dec 2026, hot). The other packs lie between, by the reads their recorded picks cause. A slower
-# chip waits for the SSD in a smaller part of its round and comes nearer to its full speed.
-_NANO_SPEED = ((128, 40), (164, 45), (187, 50), (230, 60), (264, 65), (321, 70), (399, 75), (512, 100))
+STREAM_TOKENS_PER_GIB = 4096
+_MAC_MEMORY_GIB = (16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256)
+
+
+class _StreamedFamily(NamedTuple):
+    """What streaming a family's experts was measured to do."""
+
+    # Fewest experts a layer may keep in memory on average, of 512.
+    fewest: int
+    # (experts per layer in memory; percent of the speed with all of them there).
+    speed: tuple[tuple[int, int], ...]
+    # Whether the engine may take everything outside the system reserve where that holds the whole
+    # model (``engine_envelope_bytes``): a 96 GB Mac runs Flash-Next that way.
+    heavy: bool = False
+    # Room for the conversation, in tokens per GiB of engine budget, and what a prompt pass holds beyond
+    # the plan's flat reserve.
+    tokens_per_gib: int = STREAM_TOKENS_PER_GIB
+    pass_bytes: int = 0
+
+
+# Nano: with a quarter of its experts one round already waits for about 80 reads. An M5 Max held to
+# 36, 48 and 64 GB wrote 30, 49 and 54 tokens a second with Bare Speed against 72 (26 Dec 2026, hot).
+# The other packs lie between, by the reads their recorded picks cause. A slower chip waits for the
+# SSD in a smaller part of its round and comes nearer to its full speed.
+_NANO_STREAMED = _StreamedFamily(125, (
+    (128, 40), (164, 45), (187, 50), (230, 60), (264, 65), (321, 70), (399, 75), (512, 100),
+))
+# Flash-Next on a 64 GB Mac: conversations up to 128K. A pass keeps 0.6 GiB of experts on their way through,
+# and the admission gives way at 97% of the budget.
+_FLASH_NEXT_STREAMED = _StreamedFamily(
+    230, ((230, 35), (258, 40), (512, 100)), heavy=True, tokens_per_gib=2731, pass_bytes=2 * GIB)
+# Its other packs, which nobody has measured from the SSD: all of it in memory, or refused.
+_FLASH_NEXT_WHOLE = _StreamedFamily(512, ((512, 100),), heavy=True)
 
 
 @dataclass(frozen=True)
-class NanoPlacement:
-    """Where a Mistral 5 Nano pack's experts live on this Mac.
+class ExpertPlacement:
+    """Where the experts of a pack that can be streamed live on this Mac.
 
     The one answer to "does it fit" for the loader, the server's plan, the model
     router and the pickers: ``memory`` (all of it), ``stream`` (``slots`` of each
@@ -804,12 +827,14 @@ class NanoPlacement:
     picked, ``mtplx.expert_stream``) or ``refuse``.
     """
 
+    name: str
     mode: str
     slots: int
     experts: int
     pack_bytes: int
     resident_bytes: int
     smallest_mac_gib: int
+    speed: tuple[tuple[int, int], ...]
 
     @property
     def streamed_bytes(self) -> int:
@@ -819,7 +844,7 @@ class NanoPlacement:
     def speed_percent(self) -> int:
         """About how fast it answers, of the speed with every expert in memory."""
 
-        for (few, slow), (many, fast) in zip(_NANO_SPEED, _NANO_SPEED[1:]):
+        for (few, slow), (many, fast) in zip(self.speed, self.speed[1:]):
             if self.slots <= many:
                 return 5 * round((slow + (fast - slow) * (self.slots - few) / (many - few)) / 5)
         return 100
@@ -839,49 +864,92 @@ class NanoPlacement:
         return "The whole model fits in memory"
 
 
-def nano_placement(
+class _Experts(NamedTuple):
+    """The experts of a pack that can be streamed."""
+
+    name: str
+    family: _StreamedFamily
+    count: int  # in each layer
+    slot_bytes: int  # of one more slot in every layer
+    shortlist_bytes: int  # that a draft head keeps beside the weights
+    fixed_bytes: int  # of every conversation
+
+
+def _streamable_experts(config: dict | None) -> _Experts | None:
+    if not isinstance(config, dict):
+        return None
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    fixed = int(gdn_state_bytes_from_config(config) or 0)
+    if _is_nemochonk_config(config):
+        moe = text.get("moe") if isinstance(text.get("moe"), dict) else {}
+        layers = str(text.get("hybrid_layer_pattern") or "").count("E")
+        # Two 4-bit matrices, one 8-bit scale for every 32 weights.
+        matrix = int(moe.get("expert_hidden_dim") or 4096) * int(moe.get("expert_latent_dim") or 768)
+        # The draft heads search one sign bit per weight of the output matrix first.
+        fixed += int(text.get("vocab_size") or 0) * int(text.get("hidden_size") or text.get("dim") or 0) // 8
+        shortlist = int(resolve_nemochonk_draft_head_layout(config, mtp_enabled=True).shared_shortlist_bytes or 0)
+        slot = layers * 2 * (matrix // 2 + matrix // 32)
+        return _Experts("Mistral 5 Nano", _NANO_STREAMED, int(moe.get("num_experts") or 512), slot, shortlist, fixed)
+    if str(text.get("model_type") or "") not in {"qwen4_exp", "qwen4_exp_text"} or not text.get("num_experts"):
+        return None
+    layers, weights = int(text["num_hidden_layers"]), int(text["hidden_size"]) * int(text["moe_intermediate_size"])
+    packing = config.get("quantization") if isinstance(config.get("quantization"), dict) else {}
+    sizes = set()
+    for layer in range(layers):
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            kind = packing.get(f"language_model.model.layers.{layer}.mlp.switch_mlp.{projection}", packing)
+            if not isinstance(kind, dict) or not kind.get("bits") or kind.get("mode", "affine") != "affine":
+                return None
+            # The weights, and a 16-bit scale and bias for every group.
+            sizes.add((projection, weights * int(kind["bits"]) // 8 + weights // int(kind["group_size"]) * 4))
+    if len(sizes) != 3:  # the reader takes experts of one size
+        return None
+    slot = layers * sum(size for _projection, size in sizes)
+    # Bare Speed's experts: 4 bits in groups of 64.
+    family = _FLASH_NEXT_STREAMED if slot == layers * 3 * weights * 9 // 16 else _FLASH_NEXT_WHOLE
+    return _Experts("Qwen3.8-Flash-Next", family, int(text["num_experts"]), slot, 0, fixed)
+
+
+def expert_placement(
     config: dict | None,
     pack_bytes: int | None,
     *,
     total_ram_bytes: int | None = None,
     memory_budget_bytes: int | None = None,
-) -> NanoPlacement | None:
-    """Decide it from the pack's config and size; None for every other model."""
+) -> ExpertPlacement | None:
+    """Decide it from the pack's config and size; None for a pack that is never streamed."""
 
-    if not _is_nemochonk_config(config) or not pack_bytes:
+    found = _streamable_experts(config)
+    if found is None or not pack_bytes:
         return None
-    assert isinstance(config, dict)
-    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
-    moe = text.get("moe") if isinstance(text.get("moe"), dict) else {}
-    layers = str(text.get("hybrid_layer_pattern") or "").count("E")
-    experts = int(moe.get("num_experts") or 512)
-    # Two 4-bit matrices, one 8-bit scale for every 32 weights.
-    matrix = int(moe.get("expert_hidden_dim") or 4096) * int(moe.get("expert_latent_dim") or 768)
-    per_slot = layers * 2 * (matrix // 2 + matrix // 32)
-
+    name, family, experts, per_slot, shortlist, fixed = found
     ram = effective_planning_ram_bytes(
         total_ram_bytes=total_ram_bytes, memory_budget_bytes=memory_budget_bytes
     )
     limit = parse_memory_limit_bytes(os.environ.get("MTPLX_MEMORY_LIMIT_BYTES"))
+    index = int(qsa_aux_bytes_per_token_from_config(config) or 0)
     per_token = (dense_kv_bytes_per_token_from_config(config) or DEFAULT_DENSE_KV_BYTES_PER_TOKEN) + (
         mtp_history_bytes_per_token_from_config(config) or 0
-    )
-    fixed = int(gdn_state_bytes_from_config(config) or 0)
-    # The draft heads search one sign bit per weight of the output matrix first.
-    fixed += int(text.get("vocab_size") or 0) * int(text.get("hidden_size") or text.get("dim") or 0) // 8
-    shortlist = int(resolve_nemochonk_draft_head_layout(config, mtp_enabled=True).shared_shortlist_bytes or 0)
-    plan = plan_memory(
-        total_ram_bytes=ram, model_weights_bytes=pack_bytes, kv_bytes_per_token=per_token,
-        fixed_cache_bytes=fixed, coarse_draft_vocab_bytes=shortlist,
-        usable_bytes_override=limit, usable_bytes_explicit=limit is not None,
-    )
-    whole = NanoPlacement("memory", experts, experts, pack_bytes, pack_bytes, 0)
-    if not plan.available or plan.model_fits or per_slot <= 0:
+    ) + index
+
+    def planned(ram_bytes: int | None, floor: int | None = None, **limits: Any) -> MemoryPlan:
+        return plan_memory(
+            total_ram_bytes=ram_bytes, model_weights_bytes=pack_bytes, kv_bytes_per_token=per_token,
+            fixed_cache_bytes=fixed, coarse_draft_vocab_bytes=shortlist, resident_floor_bytes=floor, **limits,
+        )
+
+    def holds_all(ram_bytes: int | None, **limits: Any) -> bool:
+        return family.heavy and planned(ram_bytes, pack_bytes + RUNTIME_TRANSIENTS_BYTES, **limits).model_fits
+
+    limits = {"usable_bytes_override": limit, "usable_bytes_explicit": limit is not None}
+    plan = planned(ram, **limits)
+    whole = ExpertPlacement(name, "memory", experts, experts, pack_bytes, pack_bytes, 0, family.speed)
+    if not plan.available or plan.model_fits or per_slot <= 0 or holds_all(ram, **limits):
         return whole
-    rest = pack_bytes - experts * per_slot
+    rest = pack_bytes - experts * per_slot + family.pass_bytes
 
     def slots_in(usable: int) -> int:
-        context = usable // GIB * NANO_STREAM_TOKENS_PER_GIB * per_token
+        context = usable // GIB * family.tokens_per_gib * per_token
         room = usable - rest - shortlist - fixed - context - RUNTIME_TRANSIENTS_BYTES - BANK_FLOOR_BYTES
         return min(experts, max(0, room // per_slot))
 
@@ -891,24 +959,25 @@ def nano_placement(
         return min(usable, ram_bytes * 2 // 3) if ram_bytes < 36 * GIB else usable
 
     smallest = next(
-        (size for size in _MAC_MEMORY_GIB if slots_in(budget_of(size * GIB)) >= NANO_MIN_SLOTS),
+        (size for size in _MAC_MEMORY_GIB
+         if slots_in(budget_of(size * GIB)) >= family.fewest or holds_all(size * GIB, wired_limit_bytes=0)),
         _MAC_MEMORY_GIB[-1],
     )
     usable = plan.usable_bytes
     slots = slots_in(usable if limit is not None or plan.usable_source == "wired_limit" else min(usable, budget_of(ram)))
-    if slots < NANO_MIN_SLOTS:
-        return NanoPlacement("refuse", 0, experts, pack_bytes, pack_bytes, smallest)
-    return NanoPlacement("stream", slots, experts, pack_bytes, rest + slots * per_slot, smallest)
+    if slots < family.fewest:
+        return ExpertPlacement(name, "refuse", 0, experts, pack_bytes, pack_bytes, smallest, family.speed)
+    return ExpertPlacement(name, "stream", slots, experts, pack_bytes, rest + slots * per_slot, smallest, family.speed)
 
 
-def nano_placement_for_pack(path: Any, pack_bytes: int | None) -> NanoPlacement | None:
-    """``nano_placement`` for a pack folder (its ``config.json`` is read)."""
+def expert_placement_for_pack(path: Any, pack_bytes: int | None) -> ExpertPlacement | None:
+    """``expert_placement`` for a pack folder (its ``config.json`` is read)."""
 
     try:
         config = json.loads((Path(str(path)).expanduser() / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return nano_placement(config, pack_bytes)
+    return expert_placement(config, pack_bytes)
 
 
 def _nemochonk_dsa_layer_bytes_per_token(

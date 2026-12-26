@@ -141,7 +141,7 @@ def _model_weights_bytes(model_path: str | Path) -> int | None:
     Follows symlinks (e.g. Hugging Face Hub snapshot trees) while deduplicating
     inodes and guarding against directory symlink cycles.
     """
-    from mtplx.memory_plan import NGRAM_TABLE_FILENAME, nano_placement_for_pack
+    from mtplx.memory_plan import NGRAM_TABLE_FILENAME, expert_placement_for_pack
 
     try:
         root = Path(str(model_path)).expanduser()
@@ -175,7 +175,7 @@ def _model_weights_bytes(model_path: str | Path) -> int | None:
                     continue
                 seen_files.add(file_key)
                 total += int(file_stat.st_size)
-        placement = nano_placement_for_pack(root, total)
+        placement = expert_placement_for_pack(root, total)
         if placement is not None:
             total = placement.resident_bytes
         return total if total > 0 else None

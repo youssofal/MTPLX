@@ -18,7 +18,7 @@ from mtplx.engine import runtime as engine_runtime
 from mtplx.engine.site import ReplaySite, load_early
 from mtplx.errors import ModelTooLargeError
 from mtplx.kernels import nemochonk_moe as moe
-from mtplx.memory_plan import GIB, nano_placement
+from mtplx.memory_plan import GIB, expert_placement
 from mtplx.model_catalog import OFFICIAL_CATALOG, evaluate_feasibility
 
 load_early()  # a recording needs the hooks in place before the first kernel is built
@@ -46,7 +46,7 @@ def test_the_catalog_and_the_engine_agree_on_every_mac(tier):
     rows = [m for m in NANO if m.id.startswith(f"mistral5-nano-{tier}")]
     assert len(rows) == 2
     for gib in MACS:
-        placement = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=gib * GIB)
+        placement = expert_placement(CONFIG, PACKS[tier], total_ram_bytes=gib * GIB)
         for row in rows:
             verdict = evaluate_feasibility(row, chip_tier="modern", ram_gib=gib)
             said = {"insufficient_memory": "refuse", "streams_from_ssd": "stream"}.get(verdict.verdict, "memory")
@@ -58,8 +58,11 @@ def test_the_catalog_and_the_engine_agree_on_every_mac(tier):
 
 def test_the_app_states_the_same_sizes_and_speeds():
     swift = (Path(__file__).parents[1] / "apps/MTPLXApp/Sources/MTPLXAppCore/Models/MTPLXModelOption.swift").read_text()
-    for row in NANO:
+    streamed = [m for m in OFFICIAL_CATALOG if m.streamed_speed is not None]
+    assert {*NANO} < {*streamed}
+    for row in streamed:
         block = swift[swift.index(f'id: "{row.id}",') :]
+        block = block[: block.index("recommendedFor:")]
         stated = re.search(r"streamedSpeed: \[([^\]]+)\]", block)[1]
         assert tuple(tuple(map(int, pair.split(":"))) for pair in stated.split(",")) == row.streamed_speed, row.id
 
@@ -70,9 +73,9 @@ def test_a_limit_runs_the_pack_as_the_smaller_mac_does(monkeypatch):
     for row in NANO:
         tier = row.id.removeprefix("mistral5-nano-").removesuffix("-fp16")
         for gib, percent in row.streamed_speed:
-            smaller = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=gib * GIB)
+            smaller = expert_placement(CONFIG, PACKS[tier], total_ram_bytes=gib * GIB)
             monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", str(gib * GIB * 3 // 4))
-            limited = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=128 * GIB)
+            limited = expert_placement(CONFIG, PACKS[tier], total_ram_bytes=128 * GIB)
             monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES")
             assert (limited.mode, limited.slots, limited.speed_percent) == (smaller.mode, smaller.slots, percent), (row.id, gib)
 
@@ -95,22 +98,22 @@ def test_the_server_starts_with_every_limit_the_app_offers(mac, monkeypatch):
             if gib > mac:
                 continue
             monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", f"{gib * 3 // 4}G")
-            placement = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=mac * GIB)
+            placement = expert_placement(CONFIG, PACKS[tier], total_ram_bytes=mac * GIB)
             assert placement.speed_percent == percent, (row.id, gib)
             caps = server._apply_metal_memory_caps(
-                mx_module=metal, total_ram_bytes=mac * GIB, minimum_resident_bytes=server._nano_floor_bytes(placement)
+                mx_module=metal, total_ram_bytes=mac * GIB, minimum_resident_bytes=server._streamed_floor_bytes(placement)
             )
             assert caps.get("reason") not in {"insufficient_ram", "configured_cap_below_model_minimum"}, (row.id, gib, caps)
 
 
 def test_a_mac_that_holds_the_pack_is_left_alone():
-    placement = nano_placement(CONFIG, PACKS["bare-speed"], total_ram_bytes=96 * GIB)
+    placement = expert_placement(CONFIG, PACKS["bare-speed"], total_ram_bytes=96 * GIB)
     assert placement.mode == "memory" and placement.streamed_bytes == 0
-    assert nano_placement({"model_type": "qwen4_moe"}, PACKS["bare-speed"], total_ram_bytes=16 * GIB) is None
+    assert expert_placement({"model_type": "qwen4_moe"}, PACKS["bare-speed"], total_ram_bytes=16 * GIB) is None
 
 
 def test_streaming_leaves_room_for_a_long_chat():
-    placement = nano_placement(CONFIG, PACKS["bare-speed"], total_ram_bytes=64 * GIB)
+    placement = expert_placement(CONFIG, PACKS["bare-speed"], total_ram_bytes=64 * GIB)
     assert placement.mode == "stream" and 128 <= placement.slots < 512
     plan = memory_plan.plan_memory(
         total_ram_bytes=64 * GIB, model_weights_bytes=placement.resident_bytes,
@@ -228,7 +231,8 @@ def test_every_pick_of_a_prompt_meets_its_own_expert(tmp_path, monkeypatch, slot
     stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [slots, 40], uncached=False)
     layer, mark, rng = stream.layer(3), np.array(_resident(shards, 3, 64)[0])[:, 0, 0], np.random.default_rng(slots)
 
-    def look(z, rows, offsets, arrays, settings):
+    def look(z, picks, top_k, offsets, arrays, settings):
+        rows = picks // top_k
         assert offsets[-1] == len(rows) and len(offsets) == arrays[0].shape[0] + 1
         places = mx.array(np.repeat(np.arange(len(offsets) - 1), np.diff(offsets)))
         slow = (mx.random.uniform(shape=(300, 300)) @ mx.random.uniform(shape=(300, 300))).sum() * 0
@@ -240,9 +244,8 @@ def test_every_pick_of_a_prompt_meets_its_own_expert(tmp_path, monkeypatch, slot
             ids = np.argsort(-(rng.gumbel(size=(rows, 64)) + 3 * rng.normal(size=64)), axis=1)[:, :4]
             order = np.argsort(ids.reshape(-1), kind="stable").astype(np.uint32)
             z = mx.broadcast_to(mx.arange(rows)[:, None], (rows, 8)).astype(mx.float32)
-            ahead = expert_stream.Ahead(mx.array(ids.astype(np.int32)), None, None, None, mx.array(order), False)
             halves = [(z[: rows // 2],), (z[rows // 2 :], z * 1)] if rows > 100 else [(z,)]
-            got = np.array(layer._wide(halves, ahead, {}))
+            got = np.array(layer._in_rows(halves, mx.array(ids.astype(np.int32)), mx.array(order), {}))
             np.testing.assert_array_equal(got[..., 0], mark[ids])
             np.testing.assert_array_equal(got[..., 1], np.arange(rows)[:, None].repeat(4, 1))
             # What stays in memory is what the text used most.

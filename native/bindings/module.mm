@@ -1566,21 +1566,21 @@ NB_MODULE(_engine, m) {
       .def(
           "__init__",
           [arrays](PyExpertBank* self, int layers, int experts, std::vector<uint64_t> part_bytes,
-             std::vector<std::string> files, std::vector<int32_t> file_of,
+             std::vector<int> array_of, std::vector<std::string> files, std::vector<int32_t> file_of,
              std::vector<int64_t> offset_of, nb::list slots, int outputs, int channels,
-             bool uncached, float keep, int row_picks, int named) {
-            ExpertBank::Spec spec{layers, experts, std::move(part_bytes), std::move(files),
+             bool uncached, float keep, int row_picks, int named, bool awake) {
+            ExpertBank::Spec spec{layers, experts, std::move(part_bytes), std::move(array_of), std::move(files),
                                   std::move(file_of), std::move(offset_of), outputs, channels,
-                                  uncached, keep, row_picks, named};
+                                  uncached, keep, row_picks, named, awake};
             new (self) PyExpertBank{ExpertBank::open(std::move(spec), arrays(slots))};
           },
-          "layers"_a, "experts"_a, "part_bytes"_a, "files"_a, "file_of"_a, "offset_of"_a, "slots"_a,
+          "layers"_a, "experts"_a, "part_bytes"_a, "array_of"_a, "files"_a, "file_of"_a, "offset_of"_a, "slots"_a,
           "outputs"_a, "channels"_a, "uncached"_a, "keep"_a,
-          "row_picks"_a, "named"_a)
+          "row_picks"_a, "named"_a, "awake"_a = false)
       .def_prop_ro("mailbox", [](PyExpertBank& self) { return self.bank->mailbox(); })
-      .def("ask", [](PyExpertBank& self, int layer, nb::handle jobs, nb::handle picks,
-                     nb::handle guess) {
-        return expert_ask(self.bank, layer, *as_array(jobs), *as_array(picks), *as_array(guess));
+      .def("ask", [arrays](PyExpertBank& self, int layer, nb::handle jobs, nb::handle picks,
+                           nb::handle guess, nb::args after) {
+        return expert_ask(self.bank, layer, *as_array(jobs), *as_array(picks), *as_array(guess), arrays(after));
       })
       .def("take", [arrays](PyExpertBank& self, int layer, nb::handle asked, nb::args after) {
         return expert_take(self.bank, layer, *as_array(asked), arrays(after));

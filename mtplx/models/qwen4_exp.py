@@ -3038,6 +3038,10 @@ class SparseMoeBlock(_Qwen3NextSparseMoeBlock):
         # (32 or 64 — the 2026-08-27 01:35 reforge moved the pack to g64);
         # anything else runs the stock chain.
         sw = self.switch_mlp
+        if getattr(sw, "stream", None) is not None:  # the routes below index the weights by expert number
+            if _moe_prefill_combine_applies(self, x) and not sw.stream.serves_round(x.size // x.shape[-1] * self.top_k):
+                return self._prefill_call(x)
+            return self._verify_call(x) if current_attention_phase() == "decode_verify" else super().__call__(x)
         if (
             x.shape[-2] == 1
             and x.size == x.shape[-1]  # B*S == 1
@@ -3719,6 +3723,9 @@ class _FusedGateUpSwitchGLU(nn.Module):
     ``gu_scales``, ``gu_biases=None``, optional shared ``gu_hadamard_in_signs``).
     """
 
+    # Set when the pack does not fit in memory: mtplx.expert_stream_qwen4.RoutedExperts.
+    stream: Any = None
+
     def __init__(
         self,
         down_proj,
@@ -3790,6 +3797,8 @@ class _FusedGateUpSwitchGLU(nn.Module):
     def __call__(self, x, indices) -> mx.array:
         from mlx_lm.models.switch_layers import _scatter_unsort
 
+        if self.stream is not None:
+            return self._from_slots(x, indices)
         has_lut4 = self.mode == "lut4_lm" or str(getattr(self.down_proj, "mode", "affine")) == "lut4_lm"
         if indices.size < 64 and not has_lut4:
             # Decode and verify widths: unsorted, straight to MLX.
@@ -3799,6 +3808,17 @@ class _FusedGateUpSwitchGLU(nn.Module):
             return x.squeeze(-2)
         y, inv_order = self._sorted(x, indices)
         return _scatter_unsort(y, inv_order, indices.shape).squeeze(-2)
+
+    def _from_slots(self, x, indices) -> mx.array:
+        """``__call__`` with part of the experts on the SSD."""
+
+        if not self.stream.serves_round(indices.size):
+            out, back = self.stream.prompt(self, x, indices, None)
+            return out[back].reshape(*indices.shape, -1)
+        _jobs, slots = self.stream.place(indices.reshape(-1), indices)
+        x = mx.expand_dims(x, (-2, -3))
+        gate, up = self._gu(x, slots)
+        return self.stream.ran(self.down_proj(nn.silu(gate) * up, slots)).squeeze(-2)
 
     def _sorted(self, x, indices, *, scores: Optional[mx.array] = None, ordered=None):
         """Expert outputs ``[rows * top_k, 1, hidden]`` in expert-sorted order and
@@ -3897,6 +3917,8 @@ class _FusedGateUpSwitchGLU(nn.Module):
         with the inverse permutation that unsorts them: ``__call__`` for the
         sorted regime (64 or more routed rows) minus its final unsort."""
 
+        if self.stream is not None:
+            return self.stream.prompt(self, x, indices, scores)
         y, inv_order = self._sorted(x, indices, scores=scores)
         return y.reshape(y.shape[0], -1), inv_order
 
@@ -5731,7 +5753,8 @@ def _fuse_gate_up_sanitize(model, out: dict) -> dict:
         and raw_fuse_env.strip().lower() in {"0", "false", "no", "off"}
     )
     has_lut4_keys = any(k.endswith(f".{_LUT4_WEIGHT_KEY}") for k in out)
-    if not _fused_gate_up_enabled() and not (has_lut4_keys and not explicit_off):
+    streamed = getattr(model, "expert_stream", None) is not None  # its slots hold gate over up
+    if not _fused_gate_up_enabled() and not (has_lut4_keys and not explicit_off) and not streamed:
         return out
     fused = 0
     seen_layers: set[tuple[str, int]] = set()
@@ -16853,7 +16876,10 @@ class DecoderLayer(nn.Module):
             block_out = wide_experts.forward(self.mlp, mixed)
             return (hyper, (block_out, inject)) if defer_combine else _hyper_residual_write(hyper, block_out, inject)
         how = {}
-        if streams > 1 and moe_wide.serves(self.mlp, rows, mixed.dtype):
+        slots = getattr(getattr(self.mlp, "switch_mlp", None), "stream", None)
+        if slots is not None and not slots.serves_round(rows * self.mlp.top_k):
+            return None
+        if streams > 1 and slots is None and moe_wide.serves(self.mlp, rows, mixed.dtype):
             step = moe_wide.forward
         elif 1 <= rows <= 64 and moe_grouped_verify.serves(self.mlp, rows, mixed.dtype):
             step = moe_grouped_verify.forward
@@ -16865,6 +16891,10 @@ class DecoderLayer(nn.Module):
             how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
             if step is moe_grouped_verify.forward and (live := _LIVE_ROWS.get()) is not None:
                 how["live_rows"] = live
+        if slots is not None and slots.after is not None:
+            # The next layer's router, asked with what its experts would read if nothing more were written.
+            ahead = slots.after.mlp_hyper_connection(hyper)[0]
+            how["likely_next"] = moe_grouped_verify.likely_picks(slots.after.mlp, ahead)
         if defer_combine:
             return hyper, (step(self.mlp, mixed, **how), inject)
         return step(self.mlp, mixed, hyper, inject, **how)
@@ -18752,10 +18782,12 @@ class Model(nn.Module):
     ``vision_rope_state()`` (2026-08-29); ``sanitize`` therefore still
     filters ``vision_tower.*`` keys from the LM load."""
 
-    def __init__(self, args: ModelArgs):
+    def __init__(self, args: ModelArgs, expert_stream: Any = None):
         super().__init__()
         self.args = args
         self.model_type = args.model_type
+        # Set when the pack does not fit in memory: mtplx.expert_stream.ExpertStream.
+        self.expert_stream = expert_stream
         text_config = dict(args.text_config)
         if "model_type" not in text_config and args.model_type:
             text_config["model_type"] = args.model_type
@@ -19364,6 +19396,8 @@ class Model(nn.Module):
         lut4_sw = _install_lut4_switch_linears(self, out)
         if lut4_sw:
             print(f"[qwen4_exp] sanitize installed Lut4SwitchLinear: {lut4_sw} modules", flush=True)
+        if self.expert_stream is not None:
+            self._keep_slots_for_experts(out)
 
         # The 51B table never loads as a parameter; sidecar rows are gathered
         # lazily. Materialized shard concat is only accepted for tiny test
@@ -19404,6 +19438,29 @@ class Model(nn.Module):
                 out[target_key] = table
 
         return out
+
+    def _keep_slots_for_experts(self, weights: dict[str, mx.array]) -> None:
+        """Give every layer its slots in place of its experts, whose weights nobody has read yet."""
+
+        from mlx_lm.models.switch_layers import SwitchLinear
+
+        stream = self.expert_stream
+        for index, layer in enumerate(stream.table.sublayers):
+            block, own = self.language_model.model.layers[layer].mlp.switch_mlp, stream.own(index)
+            block.stream = stream.layer(layer)
+            down = ("down_proj.weight", "down_proj.scales", "down_proj.biases")
+            for name, slots in zip(("gu_weight", "gu_scales", "gu_biases", *down), own):
+                weights[f"language_model.model.layers.{layer}.mlp.switch_mlp.{name}"] = slots
+            block.gu_weight, block.gu_scales, block.gu_biases = own[:3]
+            hidden, inner = own[3].shape[1], block.gu_weight.shape[1] // 2
+            block.down_proj = SwitchLinear(inner, hidden, own[3].shape[0], bias=False)  # quantized with the others
+        layers = [self.language_model.model.layers[layer] for layer in stream.table.sublayers]
+        for layer, after in zip(layers, layers[1:]):
+            if None not in (layer.mlp.switch_mlp.stream, after.mlp.switch_mlp.stream):
+                layer.mlp.switch_mlp.stream.after = after
+        # Pinned with the weights: recorded rounds bind them.
+        self.expert_mailbox = weights["expert_mailbox"] = stream.bank.mailbox
+        self.expert_nobody = weights["expert_nobody"] = stream.nobody
 
     @property
     def cast_predicate(self):

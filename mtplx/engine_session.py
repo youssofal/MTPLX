@@ -275,13 +275,13 @@ def _pack_bytes(model_path: Any) -> int:
     return total
 
 
-def nano_placement_of(model_path: Any) -> Any:
-    """``memory_plan.NanoPlacement`` of a Mistral 5 Nano pack on this Mac, else None."""
+def expert_placement_of(model_path: Any) -> Any:
+    """``memory_plan.ExpertPlacement`` on this Mac of a pack whose experts can be streamed, else None."""
 
-    from mtplx.memory_plan import nano_placement_for_pack
+    from mtplx.memory_plan import expert_placement_for_pack
 
     try:
-        return nano_placement_for_pack(model_path, _pack_bytes(model_path))
+        return expert_placement_for_pack(model_path, _pack_bytes(model_path))
     except Exception:
         return None
 
@@ -299,12 +299,12 @@ def model_weights_bytes(model_path: Any) -> int | None:
     The Flash-Next n-gram sidecar (~30 GiB, single or sharded) is excluded by
     name: it streams from SSD unless ``post_weight_load`` pins it in GPU RAM
     (which the server adds back explicitly via ``_gpu_ple_resident_bytes``).
-    So are the experts a small Mac leaves on the SSD (``nano_placement_of``).
+    So are the experts a small Mac leaves on the SSD (``expert_placement_of``).
     Optional ``block_drafter/`` and ``drafter/`` subdirectories are also
     excluded here and priced separately by ``block_drafter_memory_bytes`` ONLY
     when the drafter is actually active."""
     try:
-        placement = nano_placement_of(model_path)
+        placement = expert_placement_of(model_path)
         total = _pack_bytes(model_path) if placement is None else placement.resident_bytes
         return total if total > 0 else None
     except Exception:

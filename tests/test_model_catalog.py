@@ -241,6 +241,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen4-35b-a3b-optimized-speed",
         "qwen4-35b-a3b-bare-speed",
         "qwen4-35b-a3b-optimized-quality",
+        "flash-next-bare-speed",  # part of its experts from the SSD
         "mistral5-nano-bare-speed",
         *inkling,
         *trio38,

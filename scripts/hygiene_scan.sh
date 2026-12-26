@@ -92,6 +92,12 @@ record_model_artifact() {
         return 0
       fi
       ;;
+    # The same table for Flash-Next: 48x512 float16 routing counts (49.3 KB).
+    mtplx/data/flash_next_expert_use.npy|./mtplx/data/flash_next_expert_use.npy)
+      if [[ "$(shasum -a 256 "$path" | cut -d ' ' -f 1)" == "c79cf38d3123ffa5abc29696daceb303adc886f0f6d026455dd45f3e5ad39847" ]]; then
+        return 0
+      fi
+      ;;
     # The deepseek_v4 parity suite gates the whole forward against a 2.3 MB
     # deterministic golden (toy dims, float32 arrays, no pickled objects) —
     # a test fixture, not a checkpoint. Exempted by exact path; everything
