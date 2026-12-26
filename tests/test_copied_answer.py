@@ -174,8 +174,10 @@ def test_a_copy_may_break_at_any_place(runtimes, monkeypatch, sampler):
 
 def test_a_short_copy_waits_until_its_check_is_recorded(tmp_path, monkeypatch):
     """On memory no trial run has been in, a check of four rows would be recorded in the middle of the text, once for every
-    size the round before it can have: a dozen slow rounds. Copied words leave that to the idle server, as drafted ones do."""
+    size the round before it can have: a dozen slow rounds. Copied words leave that to the idle server, as drafted ones do.
+    Here eight rows stand alone, as where most drafted words stand; where it is four, copies use that check from the start."""
 
+    monkeypatch.setattr("mtplx.block_draft.check_rows.CheckRows._alone", lambda self, drafted: drafted)
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
     monkeypatch.setenv(serve_loop._FUSED_ROUND_ENV, "0")  # draft and check apart, as with the n-gram table on the SSD
     monkeypatch.setattr(serve_loop, "_check_sizes", lambda rt, spec, *, greedy, always=False: {2: 0.86, 4: 1.0, 8: 1.29})
