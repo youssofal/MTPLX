@@ -299,9 +299,8 @@ def test_a_token_is_counted_with_the_bytes_it_takes(his_mac):
     free no chat over 49,152 tokens ever found its size ready."""
 
     _, _, state = his_mac
-    rows = [s["rows"] for s in server._rehearsal_steps(state, (49152, 65536, 81920, 98304))]
-    assert rows == [49152, 65536, 81920, 98304]
-    assert [s["rows"] for s in server._rehearsal_steps(state, (131072,))] == []  # 10 GB of a quarter of 37
+    long = (49152, 65536, 131072, 180224)
+    assert [s["rows"] for s in server._rehearsal_steps(state, (*long, 262144))] == list(long)  # a quarter of 37 GB
 
 
 def test_a_long_chat_finds_a_dozen_sizes_ahead_before_the_prompt_ladder_runs(his_mac, monkeypatch):
@@ -394,7 +393,7 @@ def test_the_idle_server_goes_on_to_long_chats_where_memory_is_plentiful(monkeyp
         now.walk, now.held = SimpleNamespace(proved=True), now.context
         ran.append(bank_rows(now.context))
         if ran[-1] == 65536:
-            mac.available_bytes = 30 << 30  # another program took the rest
+            mac.available_bytes = 28 << 30  # another program took the rest
         return {"stats": {}}
 
     monkeypatch.setattr(server, "_run_generation", generate)
@@ -407,7 +406,8 @@ def test_the_idle_server_goes_on_to_long_chats_where_memory_is_plentiful(monkeyp
     scheduler.drain()
     assert ran == [2048, 32768, 4096, 49152, 65536] and released == [49152, 65536]
     assert [s["state"] for s in status["background"]["steps"]] == ["ok"] * 6 + ["incomplete"] * 4
-    assert [s.get("rows") for s in server._BackgroundWarmup(make_state(scheduler), {}, [1]).steps] == usual
+    mac.available_bytes = 10 << 30
+    assert [s.get("rows") for s in server._BackgroundWarmup(make_state(scheduler), {}, [1]).steps] == [2048, 4096, None]
 
 
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):

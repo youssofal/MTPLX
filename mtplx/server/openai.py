@@ -59906,12 +59906,13 @@ def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
     window = int(getattr(state, "context_window", 0) or 0)
     row = int(_admission_geometry(state).live_bytes_per_token) or 65536
     reading = read_system_memory()
-    # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
+    # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now. A long
+    # chat is laid out in its bank and not put away: 1.2 to 1.5 times its rows, as measured.
     room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
     return [
         {"kind": "rehearsal", "rows": int(rows), "state": "pending", "elapsed_s": 0.0, "yields": 0}
         for rows in sizes
-        if (window <= 0 or rows <= window) and 3 * rows * row <= room
+        if (window <= 0 or rows <= window) and rows * row * (3 if rows <= 32768 else 1.5) <= room
     ]
 
 
