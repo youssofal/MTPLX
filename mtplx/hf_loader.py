@@ -3179,18 +3179,20 @@ def _hf_cache_blobs_root(canonical_destination: Path) -> Path | None:
 
 
 def _is_valid_hf_cache_blob_symlink(link_path: Path, canonical_destination: Path) -> bool:
-    """Return True iff ``link_path`` is a leaf symlink resolving inside this HF repo's ``blobs/``."""
+    """Return True iff ``link_path`` is a leaf symlink resolving inside this HF repo's ``blobs/``.
+
+    Since huggingface_hub 1.32 a large file lies once for all repos in the cache's own
+    ``blobs/<2 hex>/<hash>``, and the repo's blob is a link to it.
+    """
     blobs_root = _hf_cache_blobs_root(canonical_destination)
     if blobs_root is None:
         return False
     try:
         resolved = link_path.resolve(strict=False)
-        if resolved == blobs_root:
-            return False
-        resolved.relative_to(blobs_root)
-        return True
-    except (OSError, ValueError):
+    except OSError:
         return False
+    stores = (blobs_root, blobs_root.parent.parent / "blobs")
+    return any(store in resolved.parents for store in stores)
 
 
 def _safe_destination_for_repo_file(

@@ -75,6 +75,39 @@ def test_pull_model_reuses_complete_model_from_hf_home_without_downloading(tmp_p
     assert not (mtplx_cache / "someone--example-coder").exists()
 
 
+def test_pull_model_reuses_a_pack_whose_weights_lie_in_the_shared_store(tmp_path, monkeypatch):
+    # huggingface_hub 1.32 and later keeps a large file once for all repos, in <cache>/blobs, and the repo's own blob is a link to it.
+    hub = tmp_path / "hf_home/hub"
+    mtplx_cache = tmp_path / "mtplx_models"
+    mtplx_cache.mkdir()
+    repo = "someone/example-coder"
+    snap = _write_hf_snapshot(hub, repo)
+    stored = hub / "blobs/9f" / ("9f" * 32)
+    blob = hub / "models--someone--example-coder/blobs" / ("ab" * 32)
+    stored.parent.mkdir(parents=True)
+    blob.parent.mkdir()
+    (snap / "model.safetensors").rename(stored)
+    blob.symlink_to(Path("../../blobs/9f") / stored.name)
+    (snap / "model.safetensors").symlink_to(Path("../../blobs") / blob.name)
+    index = {"weight_map": {"model.embed_tokens.weight": "model.safetensors"}}
+    (snap / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_home"))
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+    monkeypatch.setattr(hf_loader, "_local_matches_remote_index", lambda *a, **kw: True)
+
+    assert hf_loader.inspect_required_pack_files(snap)["missing_files"] == ()
+    result = hf_loader.pull_model(repo, cache_dir=mtplx_cache)
+    assert result["reused_existing"] is True
+    assert Path(result["path"]).resolve() == snap.resolve()
+
+    # A link that leaves the cache is still no file of the pack.
+    (tmp_path / "elsewhere").write_bytes(b"weights")
+    (snap / "model.safetensors").unlink()
+    (snap / "model.safetensors").symlink_to(tmp_path / "elsewhere")
+    assert "model.safetensors" in hf_loader.inspect_required_pack_files(snap)["missing_files"]
+
+
 def test_pull_model_ignores_incomplete_hf_home_snapshot_and_downloads(tmp_path, monkeypatch):
     hf_home = tmp_path / "hf_home"
     hub = hf_home / "hub"
