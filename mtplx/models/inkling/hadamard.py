@@ -112,17 +112,6 @@ def _resolve_recipe(manifest, config):
     return recipe, spec, True
 
 
-def calibrated_layout(manifest, config):
-    """Return ``(bits, group_size)`` for a calibrated folded pack, or ``None``."""
-    try:
-        resolved = _resolve_recipe(manifest, config)
-    except ValueError:
-        return None
-    if resolved is None or not resolved[2]:
-        return None
-    return V2_LAYOUTS[resolved[0]]
-
-
 def validate(path, config, modes=None):
     """Reject mismatched folded or calibrated Inkling packs before allocating any model buffers."""
     stamp = path / "mtplx-pack.json"

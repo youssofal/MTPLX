@@ -88,8 +88,8 @@ from .customer_controls import RepetitionOutput
 from .dflash2.config import configured_tree_width_cap, dflash2_mode
 from .dflash2.history import DraftPromptBank, finish_prefill, measure_prefill, prompt_bank, record_prefill
 from .dflash2.batch_decision import verify_unfiltered_batch
-from .dflash2.bridge import GPU_VERIFY_ENV, gpu_verify_enabled
-from .dflash2.batch_replay import qualified_batch_default, replay_draft_batch
+from .dflash2.bridge import gpu_verify_enabled
+from .dflash2.batch_replay import replay_draft_batch
 from .dflash2.model import DFlash2Drafter, draft_replay_enabled
 from .dflash2.tree import (
     CandidateLattice,
@@ -1924,12 +1924,6 @@ def _step_batch_dflash2_round_body(
     any_copy = any(bool(c) for c in copied_by_row)
     w_round = _choose_batch_dflash2_width(dflash2, active, copy_active=any_copy)
     use_metal = bool(mx.default_device() == mx.gpu and mx.metal.is_available())
-    # Keep the shared decision on a draining survivor, without changing a solo launch.
-    shared_default = (
-        active[0].max_batch_size_observed > 1
-        and qualified_batch_default(rt, B, use_metal=use_metal)
-        and batch_native_replay_enabled() and batch_fast_verify_enabled()
-    )
 
     # 1. Batched 5-layer DFlash2 draft forward + per-slot tree construction.
     trees: list[DraftTree] = []
@@ -2120,7 +2114,7 @@ def _step_batch_dflash2_round_body(
         if any(greedy_mask):
             greedy_reads = mx.all(mx.isfinite(logits), axis=-1), mx.argmax(logits, axis=-1)
         sampled = []
-        if (shared_default and gpu_verify_enabled()) or os.getenv(GPU_VERIFY_ENV, "").strip().lower() == "force":
+        if gpu_verify_enabled():
             sampled = [
                 b for b, s in enumerate(active)
                 if float(s.sampler.temperature or 0.0) == 1.0 and s.is_standard_sampled

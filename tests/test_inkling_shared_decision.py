@@ -77,7 +77,7 @@ def test_live_native_sampler_with_staggered_drain(monkeypatch):
     monkeypatch.setenv("MTPLX_INKLING_RECEIPT_TOKEN_HASH", "1")
     monkeypatch.setenv(GPU_VERIFY_ENV, "off")
     ref = batch.generate_batch(rt, reqs)
-    monkeypatch.setenv(GPU_VERIFY_ENV, "force")
+    monkeypatch.delenv(GPU_VERIFY_ENV)  # as every Mac runs every pack
     actual = batch.generate_batch(rt, reqs)
     for result, prior in zip(actual, ref, strict=True):
         assert result.tokens == prior.tokens
@@ -86,7 +86,7 @@ def test_live_native_sampler_with_staggered_drain(monkeypatch):
         assert result.stats.inkling_draft_sampling["decisions"]["shared_unfiltered"] > 0
 
 
-def test_qualified_dispatch_keeps_per_slot_filters_and_independent_opt_outs(monkeypatch):
+def test_a_group_with_filters_decides_those_chats_alone_and_has_independent_opt_outs(monkeypatch):
     rt = _tiny()
     reqs = [
         batch.InklingBatchRequest(
@@ -95,9 +95,9 @@ def test_qualified_dispatch_keeps_per_slot_filters_and_independent_opt_outs(monk
         )
         for i, (n, p) in enumerate(((4, .95), (9, 1.)))
     ]
-    # Keep the real CPU forwards and decline accounting. Substitute only launch qualification.
-    ref = batch.generate_batch(rt, reqs)
-    monkeypatch.setattr(batch, "qualified_batch_default", lambda *a, **kw: True)
+    with monkeypatch.context() as patch:
+        patch.setenv(GPU_VERIFY_ENV, "off")
+        ref = batch.generate_batch(rt, reqs)
     for switch in (None, DRAFT_REPLAY_ENV, GPU_VERIFY_ENV, "MTPLX_INKLING_BATCH_NATIVE_REPLAY"):
         with monkeypatch.context() as patch:
             if switch:
@@ -105,7 +105,7 @@ def test_qualified_dispatch_keeps_per_slot_filters_and_independent_opt_outs(monk
             filtered, plain = batch.generate_batch(rt, reqs)
         assert [filtered.tokens, plain.tokens] == [r.tokens for r in ref]
         assert set(filtered.stats.inkling_draft_sampling["decisions"]) == {"per_slot"}
-        route = "shared_unfiltered" if switch in (None, DRAFT_REPLAY_ENV) else "per_slot"
+        route = "per_slot" if switch == GPU_VERIFY_ENV else "shared_unfiltered"
         assert set(plain.stats.inkling_draft_sampling["decisions"]) == {route}
         declines = filtered.stats.decline_counters
         assert bool(declines.get("dflash2_draft_cpu_or_metal_off")) == (switch in (None, GPU_VERIFY_ENV))

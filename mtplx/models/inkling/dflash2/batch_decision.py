@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 import mlx.core as mx
 import numpy as np
 
@@ -72,25 +70,11 @@ def _predict_exits(trees, nodes, weights, totals, coins):
 _draw_rows = mx.vmap(lambda row, key: mx.random.categorical(row, key=key))
 
 
-@partial(mx.compile, shapeless=True)
-def _normalizers(rows, peaks):
-    # Fuse conversion, centering and exponentiation before the stock MLX reduction.
-    return mx.sum(mx.exp(rows.astype(mx.float32) - peaks), axis=-1)
+def _masses(shifted, nodes):
+    """Each parent's mass, summed over its own row as ``verify_tree`` does it, chat by chat.
 
-
-def _parent_totals(rows, peaks, nodes):
-    """Leaves need no probability calculation. Bound each FP32 mass tile to 8 MiB."""
-    # On CPU the small reference panel is cheaper than a gather and scatter.
-    # Even a single Metal slot should only expand the parents it will test.
-    if rows.size <= 2 * 1024**2 and mx.default_device() == mx.cpu:
-        return mx.sum(mx.exp(rows.astype(mx.float32) - peaks), axis=-1)
-    parents = [i for i, node in enumerate(nodes) if node]
-    step = max(1, (2 * 1024**2) // rows.shape[-1])
-    parts = []
-    for start in range(0, len(parents), step):
-        idx = mx.array(parents[start:start + step])
-        parts.append(_normalizers(rows[idx], peaks[idx]))
-    return mx.put_along_axis(mx.ones((len(nodes),)), mx.array(parents), mx.concatenate(parts), axis=0)
+    One sum over many rows rounds in another order, and a last bit can turn a coin. A leaf's mass is never asked for."""
+    return mx.stack([mx.sum(mx.exp(row)) if node else mx.ones(()) for row, node in zip(shifted, nodes)])
 
 
 def _read_rows(logits, indices, trees, nodes, coins, seeds, also_eval):
@@ -100,7 +84,7 @@ def _read_rows(logits, indices, trees, nodes, coins, seeds, also_eval):
     source = logits.reshape(-1, vocab)
     rows = source if indices == list(range(source.shape[0])) else source[mx.array(indices)]
     finite = mx.all(mx.isfinite(rows))
-    peaks = mx.max(rows, axis=-1, keepdims=True).astype(mx.float32)
+    shifted = rows.astype(mx.float32) - mx.max(rows, axis=-1, keepdims=True).astype(mx.float32)
     size = max((len(node[0]) for node in nodes if node), default=0)
     # mx.random.key stores the high then low uint32. These seeds are 31-bit.
     keys = mx.array([[0, seed] for seed in seeds], dtype=mx.uint32)
@@ -112,20 +96,17 @@ def _read_rows(logits, indices, trees, nodes, coins, seeds, also_eval):
                 ids[i].fill(node[0][0])
                 ids[i, :len(node[0])] = node[0]
         columns = mx.array(ids)
-        terms = mx.take_along_axis(rows, columns, axis=-1).astype(mx.float32) - peaks
+        terms = mx.take_along_axis(shifted, columns, axis=-1)
         weights = mx.exp(terms)
-        totals = _parent_totals(rows, peaks, nodes)
+        totals = _masses(shifted, nodes)
         mask = mx.array([node is not None for node in nodes])[:, None]
         if _gpu_ready(True):
             exits = _predict_exits(trees, nodes, weights, totals, coins)
-            rows, peaks, keys = rows[exits], peaks[exits], keys[exits]
+            shifted, keys = shifted[exits], keys[exits]
             columns, terms, mask = columns[exits], terms[exits], mask[exits]
         # Repeated columns only write the same value. Leaves exclude no tokens.
-        shifted = mx.put_along_axis(
-            rows.astype(mx.float32) - peaks, columns, mx.where(mask, -mx.inf, terms), axis=-1,
-        )
+        shifted = mx.put_along_axis(shifted, columns, mx.where(mask, -mx.inf, terms), axis=-1)
     else:
-        shifted = rows.astype(mx.float32) - peaks
         weights, totals = mx.zeros((n, 0)), mx.ones((n,))
     draws = _draw_rows(shifted, keys).astype(mx.int32)
     valid = mx.isfinite(mx.take_along_axis(shifted, draws[:, None], axis=-1))

@@ -123,6 +123,9 @@ def _prove(rt: Any, step: Step, should_stop: Callable[[], bool]) -> bool | None:
     checked, made = _compiled(lambda: batch_kernels.batch_tree_verify_site(model), check, should_stop)
     if checked is None or step.width == 1:
         return checked
+    batch.verify_unfiltered_batch(
+        trees, made[0], rngs=[np.random.default_rng(0) for _ in trees], stop_token_ids=[()] * step.chats,
+        remainings=[step.width] * step.chats)
     ctxs = [dflash2.make_context() for _ in range(step.chats)]
     batch_kernels.batch_tree_commit_step(
         cache, made[1], made[2], [[0]] * step.chats, dflash2=dflash2, dflash_ctxs=ctxs)

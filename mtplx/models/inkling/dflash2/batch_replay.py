@@ -8,8 +8,6 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
-from mtplx.engine import runtime as engine_runtime
-from mtplx.engine.site import replay_allowed
 from mtplx.kernels import skinny_nax_qmm as own_head
 
 from ..launch_limits import GroupRefused
@@ -17,35 +15,6 @@ from ..precision import AffineWeight
 from .kernels import _selector_edges_packed, selector_edge_scores_batch, topk_logits_sharded
 from .model import _build_ring_block_mask, _extract_weight_arrays, draft_site
 from .tree import CandidateLattice
-
-
-def qualified_batch_default(rt, slots: int, *, use_metal: bool) -> bool:
-    """Measured Quality and calibrated V2 batches, including their draining survivor."""
-    if not use_metal or not 1 <= slots <= 8:
-        return False
-    device = getattr(getattr(rt, "kernel_proofs", None), "identity", None) or {}
-    status = getattr(rt, "dflash2_status", {})
-    if not (
-        device.get("device") == "Apple M5 Max" and device.get("architecture") == "applegpu_g17s"
-        and device.get("mlx") == "0.32.2"
-        and not device.get("rehearsal") and not device.get("architecture_override")
-        and status.get("reason") == "lossless_default_dflash2"
-        and status.get("quant_bits") == 8
-        and rt.dflash2.budget.nax and rt.dflash2.drafter.hidden_norm.dtype == mx.bfloat16
-        and rt.model.embed_tokens.weight.dtype == mx.bfloat16
-        and engine_runtime.mode() == "auto" and replay_allowed()
-    ):
-        return False
-    head = rt.model.unembed
-    if isinstance(head, mx.array):
-        return head.dtype == mx.bfloat16 and status.get("head_bits") == 8
-    # V2 borrows the packed target head instead of making a separate Q8 draft head.
-    return (
-        slots <= 4 and isinstance(head, AffineWeight)
-        and getattr(rt, "calibrated_v2_layout", None) == (head.bits, head.group_size)
-        and head.scales.dtype == head.biases.dtype == mx.bfloat16
-        and rt.dflash2.drafter.draft_unembed is None and status.get("head_bits") == head.bits
-    )
 
 
 def _head_positions(hidden, head, needed):
