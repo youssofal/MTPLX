@@ -42,6 +42,7 @@ from .cache_state import (
 from .cache_bank.chat_save import REST_S, ChatSave
 from .cache_bank.codec import ColdEncodeInterrupted
 from .checkpoint_anchors import (
+    PARTING_MIN_TOKENS,
     AnchorPlan,
     budget_bytes_for,
     default_tail_backoff,
@@ -894,9 +895,8 @@ DEFAULT_MAX_BYTES = 24 * GIB
 DEFAULT_PER_SESSION_MAX_BYTES = 8 * GIB
 DEFAULT_IDLE_TTL_S = 60 * 60
 DEFAULT_PREFIX_BLOCK_SIZE = 256
-# ``SessionBank.learn_parting_place``: what a checkpoint there has to save, how far before the place it stands (the next
-# prompt may leave a few tokens earlier: another path in the same line), and how many places are remembered.
-PARTING_MIN_TOKENS = 512
+# ``SessionBank.learn_parting_place``: how far before the place its checkpoint stands (the next prompt may leave a few tokens
+# earlier: another path in the same line), and how many places are remembered.
 PARTING_MARGIN = 64
 PARTING_PLACES_KEPT = 16
 DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS = 512
@@ -2619,6 +2619,7 @@ def _preserve_pinned_checkpoints(
         plan.system_end,
         newest,
         *plan.parting,
+        plan.front_anchor(positions),
     ):
         if raw_pos is None:
             continue

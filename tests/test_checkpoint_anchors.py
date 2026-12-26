@@ -21,6 +21,7 @@ These tests pin the policy's own promises:
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -414,6 +415,26 @@ def test_trimming_after_every_capture_keeps_what_trimming_once_would():
             sink.retain()
         once = retain_checkpoints(carried + [_plain(p) for p in captures], plan)
         assert _positions(sink) == _positions(once), (plan, inherited[:4])
+
+
+def test_one_checkpoint_inside_the_rules_stays_while_nobody_knows_where_sessions_part():
+    """A new session of the next day leaves this one at the date, four tokens before the rules end. The grid kept 4,096,
+    not 8,192, and in the end neither: Claude Code's 11,863 common tokens were read from the first one."""
+
+    first = AnchorPlan(prompt_end=14736, stable_prefix=14734, system_end=11867, turn_start=14736)
+    second = AnchorPlan(prompt_end=30898, restore_point=14840, stable_prefix=30896, system_end=11867, turn_start=14736)
+    later = (18936, 23032, 23728, 27128, 27824, 29872, 30896, 30899, 31058)
+
+    def after_two_turns(*places):
+        kept = [_plain(p) for p in sorted((*places, 4096, 7566, 8192, 11662, 11867, 12288, 13710, 14734, 14737, 14840))]
+        kept = retain_checkpoints(kept, replace(first, parting=places))
+        for position in later:
+            kept = retain_checkpoints([*kept, _plain(position)], replace(second, parting=places))
+        return _positions(kept)
+
+    assert 8192 in after_two_turns() and len(after_two_turns()) == 8
+    assert {2920, 8192} <= set(after_two_turns(2920))  # where agents of another kind leave says nothing about the rest
+    assert 11799 in after_two_turns(11799) and 8192 not in after_two_turns(11799)
 
 
 def _grid_width(longest: int, slots: int) -> int:

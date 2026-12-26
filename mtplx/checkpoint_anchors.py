@@ -69,6 +69,8 @@ from .token_ids import token_numbers
 GRID_TOKENS = 8192
 #: A system segment shorter than this gets no checkpoint of its own.
 SYSTEM_SEGMENT_MIN_TOKENS = 2048
+#: What a checkpoint for other sessions, inside the system segment, has to save.
+PARTING_MIN_TOKENS = 512
 #: Checkpoints kept when the caller gives no byte budget (the count the
 #: prefill memory plan has always priced: eight boundary snapshots).
 DEFAULT_CHECKPOINT_COUNT = 8
@@ -410,6 +412,7 @@ class AnchorPlan:
     ``turn_start``: ``user_turn_start`` of the prompt, protected: the newest
     checkpoint at or before it is where the next user turn resumes.
     ``parting``: ``SessionBank.learn_parting_place`` of the prompt, protected.
+    Without one near the end of the system segment, ``front_anchor`` is.
     """
 
     budget_bytes: int | None = None
@@ -445,6 +448,19 @@ class AnchorPlan:
         if self.ceiling is not None:
             limit = min(limit, int(self.ceiling))
         return max((position for position in positions if position <= limit), default=None)
+
+    def front_anchor(self, positions: Sequence[int]) -> int | None:
+        """Of the ascending checkpoint ``positions``, the first one in the
+        system segment's last grid cell, while no parting place is known
+        there. A session in another folder or on the next day, or this one
+        after a compaction, leaves in that cell, and would read its rules and
+        tools from the first token."""
+
+        end = int(self.system_end or 0)
+        cell = (end - PARTING_MIN_TOKENS) // self.grid_tokens * self.grid_tokens
+        if cell <= 0 or any(int(place) >= cell for place in self.parting):
+            return None
+        return next((position for position in positions if cell <= position <= end), None)
 
     @property
     def first_image_start(self) -> int | None:
@@ -542,6 +558,7 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
         plan.system_end,
         newest,
         *plan.parting,
+        plan.front_anchor(positions),
     ):
         if position is None:
             continue
