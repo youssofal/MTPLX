@@ -272,6 +272,22 @@ def test_a_group_that_stops_and_starts_again_keeps_its_pool(driver, cost) -> Non
     assert driver._active_cache[0]._slot_pages == [pages[2], pages[0], pages[1]]
 
 
+def test_a_newcomer_without_room_leaves_the_old_pool_its_free_pages() -> None:
+    """A main chat rests in its group's pages and one of its agents is gone. The next agent finds no room there and
+    gets a pool of its own. The pages of the one that left counted as in use from then on, until the main chat went
+    on: not even a Mac short of memory got them back."""
+
+    pool = q4.PagedBatchedQSACache.from_single_caches([_bank(32 * 256, 1), _bank(32 * 256, 2)])
+    main, agent = pool.extract_slot(0, parked=True), pool.extract_slot(1, parked=True)
+    pool.retire()
+    del agent
+    gc.collect()
+    group = q4.PagedBatchedQSACache.from_single_caches([_bank(96 * 256, 3)], existing=pool)
+    assert group is not pool and main._pool is pool
+    assert pool.total_live_pages == 32
+    assert pool.shrink(tight=True) > 0 and _same(main.copy_out(), _bank(32 * 256, 1))
+
+
 def test_a_small_chat_does_not_keep_a_large_pool(driver) -> None:
     for sid, rows in ((1, 9000), (2, 300)):
         driver.arrive(sid, rows)

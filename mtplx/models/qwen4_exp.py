@@ -8831,6 +8831,7 @@ class PagedBatchedQSACache(BatchedQSACache):
         if existing is not None:
             out.indexer_budget = existing.indexer_budget
             if isinstance(existing, PagedBatchedQSACache):
+                existing._take_back_pages()  # it stays as it is when there is no room here
                 out.k_pages = existing.k_pages
                 out.v_pages = existing.v_pages
                 out.raw_pages = existing.raw_pages
