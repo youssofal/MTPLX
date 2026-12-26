@@ -38201,6 +38201,8 @@ class _Qwen4BatchedExecutionDriver:
     # The page pools of the last group, layer by layer, and those of its draft histories: the next one goes on in them.
     _resting_pools: tuple[Callable[[], Any], ...] = ()
     _resting_drafts: tuple[Callable[[], Any], ...] = ()
+    # The pools made for the group that a prompt will start, until its agent joins or is gone: (its slot, the pools).
+    _ready_pools: tuple[int | None, Sequence[Any]] = (None, ())
     # Every pool that nobody writes in but chats that left still live in, whoever has written since.
     _homes: tuple[Callable[[], Any], ...] = ()
     #: Pages nobody uses wait this long for the next agent before they go back to the Mac.
@@ -39443,7 +39445,7 @@ class _Qwen4BatchedExecutionDriver:
 
         def _held_bytes() -> int:
             banks = (
-                self._active_cache, self._active_mtp_cache, *self._beside[:2],
+                self._active_cache, self._active_mtp_cache, *self._beside[:2], self._ready_pools[1],
                 *self._slot_single_caches.values(), *self._slot_single_mtp_caches.values(),
             )
             # A paused stream may live in a pool, which then counts once.
@@ -41290,6 +41292,7 @@ class _Qwen4BatchedExecutionDriver:
         removed = self._cancel_ssd_prefetch(sid)
         self._release_donor_hold_for_slot(sid)
         with self._lock:
+            self._drop_first_pools(sid)
             if self._slot_single_caches.pop(sid, None) is not None:
                 removed = True
             if self._slot_single_mtp_caches.pop(sid, None) is not None:
@@ -41939,6 +41942,8 @@ class _Qwen4BatchedExecutionDriver:
                         _release_allocator_pool()
         if not ids:
             self._resting_pools, self._resting_drafts = self._rest(group), self._rest(drafts)
+            if group and self._awaited_pages()[0]:  # the next group needs them in a moment
+                self._ready_pools = int(self._being_read()[0].slot_id), [pool() for pool in self._resting_pools]
         elif not park or self._active_cache_is_paged():
             self._sync_scheduler_layout_state(ids, is_paged=self._active_cache_is_paged())
 
@@ -42136,6 +42141,37 @@ class _Qwen4BatchedExecutionDriver:
         waiting = getattr(self._scheduler_obj(), "let_in", list)()
         return list({id(slot): slot for slot in (*self._live_slots.values(), *waiting)}.values())
 
+    def _make_first_pools(self, sid: int, cache: Sequence[Any]) -> Any:
+        """While a chat writes alone and the first prompt is read beside it: the pools of the group that prompt will
+        start, a layer at a time. Made at its first round, they keep the chat waiting for 110 to 320 ms."""
+        from mtplx.models.qwen4_exp import PagedBatchedQSACache, QSACache
+
+        if any(getattr(slot, "tokens_generated", 0) for slot in self._being_read()):
+            return  # somebody has its first word, and starts the group with the next round
+        layers = [entry for entry in cache if isinstance(entry, QSACache)]
+        if any(type(entry) is not QSACache or entry.kv.keys is None for entry in layers):
+            return  # its rows are not there yet
+        pages, room = self._awaited_pages()[0], self._pool_pages_ahead()[0]
+        if not pages or not room:
+            return
+        self._ready_pools = sid, (pools := self._wake(self._resting_pools, cache))
+        for at, entry in enumerate(cache):
+            if isinstance(entry, QSACache) and (pools[at] is None or pools[at].free_pages < pages):
+                try:
+                    pools[at] = PagedBatchedQSACache.ready_for(entry, pages, **room)
+                except Exception as exc:
+                    LOGGER.warning("Qwen4 group: no pages ready early for its first agent: %s", exc)
+                    self._drop_first_pools(sid)
+                    return
+                yield
+                if self._ready_pools[1] is not pools:
+                    return  # a shorter prompt started the group
+        self._resting_pools = tuple(weakref.ref(pool) if pool is not None else (lambda: None) for pool in pools)
+
+    def _drop_first_pools(self, sid: int) -> None:
+        if sid == self._ready_pools[0]:
+            self._ready_pools = None, ()
+
     def _pages_early(self) -> int:
         """How many pages a pool may take before they are needed: only what nobody has set aside for something else."""
         from mtplx.models.qwen4_exp import _POOL_AHEAD_PAGES
@@ -42144,15 +42180,17 @@ class _Qwen4BatchedExecutionDriver:
         free = sched.remaining_budget_bytes()
         return _POOL_AHEAD_PAGES if free is None else min(_POOL_AHEAD_PAGES, free // sched.qwen4_capacity.pool_page_bytes)
 
-    def _awaited_pages(self) -> tuple[int, int]:
-        """Pages that the prompts being read now take at their join, in the group's pool and in its draft head's. None
-        where memory for them is not free twice: until then they have rows of their own."""
+    def _being_read(self) -> list[Any]:
         here = {*self._active_slot_ids, *self._beside[2]}
-        reading = [
+        return [
             slot for sid, slot in list(getattr(self, "_live_slots", {}).items())
             if sid not in here and int(getattr(slot, "tokens_generated", 0) or 0) < 2
         ]
-        if not reading:
+
+    def _awaited_pages(self) -> tuple[int, int]:
+        """Pages that the prompts being read now take at their join, in the group's pool and in its draft head's. None
+        where memory for them is not free twice: until then they have rows of their own."""
+        if not (reading := self._being_read()):
             return 0, 0
         capacity = getattr(self._scheduler_obj(), "qwen4_capacity", None)
         if not hasattr(capacity, "pool_pages") or self._memory_is_short():
@@ -42268,6 +42306,7 @@ class _Qwen4BatchedExecutionDriver:
             self._attach_leader_published_cow_pages(sid)
         singles = [self._slot_single_caches.pop(sid) for sid in req_ids]
         pools, self._resting_pools = self._wake(self._resting_pools, singles[0]), ()
+        self._ready_pools = None, ()
         room = limits | self._pool_pages_ahead()[0] if paged else limits
         [self._active_cache] = regroup_by_layer(
             lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **room), pools, *singles,
@@ -44913,6 +44952,8 @@ class _Qwen4BatchedExecutionDriver:
         vision = prep["vision"]
         pf = prep["pf"]
         coverage = prep["coverage"]
+        if self._active_cache is None and self._writers_wait(context):
+            yield from self._make_first_pools(sid, cache)
 
         start = int(slot.prompt_tokens_done)
         end = min(int(slot.prompt_len), start + max(1, int(token_budget)))
@@ -46335,6 +46376,7 @@ class _Qwen4BatchedExecutionDriver:
                     except Exception:
                         pass
             self._live_slots.pop(sid, None)
+            self._drop_first_pools(sid)
             self._pending_retries.pop(sid, None)
             self._saved_prompts.pop(sid, None)
             self._release_donor_hold_for_slot(sid)

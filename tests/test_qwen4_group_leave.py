@@ -179,8 +179,8 @@ def test_the_pool_moves_once_for_all_the_agents_that_were_let_in(driver, cost) -
 
 
 @pytest.fixture
-def writing(driver, monkeypatch):
-    """Two agents write, and every layer of their pool is a part of its own. A round returns the size of each."""
+def free(driver):
+    """What the scheduler tells the driver: the price of pages, and how many are free."""
 
     def pages(slots):
         return sum(-(-s.reserved_tokens // 256) for s in slots)
@@ -190,6 +190,13 @@ def writing(driver, monkeypatch):
                             pool_needs=lambda slots: (q4._bucket_pool_cap(pages(slots)), 0, q4._bucket_pool_cap(pages(slots))))
     driver.state = SimpleNamespace(v3_scheduler=SimpleNamespace(scheduler=SimpleNamespace(
         qwen4_capacity=price, remaining_budget_bytes=lambda: free.pages)))
+    return free
+
+
+@pytest.fixture
+def writing(driver, free, monkeypatch):
+    """Two agents write, and every layer of their pool is a part of its own. A round returns the size of each."""
+
     monkeypatch.setattr(q4, "_REGROUP_IN_FLIGHT_BYTES", 1_000)  # a layer between two rounds
     driver._decode_cohort_locked = lambda states, batch, **_: (
         driver._sync_active_cohort(tuple(s.slot_id for s in states)), list(states))[-1]
@@ -243,6 +250,65 @@ def test_nobody_who_writes_ends_when_there_is_no_memory_for_pages_early(driver, 
         patch.setattr(q4.PagedBatchedQSACache, "_grow_pool", full)
         assert writing.round(1, 2) == [64] * 3
     assert _same(driver._active_cache[0].extract_slot(0), _bank(7_000, 10))
+
+
+def test_a_shorter_prompt_may_start_the_group_while_its_pages_are_made(driver, free) -> None:
+    for sid, rows in ((1, 9_000), (2, 300)):
+        driver.arrive(sid, rows)
+    making = driver._make_first_pools(1, driver._slot_single_caches[1])
+    next(making)
+    first = driver._ready_pools[1][0]
+    assert first.pool_cap == 64 and first.k_pages is not None and driver._ready_pools[1][2] is None
+    driver._sync_active_cohort((2,))
+    assert driver._ready_pools == (None, ())
+    assert not list(making) and driver._ready_pools == (None, ()) and driver._resting_pools == ()
+
+
+def test_no_pages_are_made_early_when_somebody_is_about_to_start_the_group(driver, free, cost) -> None:
+    for sid, rows in ((1, 9_000), (2, 300)):
+        driver.arrive(sid, rows)
+    driver._live_slots[2].tokens_generated = 1
+    cost.waits = 0
+    assert not list(driver._make_first_pools(1, driver._slot_single_caches[1])) and not cost.waits
+    driver._live_slots[2].tokens_generated = 0
+    assert len(list(driver._make_first_pools(1, driver._slot_single_caches[1]))) == cost.waits == 2
+
+
+def test_a_prompt_takes_the_pages_of_a_group_that_ends_while_it_is_read(driver, free, cost) -> None:
+    """Nobody else kept them, and the next group waited for 110 to 210 ms until it had its own."""
+
+    for sid in (1, 2):
+        driver.arrive(sid, 9_000)
+        driver._live_slots[sid].tokens_generated = 9
+    driver._sync_active_cohort((1, 2))
+    pages = _pools(driver)
+    driver.arrive(3, 9_000)  # is being read
+    for sid in (1, 2):
+        driver.release_slot(sid)
+    assert driver._active_cache is None
+    driver._sync_active_cohort((3,))
+    assert all(a is b for a, b in zip(_pools(driver), pages, strict=True))
+    assert driver._ready_pools == (None, ()) and _same(driver._active_cache[0].extract_slot(0), _bank(9_000, 30))
+
+
+def test_the_pages_made_for_a_first_agent_are_not_asked_for_again_when_it_joins(driver, monkeypatch) -> None:
+    """Counted twice, they would make the agent wait, or cost saved chats, on a Mac that has room for them once."""
+
+    driver.arrive(1, 5_000)
+    rows = [entry for bank in (driver._slot_single_caches[1], driver._slot_single_mtp_caches[1]) for entry in bank]
+    own = sum(entry.nbytes for entry in rows)
+    ready = [q4.PagedBatchedQSACache.ready_for(entry, 20) if isinstance(entry, q4.QSACache) else None
+             for entry in driver._slot_single_caches[1]]
+    pages, used = sum(pool.nbytes for pool in ready if pool), 10**9
+    driver.state = SimpleNamespace(metal_memory_caps={
+        "memory_limit_bytes": int((used + own + pages) / server._PREFILL_ADMISSION_PRESSURE_FRACTION) + 10})
+    for name, answer in (("_read_system_memory", None), ("phys_footprint_bytes", 0), ("_release_allocator_pool", None)):
+        monkeypatch.setattr(server, name, lambda answer=answer: answer)
+    monkeypatch.setattr(server, "_mlx_memory_stats_live", lambda: {
+        "ok": True, "active_memory_bytes": used + own + pages, "cache_memory_bytes": 0})
+    assert not driver.growth_fits(own + pages, driver._live_slots[1])
+    driver._ready_pools = 1, ready
+    assert driver.growth_fits(own + pages, driver._live_slots[1])
 
 
 def test_a_larger_pool_has_room_for_the_chats_that_left_too(driver, writing) -> None:

@@ -8304,6 +8304,19 @@ class PagedBatchedQSACache(BatchedQSACache):
         self._grow_pool(_bucket_pool_cap(self._larger_cap(needed, pages_ahead, pages_early)), exact=True)
         return True
 
+    @classmethod
+    def ready_for(cls, rows: QSACache, pages: int, **room: int) -> "PagedBatchedQSACache":
+        """A pool with room for ``pages`` that nobody writes in yet, for rows like these."""
+
+        pool = cls(1, compress_ratio=int(rows.ratio))
+        pool.retire()
+        pool.widen(pages, **room)
+        pool._ensure_buffer_shapes(
+            k_sample=rows.kv.keys, v_sample=rows.kv.values, raw_sample=rows.raw_keys, pooled_sample=rows.pooled
+        )
+        mx.eval(qwen4_cache_arrays(pool))
+        return pool
+
     def room_price(self, pages: int, live: Sequence[Any]) -> tuple[int, bool]:
         """What it takes for the streams here to have ``pages`` while chats that left live here too: how many pages,
         and whether the pool grows, which has its old ones a second time meanwhile. ``live`` are paused streams."""

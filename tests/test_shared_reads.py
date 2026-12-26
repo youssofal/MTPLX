@@ -6,8 +6,10 @@ around a tiny model. Time is a virtual clock that only layers, restores and writ
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -462,6 +464,75 @@ def test_the_groups_pages_move_once_for_all_agents_that_were_let_in(machine, mon
     slots = [m.ask(f"a{i}", prompt(10 + i, 5_000), out=400) for i in range(5)]
     m.run(lambda: all(slot.tokens_generated for slot in slots))
     assert m.sched.stats.peak_active_lanes == 5 and not moved
+
+
+class BesideAChat:
+    """A chat writes alone while agents come. Where the pools of their group get their memory: in a round, or not."""
+
+    def __init__(self, m, monkeypatch):
+        self.m, self.made, self.inside, self.pools = m, [], False, weakref.WeakSet()
+        m.coordinator.external_decoder_active = True
+        decode, shapes = m.coordinator.decode_microbatch, PagedBatchedQSACache._ensure_buffer_shapes
+
+        def in_a_round(*a, **kw):
+            self.inside = True
+            try:
+                return decode(*a, **kw)
+            finally:
+                self.inside = False
+
+        def gets_memory(pool, **samples):
+            empty = pool.k_pages is None
+            shapes(pool, **samples)
+            if empty and pool.k_pages is not None:
+                self.made.append("round" if self.inside else "reading")
+                self.pools.add(pool)
+
+        monkeypatch.setattr(m.coordinator, "decode_microbatch", in_a_round)
+        monkeypatch.setattr(PagedBatchedQSACache, "_ensure_buffer_shapes", gets_memory)
+
+    def until(self, done):
+        for _ in range(3000):
+            if done():
+                return
+            if not self.m.sched.step():
+                self.m.now += 0.030
+                self.m.sched.record_external_decode(0.030)
+        raise AssertionError("never finished")
+
+
+def test_a_chat_does_not_wait_for_the_pages_of_the_first_agent(machine, alone, monkeypatch):
+    """They were made in the group's first round, 240 ms in which the chat stood still, the longest of its pauses."""
+    m = machine(width=2048)
+    beside = BesideAChat(m, monkeypatch)
+    slots = [m.ask(f"a{i}", prompt(10 + i, 5_000), out=6) for i in range(2)]
+    beside.until(lambda: all(slot.is_terminal for slot in slots))
+    assert beside.made == ["reading"] * 2  # the tiny model has two layers of attention
+    assert m.driver._ready_pools == (None, ())
+    assert [slot.emitted_tokens for slot in slots] == [alone(prompt(10 + i, 5_000), out=6) for i in range(2)]
+
+
+def test_an_agent_is_read_and_answered_when_there_is_no_memory_for_pages_early(machine, monkeypatch):
+    def full(*_a, **_kw):
+        raise RuntimeError("no memory")
+
+    m = machine(width=2048)
+    beside = BesideAChat(m, monkeypatch)
+    monkeypatch.setattr(PagedBatchedQSACache, "ready_for", full)
+    slots = [m.ask(f"a{i}", prompt(10 + i, 5_000), out=6) for i in range(2)]
+    beside.until(lambda: all(slot.is_terminal for slot in slots))
+    assert not any(slot.error for slot in slots) and beside.made == ["round"] * 2
+
+
+def test_an_agent_that_is_cancelled_takes_the_pages_of_its_group_along(machine, monkeypatch):
+    m = machine(width=2048)
+    beside = BesideAChat(m, monkeypatch)
+    m.ask("gone", prompt(10, 9_000)), m.ask("next", prompt(11, 9_000))
+    beside.until(lambda: len(beside.pools) == 2)
+    m.sched.cancel("gone"), m.sched.cancel("next")
+    beside.until(lambda: not m.held())
+    gc.collect()
+    assert m.driver._ready_pools == (None, ()) and not beside.pools
 
 
 # ------------------------------------------------------------- A cancelled agent stays away
