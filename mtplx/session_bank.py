@@ -43,6 +43,7 @@ from .checkpoint_anchors import (
     AnchorPlan,
     budget_bytes_for,
     default_tail_backoff,
+    next_prompt_leaves_at,
     record_nbytes,
     retain_checkpoints,
     system_segment_end,
@@ -2452,9 +2453,9 @@ def _preserve_pinned_checkpoints(
     Priority order:
     1. Live rollback points (prompt rewind anchor for an active live-ref lease,
        ``boundary_logits`` position) and permanent ``system+tools`` / preamble pins.
-    2. Core structural anchors from ``plan`` (newest usable divergence point
-       ``below_limit[-1]``, ``pre_image[-1]``, current user turn, ``restore_point``,
-       ``stable_prefix``, ``system_end``, ``newest``).
+    2. Core structural anchors from ``plan`` (``prompt_end_anchor``,
+       ``pre_image[-1]``, current user turn, ``restore_point``, ``system_end``,
+       ``newest``).
     3. Newest rotatable reply-end pins (rotating old reply ends out as turns
        advance so 16+ turn sessions never freeze after turn 8).
     4. Remaining retained anchors from ``retain_checkpoints`` (logarithmic grid).
@@ -2502,11 +2503,6 @@ def _preserve_pinned_checkpoints(
         return retained
     positions = sorted(by_pos)
     newest = positions[-1]
-    end = int(plan.prompt_end) if plan.prompt_end is not None else newest
-    limit = end - max(0, int(plan.tail_backoff))
-    if plan.ceiling is not None:
-        limit = min(limit, int(plan.ceiling))
-    below_limit = [pos for pos in positions if pos <= limit]
     first_image = plan.first_image_start
     pre_image = (
         [pos for pos in positions if pos <= first_image]
@@ -2520,11 +2516,10 @@ def _preserve_pinned_checkpoints(
     )
     structural: list[int] = []
     for raw_pos in (
-        below_limit[-1] if below_limit else None,
+        plan.prompt_end_anchor(positions),
         pre_image[-1] if pre_image else None,
         turn[-1] if turn else None,
         plan.restore_point,
-        plan.stable_prefix,
         plan.system_end,
         newest,
     ):
@@ -4474,6 +4469,8 @@ class SessionBank:
                 prompt_end=prompt_end_pos,
                 tail_backoff=tail_backoff,
                 restore_point=resumed_at or None,
+                # An image prompt records nothing between its forwards.
+                stable_prefix=None if img_spans else next_prompt_leaves_at(tokens),
                 image_spans=img_spans,
                 system_end=detected_sys_end,
                 turn_start=user_turn_start(tokens),

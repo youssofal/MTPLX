@@ -15,9 +15,10 @@ again each time the newest record moved eroded the middle: on 2026-09-29 a
 function). The kept set is now chosen from anchors that do not move as the
 frontier advances, in this order:
 
-* the prompt-end anchor: the newest checkpoint at least ``tail_backoff``
-  tokens before the prompt end, where the next agent turn diverges (the
-  reply after it is re-rendered);
+* the prompt-end anchor: the checkpoint where the conversation's next prompt
+  leaves this one (``next_prompt_leaves_at``, or the end of the part the
+  client marked as the one it sends again); without one there, the newest
+  checkpoint at least ``tail_backoff`` tokens before the prompt end;
 * for an image prompt, the pre-image anchor: the newest checkpoint at or
   before its first image, where a turn that changes that image resumes;
 * the turn-start anchor: the newest checkpoint at or before the first token
@@ -25,7 +26,6 @@ frontier advances, in this order:
   the next user turn's history changes when the chat template drops this
   turn's thinking (Qwen 3.5 and 3.6), kept through the turn's whole tool loop;
 * the restore point this prefill resumed from (the previous prompt's end);
-* the stable prompt-prefix edge (the turn the tool-continuation hint rides);
 * the end of the prompt's system segment (``system_segment_end``), where a
   new session of the same client resumes;
 * the newest checkpoint;
@@ -354,6 +354,24 @@ def user_turn_start(tokens: Sequence[int] | None, *, limit: int | None = None) -
     return None
 
 
+def next_prompt_leaves_at(tokens: Sequence[int] | None) -> int | None:
+    """Where a chat prompt and the next one of its conversation part: right
+    after the last ``<|im_start|>``, the one that opens the answer. A request
+    that adds a message of its own to the prompt writes another role there
+    (a client's side question, GitHub #808), and a history that writes the
+    opening of the answer differently leaves a token or two later. The same
+    position with the answer appended. None without ChatML markers."""
+
+    markers = _TURN_MARKERS
+    if markers is None or not tokens:
+        return None
+    start_id = markers[0]
+    for position in range(len(tokens), 0, -1):
+        if tokens[position - 1] == start_id:
+            return position
+    return None
+
+
 @dataclass(frozen=True)
 class AnchorPlan:
     """What one prefill knows about its checkpoints before capturing any.
@@ -361,7 +379,9 @@ class AnchorPlan:
     ``prompt_end``: the last position this prefill can checkpoint (the prompt
     length minus one; None when unknown, and the newest checkpoint stands in).
     ``restore_point``: where the prefill resumed from a stored entry.
-    ``stable_prefix``: the stable prompt-prefix edge, when the prompt has one.
+    ``stable_prefix``: where the conversation's next prompt leaves this one,
+    when known. A checkpoint there is the prompt-end anchor; without one the
+    anchor is the newest ``tail_backoff`` tokens before the end.
     ``ceiling``: no checkpoint past this position.
     ``image_spans``: ``[start, end)`` of each image's rows in an image prompt;
     no checkpoint strictly inside one. Image prompts kept none past their
@@ -397,6 +417,18 @@ class AnchorPlan:
         return not any(
             int(start) < position < int(end) for start, end in self.image_spans
         )
+
+    def prompt_end_anchor(self, positions: Sequence[int]) -> int | None:
+        """Of the ascending checkpoint ``positions``, the one the
+        conversation's next prompt resumes at."""
+
+        if self.stable_prefix is not None and int(self.stable_prefix) in positions:
+            return int(self.stable_prefix)
+        end = positions[-1] if self.prompt_end is None else int(self.prompt_end)
+        limit = end - max(0, int(self.tail_backoff))
+        if self.ceiling is not None:
+            limit = min(limit, int(self.ceiling))
+        return max((position for position in positions if position <= limit), default=None)
 
     @property
     def first_image_start(self) -> int | None:
@@ -473,11 +505,6 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
         return []
     positions = sorted(by_position)
     newest = positions[-1]
-    end = int(plan.prompt_end) if plan.prompt_end is not None else newest
-    limit = end - max(0, int(plan.tail_backoff))
-    if plan.ceiling is not None:
-        limit = min(limit, int(plan.ceiling))
-    below_limit = [position for position in positions if position <= limit]
     first_image = plan.first_image_start
     pre_image = (
         [position for position in positions if position <= first_image]
@@ -492,11 +519,10 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
     protected: list[int] = []
     for position in (
         plan.reply_end if reply_end_checkpoint_enabled() else None,
-        below_limit[-1] if below_limit else None,
+        plan.prompt_end_anchor(positions),
         pre_image[-1] if pre_image else None,
         turn[-1] if turn else None,
         plan.restore_point,
-        plan.stable_prefix,
         plan.system_end,
         newest,
     ):

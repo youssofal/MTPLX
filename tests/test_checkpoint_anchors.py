@@ -4,8 +4,8 @@ The anchors replaced the repeated geometric thinning on 2026-09-30; the
 16,371 case and the churn it fixed are in tests/test_gdn_boundary_retention.py.
 These tests pin the policy's own promises:
 
-* the anchors come first (prompt end, restore point, stable edge, newest),
-  then the absolute grid, coarse cells before fine ones, then the newest;
+* the anchors come first (prompt end, restore point, newest), then the
+  absolute grid, coarse cells before fine ones, then the newest;
 * the byte budget holds after every capture, every inheritance and every bank
   put, and a set already within it passes through the bank whole;
 * within one prefill, trimming after every capture keeps exactly what
@@ -88,19 +88,23 @@ def test_the_anchors_come_first_then_the_grid_then_the_newest():
         stable_prefix=33000,
     )
     kept = _positions(retain_checkpoints([_plain(p) for p in positions], plan))
-    # Protected: the prompt-end anchor (newest at or below 41,000 - 64), the
-    # restore point, the stable edge, the newest. Then the grid: 1,024 is the
-    # first checkpoint (every cell), 17,000 the first of the 16K cell
-    # [16384, 32768); 9,000 and 30,000 only open 8K cells, and the budget
-    # has no room left for them.
-    assert kept == [1024, 17000, 20000, 33000, 40936, 41000]
-    # With two more slots the 8K cells come next, never a record that shares
-    # its 8K cell with an earlier one.
+    # Protected: the prompt-end anchor (the stable edge, where the next prompt
+    # leaves this one), the restore point, the newest. Then the grid: 1,024 is
+    # the first checkpoint (every cell), 17,000 the first of the 16K cell
+    # [16384, 32768); 30,000 opens an 8K cell and takes the last slot.
+    assert kept == [1024, 17000, 20000, 30000, 33000, 41000]
+    # With two more slots the last 8K cell comes next, then the newest of the
+    # records that share their 8K cell with an earlier one.
     wider = AnchorPlan(
         record_count=8, prompt_end=41000, restore_point=20000, stable_prefix=33000
     )
     kept = _positions(retain_checkpoints([_plain(p) for p in positions], wider))
     assert kept == [1024, 9000, 17000, 20000, 30000, 33000, 40936, 41000]
+    # Without a known edge the prompt-end anchor is the newest at or below
+    # 41,000 - 64.
+    unknown = AnchorPlan(record_count=6, prompt_end=41000, restore_point=20000)
+    kept = _positions(retain_checkpoints([_plain(p) for p in positions], unknown))
+    assert kept == [1024, 17000, 20000, 33000, 40936, 41000]
 
 
 def test_a_later_capture_of_a_position_replaces_the_earlier_one():

@@ -2543,6 +2543,8 @@ class ChatCompletionRequest(BaseModel):
     # Set by the Anthropic conversion only. Pydantic does not read a private
     # attribute from client JSON, so a body field of the same name is ignored.
     _auto_mode_classifier: bool = PrivateAttr(default=False)
+    # What the client wrote after the last part it marked to be sent again.
+    _text_after_cache_mark: str = PrivateAttr(default="")
     # Tools the client loads on demand (Anthropic tool search): declared, so
     # the parser knows them, but kept out of the prompt's tool section. The
     # conversation carries a loaded tool's definition where it was loaded.
@@ -2555,6 +2557,10 @@ class ChatCompletionRequest(BaseModel):
     @property
     def auto_mode_classifier(self) -> bool:
         return self._auto_mode_classifier
+
+    @property
+    def text_after_cache_mark(self) -> str:
+        return self._text_after_cache_mark
 
     @property
     def defer_loading_declined_names(self) -> frozenset[str]:
@@ -10342,6 +10348,50 @@ def _fold_metadata_into_tool_message(
     return tool_message.model_copy(update={"content": folded})
 
 
+# More than any chat template writes between the last message's text and the
+# first token of the answer.
+_ANSWER_OPENING_MAX_TOKENS = 32
+
+
+def _anthropic_text_after_cache_mark(message: AnthropicMessage) -> str:
+    """The text of the message after its last ``cache_control`` block.
+
+    The mark is the client's word that everything up to it comes again in its
+    next request, so what follows is where that request leaves this one. A
+    Claude Code safety check ends so: the transcript, the action to judge
+    (marked), then the same closing instructions every time. Empty without a
+    mark, with nothing after it, or with anything but text there."""
+
+    blocks = _anthropic_content_blocks(message.content)
+    after: list[str] = []
+    for block in reversed(blocks):
+        if not isinstance(block, dict):
+            break
+        if block.get("cache_control"):
+            return "".join(reversed(after))
+        if str(block.get("type") or "") != "text":
+            break
+        after.append(_anthropic_content_to_text([block]))
+    return ""
+
+
+def _marked_part_end(tokenizer: Any, prompt_ids: Sequence[int], closing: str) -> int | None:
+    """Where, in tokens, the part of the last message ends that the client
+    marked to be sent again; ``closing`` is what it wrote after that part.
+
+    ``closing`` is looked for at the end of the prompt, before the few tokens
+    that end the message and open the answer. The edge is one token further
+    back: the next request's text may join the marked part's last token
+    differently. None when the prompt does not end that way."""
+
+    ending = _encode_rendered_chat_text(tokenizer, closing)
+    last = len(prompt_ids) - len(ending)
+    for start in range(last, max(1, last - _ANSWER_OPENING_MAX_TOKENS), -1):
+        if list(prompt_ids[start : start + len(ending)]) == ending:
+            return start - 1
+    return None
+
+
 def _anthropic_message_to_chat_messages(
     message: AnthropicMessage,
     *,
@@ -10805,6 +10855,10 @@ def _anthropic_to_chat_request(
     chat_request._auto_mode_classifier = _claude_code_auto_mode_classifier(
         request, system_text
     )
+    if request.messages:
+        chat_request._text_after_cache_mark = _anthropic_text_after_cache_mark(
+            request.messages[-1]
+        )
     chat_request._deferred_tool_names = tools.deferred
     chat_request._loaded_tool_names = tuple(
         dict.fromkeys(name for name in loaded if name in tools.deferred)
@@ -69087,6 +69141,12 @@ def create_app(state: ServerState) -> FastAPI:
                 template_observability["request_vision_session_restore"] = (
                     vision_session_restore
                 )
+        if request.text_after_cache_mark:
+            _marked_end = _marked_part_end(
+                state.runtime.tokenizer, prompt_ids, request.text_after_cache_mark
+            )
+            if _marked_end is not None:
+                template_observability["stable_prefix_len"] = _marked_end
         if aime_visible_working:
             prompt_ids = [
                 *prompt_ids,

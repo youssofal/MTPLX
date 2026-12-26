@@ -1,0 +1,309 @@
+"""Where a conversation's next prompt leaves this one, and the checkpoint there.
+
+A hybrid model resumes only at a saved recurrent state. The prompt read put
+one 64 tokens before the end, a guess, and a warm turn of a few hundred tokens
+put none at all. So a request that repeats a prompt and changes its ending
+resumed far back:
+
+* Claude Code asks for a safety check of every action: the whole transcript
+  so far, the action, then the same closing instructions. Each check read
+  1,100 to 2,400 tokens again for about 100 new ones (25 December 2026, 41
+  checks of one session).
+* A client's side question sends the current prompt with one more message of
+  its own in place of the opened answer (GitHub #808).
+
+The prompt itself says where that is: at the end of the part the client marked
+with ``cache_control``, or where the answer opens.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+
+import mtplx.block_draft as block_draft
+from mtplx import checkpoint_anchors, generation
+from mtplx.block_draft.runtime import FastBlockDrafterRuntime
+from mtplx.block_draft.serve_loop import TargetHead
+from mtplx.checkpoint_anchors import AnchorPlan, next_prompt_leaves_at, retain_checkpoints
+from mtplx.mtp_patch import MTPContract
+from mtplx.runtime import MTPLXRuntime
+from mtplx.sampling import SamplerConfig
+from mtplx.server import openai
+from mtplx.session_bank import SessionBank
+from tests.test_block_draft_serve import _build_widened_qwen4_runtime, _make_drafter
+
+START, SYSTEM, USER, ASSISTANT, NEWLINE, THINK, END, TOOL = range(50, 58)
+OPEN_ANSWER = [START, ASSISTANT, NEWLINE, THINK]
+MARKERS = (START, (USER, NEWLINE), (ASSISTANT, NEWLINE), TOOL)
+
+
+class _ChatTokenizer:
+    words = {"<|im_start|>": START, "<|im_end|>": END, "<tool_response>": TOOL}
+    roles = {"system": [SYSTEM], "user\n": [USER, NEWLINE], "assistant\n": [ASSISTANT, NEWLINE]}
+
+    def convert_tokens_to_ids(self, word):
+        return self.words.get(word)
+
+    def convert_ids_to_tokens(self, token):
+        return next((word for word, known in self.words.items() if known == token), "")
+
+    def encode(self, text, add_special_tokens=False):
+        return self.roles.get(text) or [ord(char) % 40 for char in text]
+
+    def decode(self, tokens, **_):
+        return " ".join(map(str, tokens))
+
+
+def _words(count: int, salt: int) -> list[int]:
+    return [2 + (index * 7 + salt * 13 + index // 11) % 46 for index in range(count)]
+
+
+def _message(role: int, body: list[int]) -> list[int]:
+    return [START, role, NEWLINE, *body, END, NEWLINE]
+
+
+@pytest.fixture(autouse=True)
+def _chat_markers():
+    known = checkpoint_anchors.turn_markers()
+    checkpoint_anchors.configure_turn_markers(MARKERS)
+    yield
+    checkpoint_anchors.configure_turn_markers(known)
+
+
+# ---------------------------------------------------------------------------
+# The position, the plan, the retention
+# ---------------------------------------------------------------------------
+
+
+def test_the_next_prompt_leaves_where_the_answer_opens():
+    chat = _message(SYSTEM, _words(30, 1)) + _message(USER, _words(20, 2))
+    prompt = chat + OPEN_ANSWER
+    assert next_prompt_leaves_at(prompt) == len(chat) + 1
+    # The entry that holds the answer too names the same place.
+    assert next_prompt_leaves_at((*prompt, *_words(200, 3), END)) == len(chat) + 1
+    # A side question shares exactly that much with the prompt.
+    side = chat + _message(USER, _words(5, 4)) + OPEN_ANSWER
+    shared = next(i for i, (a, b) in enumerate(zip(prompt, side)) if a != b)
+    assert shared == next_prompt_leaves_at(prompt)
+    checkpoint_anchors.configure_turn_markers(None)
+    assert next_prompt_leaves_at(prompt) is None
+
+
+def _plan(tokens: int, *, inforward: bool, edge: int | None, mandatory=()):
+    return generation._prefill_boundary_plan(
+        tokens,
+        capture_boundaries=True,
+        inforward=inforward,
+        tail_interval=256,
+        mandatory_edges=mandatory,
+        chunk_size=4096,
+        next_prompt_edge=edge,
+    )
+
+
+def test_a_short_turn_records_the_edge_inside_its_one_forward():
+    assert _plan(120, inforward=True, edge=None) == ([(0, 120)], ())
+    assert _plan(120, inforward=True, edge=116) == ([(0, 120)], (116,))
+    # A family that cannot record inside a forward gets no second one for it.
+    assert _plan(120, inforward=False, edge=116) == ([(0, 120)], ())
+
+
+def test_a_long_read_puts_its_last_checkpoint_at_the_edge_instead_of_the_guess():
+    guessed, _ = _plan(4000, inforward=False, edge=None)
+    known, _ = _plan(4000, inforward=False, edge=3996)
+    assert guessed[-1] == (3936, 4000)
+    assert known[-1] == (3996, 4000)
+    assert len(known) == len(guessed)
+    assert _plan(4000, inforward=True, edge=3996)[1][-1] == 3996
+
+
+def _records(*positions: int):
+    return [(position, None, None) for position in positions]
+
+
+def test_a_checkpoint_at_the_edge_is_the_prompt_end_anchor():
+    positions = (1024, 9000, 17000, 40000, 40972, 40996, 41000)
+    plan = AnchorPlan(record_count=3, prompt_end=40999, stable_prefix=40996)
+    assert [r[0] for r in retain_checkpoints(_records(*positions), plan)] == [1024, 40996, 41000]
+    # Nothing recorded there: the newest one 64 tokens before the end, as before.
+    without = tuple(position for position in positions if position != 40996)
+    assert [r[0] for r in retain_checkpoints(_records(*without), plan)] == [1024, 40000, 41000]
+
+
+def test_a_long_chat_over_its_budget_keeps_the_edge_in_the_bank():
+    """A chat of 90,000 tokens has more grid points than its budget holds, and
+    the edge shares its grid cell with an earlier checkpoint: the bank must
+    know it, or the next side question reads the last turn again."""
+
+    from tests.test_checkpoint_anchors import _boundary, _KV, _Recurrent, _runtime
+
+    prompt = _words(89_996, 1) + OPEN_ANSWER
+    edge = len(prompt) - len(OPEN_ANSWER) + 1
+    grid = [*range(8192, 89_000, 8192), 89_800]
+    for tokens in (prompt, prompt + _words(300, 2)):
+        entry = SessionBank().put(
+            runtime=_runtime(), token_ids=tokens,
+            cache=[_KV(len(tokens)), _Recurrent(len(tokens))],
+            logits=mx.zeros((1, 4)), hidden=None, mtp_history_policy="cycle",
+            gdn_boundaries=[_boundary(p) for p in (*grid, edge, len(prompt))],
+        )
+        assert len(entry.gdn_boundaries) == 8
+        assert entry.recurrent_boundary_at_or_below(edge)[0] == edge
+
+
+# ---------------------------------------------------------------------------
+# What the client marked
+# ---------------------------------------------------------------------------
+
+MARK = {"cache_control": {"type": "ephemeral"}}
+
+
+def _text(text: str, **extra):
+    return {"type": "text", "text": text, **extra}
+
+
+def _after_mark(*blocks) -> str:
+    request = openai.AnthropicMessagesRequest(
+        model="m", max_tokens=8, messages=[{"role": "user", "content": list(blocks)}]
+    )
+    return openai._anthropic_to_chat_request(request).text_after_cache_mark
+
+
+def test_the_text_after_the_last_mark_is_what_the_next_request_changes():
+    closing = (_text("</transcript>\n"), _text("\nAnswer with <block>."))
+    transcript = (_text("<transcript>\n"), _text("User: go\n", **MARK), _text("Bash ls\n", **MARK))
+    assert _after_mark(*transcript, *closing) == "</transcript>\n\nAnswer with <block>."
+    # Claude Code's own turns end at the mark; other clients set none.
+    assert _after_mark(*transcript) == ""
+    assert _after_mark(_text("<transcript>\n"), *closing) == ""
+    result = {"type": "tool_result", "tool_use_id": "t", "content": "done"}
+    assert _after_mark(_text("a", **MARK), result, *closing) == ""
+
+
+def test_a_body_field_cannot_name_the_text_after_the_mark():
+    request = openai.ChatCompletionRequest(messages=[], text_after_cache_mark="x", _text_after_cache_mark="x")
+    assert request.text_after_cache_mark == ""
+
+
+def test_the_marked_part_ends_one_token_before_the_closing_text():
+    tokenizer = _ChatTokenizer()
+    closing = "</transcript>\nJudge the last action."
+    ending = tokenizer.encode(closing)
+    marked = _message(SYSTEM, _words(40, 1)) + [START, USER, NEWLINE] + _words(60, 2)
+    prompt = marked + ending + [END, NEWLINE] + OPEN_ANSWER
+    assert openai._marked_part_end(tokenizer, prompt, closing) == len(marked) - 1
+    # A template that wrote the ending in any other way: no edge.
+    assert openai._marked_part_end(tokenizer, prompt[: -len(OPEN_ANSWER) - 4], closing) is None
+    assert openai._marked_part_end(tokenizer, ending, closing) is None
+
+
+# ---------------------------------------------------------------------------
+# Tokens read again: the tiny model, the real bank and both single-chat loops
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["block", "autoregressive"])
+def chat(request, tmp_path, monkeypatch):
+    monkeypatch.setattr(checkpoint_anchors, "SYSTEM_SEGMENT_MIN_TOKENS", 64)
+    monkeypatch.setenv("MTPLX_SESSION_BLOCK_PREFIX_MIN_MATCH_TOKENS", "32")
+    monkeypatch.setenv("MTPLX_SESSION_PREFIX_BLOCK_SIZE", "8")
+    lane = request.param
+    with mx.stream(mx.cpu):
+        small = _build_widened_qwen4_runtime(tmp_path, seed=313, hc_count=4)
+        runtime = MTPLXRuntime(
+            model=small.model,
+            tokenizer=_ChatTokenizer(),
+            model_path=tmp_path,
+            mtp_enabled=lane == "block",
+            contract=MTPContract(),
+        )
+        runtime.config = {"model_type": "qwen4_moe"}
+        runtime.one_copy_store = True
+        if lane == "block":
+            drafter = FastBlockDrafterRuntime(
+                _make_drafter(
+                    "pairwise", seed=314, hidden_size=64, intermediate_size=128, num_heads=4,
+                    num_kv_heads=2, head_dim=16, num_target_layers=4, tap_layers=[0, 2],
+                    block_size=8, window=16, is_causal=True, candidates=4,
+                ),
+                TargetHead(small.model),
+            )
+            monkeypatch.setattr(block_draft, "resolve_block_drafter_path", lambda *_: "tiny")
+            monkeypatch.setattr(block_draft, "load_or_cached_block_drafter", lambda *_: drafter)
+        yield _Chat(runtime, lane)
+
+
+class _Chat:
+    def __init__(self, runtime, lane):
+        self.runtime, self.lane = runtime, lane
+        self.bank = SessionBank(max_entries=32, max_bytes=1 << 28, per_session_max_bytes=1 << 28)
+
+    def ask(self, prompt, *, session, marked=None, out=4, bank=True):
+        """The answer's tokens and how much of the prompt was read for them."""
+
+        shared = dict(
+            max_tokens=out,
+            sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=0),
+            seed=0,
+            stop_token_ids=set(),
+            token_callback=None,
+            session_bank=self.bank if bank else None,
+            session_id=session,
+            session_restore_mode="reference",
+            capture_final_state=bank,
+            commit_prompt_state_to_bank=bank,
+        )
+        if self.lane == "block":
+            result = generation._maybe_generate_block_draft(
+                self.runtime, list(prompt), mode="mtp", prefill_callback=None, vision_splice=None,
+                smode_session=None, constraint=None, first_token_logprobs_top_k=None,
+                speculation_mode="block-drafter", stable_prefix_len=marked, **shared,
+            )
+        else:
+            result = generation.generate_ar(
+                self.runtime, list(prompt), trace_metadata={"stable_prefix_len": marked}, **shared
+            )
+        if bank:
+            tokens = [*prompt, *result.tokens]
+            values = openai._generation_final_bank_values(
+                SimpleNamespace(runtime=self.runtime), result.final_state,
+                prompt_ids=list(prompt), final_token_ids=tokens,
+            )
+            assert self.bank.put(
+                runtime=self.runtime, **values, session_id=session, keep_live_ref=True,
+                mtp_history_policy="cycle", snapshot_epoch=len(values["token_ids"]),
+                hidden_variant=generation._resolve_runtime_base_hidden_variant(self.runtime, None),
+            ) is not None
+        return list(result.tokens), len(prompt) - int(result.stats.cached_tokens or 0)
+
+
+def test_a_safety_check_reads_only_its_new_part(chat):
+    transcript = _message(SYSTEM, _words(80, 1)) + [START, USER, NEWLINE] + _words(60, 2)
+    closing = _words(70, 9) + [END, NEWLINE, *OPEN_ANSWER]
+    for number in range(4):
+        prompt = transcript + closing
+        answer, read = chat.ask(prompt, session="s::aux", marked=len(transcript) - 1)
+        if number:
+            assert read == 1 + 12 + len(closing)
+        assert answer == chat.ask(prompt, session=None, bank=False)[0]
+        transcript = transcript + _words(12, 20 + number)
+
+
+def test_a_side_question_reads_only_its_own_message(chat):
+    history = _message(SYSTEM, _words(80, 5)) + _message(USER, _words(60, 6))
+    for number in range(4):
+        prompt = history + OPEN_ANSWER
+        answer, read = chat.ask(prompt, session="main", out=6)
+        assert answer == chat.ask(prompt, session=None, bank=False, out=6)[0]
+        if number:
+            assert read == added + len(OPEN_ANSWER)
+        question = _message(USER, _words(9, 40 + number))
+        side = history + question + OPEN_ANSWER
+        answer_aside, read = chat.ask(side, session=f"side-{number}")
+        assert read == len(question) + len(OPEN_ANSWER) - 1
+        assert answer_aside == chat.ask(side, session=None, bank=False)[0]
+        result = [END, NEWLINE, START, USER, NEWLINE, TOOL, *_words(30, 30 + number), END, NEWLINE]
+        history, added = prompt + answer + result, len(result)

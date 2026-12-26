@@ -57,6 +57,7 @@ from .checkpoint_anchors import (
     configure_system_markers,
     configure_turn_markers,
     default_tail_backoff,
+    next_prompt_leaves_at,
     retain_checkpoints,
     system_segment_end,
     turn_markers,
@@ -9544,15 +9545,21 @@ def _prefill_restored_prompt_suffix(
     # on 33-199-token suffixes at 4k-48k). One fused forward with final-only
     # logits does the same work with two eval barriers total. Large suffixes
     # keep the chunked path for abort responsiveness.
-    # A stable prompt-prefix edge inside the suffix must become a chunk
-    # boundary so the gdn capture records recurrent state exactly there —
-    # the fused single-forward cannot capture interior boundaries, so it
-    # defers to the chunked path in that case (same tokens, one extra
-    # launch; no re-evaluation).
+    # A family that records inside a forward records where the next prompt
+    # leaves this one in the same single read. For the others a reported
+    # stable edge inside the suffix must become a chunk boundary, so they
+    # defer to the chunked path in that case (same tokens, one extra
+    # launch; no re-evaluation), and no turn pays a launch for an edge
+    # nobody reported.
     # The same holds for the end of the system prompt when this prefill
     # resumed below it (another session's state).
     _suffix_edges = _mandatory_prefill_edges(
         stable_prefix_len,
+        gdn_boundary_sink,
+        cached_tokens=int(cached_tokens),
+        length=max(0, len(suffix) - 1),
+    )
+    _suffix_next_edge = _next_prompt_edge(
         gdn_boundary_sink,
         cached_tokens=int(cached_tokens),
         length=max(0, len(suffix) - 1),
@@ -9563,10 +9570,9 @@ def _prefill_restored_prompt_suffix(
         # 112,861 restored ones ran into the time limit on an M2 Max).
         _eval_cache_roots(restored.cache)
     one_read = [(0, len(suffix))]
-    # Nano records the edge inside the one forward instead.
     fused_hooks = (
         _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
-        if _suffix_edges and _is_nemochonk_runtime(rt)
+        if _suffix_edges or _suffix_next_edge is not None
         else None
     )
     if (
@@ -9575,7 +9581,9 @@ def _prefill_restored_prompt_suffix(
         and spans_within_gpu_timeout(one_read, cached_tokens) == one_read
     ):
         fused_edges = (
-            _checkpoints_inside(one_read, len(suffix) - 1, _suffix_edges) if fused_hooks else ()
+            _checkpoints_inside(one_read, len(suffix) - 1, _suffix_edges, _suffix_next_edge)
+            if fused_hooks
+            else ()
         )
         fused_array = mx.array([suffix])
         fused_embeddings = _suffix_chunk_embeddings(fused_array)
@@ -9686,13 +9694,16 @@ def _prefill_restored_prompt_suffix(
             inforward=_inforward_hooks is not None,
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_suffix_edges,
+            next_prompt_edge=_suffix_next_edge,
         )
         if _inforward_hooks is not None and _is_nemochonk_runtime(rt):
             spans = _whole_steps(
                 spans, _prefill_chunk_size(), cached_tokens,
                 streamed=getattr(rt.model, "expert_stream", None) is not None,
             )
-            _inforward_edges = _checkpoints_inside(spans, len(body), _suffix_edges)
+            _inforward_edges = _checkpoints_inside(
+                spans, len(body), _suffix_edges, _suffix_next_edge
+            )
         else:
             spans = spans_within_gpu_timeout(spans, cached_tokens)
     # PLE n-gram prefill lookahead (MTPLX_QWEN4_PLE_PREFILL_LOOKAHEAD, off by
@@ -10684,7 +10695,9 @@ def _restore_near_prefix_prompt_state(
                     session_bank=session_bank,
                     prompt_len=len(prompt_ids),
                     restore_point=restore_point,
-                    stable_prefix_len=stable_prefix_len,
+                    stable_prefix_len=_next_prompt_leaves_at(
+                        rt, prompt_ids, stable_prefix_len
+                    ),
                     image_spans=checkpoint_image_spans,
                     system_end=_system_prompt_end(rt, prompt_ids),
                     turn_start=_user_turn_start(rt, prompt_ids),
@@ -10942,10 +10955,34 @@ def _system_prompt_end(rt: Any, prompt_ids: Sequence[int]) -> int | None:
 
 
 def _user_turn_start(rt: Any, prompt_ids: Sequence[int]) -> int | None:
-    """``user_turn_start`` of this prompt, with the chat markers read once from
-    this runtime's tokenizer and registered for the session bank (which has
-    no tokenizer). None for a tokenizer without ChatML user and tool-result
-    markers: the capability is absent, nothing failed."""
+    """``user_turn_start`` of this prompt; None for a tokenizer without ChatML
+    user and tool-result markers: the capability is absent, nothing failed."""
+
+    return user_turn_start(prompt_ids) if _register_turn_markers(rt) else None
+
+
+def _reported_stable_prefix(trace_metadata: Mapping[str, Any] | None) -> int | None:
+    """The stable edge the server found in this prompt, in tokens."""
+
+    edge = (trace_metadata or {}).get("stable_prefix_len")
+    return int(edge) if edge else None
+
+
+def _next_prompt_leaves_at(
+    rt: Any, prompt_ids: Sequence[int], stable_prefix_len: int | None
+) -> int | None:
+    """Where the conversation's next prompt leaves this one: at the edge the
+    server reported for it (``stable_prefix_len``), else where the prompt
+    opens the answer (``next_prompt_leaves_at``)."""
+
+    if stable_prefix_len is not None:
+        return int(stable_prefix_len)
+    return next_prompt_leaves_at(prompt_ids) if _register_turn_markers(rt) else None
+
+
+def _register_turn_markers(rt: Any) -> bool:
+    """The chat markers, read once from this runtime's tokenizer and registered
+    for the session bank, which has no tokenizer. False when it has none."""
 
     markers = getattr(rt, "_mtplx_chatml_turn_markers", _NO_MARKERS_YET)
     if markers is _NO_MARKERS_YET:
@@ -10976,7 +11013,7 @@ def _user_turn_start(rt: Any, prompt_ids: Sequence[int]) -> int | None:
         except AttributeError:
             pass
     if markers is None:
-        return None
+        return False
     if turn_markers() != markers:
         configure_turn_markers(markers)
     if not getattr(rt, "_mtplx_chatml_im_end_checked", False):
@@ -10993,7 +11030,7 @@ def _user_turn_start(rt: Any, prompt_ids: Sequence[int]) -> int | None:
             setattr(rt, "_mtplx_chatml_im_end_checked", True)
         except AttributeError:
             pass
-    return user_turn_start(prompt_ids)
+    return True
 
 
 def _mandatory_prefill_edges(
@@ -11021,6 +11058,22 @@ def _mandatory_prefill_edges(
     return tuple(sorted(edges))
 
 
+def _next_prompt_edge(sink: Any, *, cached_tokens: int = 0, length: int) -> int | None:
+    """The sink's ``AnchorPlan.stable_prefix`` relative to a prefill of
+    ``length`` tokens after ``cached_tokens``; None when it is not known, not
+    strictly inside, or the sink may not shape the prefill. The tail ladder
+    puts its top rung there, and a read that records inside its forwards
+    always records it: that costs no forward."""
+
+    if sink is None or not _sink_cuts_forwards(sink):
+        return None
+    edge = getattr(getattr(sink, "plan", None), "stable_prefix", None)
+    if edge is None:
+        return None
+    relative = int(edge) - int(cached_tokens)
+    return relative if 0 < relative < int(length) else None
+
+
 def _checkpoint_sink(
     records: Any,
     *,
@@ -11035,9 +11088,10 @@ def _checkpoint_sink(
     turn_start: int | None = None,
 ) -> CheckpointSink:
     """The checkpoint list one prefill fills, with everything its retention
-    needs known up front: the prompt end, the restore point, the stable edge,
-    the end of the system prompt (``_system_prompt_end``), the ceiling, an
-    image prompt's image spans and the session bank's byte budget."""
+    needs known up front: the prompt end, the restore point, where the next
+    prompt leaves this one (``_next_prompt_leaves_at``), the end of the system
+    prompt (``_system_prompt_end``), the ceiling, an image prompt's image
+    spans and the session bank's byte budget."""
 
     sink = CheckpointSink(
         records or (),
@@ -11259,14 +11313,16 @@ def _geometric_tail_edges(
     tail_interval: int,
     min_rung: int | None = None,
     backoff: int | None = None,
+    next_prompt_edge: int | None = None,
 ) -> list[int]:
     """Boundary positions inside the final chunk ``[start, end)``, ascending.
 
-    ``top`` is the nearest boundary to the prompt end: ``end - backoff``, or,
+    ``top`` is the nearest boundary to the prompt end: ``next_prompt_edge``
+    when it is known and in this chunk, else ``end - backoff``, or,
     with a backoff of 0 or a chunk too short for it, the last point of the
     chunk's own ``interval`` grid below ``end`` (the dense layout's final
-    boundary).  It is never further from the prompt end than the dense
-    grid's.  Behind it the
+    boundary).  A guessed one is never further from the prompt end than the
+    dense grid's.  Behind it the
     edges sit at ``top - (2**k - 1) * rung``, ``rung`` being the minimum rung
     width rounded up to the interval grid: their distances from the prompt
     end fall one into each power-of-two bucket, so a mid-tail edit finds a
@@ -11284,10 +11340,12 @@ def _geometric_tail_edges(
         backoff = _gdn_boundary_tail_backoff()
     rung = -(-max(int(min_rung), tail_interval) // tail_interval) * tail_interval
     top = start + ((end - 1 - start) // tail_interval) * tail_interval
+    if next_prompt_edge is not None and start < next_prompt_edge < end:
+        top = next_prompt_edge
+    elif 0 < backoff < end - top and end - backoff - start >= tail_interval:
+        top = end - backoff
     if top - start < tail_interval:
         return []
-    if 0 < backoff < end - top and end - backoff - start >= tail_interval:
-        top = end - backoff
     edges = [top]
     reach = rung
     while top - reach - start >= rung:
@@ -11305,6 +11363,7 @@ def _prefill_spans_with_tail_grid(
     tail_interval: int,
     mandatory_edges: tuple[int, ...] = (),
     chunk_size: int | None = None,
+    next_prompt_edge: int | None = None,
 ) -> list[tuple[int, int]]:
     spans = list(
         _iter_prefill_chunk_spans(
@@ -11326,7 +11385,9 @@ def _prefill_spans_with_tail_grid(
             cursor += tail_interval
         return _split_spans_at(refined, mandatory_edges)
     cursor = start
-    for edge in _geometric_tail_edges(start, end, tail_interval):
+    for edge in _geometric_tail_edges(
+        start, end, tail_interval, next_prompt_edge=next_prompt_edge
+    ):
         refined.append((cursor, edge))
         cursor = edge
     refined.append((cursor, end))
@@ -11380,15 +11441,18 @@ def _prefill_boundary_plan(
     tail_interval: int,
     mandatory_edges: tuple[int, ...] = (),
     chunk_size: int | None = None,
+    next_prompt_edge: int | None = None,
 ) -> tuple[list[tuple[int, int]], tuple[int, ...]]:
     """``(spans to forward, boundary positions to record inside them)``.
 
     One owner for the three prefill loops.  Without boundary capture it is
-    the plain chunk grid.  With it, the boundary positions are ALWAYS the
+    the plain chunk grid.  With it, the boundary positions are the
     span ends of the tail ladder (geometric or dense, plus the mandatory
     edges); the only question is whether the forwards are cut there
     (``inforward`` false: the ladder itself, no interior positions) or stay
-    the plain chunks with those positions recorded inside them.
+    the plain chunks with those positions recorded inside them.  Recording
+    inside costs no forward, so ``next_prompt_edge`` is then recorded even by
+    a read too short for a ladder: an agent turn of a hundred tokens.
     """
 
     if not capture_boundaries:
@@ -11398,15 +11462,15 @@ def _prefill_boundary_plan(
         tail_interval=tail_interval,
         mandatory_edges=mandatory_edges,
         chunk_size=chunk_size,
+        next_prompt_edge=next_prompt_edge,
     )
     if not inforward:
         return ladder, ()
     plain = list(_iter_prefill_chunk_spans(token_count, chunk_size=chunk_size))
-    plain_ends = {int(end) for _start, end in plain}
-    interior = tuple(
-        sorted(int(end) for _start, end in ladder if int(end) not in plain_ends)
-    )
-    return plain, interior
+    edges = {int(end) for _start, end in ladder}
+    if next_prompt_edge is not None:
+        edges.add(int(next_prompt_edge))
+    return plain, tuple(sorted(edges - {int(end) for _start, end in plain}))
 
 
 def _whole_steps(
@@ -11421,20 +11485,27 @@ def _whole_steps(
 
 
 def _checkpoints_inside(
-    spans: list[tuple[int, int]], body_tokens: int, mandatory_edges: tuple[int, ...]
+    spans: list[tuple[int, int]],
+    body_tokens: int,
+    mandatory_edges: tuple[int, ...],
+    next_prompt_edge: int | None = None,
 ) -> tuple[int, ...]:
     """Where a read cut into 2,048-token forwards would leave checkpoints, less where one of ``spans`` ends.
 
     Wider steps, and a last step that takes the final token along, then resume a saved chat at the
     same positions as before.
     """
-    ladder = _prefill_spans_with_tail_grid(
+    plain, interior = _prefill_boundary_plan(
         body_tokens,
+        capture_boundaries=True,
+        inforward=True,
         tail_interval=_gdn_boundary_tail_interval(),
         mandatory_edges=mandatory_edges,
         chunk_size=min(_DEFAULT_PREFILL_CHUNK_ROWS, max(end - start for start, end in spans)),
+        next_prompt_edge=next_prompt_edge,
     )
-    return tuple(sorted({end for _start, end in ladder} - {end for _start, end in spans}))
+    recorded = {end for _start, end in plain}.union(interior)
+    return tuple(sorted(recorded - {end for _start, end in spans}))
 
 
 def _prefill_eval_recurrent_state_enabled() -> bool:
@@ -12936,7 +13007,9 @@ def restore_or_prefill_prompt_state(
                         session_bank=session_bank,
                         prompt_len=len(prompt_ids),
                         restore_point=restored.entry.prefix_len,
-                        stable_prefix_len=stable_prefix_len,
+                        stable_prefix_len=_next_prompt_leaves_at(
+                            rt, prompt_ids, stable_prefix_len
+                        ),
                         image_spans=checkpoint_image_spans,
                         cuts_forwards=vision_splice is None,
                         system_end=_system_prompt_end(rt, prompt_ids),
@@ -13135,7 +13208,7 @@ def restore_or_prefill_prompt_state(
             [],
             session_bank=session_bank,
             prompt_len=len(prompt_ids),
-            stable_prefix_len=stable_prefix_len,
+            stable_prefix_len=_next_prompt_leaves_at(rt, prompt_ids, stable_prefix_len),
             image_spans=checkpoint_image_spans,
             cuts_forwards=vision_splice is None,
             system_end=_system_prompt_end(rt, prompt_ids),
@@ -15890,6 +15963,7 @@ def _prefill(
             inforward=_inforward_hooks is not None,
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_cold_edges,
+            next_prompt_edge=_next_prompt_edge(gdn_boundary_sink, length=len(body)),
         )
         from .batching.v3_scheduler import owner_prefill_spans
 
@@ -16032,6 +16106,7 @@ def _prefill_committed_mtp_history_streaming(
         if shape_boundaries
         else ()
     )
+    _cold_next_edge = _next_prompt_edge(gdn_boundary_sink, length=len(body))
     _inforward_hooks = (
         _resolve_inforward_boundary_hooks(rt, vision_splice=vision_splice)
         if shape_boundaries
@@ -16061,7 +16136,7 @@ def _prefill_committed_mtp_history_streaming(
             streamed=getattr(rt.model, "expert_stream", None) is not None,
         )
         _inforward_edges = (
-            _checkpoints_inside(mtp_streaming_spans, len(body), _cold_edges)
+            _checkpoints_inside(mtp_streaming_spans, len(body), _cold_edges, _cold_next_edge)
             if _inforward_hooks is not None and body
             else ()
         )
@@ -16074,6 +16149,7 @@ def _prefill_committed_mtp_history_streaming(
             tail_interval=_gdn_boundary_tail_interval(),
             mandatory_edges=_cold_edges,
             chunk_size=prefill_chunk_size,
+            next_prompt_edge=_cold_next_edge,
         )
     unified_final_logits: mx.array | None = None
     unified_final_hidden: mx.array | None = None
@@ -18698,6 +18774,7 @@ def _maybe_generate_block_draft(
     warmup: bool = False,
     live_handover: LiveStateHandover | None = None,
     precomputed_lane_decision: BlockDrafterLaneDecision | None = None,
+    stable_prefix_len: int | None = None,
 ) -> GenerationOutput | None:
     """Dispatch to the clean-room block drafter serving lane when opted in."""
 
@@ -19455,30 +19532,34 @@ def _maybe_generate_block_draft(
             session_bank=session_bank,
             prompt_len=len(prompt_ids),
             restore_point=restored_length if restored_length > 0 else None,
+            stable_prefix_len=(
+                _next_prompt_leaves_at(rt, prompt_ids, stable_prefix_len)
+                if vision_splice is None
+                else None
+            ),
             system_end=_bd_system_end,
             turn_start=_user_turn_start(rt, prompt_ids) if vision_splice is None else None,
             image_spans=_bd_image_spans,
             cuts_forwards=vision_splice is None,
         )
     if _bd_capture and vision_splice is None:
-        _bd_rem = prompt_suffix_tokens
-        _bd_mandatory = (
-            (int(_bd_system_end - restored_length),)
-            if _bd_system_end is not None and restored_length < int(_bd_system_end) < len(prompt_ids)
-            else ()
-        )
+        _bd_body = prompt_suffix_tokens - 1
         _, _bd_rel_edges = _prefill_boundary_plan(
-            _bd_rem,
+            _bd_body,
             capture_boundaries=True,
             inforward=True,
             tail_interval=_gdn_boundary_tail_interval(),
-            mandatory_edges=_bd_mandatory,
+            mandatory_edges=_mandatory_prefill_edges(
+                stable_prefix_len,
+                prompt_gdn_boundaries,
+                cached_tokens=restored_length,
+                length=_bd_body,
+            ),
+            next_prompt_edge=_next_prompt_edge(
+                prompt_gdn_boundaries, cached_tokens=restored_length, length=_bd_body
+            ),
         )
-        _bd_boundary_edges = tuple(
-            int(restored_length + e)
-            for e in _bd_rel_edges
-            if 0 < int(e) < _bd_rem
-        )
+        _bd_boundary_edges = tuple(int(restored_length + e) for e in _bd_rel_edges)
 
     prompt_snapshot_stored = False
     prompt_put_entry: Any | None = None
@@ -20412,6 +20493,7 @@ def generate_ar(
         warmup=bool((trace_metadata or {}).get("warmup")),
         live_handover=live_handover,
         precomputed_lane_decision=block_drafter_lane_decision,
+        stable_prefix_len=_reported_stable_prefix(trace_metadata),
     )
     if _block_draft_ar_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_ar_out, _ar_dispatch_before)
@@ -20466,6 +20548,7 @@ def generate_ar(
             prefill_callback=prefill_callback,
             abort_check=abort_check,
             capture_hidden=ar_return_hidden,
+            stable_prefix_len=_reported_stable_prefix(trace_metadata),
             store_prefix_snapshot=store_prefix_snapshot,
             vision_splice=vision_splice,
             live_handover=live_handover,
@@ -22187,6 +22270,7 @@ def generate_mtpk(
         warmup=bool((trace_metadata or {}).get("warmup")),
         live_handover=live_handover,
         precomputed_lane_decision=block_drafter_lane_decision,
+        stable_prefix_len=_reported_stable_prefix(trace_metadata),
     )
     if _block_draft_mtp_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
@@ -22672,17 +22756,12 @@ def generate_mtpk(
     lazy_bonus_commit_time = 0.0
     verify_eval_unattributed_time = 0.0
     # Stable prompt-prefix boundary (aligned-boundary design, 2026-08-06):
-    # the encoder reports where the transient trailing tool-continuation
-    # hint begins; prefill span planning makes that position a chunk edge so
-    # the existing gdn-boundary capture records recurrent state exactly
-    # there. Absent metadata leaves every span byte-identical to today.
-    _stable_prefix_len: int | None = None
-    try:
-        _raw_stable = (trace_metadata or {}).get("stable_prefix_len")
-        if _raw_stable is not None:
-            _stable_prefix_len = max(0, int(_raw_stable)) or None
-    except (TypeError, ValueError):
-        _stable_prefix_len = None
+    # the server reports where the ending that only this request has begins
+    # (the trailing tool-continuation hint, or what a client wrote after the
+    # part it marked to be sent again); prefill span planning makes that
+    # position a chunk edge so the existing gdn-boundary capture records
+    # recurrent state exactly there.
+    _stable_prefix_len = _reported_stable_prefix(trace_metadata)
     _prompt_state_started = time.perf_counter()
     # One capacity plan per request, shared by the prefill (which sizes the
     # QSA buffers to the bank's rows), the fixed-M4 admission and the bank.
