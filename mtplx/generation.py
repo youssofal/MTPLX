@@ -28817,6 +28817,9 @@ def generate_mtpk(
                 shape=_told.told(tokens),
                 done=_nc_accepted,
             )
+            if constraint_legal_prefix is not None and _nc_nacc > constraint_legal_prefix:
+                # The rows behind the end of a grammar are open, so a draft there can win its draw: nothing there stands.
+                _nc_nacc, _nc_corr, _nc_bonus = int(constraint_legal_prefix), None, None
             for _nc_di, _nc_dt in enumerate(_nc_drafts):
                 _nc_acc_now = _nc_di < _nc_nacc
                 _nc_ap = float(_nc_alphas[_nc_di])

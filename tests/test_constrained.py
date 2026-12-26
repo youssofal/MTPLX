@@ -24,7 +24,7 @@ from mtplx.constrained import (
     ResponseFormatError,
     constraint_spec_from_response_format,
 )
-from mtplx.generation import generate_ar
+from mtplx.generation import generate_ar, generate_mtpk
 from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime
 from mtplx.sampling import SamplerConfig
@@ -357,6 +357,29 @@ def test_generate_mtpk_stops_at_grammar_terminal(monkeypatch, words):
     assert len(out.tokens) == words, out.tokens
     assert out.finish_reason == "stop"
     assert out.stats.constraint_completed is True
+
+
+class _GoesOnBehindTheEnd(_MTPScriptedModel):
+    """Writes 0 2 4 6 0 2 ..., and its draft head knows it: every draft is right, also behind the grammar's end."""
+
+    def _logits_for(self, last_tokens):
+        rows = np.zeros((1, len(last_tokens), self.vocab), np.float32)
+        for at, token in enumerate(last_tokens):
+            rows[0, at, (int(token) // 2 * 2 + 2) % self.vocab] = 12.0
+        return mx.array(rows)
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize("strategy", ["capture_commit", "batched"])
+def test_no_draft_stands_behind_the_end_of_the_grammar(strategy, temperature):
+    """The rows there are open, and drafter and model agree on what comes next: only the count of legal words says stop."""
+    for words in range(1, 9):
+        rt = MTPLXRuntime(model=_GoesOnBehindTheEnd(), tokenizer=_Tokenizer(), model_path=Path("tiny-grammar-end"), mtp_enabled=True, contract=MTPContract())
+        out = generate_mtpk(
+            rt, [0, 1, 2, 4], max_tokens=20, sampler=SamplerConfig(temperature=temperature, top_p=1.0, top_k=0), speculative_depth=3, seed=words,
+            stop_token_ids=set(), verify_strategy=strategy, constraint=_EvensOnlyConstraint(limit=words),
+        )
+        assert len(out.tokens) == words and out.finish_reason == "stop", (words, out.tokens)
 
 
 def test_generate_mtpk_unconstrained_reports_inactive(monkeypatch):
