@@ -458,7 +458,7 @@ class AnchorPlan:
 
         end = int(self.system_end or 0)
         cell = (end - PARTING_MIN_TOKENS) // self.grid_tokens * self.grid_tokens
-        if cell <= 0 or any(int(place) >= cell for place in self.parting):
+        if cell <= 0 or any(cell <= int(place) <= end for place in self.parting):
             return None
         return next((position for position in positions if cell <= position <= end), None)
 

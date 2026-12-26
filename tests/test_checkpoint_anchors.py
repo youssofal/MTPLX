@@ -435,6 +435,7 @@ def test_one_checkpoint_inside_the_rules_stays_while_nobody_knows_where_sessions
     assert 8192 in after_two_turns() and len(after_two_turns()) == 8
     assert {2920, 8192} <= set(after_two_turns(2920))  # where agents of another kind leave says nothing about the rest
     assert 11799 in after_two_turns(11799) and 8192 not in after_two_turns(11799)
+    assert {8192, 14658} <= set(after_two_turns(14658))  # two tasks in one folder part behind the rules: the next day still needs its own
 
 
 def _grid_width(longest: int, slots: int) -> int:
