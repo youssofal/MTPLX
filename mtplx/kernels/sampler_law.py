@@ -206,13 +206,14 @@ _LAW = """
             n = seen[1];
             mass = weight[0];
             if (b == BINS) {
-                // Not in here. A bin whose parts weigh a hair less than it did is kept whole.
-                if (shift != 17u) { cut = end; words = n; kept = mass; break; }
-                begin = end;
-                if (end == ALL || float(end) * 0x1p-24f > floor_nats || mass >= total * (1.0f - 0x1p-22f)) {
-                    words = n; kept = mass;
+                // Not in here. A bin whose parts weigh a hair less than it did is kept whole, and
+                // what lies behind all the mass 32 bits can tell from the total is never drawn.
+                if (shift != 17u || end == ALL || float(end) * 0x1p-24f > floor_nats
+                    || mass >= total * (1.0f - 0x1p-22f)) {
+                    cut = end; words = n; kept = mass;
                     break;
                 }
+                begin = end;
                 continue;
             }
             begin += b << shift;

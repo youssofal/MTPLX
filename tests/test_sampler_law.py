@@ -57,6 +57,9 @@ def _scores(rng, rows, vocab, kind):
         for r in range(rows):
             head = int(rng.integers(1, 40))
             x[r, rng.choice(vocab, head, replace=False)] = rng.normal(11.0, 2.0, head)
+    elif kind == "sure":  # one word has all the mass 32 bits can hold, as most rows of written code do
+        x = rng.normal(0.0, 1.0, (rows, vocab))
+        x[np.arange(rows), rng.integers(0, vocab, rows)] += 40.0
     elif kind == "one score":
         x = np.full((rows, vocab), 7.25)
     else:  # masked: most words forbidden, as a grammar leaves a row
@@ -88,7 +91,7 @@ def test_a_row_keeps_the_products_own_words(setting, dtype):
     law, shape = sampler_law.laws([sampler]), sampler_law.Shape(sampler, prompt, vocab).told(committed)
     some = 250
     law, shape, coin = mx.repeat(law, some, axis=0), mx.repeat(shape, some, axis=0), mx.zeros((some, 1))
-    for kind in ("peaked", "flat", "tail", "one score", "masked"):
+    for kind in ("peaked", "flat", "tail", "sure", "one score", "masked"):
         row = mx.array(_scores(rng, 1, vocab, kind)).astype(getattr(mx, dtype))
         want = _reference(np.asarray(row.astype(mx.float32))[0], sampler, committed, prompt)
         rows, kept = mx.repeat(row, 2 * some, axis=0), []
