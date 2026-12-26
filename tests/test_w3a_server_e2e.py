@@ -1253,7 +1253,9 @@ def test_concurrent_ragged_swarm_b4_non_hol_prefix_coalesce_and_zero_env_mutatio
         assert v3_snap["stats"]["prefill_preemptions"] >= 1
         assert v3_snap["prefix_waiter"]["followers_coalesced"] >= 1
         assert v3_snap["prefix_waiter"]["tokens_saved_by_coalescing"] >= 256
-        assert v3_snap["cow_prefix_store"]["checkpoints"] >= 1
+        # The beginning was handed over in a copy, and the copy went with the last request that started from it.
+        assert v3_snap["cow_prefix_store"]["evictions"] >= 1
+        assert v3_snap["cow_prefix_store"]["checkpoints"] == v3_snap["cow_prefix_store"]["total_bytes"] == 0
         assert v3_snap["cow_prefix_store"]["active_leases"] == 0
 
     assert env_violations == [], f"Env var mutated: {env_violations}"

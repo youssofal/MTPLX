@@ -43476,7 +43476,7 @@ class _Qwen4BatchedExecutionDriver:
                 ):
                     pages = by_layer.get(layer_idx)
                     if pages and int(entry.offsets[idx]) >= len(pages) * pg:
-                        entry._slot_cow_prefix_pages[idx] = tuple(pages)
+                        entry._slot_cow_prefix_pages[idx] = tuple(page.name() for page in pages)
                         entry._slot_cow_prefix_pages[idx] = entry._valid_slot_cow_pages(idx) or None
 
     def _attach_leader_published_cow_pages(self, sid: int) -> None:

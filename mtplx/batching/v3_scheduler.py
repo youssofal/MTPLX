@@ -6087,16 +6087,13 @@ class V3ServerSchedulerAdapter:
             ple_pinned_metadata_bytes=ple_pinned_metadata_bytes,
             **planner_kwargs,
         )
-        cow_max = (
-            cfg.admission_budget.bank_budget_bytes
-            if cfg.admission_budget is not None and cfg.admission_budget.bank_budget_bytes > 0
-            else None
-        )
         return cls(
             config=cfg,
             hooks=hooks,
             model_scheduler=model_scheduler,
-            cow_max_bytes=cow_max,
+            # The copy of a beginning goes with the last agent that started from it: the saved chats have the same rows.
+            # With the chats' own limit here, each kind of agent left 0.2 to 0.5 GB on the 35B until memory was critical.
+            cow_max_bytes=0,
             clock=clock,
             release_slot_fn=release_slot_fn,
             on_slot_released=on_slot_released,

@@ -852,8 +852,11 @@ class CowPrefixStore:
     """Thread-safe registry of immutable shared prefix checkpoints with refcounted leases.
 
     Eviction strictly skips checkpoints with ``refcount > 0`` so no active slot
-    can ever see its leased prefix pages disappear mid-flight.
+    can ever see its leased prefix pages disappear mid-flight. With a limit of 0
+    bytes a checkpoint goes with its last lease.
     """
+
+    REMEMBERED = 64  # beginnings whose numbers stay known after they went
 
     def __init__(
         self,
@@ -870,6 +873,7 @@ class CowPrefixStore:
         # OrderedDict preserves LRU order (oldest first, recently used moved to end).
         self._by_identity: OrderedDict[PrefixIdentityKey, ImmutablePrefixCheckpoint] = OrderedDict()
         self._by_id: dict[int, ImmutablePrefixCheckpoint] = {}
+        self._numbers: OrderedDict[tuple[Any, ...], tuple[int, int]] = OrderedDict()  # -> (checkpoint, its first page)
         self._refcounts: dict[int, int] = {}
         self._active_leases: dict[int, tuple[int, int, int]] = {}  # lease_id -> (ckpt_id, slot_id, gen)
         self._total_bytes = 0
@@ -907,13 +911,11 @@ class CowPrefixStore:
                 self._by_identity.move_to_end(identity)
                 return existing
 
-            ckpt_id = self._next_checkpoint_id
-            self._next_checkpoint_id += 1
+            ckpt_id, first_page = self._numbers_for(identity, len(page_payloads), aux_snapshot or {})
             remaining_tokens = identity.prefix_tokens
             sealed_pages: list[SharedPrefixPage] = []
             for idx, payload in enumerate(page_payloads):
-                phys_id = self._next_physical_page_id
-                self._next_physical_page_id += 1
+                phys_id = first_page + idx
                 if identity.prefix_tokens > 0:
                     tok_count = min(page_size, max(0, remaining_tokens))
                     remaining_tokens = max(0, remaining_tokens - tok_count)
@@ -971,6 +973,22 @@ class CowPrefixStore:
             self._total_bytes += total_bytes
             self._evict_if_over_budget_locked(exclude_checkpoint_id=ckpt_id)
             return ckpt
+
+    def _numbers_for(self, identity: PrefixIdentityKey, pages: int, aux: Mapping[str, Any]) -> tuple[int, int]:
+        """The number of a new checkpoint and of its first page: the ones the same beginning had before, if it went and
+        comes back. A group's pool knows its pages by them, so the next agents share those instead of adding their own.
+        The draft head's rows are the same only if its history begins at the same place."""
+
+        name = (identity, pages, aux.get("mtp_position_base"), aux.get("mtp_tokens"))
+        known = self._numbers.pop(name, None)
+        if known is None or known[0] in self._by_id:
+            known = self._next_checkpoint_id, self._next_physical_page_id
+            self._next_checkpoint_id += 1
+            self._next_physical_page_id += pages
+        self._numbers[name] = known
+        while len(self._numbers) > self.REMEMBERED:
+            self._numbers.popitem(last=False)
+        return known
 
     def lookup(self, identity: PrefixIdentityKey) -> ImmutablePrefixCheckpoint | None:
         """Exact identity lookup (returns None on any digest/mode/layout/schema mismatch)."""
