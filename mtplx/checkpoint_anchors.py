@@ -61,7 +61,7 @@ import os
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Sequence
 
-from .token_ids import token_array
+from .token_ids import token_numbers
 
 #: Cell width of the absolute grid, in tokens.
 GRID_TOKENS = 8192
@@ -330,7 +330,7 @@ def user_turn_start(tokens: Sequence[int] | None, *, limit: int | None = None) -
     end = len(tokens) if limit is None else max(0, min(len(tokens), int(limit)))
     if end <= 0:
         return None
-    ids = np.frombuffer(token_array(tokens), dtype=np.int64, count=end)
+    ids = token_numbers(tokens)[:end]
     starts = np.flatnonzero(ids == start_id)
     # The turns with a user's role and a first token after it, all at once: an
     # agent's tool loop is hundreds of them long.

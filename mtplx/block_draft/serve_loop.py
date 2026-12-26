@@ -4032,8 +4032,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             self.cache = restored_cache
             if self.vision_splice is not None:
                 pad_id = int(self.vision_splice.image_pad_token_id)
-                pads_before = sum(1 for t in prompt_ids[:start_pos] if int(t) == pad_id)
-                self.vision_splice.cursor = pads_before
+                self.vision_splice.cursor = prompt_ids[:start_pos].count(pad_id)
         else:
             self.cache = _make_prefill_cache(self.rt, self.text_model, total)
             start_pos = 0

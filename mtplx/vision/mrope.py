@@ -23,6 +23,8 @@ from typing import Sequence
 
 import numpy as np
 
+from mtplx.token_ids import token_numbers
+
 # The tag that keys banked image prefixes roped through this table and delta
 # (see mtplx.vision.splice.vision_bank_key_ids). It names how the ROWS of a
 # banked entry were positioned, so it changes whenever that changes.
@@ -62,16 +64,13 @@ def build_mrope_positions(
     multi-turn media appended after a cached prefix.
     """
 
-    # The list's own scans (count, index, slices) do the per-id work: a
-    # Python step per id cost 20 ms a call on a 150K-token prompt, and every
-    # image request builds this table more than once.
-    ids = input_ids if type(input_ids) is list else list(map(int, input_ids))
+    ids = token_numbers(input_ids)
     n = len(ids)
     vid_id = int(video_token_id) if video_token_id is not None else None
     vid_grids = list(video_grids) if video_grids is not None else []
     img_grids = list(image_grids)
 
-    has_video_pads = vid_id is not None and ids.count(vid_id) > 0
+    has_video_pads = vid_id is not None and bool((ids == vid_id).any())
     if has_video_pads and not vid_grids:
         return None
     if vid_grids and vid_id is None:
@@ -85,19 +84,20 @@ def build_mrope_positions(
     img_idx = 0
     vid_idx = 0
 
+    def next_pad(pads: np.ndarray, start: int) -> int:
+        """The first of these positions at or after ``start``; ``n`` when none is."""
+        at = int(np.searchsorted(pads, start))
+        return int(pads[at]) if at < len(pads) else n
+
+    img_pads = np.flatnonzero(ids == img_id)
+    vid_pads = np.flatnonzero(ids == vid_id) if has_video_pads else img_pads[:0]
     while img_idx < len(img_grids) or vid_idx < len(vid_grids):
-        next_img = n
-        if img_idx < len(img_grids):
-            try:
-                next_img = ids.index(img_id, st)
-            except ValueError:
-                return None
-        next_vid = n
-        if vid_idx < len(vid_grids) and vid_id is not None:
-            try:
-                next_vid = ids.index(vid_id, st)
-            except ValueError:
-                return None
+        next_img = next_pad(img_pads, st) if img_idx < len(img_grids) else n
+        next_vid = next_pad(vid_pads, st) if vid_idx < len(vid_grids) else n
+        if (img_idx < len(img_grids) and next_img == n) or (
+            vid_idx < len(vid_grids) and next_vid == n
+        ):
+            return None
 
         if next_img <= next_vid and img_idx < len(img_grids):
             is_video = False
@@ -122,7 +122,7 @@ def build_mrope_positions(
         llm_h = int(h) // merge
         llm_w = int(w) // merge
         block = llm_t * llm_h * llm_w
-        if block <= 0 or ed + block > n or ids[ed : ed + block] != [pad_id] * block:
+        if block <= 0 or ed + block > n or not (ids[ed : ed + block] == pad_id).all():
             return None
 
         text_len = ed - st

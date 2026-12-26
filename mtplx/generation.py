@@ -10715,9 +10715,7 @@ def _restore_near_prefix_prompt_state(
                 # skips their rows; the unconsumed-rows assert downstream stays
                 # a live guard.
                 pad_id = int(vision_splice.image_pad_token_id)
-                vision_splice.cursor = sum(
-                    1 for token in prompt_ids[:restore_point] if token == pad_id
-                )
+                vision_splice.cursor = prompt_ids[:restore_point].count(pad_id)
             # This candidate is served: no later one will be tried.
             pending.clear()
             # A candidate the SSD tier decoded is this request's own copy, and
@@ -13023,11 +13021,7 @@ def restore_or_prefill_prompt_state(
                     # baked into the restored KV; the suffix consumes strictly
                     # after them.
                     pad_id = int(vision_splice.image_pad_token_id)
-                    vision_splice.cursor = sum(
-                        1
-                        for token in prompt_ids[: restored.entry.prefix_len]
-                        if token == pad_id
-                    )
+                    vision_splice.cursor = prompt_ids[:restored.entry.prefix_len].count(pad_id)
                 active_mtp_cache = (
                     restored.mtp_history_cache
                     if _mtp_history_uses_committed_cache(forward_mtp_policy)

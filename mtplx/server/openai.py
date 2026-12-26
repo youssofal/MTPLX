@@ -91,7 +91,7 @@ from mtplx.a3b_mtp_batch import (
 from mtplx.adaptive import AdaptiveDepthPolicy, ExpectedValueDepthPolicy
 from mtplx.attention_context import attention_phase
 from mtplx.cache_state import snapshot_cache
-from mtplx.token_ids import as_token_list, as_token_tuple
+from mtplx.token_ids import TokenList, as_token_list, as_token_tuple, token_numbers
 from mtplx.one_copy import (
     anchor_nbytes as one_copy_anchor_nbytes,
     one_copy_runtime,
@@ -9399,7 +9399,7 @@ def _expand_pixtral_image_placeholders(
 def _expand_image_pads(
     prompt_ids: list[int], *, image_pad_id: int, pad_counts: list[int]
 ) -> list[int]:
-    expanded: list[int] = []
+    expanded = TokenList() if type(prompt_ids) is TokenList else []
     image_index = 0
     for token in prompt_ids:
         if token == image_pad_id:
@@ -9577,8 +9577,11 @@ def _call_resolve_session_id(
     return resolve(**kwargs)
 
 
-def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | None] | None:
-    """The view the committed-token repair compares an image request in.
+def _image_prompt_view(
+    splice: Any, prompt_ids: Sequence[int], prompt_keyed: list[int] | None
+) -> Callable[[Sequence[int]], list[int] | None] | None:
+    """The view the committed-token repair compares an image request in;
+    ``prompt_keyed`` is that view of the request's own ``prompt_ids``.
 
     An image session commits the content-keyed view of what it was served
     (``vision.splice.vision_bank_key_ids``, the view the session bank keys
@@ -9587,15 +9590,12 @@ def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | Non
     repair encodes messages to TEXT ids, one placeholder per image; the view
     expands each placeholder to this request's rows and keys them, and
     returns None for ids whose placeholders are not this request's images.
-    None as a whole when the splice carries no content identity (such a
-    request bypasses the session anyway, see ``vision_cache_keying``).
+    None as a whole when the request's own ids have none: the splice carries
+    no content identity (such a request bypasses the session anyway, see
+    ``vision_cache_keying``) or does not know its placeholders.
     """
 
-    if (
-        splice is None
-        or not getattr(splice, "image_digests", None)
-        or not getattr(splice, "pad_counts", None)
-    ):
+    if prompt_keyed is None:
         return None
     from mtplx.vision.splice import vision_bank_key_ids
 
@@ -9605,6 +9605,8 @@ def _image_prompt_view(splice: Any) -> Callable[[Sequence[int]], list[int] | Non
     image_end_id = getattr(splice, "image_end_token_id", None)
 
     def keyed(text_ids: Sequence[int]) -> list[int] | None:
+        if text_ids is prompt_ids:
+            return prompt_keyed
         try:
             if placeholder_tokens is not None:
                 expanded = _expand_pixtral_image_placeholders(
@@ -9741,26 +9743,28 @@ def _vision_canonicalization_refusal(
         return "image_pad_token_unknown"
     from mtplx.vision.splice import image_key_runs
 
-    raw_runs = image_key_runs(raw_keyed)
+    raw = token_numbers(raw_keyed)
+    canonical = token_numbers(canonical_keyed)
+    stream = token_numbers(committed)
+    raw_runs = image_key_runs(raw)
     if not raw_runs:
         return "image_placeholder_missing"
-    if int(image_pad_token_id) in canonical_keyed:
+    if (canonical == int(image_pad_token_id)).any():
         return "canonicalization_added_image_placeholder"
-    held = [tuple(committed[start:end]) for start, end in image_key_runs(committed)]
     shared = 0
-    for (start, end), image in zip(raw_runs, held):
-        if tuple(raw_keyed[start:end]) != image:
+    for (start, end), (held_start, held_end) in zip(raw_runs, image_key_runs(stream)):
+        if not np.array_equal(raw[start:end], stream[held_start:held_end]):
             break
         shared += 1
-    limit = raw_runs[shared][0] if shared < len(raw_runs) else len(raw_keyed)
-    tail = list(map(int, raw_keyed[limit:]))
-    head_len = len(canonical_keyed) - len(tail)
-    if head_len < 0 or list(map(int, canonical_keyed[head_len:])) != tail:
+    limit = raw_runs[shared][0] if shared < len(raw_runs) else len(raw)
+    head_len = len(canonical) - (len(raw) - limit)
+    if head_len < 0 or not np.array_equal(canonical[head_len:], raw[limit:]):
         return "canonicalization_crossed_an_image_not_in_the_session"
-    head = canonical_keyed[:head_len]
-    if [tuple(head[start:end]) for start, end in image_key_runs(head)] != [
-        tuple(raw_keyed[start:end]) for start, end in raw_runs[:shared]
-    ]:
+    kept = image_key_runs(canonical[:head_len])
+    if len(kept) != shared or not all(
+        np.array_equal(canonical[start:end], raw[raw_start:raw_end])
+        for (start, end), (raw_start, raw_end) in zip(kept, raw_runs)
+    ):
         return "canonicalization_changed_an_image"
     return None
 
@@ -9800,9 +9804,9 @@ def _vision_gate_canonicalization(
     committed: Sequence[int] = ()
     peek = getattr(getattr(state, "sessions", None), "peek", None)
     if compared_stream:
-        committed = tuple(compared_stream[0])
+        committed = as_token_tuple(compared_stream[0])
     elif session_id is not None and callable(peek):
-        committed = tuple(getattr(peek(session_id), "committed_token_ids", ()) or ())
+        committed = as_token_tuple(getattr(peek(session_id), "committed_token_ids", ()) or ())
     if not committed:
         # The stream the gate compared with when the conversation was not in
         # the registry (_maybe_canonicalize_committed_reasoning).
@@ -9818,7 +9822,7 @@ def _vision_gate_canonicalization(
             served_splice = _vision_splice_for_ids(state, splice, served_ids)
             # The ids the model reads, keyed with their own positions, must be
             # exactly the view the repair was judged in.
-            if vision_bank_key_ids(served_ids, served_splice) != list(map(int, keyed)):
+            if vision_bank_key_ids(served_ids, served_splice) != list(keyed):
                 refusal = "image_positions_changed"
             else:
                 served = (messages, served_ids, served_splice)
@@ -68957,7 +68961,7 @@ def create_app(state: ServerState) -> FastAPI:
             raw_expanded_ids: list[int] = []
             inferred_vision = False
             if vision_session_restore is not None:
-                from mtplx.vision.splice import unkeyed_ids
+                from mtplx.vision.splice import vision_bank_key_ids
                 # An image request's images are materialized here, before the
                 # repair instead of after it: its session commits the
                 # content-keyed view of what it was served, so the repair
@@ -68972,15 +68976,13 @@ def create_app(state: ServerState) -> FastAPI:
                     )
                 except ValueError as vision_error:
                     raise HTTPException(status_code=400, detail=str(vision_error))
-                prompt_view = _image_prompt_view(vision_splice)
-                # The view must describe exactly the ids the materializer
-                # built; any disagreement (a placeholder count the splice
-                # does not know) leaves the raw encode standing, unrepaired.
-                raw_keyed = prompt_view(prompt_ids) if prompt_view is not None else None
-                if raw_keyed is None or unkeyed_ids(
-                    raw_keyed, int(vision_splice.image_pad_token_id)
-                ) != list(map(int, raw_expanded_ids)):
-                    prompt_view = None
+                # The view of the ids the materializer built. None (a
+                # placeholder count the splice does not know) leaves the raw
+                # encode standing, unrepaired.
+                raw_keyed = vision_bank_key_ids(raw_expanded_ids, vision_splice)
+                prompt_view = _image_prompt_view(vision_splice, prompt_ids, raw_keyed)
+                if prompt_view is None:
+                    pass
                 elif resolved_session_source in _VISION_LINEAGE_OVERRIDE_SOURCES:
                     # Resolve the writer before any owner-specific reasoning repair.
                     # The preliminary text prompt contains only placeholder pads.

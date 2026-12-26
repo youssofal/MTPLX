@@ -18,7 +18,7 @@ from typing import Any, Sequence
 import mlx.core as mx
 import numpy as np
 
-from mtplx.token_ids import token_array
+from mtplx.token_ids import TokenList, as_token_list, token_numbers
 
 
 @dataclass
@@ -54,6 +54,10 @@ class VisionSplice:
     # tokens stay on the text embedding table while only IMG positions splice).
     image_placeholder_tokens: tuple[tuple[int, ...], ...] | None = None
     image_end_token_id: int | None = None
+    # What ``vision_bank_key_ids`` last keyed, images and ids, and its view.
+    _keyed: tuple[Any, list[int], list[int]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def total_rows(self) -> int:
@@ -172,33 +176,38 @@ def vision_bank_key_ids(
     pad_counts = splice.pad_counts
     if not digests or not pad_counts or len(digests) != len(pad_counts):
         return None
-    pad_id = splice.image_pad_token_id
-    keyed = list(prompt_ids)
+    pad_id = int(splice.image_pad_token_id)
     counts = [int(count) for count in pad_counts]
-    if keyed.count(pad_id) != sum(counts):
-        return None
     salts = _position_scheme_salts(splice, len(digests))
+    images = (pad_id, tuple(digests), counts, salts)
+    # Every step of a request asks for the view of the same images and ids.
+    kept = getattr(splice, "_keyed", None)
+    if kept is not None and kept[0] == images and kept[1] == (
+        prompt_ids if isinstance(prompt_ids, list) else list(prompt_ids)
+    ):
+        return TokenList(kept[2])
+    ids = as_token_list(prompt_ids)
+    pads = np.flatnonzero(token_numbers(ids) == pad_id).tolist()
+    if len(pads) != sum(counts):
+        return None
     # Only the pad positions change, so only they are touched: each image's
-    # rows are found with the list's own scans and written as one slice when
-    # they are one run, as the expanded ids always lay them out (a request is
-    # served 150K ids and 18 images several times over; a Python step per id
-    # cost 20 ms a pass). Rows go to the pads in order either way.
-    position = 0
+    # rows are written as one slice when they are one run, as the expanded ids
+    # always lay them out. Rows go to the pads in order either way.
+    keyed = TokenList(ids)
+    row = 0
     for index, count in enumerate(counts):
         if count <= 0:
             continue
         keys = _image_row_keys(int(digests[index]), salts[index], count)
-        position = keyed.index(pad_id, position)
-        end = position + count
-        if keyed[position:end] == [pad_id] * count:
-            keyed[position:end] = keys
-            position = end
+        places = pads[row : row + count]
+        row += count
+        if places[-1] - places[0] == count - 1:
+            keyed[places[0] : places[0] + count] = keys
             continue
-        for key in keys:
-            position = keyed.index(pad_id, position)
-            keyed[position] = key
-            position += 1
-    return keyed
+        for place, key in zip(places, keys):
+            keyed[place] = key
+    splice._keyed = (images, ids, keyed)
+    return TokenList(keyed)
 
 
 # Row keys of recently keyed images, by (digest, salt, rows): a conversation
@@ -232,15 +241,6 @@ def _image_row_keys(digest: int, salt: int, count: int) -> tuple[int, ...]:
     return keys
 
 
-def _as_int64(token_ids: Sequence[int]) -> np.ndarray:
-    """Token ids as one int64 array: every model id and every surrogate
-    (below 2**63) fits, so a comparison on it is the comparison on the ids."""
-
-    if isinstance(token_ids, np.ndarray):
-        return token_ids.astype(np.int64, copy=False)
-    return np.frombuffer(token_array(token_ids), dtype=np.int64)
-
-
 def vision_image_spans(
     prompt_ids: list[int], splice: VisionSplice
 ) -> list[tuple[int, int]] | None:
@@ -260,7 +260,7 @@ def vision_image_spans(
     if not pad_counts:
         return None
     pad_id = splice.image_pad_token_id
-    ids = _as_int64(prompt_ids)
+    ids = token_numbers(prompt_ids)
     positions = np.flatnonzero((ids == int(pad_id)) | ((ids & _BANK_KEY_FLAG) != 0))
     if len(positions) != sum(int(c) for c in pad_counts):
         return None
@@ -315,7 +315,7 @@ def image_key_runs(keyed_ids: Sequence[int]) -> list[tuple[int, int]]:
 
     if len(keyed_ids) == 0:
         return []
-    rows = ((_as_int64(keyed_ids) & _BANK_KEY_FLAG) != 0).astype(np.int8)
+    rows = ((token_numbers(keyed_ids) & _BANK_KEY_FLAG) != 0).astype(np.int8)
     edges = np.flatnonzero(np.diff(rows, prepend=0, append=0))
     return [(int(start), int(end)) for start, end in zip(edges[0::2], edges[1::2])]
 
@@ -327,10 +327,10 @@ def unkeyed_ids(keyed_ids: Sequence[int], image_pad_token_id: int) -> list[int]:
     tokenizer can decode.
     """
 
-    if len(keyed_ids) == 0:
-        return []
-    ids = _as_int64(keyed_ids)
-    return np.where((ids & _BANK_KEY_FLAG) != 0, int(image_pad_token_id), ids).tolist()
+    ids = as_token_list(keyed_ids)
+    for start, end in image_key_runs(keyed_ids):
+        ids[start:end] = [int(image_pad_token_id)] * (end - start)
+    return ids
 
 
 def inside_image(keyed_ids: Sequence[int], position: int) -> bool:

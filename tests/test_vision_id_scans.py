@@ -168,6 +168,31 @@ def ref_build_mrope_positions(input_ids, *, image_token_id, image_grids, spatial
     return table, int(next_pos - n)
 
 
+def ref_canonicalization_refusal(raw_keyed, canonical_keyed, committed, image_pad_token_id):
+    raw_runs = ref_image_key_runs(raw_keyed)
+    if not raw_runs:
+        return "image_placeholder_missing"
+    if int(image_pad_token_id) in canonical_keyed:
+        return "canonicalization_added_image_placeholder"
+    held = [tuple(committed[start:end]) for start, end in ref_image_key_runs(committed)]
+    shared = 0
+    for (start, end), image in zip(raw_runs, held):
+        if tuple(raw_keyed[start:end]) != image:
+            break
+        shared += 1
+    limit = raw_runs[shared][0] if shared < len(raw_runs) else len(raw_keyed)
+    tail = list(map(int, raw_keyed[limit:]))
+    head_len = len(canonical_keyed) - len(tail)
+    if head_len < 0 or list(map(int, canonical_keyed[head_len:])) != tail:
+        return "canonicalization_crossed_an_image_not_in_the_session"
+    head = canonical_keyed[:head_len]
+    if [tuple(head[start:end]) for start, end in ref_image_key_runs(head)] != [
+        tuple(raw_keyed[start:end]) for start, end in raw_runs[:shared]
+    ]:
+        return "canonicalization_changed_an_image"
+    return None
+
+
 # -- random layouts -----------------------------------------------------------
 
 
@@ -259,6 +284,69 @@ def test_touching_images_and_an_image_at_each_end():
         keyed = vs.vision_bank_key_ids(ids, splice)
         assert vs.image_key_runs(keyed) == ref_image_key_runs(keyed)
     assert vs.image_key_runs([]) == [] and vs.unkeyed_ids([], PAD) == []
+
+
+def _edited(rng: random.Random, ids: list[int]) -> list[int]:
+    """The sequence as a repair might leave it: a few tokens in, out or other."""
+
+    ids = list(ids)
+    for _ in range(rng.randrange(0, 3)):
+        at = rng.randrange(0, len(ids) + 1)
+        ids[at : at + rng.randrange(0, 3)] = [
+            rng.choice([rng.randrange(0, 240000), PAD, vs._BANK_KEY_FLAG | rng.randrange(9)])
+            for _ in range(rng.randrange(0, 3))
+        ]
+    return ids
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_repaired_prompt_is_judged_as_before(seed):
+    rng = random.Random(300 + seed)
+    verdicts = set()
+    for _ in range(600):
+        raw, counts, grids = _layout(rng)
+        expanded = _expanded_or_error(ref_expand_image_pads, raw, counts)
+        keyed = None if isinstance(expanded, tuple) else vs.vision_bank_key_ids(
+            expanded, _splice(rng, counts, grids, "qwen4"))
+        if keyed is None:
+            continue
+        canonical = _edited(rng, keyed)
+        committed = rng.choice([canonical, keyed, _edited(rng, keyed)])[: rng.randrange(0, len(keyed) + 1)]
+        verdict = server._vision_canonicalization_refusal(keyed, canonical, tuple(committed), PAD)
+        assert verdict == ref_canonicalization_refusal(keyed, canonical, committed, PAD)
+        verdicts.add(verdict)
+    assert len(verdicts) == 5  # every refusal, and prompts that may be served
+
+
+def test_the_view_of_the_same_ids_is_made_once(monkeypatch):
+    """The gate, the admission, the restore and the save each ask for it."""
+
+    splice = VisionSplice(image_pad_token_id=PAD, embeddings=mx.zeros((8, 4)),
+                          image_digests=(7, 9), pad_counts=(4, 4), image_grids=((1, 4, 4),) * 2)
+    ids = [1, *[PAD] * 4, 2, 3, *[PAD] * 4, 4]
+    first = vs.vision_bank_key_ids(ids, splice)
+    made = []
+    monkeypatch.setattr(vs, "_image_row_keys", lambda *key: made.append(key))
+    assert vs.vision_bank_key_ids(list(ids), splice) == vs.vision_bank_key_ids(tuple(ids), splice) == first
+    # Nobody's changes to its own copy reach the next caller.
+    vs.vision_bank_key_ids(ids, splice).append(5)
+    ids.append(6)
+    assert vs.vision_bank_key_ids(ids[:-1], splice) == first and made == []
+    monkeypatch.undo()
+    assert vs.vision_bank_key_ids(ids, splice) == [*first, 6]
+
+
+@pytest.mark.parametrize("name, other", [
+    ("image_digests", (7, 11)), ("pad_counts", (3, 5)), ("mrope_table", None),
+    ("image_grids", ((1, 4, 4), (1, 2, 8))), ("image_pad_token_id", VIDEO),
+])
+def test_a_view_is_never_remembered_for_other_pictures(name, other):
+    splice = VisionSplice(image_pad_token_id=PAD, embeddings=mx.zeros((8, 4)), mrope_table=mx.zeros((3, 1)),
+                          image_digests=(7, 9), pad_counts=(4, 4), image_grids=((1, 4, 4),) * 2)
+    ids = [1, *[PAD] * 4, 2, *[PAD] * 4, 3]
+    first = vs.vision_bank_key_ids(ids, splice)
+    setattr(splice, name, other)
+    assert first != vs.vision_bank_key_ids(ids, splice) == ref_vision_bank_key_ids(ids, splice)
 
 
 @pytest.mark.parametrize("seed", range(6))

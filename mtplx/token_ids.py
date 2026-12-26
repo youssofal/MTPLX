@@ -72,6 +72,17 @@ def kept_token_array(token_ids: Any) -> array | None:
     return getattr(token_ids, "_array", None) if type(token_ids) is TokenTuple else None
 
 
+def token_numbers(token_ids: Any) -> Any:
+    """Token ids as an int64 numpy array: a view of their ``token_array``, not
+    to be written to."""
+
+    import numpy as np
+
+    if isinstance(token_ids, np.ndarray):
+        return token_ids.astype(np.int64, copy=False)
+    return np.frombuffer(token_array(token_ids), dtype=np.int64)
+
+
 def token_id_bytes(token_ids: Any) -> bytes:
     """Token ids as the bytes MTPLX hashes them in (the session's boundary
     hashes, the bank's and the SSD tier's token and block hashes): each id
