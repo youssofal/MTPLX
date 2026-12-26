@@ -218,7 +218,7 @@ def test_hot_cache_env_parse_is_forgiving(tmp_path, monkeypatch, value):
     assert table._sidecar._hot_cap_rows > 0  # bad value falls back to default
 
 
-def test_memory_attribution_never_counts_the_streamed_table(tmp_path):
+def test_memory_attribution_never_counts_the_streamed_table(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from mtplx.server.openai import _memory_attribution
@@ -228,5 +228,15 @@ def test_memory_attribution_never_counts_the_streamed_table(tmp_path):
     _write_quantized_table(tmp_path / NGRAM_TABLE_FILENAME)
 
     state = SimpleNamespace(args=SimpleNamespace(model=str(tmp_path)))
-    weights = _memory_attribution(state)["model_weights_bytes"]
-    assert weights == (tmp_path / "model.safetensors").stat().st_size
+    on_disk = (tmp_path / "model.safetensors").stat().st_size
+    monkeypatch.setattr(mx, "get_active_memory", lambda: on_disk + 700)
+    parts = _memory_attribution(state)
+    assert (parts["model_weights_bytes"], parts["generation_working_bytes"]) == (on_disk, 700)
+
+    # Mistral 5 Nano holds less in memory than its files are long. The System page
+    # said "Model weights 58.94 GB" above "Active (total in use) 55.8 GB".
+    state.sessions = SimpleNamespace(bank=SimpleNamespace(total_nbytes=100))
+    monkeypatch.setattr(mx, "get_active_memory", lambda: on_disk - 900)
+    parts = _memory_attribution(state)
+    assert parts["model_weights_bytes"] + parts["session_bank_bytes"] == on_disk - 900
+    assert parts["generation_working_bytes"] == 0

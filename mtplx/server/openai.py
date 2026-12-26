@@ -25477,9 +25477,11 @@ def _memory_attribution(state: Any) -> dict[str, Any]:
         import mlx.core as _mx
 
         active = int(_mx.get_active_memory())
-        attribution["generation_working_bytes"] = max(
-            0, active - int(weights or 0) - bank_bytes
-        )
+        # A pack can be larger on the disk than in memory: Mistral 5 Nano
+        # holds 55.7 of its 58.9 GB. A part is never more than the whole.
+        weights = min(int(weights or 0), max(0, active - bank_bytes))
+        attribution["model_weights_bytes"] = weights
+        attribution["generation_working_bytes"] = max(0, active - weights - bank_bytes)
         # What the kernel holds for this process (the counter jetsam reads),
         # and the part of it MLX's own account does not explain. Reported on
         # every surface that carries this block so a memory report from the
