@@ -109,7 +109,8 @@ def test_claude_code_settings_file_is_mtplx_owned_and_carries_the_same_env():
         ac.CLAUDE_CODE_TERMINAL_NOTE,
     ]
     assert Path(path) == ac.clients_dir() / "claude-code" / "settings.json"
-    assert json.loads(text) == {"env": plan["env"]}
+    # No auto mode: its safety check is made by Anthropic's server, and without it no yes to a command lasts.
+    assert json.loads(text) == {"disableAutoMode": "disable", "env": plan["env"]}
     # Never the user's own Claude Code files.
     assert ".claude" not in Path(path).parts
 

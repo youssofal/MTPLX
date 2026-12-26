@@ -87,6 +87,14 @@ CLAUDE_CODE_TERMINAL_NOTE = (
     "\\(...\\) or other LaTeX commands. When the user asks you not to search or not to "
     "use a tool, keep to that for the rest of the topic unless they say otherwise."
 )
+# Claude Code starts in its auto mode since 2.1.283: a safety check judges each
+# command before it runs. Anthropic's server makes that check, and since 2.1.319
+# Claude Code makes none itself where nonessential traffic is off, as it is here.
+# So it blamed this server for the missing check, and then asked before every
+# command with No chosen beforehand and no answer that lasts. A session that would
+# start in auto mode starts in the classic one instead, where a yes can last.
+# A mode the user has chosen stays.
+CLAUDE_CODE_SETTINGS = {"disableAutoMode": "disable"}
 # Variables in the user's shell that would take this session somewhere else
 # or send their real credential to the local server.
 CLAUDE_CODE_UNSET_ENV: tuple[str, ...] = (
@@ -250,7 +258,9 @@ def build_plan(
             ],
             "env": env,
             "unset_env": list(CLAUDE_CODE_UNSET_ENV),
-            "files": {settings: json.dumps({"env": env}, indent=2, sort_keys=True) + "\n"},
+            "files": {
+                settings: json.dumps({**CLAUDE_CODE_SETTINGS, "env": env}, indent=2, sort_keys=True) + "\n"
+            },
         }
     argv = [executable or CODEX_EXECUTABLE]
     for override in codex_config_overrides(base_url=base_url, context_window=context_window):

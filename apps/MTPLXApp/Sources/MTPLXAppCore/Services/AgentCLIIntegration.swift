@@ -274,7 +274,9 @@ public struct AgentCLIIntegration: Sendable {
         let rows = env.keys.sorted().map { key in
             "    \(jsonString(key)): \(jsonString(env[key] ?? ""))"
         }
-        return "{\n  \"env\": {\n" + rows.joined(separator: ",\n") + "\n  }\n}\n"
+        // Its auto mode needs a safety check that only Anthropic's server makes
+        // (`mtplx.agent_clients.CLAUDE_CODE_SETTINGS`).
+        return "{\n  \"disableAutoMode\": \"disable\",\n  \"env\": {\n" + rows.joined(separator: ",\n") + "\n  }\n}\n"
     }
 
     /// A JSON string literal as Python's `json.dumps` writes it (ASCII only).
