@@ -502,7 +502,7 @@ def _copy_streak(
     starts, and the tokens written when the three were through.
     """
 
-    rooms = copied_walk.offer(monkeypatch, lambda words: _PROMPT[:words], times=3)
+    asked = copied_walk.offer(monkeypatch, lambda words: _PROMPT[:words], times=3)
     at_append: list[int] = []
     original = generation._append_mtp_history
 
@@ -522,10 +522,11 @@ def _copy_streak(
         env={
             "MTPLX_FAMILY_CAPTURE_COMMIT": "1",
             "MTPLX_LAZY_MTP_HISTORY_APPEND": "1" if lazy_history else "0",
+            "MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET": "1024",  # a real short chat's bank: copies of nine rows run compiled
         },
         stop=stop,
     )
-    return out, at_append, [max_tokens - room for room in rooms[3:4]]
+    return out, at_append, [words for words, _ in asked[3:4]]
 
 
 def test_history_appends_no_draft_reads_never_stack(tiny_pack, monkeypatch):

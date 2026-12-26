@@ -42,7 +42,7 @@ def test_interrupted_growth_returns_the_prompt_lease(tiny, lane, error):
     _same_turn(retry, uninterrupted)
 
 
-def _copy_turn(session, *, failure=None, stop=()):
+def _copy_turn(session, *, failure=None, stop=(), rows=(9, 25, 17, 4)):
     """Force real copied rounds across a dense bank's capacity boundary, 100 words or up to a ``stop`` word.
 
     ``failure``: "refusal", the memory plan has no more room from the first copy on, for no round; "wide refusal",
@@ -73,7 +73,7 @@ def _copy_turn(session, *, failure=None, stop=()):
             _second_growth_write_raises(
                 patch, RuntimeError("[metal::malloc] Unable to allocate memory"), allocations,
             )
-        copied.append(copied_walk.force(patch, _walk()[50:], broken=False))
+        copied.append(copied_walk.force(patch, _walk()[50:], rows=rows, broken=False))
         patch.setattr(generation, "generate_mtpk", stream)
         patch.setattr(graphbank.CompiledVerifyBank, "reserve_fixed_m4_window", reserve)
 
@@ -94,10 +94,12 @@ def test_refused_copy_keeps_the_stream_and_next_turn(tiny, lane, failure, compil
     lane.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")
     lane.setenv("MTPLX_COMPILED_VERIFY_GROWTH_RESERVE", str(reserve))
     lane.setenv("MTPLX_FIXED_M4_COPY_WINDOWS", "1" if compiled_copy else "0")
+    # A real chat's bank is rounded up, and takes copies of nine rows compiled then.
+    lane.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "16" if compiled_copy else "0")
     session = _Session(tiny, lane)
     session.turn(_walk()[:-2], max_tokens=8)
 
-    ended = _copy_turn(session, failure=failure)
+    ended = _copy_turn(session, failure=failure, rows=(9,) if compiled_copy else (9, 25, 17, 4))
     stop = ended.stats.memory_stop
     if failure == "allocation":  # it was the copy that was too wide: the answer goes on with the drafts' own rounds
         assert stop is None and len(ended.tokens) == 100
@@ -124,14 +126,16 @@ def test_an_answer_that_memory_ends_commits_the_same_prefix_as_a_normal_stop(tin
     lane.setenv("MTPLX_CONTEXT_COPY", "1")
     lane.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")
     lane.setenv("MTPLX_COMPILED_VERIFY_GROWTH_RESERVE", "16")
+    lane.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "16")
     refused, reference = _Session(tiny, lane), _Session(tiny, lane)
     for session in (refused, reference):
         session.turn(_walk()[:-2], max_tokens=8)
-    ended = _copy_turn(refused, failure="refusal")
+    rows = (9, 7, 5, 4)  # not together the bank's last row: the pending word needs one
+    ended = _copy_turn(refused, failure="refusal", rows=rows)
     *before, last = ended.tokens
     assert ended.stats.memory_stop is not None and last not in before
     # A stop word, not a limit: before a limit the last rounds get smaller, and are other rounds.
-    normal = _copy_turn(reference, failure="wide refusal", stop=[last])
+    normal = _copy_turn(reference, failure="wide refusal", stop=[last], rows=rows)
     assert normal.stats.memory_stop is None
     _same_turn(ended, normal)
     _same_turn(refused.turn([9, 10, 11, 12]), reference.turn([9, 10, 11, 12]))

@@ -392,6 +392,8 @@ def test_copies_only_same_layout_guard_extent1_strides() -> None:
 
 
 def test_dense_bucketed_copy_window_admits_width_9(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mtplx.copied_rounds import ladder
+
     monkeypatch.setitem(gb._FIXED_M4_LANE, "retired", None)
     monkeypatch.setitem(gb._FIXED_M4_LANE, "proven", True)
     monkeypatch.setitem(gb._FIXED_M4_COPY_WINDOWS, "retired", None)
@@ -405,10 +407,16 @@ def test_dense_bucketed_copy_window_admits_width_9(monkeypatch: pytest.MonkeyPat
     for w in (2, 4, 8, 9):
         assert bank.fixed_m4_copy_window_refusal(w) is None
     assert bank.fixed_m4_copy_window_refusal(10) == "capacity_not_bucketed"
+    assert bank.copy_window_rows() == 9
 
     entry.dense_bucket = 0
     assert bank.fixed_m4_copy_window_refusal(9) == "capacity_not_bucketed"
     assert bank.fixed_m4_copy_window_refusal(4) == "capacity_not_bucketed"
+    assert bank.copy_window_rows() == 0
+
+    entry.fixed_rows_gather = True  # a chat past 16,384 tokens
+    assert bank.copy_window_rows() >= max(ladder("flash"))
+    assert all(bank.fixed_m4_copy_window_refusal(w) is None for w in ladder("flash"))
 
 
 # ---------------------------------------------------------------------------

@@ -70,15 +70,15 @@ def once(patch, words):
 
 def offer(patch, words, *, first=1, every=1, times=None):
     """From its ``first`` round on, every so many rounds, an answer is offered ``words(n)``: a copy of n words that
-    fills the widest round there is room for, ``times`` of them at most. Returns the rooms the lane was asked for,
-    as they come."""
+    fills the widest round there is room for, ``times`` of them at most. Returns, as they come, how
+    many words the answer had each time the lane was asked, and the room it was given."""
 
     asked = []
 
     class Offered(copied_rounds.CopiedRounds):
         def next(self, tokens, room, checks):
             super().next(tokens, room, checks)
-            asked.append(room)
+            asked.append((len(tokens), room))
             turn, between = divmod(self.asked - first, every)
             now = turn >= 0 and not between and (times is None or turn < times)
             self._rows = max((rows for rows in self.widths if rows <= room), default=0) if now else 0

@@ -682,6 +682,18 @@ def test_generation_replays_copied_windows_and_matches_the_eager_run(lane):
 
 
 @gpu
+def test_a_short_chats_copies_keep_to_the_rows_its_bank_replays(lane):
+    """Under 16,384 tokens the bank replays nine rows at most. A wider copy would leave the engine in every round, and
+    an idle server could never finish its rehearsal of one."""
+
+    lane.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "1024")
+    out, rounds = _forced_copy_run(_runtime(), lane, copy_windows=True)
+    assert {width for width, *_ in rounds} == {9, 4}
+    assert {route for _, route in _copy_routes(out)} == {"ccopy_bank"}
+    assert out.stats.graphbank["compiled_verify"]["fixed_m4_copy_windows"]["eager"] == {}
+
+
+@gpu
 def test_refused_memory_makes_the_copy_narrow_and_the_answer_goes_on(lane):
     """macOS has no memory for a wide check in the middle of an answer: the words are those of an answer without
     copies, and no later round asks for more than the drafts' four rows."""

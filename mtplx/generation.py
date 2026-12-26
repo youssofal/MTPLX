@@ -25114,7 +25114,7 @@ def generate_mtpk(
             # takes at all in a chat past 65,536 rows.
             _drafted = [speculative_depth + 1]
             if _compiled_copy_windows and _rehearsing.seconds is None:
-                _copied = [w for w in _copy_lane.widths if w not in _drafted]
+                _copied = [w for w in _copy_lane.widths if w not in _drafted and w <= compiled_verify_bank.copy_window_rows()]
         else:
             # The one a copy starts with, then those it grows into.
             _copied = [w for w in _stepped_widths if w not in _drafted]
@@ -25405,9 +25405,10 @@ def generate_mtpk(
         if _copy_lane is not None and _walk is not None:
             _copied = [int(prompt_ids[i % len(prompt_ids)]) for i in range(-_walk_width - 1)]
         elif _copy_lane is not None:
-            _copied = _copy_lane.next(
-                tokens, min(max_tokens - len(tokens), _widths_here[-1] if _widths_here else _copied_rows_fit), verify_calls
-            )
+            _copied_rows_here = _widths_here[-1] if _widths_here else _copied_rows_fit
+            if _compiled_copy_windows:  # a short chat's bank takes fewer rows than a long one's, the drafts' four always
+                _copied_rows_here = min(_copied_rows_here, max(4, compiled_verify_bank.copy_window_rows()))
+            _copied = _copy_lane.next(tokens, min(max_tokens - len(tokens), _copied_rows_here), verify_calls)
             _copied_stand = 0 if _steer_active else len(_copied) if constraint is None else constraint.validate_prefix(_copied)
             if _copied and (_copied_stand < len(_copied) or (_widths_here and len(_copied) + 1 not in _widths_here)):
                 _copied = _copy_lane.cut(_copied_stand, _widths_here)

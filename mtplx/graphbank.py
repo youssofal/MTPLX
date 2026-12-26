@@ -6221,22 +6221,30 @@ class CompiledVerifyBank:
             return "lane_not_proven"
         if _FIXED_M4_COPY_WINDOWS["retired"] is not None:
             return "copy_windows_retired"
-        qsa_entries = dispatch["qsa_entries"]
-        all_rows_gather = all(entry.fixed_rows_gather for entry in qsa_entries)
-        dense_bucketed_ok = (
-            not all_rows_gather
-            and 2 <= int(width) <= 9
-            and all(int(getattr(entry, "dense_bucket", 0) or 0) > 0 for entry in qsa_entries)
-        )
-        if int(dispatch["capacity_bucket"]) <= 0 or (
-            not all_rows_gather and not dense_bucketed_ok
-        ):
-            return "capacity_not_bucketed"
         from .models.qwen4_exp import verify_route_max_rows
 
         if not 2 <= int(width) <= verify_route_max_rows():
             return "width_past_verify_routes"
+        if int(width) > self.copy_window_rows():
+            return "capacity_not_bucketed"
         return None
+
+    def copy_window_rows(self) -> int:
+        """The most rows a copied round may have and still replay on the installed bank.
+
+        On the rows-gather lane that is what the verify routes serve; on the dense lane, a chat under 16,384
+        tokens, nine rows are proven; a bank without a bucket, or after a failed proof, takes none.
+        """
+
+        dispatch = self._fixed_m4_dispatch
+        if dispatch is None or int(dispatch["capacity_bucket"]) <= 0 or _FIXED_M4_COPY_WINDOWS["retired"] is not None:
+            return 0
+        entries = dispatch["qsa_entries"]
+        if all(entry.fixed_rows_gather for entry in entries):
+            from .models.qwen4_exp import verify_route_max_rows
+
+            return verify_route_max_rows()
+        return 9 if all(int(getattr(entry, "dense_bucket", 0) or 0) > 0 for entry in entries) else 0
 
     def replay_fixed_m4_copy_window(
         self,
