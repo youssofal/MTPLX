@@ -158,6 +158,8 @@ _QWEN4_DRAIN_TURN_ROUNDS: int = 32
 _QWEN4_DRAIN_MAX_RECHECK_ROUNDS: int = 256
 _QWEN4_PRESSURE_RETRY_BASE_S: float = 0.05
 _QWEN4_PRESSURE_RETRY_MAX_S: float = 0.40
+#: The longest that a request without room waits on an empty machine for a chat that is being put away.
+_QWEN4_PUT_AWAY_MAX_S: float = 30.0
 
 
 class AdmissionDenialKind(StrEnum):
@@ -2265,6 +2267,7 @@ class V3ContinuousScheduler:
         self._drain_turn_seq = 0
         self._drain_last_turn: dict[int, int] = {}
         self._pressure_wait_deadline_s: float | None = None
+        self._put_away_until_s: float | None = None
         self._soft_pressure_retries: dict[str, tuple[float, float, float, int]] = {}
         self._step_soft_probes_used: int = 0
         self._last_prefill_slot_id: int | None = None
@@ -3216,12 +3219,23 @@ class V3ContinuousScheduler:
 
     def _clear_empty_pressure_deadline_locked(self) -> None:
         """Clear only the empty-machine refusal window deadline without wiping soft retries."""
-        self._pressure_wait_deadline_s = None
+        self._pressure_wait_deadline_s = self._put_away_until_s = None
 
     def _clear_pressure_wait_locked(self, *, clear_busy: bool = True) -> None:
-        self._pressure_wait_deadline_s = None
+        self._clear_empty_pressure_deadline_locked()
         if clear_busy:
             self._soft_pressure_retries.clear()
+
+    def _chat_on_its_way_locked(self, now: float) -> bool:
+        """An answer has just ended and its chat is not in the store yet, where it can make room: nobody is refused before
+        that. The wait starts anew, for ``_QWEN4_PUT_AWAY_MAX_S`` in all."""
+        ask = getattr(self.hooks, "a_chat_is_put_away", None)
+        if self._put_away_until_s is None:
+            self._put_away_until_s = now + _QWEN4_PUT_AWAY_MAX_S
+        if now >= self._put_away_until_s or not (callable(ask) and ask()):
+            return False
+        self._pressure_wait_deadline_s = now + self.config.pressure_handoff_timeout_s
+        return True
 
     def _record_soft_pressure_retry_locked(
         self,
@@ -3659,6 +3673,7 @@ class V3ContinuousScheduler:
                     not busy_machine
                     and self._pressure_wait_deadline_s is not None
                     and pass_now >= self._pressure_wait_deadline_s
+                    and not self._chat_on_its_way_locked(pass_now)
                 )
                 selected_soft_probe_slot = self._select_due_soft_probe_slot_locked(
                     scan_limit=scan_limit,

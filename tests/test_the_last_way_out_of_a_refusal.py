@@ -98,6 +98,13 @@ def test_a_chat_with_a_turn_of_its_own_in_the_line_stays(desk: Any, line: Any) -
     assert desk.resident() == set() and desk.bank.entry_is_durable(chat)
 
 
+def test_a_chat_is_put_away_when_its_request_is_under_way_and_not_in_the_line(desk: Any, line: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    drv = line(0, _slot("helper", 0))
+    assert not drv.a_chat_is_put_away()
+    monkeypatch.setattr(srv, "_in_flight_session_ids", lambda _state: {"helper", "chat"})
+    assert drv.a_chat_is_put_away()
+
+
 @pytest.mark.parametrize("why", ["switched off", "refused", "failed"])
 def test_a_helper_is_served_when_the_ssd_cannot_take_the_chat(
     desk: Any, line: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], why: str  # noqa: F811
@@ -156,6 +163,21 @@ def test_a_question_that_outlasts_the_second_is_not_the_last_one() -> None:
         sched.step()
         clock.advance(0.1)
     assert asked == ["helper"] and helper.refusal is None
+
+
+@pytest.mark.parametrize("put_away_after_s, served", [(4.0, True), (60.0, False)])
+def test_nobody_is_refused_while_a_chat_that_just_ended_is_put_away(put_away_after_s: float, served: bool) -> None:
+    """Its last word was written and its state not in the store yet, so nothing could leave: both its helpers were refused."""
+    clock = VirtualClock()
+    sched, hooks = _unit_qwen4_scheduler(clock=clock, guard=lambda _peak, _slot: False)
+    hooks.a_chat_is_put_away = lambda: clock() < put_away_after_s
+    hooks.growth_fits = lambda _peak, _slot, **_: clock() >= put_away_after_s
+    helper = sched.submit(_ask("helper", 4_000))
+    while helper.refusal is None and not sched._active:
+        sched.step()
+        clock.advance(0.25)
+    assert (helper.refusal is None) is served
+    assert clock() < (put_away_after_s + 1.5 if served else 32.5)
 
 
 def test_the_next_turn_of_a_chat_goes_before_a_helper_that_begins_like_it() -> None:

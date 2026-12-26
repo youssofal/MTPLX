@@ -39980,6 +39980,12 @@ class _Qwen4BatchedExecutionDriver:
         sid, entries = self._v3_slot_session_id(slot), getattr(self._resolve_session_bank(slot), "_entries", None) or {}
         return bool(sid) and any(entry.session_id == sid for entry in list(entries.values()))
 
+    def a_chat_is_put_away(self) -> bool:
+        """Whether a request is under way that the scheduler does not know: its answer has ended and its chat is on its way
+        to the store, where it can make room for whoever waits."""
+        scheduler = getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
+        return bool(_in_flight_session_ids(self.state) - self._other_waiting_only_session_ids(scheduler, None))
+
     def _resolve_slot_validated_donor_keys(
         self, bank: Any, slot: Any, *, slot_state: Any = None
     ) -> set[tuple[int, ...]]:
@@ -47694,6 +47700,9 @@ class _ServerV3SchedulerHooks:
 
     def its_chat_is_in_memory(self, slot: Any) -> bool:
         return self.qwen4_driver is not None and self.qwen4_driver.its_chat_is_in_memory(slot)
+
+    def a_chat_is_put_away(self) -> bool:
+        return self.qwen4_driver is not None and self.qwen4_driver.a_chat_is_put_away()
 
     def will_read_from(self, slot: Any, start: int) -> None:
         if self.qwen4_driver is not None:
