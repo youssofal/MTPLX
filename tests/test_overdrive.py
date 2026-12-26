@@ -699,7 +699,7 @@ def test_power_mode_controller_preserves_preexisting_high_power_mode(monkeypatch
     assert not any(c[0] == "sudo" for c in cmds)
 
 
-def test_power_mode_controller_saves_and_restores_prior_ac_mode(monkeypatch):
+def test_power_mode_controller_saves_and_restores_prior_ac_mode(monkeypatch, tmp_path):
     cmds: list[list[str]] = []
 
     def fake_run(cmd, **_kwargs):
@@ -713,10 +713,14 @@ def test_power_mode_controller_saves_and_restores_prior_ac_mode(monkeypatch):
     monkeypatch.setattr(overdrive.sys, "platform", "darwin")
     monkeypatch.setattr(overdrive.subprocess, "run", fake_run)
 
-    ctrl = PowerModeController()
+    # Never the file in the home folder: a server that runs beside the tests keeps the mode it has to restore there.
+    backup_path = tmp_path / "overdrive-power-backup.json"
+    ctrl = PowerModeController(backup_path=backup_path)
     assert ctrl.enable_high_power_mode() is True
+    assert backup_path.exists()
     assert ["sudo", "-n", "/usr/bin/pmset", "-c", "powermode", "2"] in cmds
     assert ctrl.restore() is True
+    assert not backup_path.exists()
     assert ["sudo", "-n", "/usr/bin/pmset", "-c", "powermode", "0"] in cmds
 
 
