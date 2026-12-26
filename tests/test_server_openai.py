@@ -15584,6 +15584,51 @@ def test_parallel_tool_calls_unset_keeps_all_nonstream_tool_calls(monkeypatch):
     assert len(response.json()["choices"][0]["message"]["tool_calls"]) == 2
 
 
+@pytest.mark.parametrize("parallel", [False, True, None])
+def test_parallel_tool_calls_on_end_of_stream_extraction(monkeypatch, parallel):
+    state = _fake_state()
+    state.runtime.tokenizer = CaptureTokenizer()
+    names = ["weather", "humidity"]
+    text = "\n".join(
+        f"<tool_call>\n<function={name}>\n</function>\n</tool_call>" for name in names
+    )
+    # Return the completed text without token callbacks so only the final
+    # Qwen XML parser can emit calls, not the live stream translator (#810).
+    monkeypatch.setattr(
+        openai, "_run_generation", lambda *a, **k: _fake_generation(text)
+    )
+    request = {
+        "messages": [{"role": "user", "content": "Check the weather and humidity."}],
+        "tools": [_named_tool_schema(name) for name in names],
+        "stream": True,
+    }
+    if parallel is not None:
+        request["parallel_tool_calls"] = parallel
+    response = TestClient(create_app(state)).post(
+        "/v1/chat/completions",
+        headers={"x-mtplx-cache-mode": "bypass"},
+        json=request,
+    )
+    assert response.status_code == 200
+    payloads = _stream_payloads(response.text)
+    deltas = [
+        call
+        for payload in payloads
+        for choice in payload["choices"]
+        for call in choice["delta"].get("tool_calls", [])
+    ]
+    truncated = parallel is False
+    expected = names[:1] if truncated else names
+    functions = [d["function"] for d in deltas if "name" in d["function"]]
+    assert [f["name"] for f in functions] == expected
+    assert {d["index"] for d in deltas} == set(range(len(expected)))
+    assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    stats = payloads[-1]["mtplx_stats"]
+    assert stats["tool_parser_source"] == "qwen_xml"
+    assert stats["tool_calls_emitted"] == len(expected)
+    assert stats.get("tool_calls_truncated_parallel_disabled", False) is truncated
+
+
 def test_single_tool_call_stream_policy_declared_field_wins():
     policy = openai._single_tool_call_stream_policy
     # Declared field is authoritative in both directions.

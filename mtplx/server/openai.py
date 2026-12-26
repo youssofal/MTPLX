@@ -62513,6 +62513,15 @@ def create_app(state: ServerState) -> FastAPI:
                                     if extraction is not None
                                     else None
                                 )
+                                if (
+                                    request_parallel_tool_calls is False
+                                    and assistant_tool_calls
+                                    and len(assistant_tool_calls) > 1
+                                ):
+                                    assistant_tool_calls = assistant_tool_calls[:1]
+                                    generated.setdefault("stats", {})[
+                                        "tool_calls_truncated_parallel_disabled"
+                                    ] = True
                             if deferred_orphan_stream_remainders:
                                 deferred_remainders = list(
                                     deferred_orphan_stream_remainders
