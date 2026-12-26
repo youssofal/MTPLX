@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from mtplx.benchmarks.schema import PromptCase, encode_prompt_case
 from mtplx.models.inkling import protocol
 from mtplx.server import openai as oa
 
@@ -67,3 +68,14 @@ def test_the_next_turn_begins_with_the_prompt_and_the_answer(monkeypatch, tokeni
     assert prompts[1][: len(prompts[0]) + len(written)] == prompts[0] + written
     ask(response_format={"type": "json_object"})  # the grammar writes the opening itself
     assert prompts[2] == prompts[1][:-2]
+
+
+@pytest.mark.parametrize("thinking, level, opening", [(False, "0", "<|message_model|><|content_text|>"), (True, "0.9", ""), (None, "0.9", "")])
+def test_the_terminal_asks_for_the_same(tokenizer, thinking, level, opening):
+    """`mtplx run` and `mtplx chat` with `--reasoning off` named level 0.9, the template's own."""
+    case = PromptCase(id="t", category="t", prompt="Hi.", max_tokens=8)
+    ids = encode_prompt_case(tokenizer, case, chat_template=True, enable_thinking=thinking)
+    assert tokenizer.decode(ids) == (
+        f"<|message_system|><|content_text|>Thinking effort level: {level}<|end_message|>"
+        f"<|message_user|><|content_text|>Hi.<|end_message|>{opening}"
+    )

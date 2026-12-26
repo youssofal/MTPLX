@@ -92,7 +92,11 @@ def encode_prompt_case(
 ) -> list[int]:
     if chat_template:
         messages = case.messages or [{"role": "user", "content": case.prompt}]
-        if is_gemma4_tokenizer(tokenizer) or qwen4_tokenizer_model_type(tokenizer) is not None:
+        if (
+            is_gemma4_tokenizer(tokenizer)
+            or qwen4_tokenizer_model_type(tokenizer) is not None
+            or getattr(tokenizer, "inkling_protocol", False) is True
+        ):
             return encode_chat_messages(
                 tokenizer,
                 messages,

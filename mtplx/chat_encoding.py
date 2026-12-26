@@ -362,6 +362,18 @@ def encode_chat_messages(
             add_generation_prompt=add_generation_prompt,
         )
         return list(encoded.token_ids)
+    if getattr(tokenizer, "inkling_protocol", False) is True:
+        from mtplx.models.inkling.protocol import encode
+
+        return encode(
+            tokenizer,
+            messages,
+            tools=tools,
+            effort=reasoning_effort,
+            thinking=enable_thinking is not False,
+            strip_reasoning=not preserve_thinking,
+            add_generation_prompt=add_generation_prompt,
+        )
     thinking = bool(enable_thinking)
     if is_gemma4_tokenizer(tokenizer):
         return encode_gemma4_messages(
