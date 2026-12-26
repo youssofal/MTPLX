@@ -23424,7 +23424,8 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     warming = getattr(state, "background_warmup", None)
     if warming is not None and not record.get("warmup"):
         # (Only a request with a picture in it has this time.)
-        warming.follow(int(record.get("context_len") or 0), record.get("vision_materialize_s") is not None)
+        warming.follow(int(record.get("context_len") or 0), record.get("vision_materialize_s") is not None,
+                       tuple(record.get(f"effective_{name}") for name in ("temperature", "top_p", "top_k")))
     record["mtplx_version"] = _mtplx_version
     if _RUNTIME_WHEEL_ID:
         record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
@@ -60394,6 +60395,7 @@ def _prewarm_qwen4_draft_for_state(
     cancel_event: Any | None = None,
     rows: int = 0,
     picture: bool = False,
+    sampler: tuple[Any, ...] | None = None,
 ) -> dict[str, Any]:
     """Pre-seal Lossless ``qwen4.draft`` programs across ``adv_rows`` and coarse QSA buckets.
 
@@ -60417,10 +60419,8 @@ def _prewarm_qwen4_draft_for_state(
         return {"ran": False, "reason": "block_drafter_active"}
     raw_depth = getattr(args, "depth", None)
     depth = max(1, int(2 if raw_depth is None else raw_depth))
-    raw_temp = getattr(args, "temperature", None)
-    raw_top_p = getattr(args, "top_p", None)
-    raw_top_k = getattr(args, "top_k", None)
-    sampler = SamplerConfig(
+    raw_temp, raw_top_p, raw_top_k = sampler or (getattr(args, name, None) for name in ("temperature", "top_p", "top_k"))
+    config = SamplerConfig(
         temperature=1.0 if raw_temp is None else float(raw_temp),
         top_p=0.95 if raw_top_p is None else float(raw_top_p),
         top_k=20 if raw_top_k is None else int(raw_top_k),
@@ -60440,7 +60440,7 @@ def _prewarm_qwen4_draft_for_state(
     with lock, rehearsed():
         return prewarm_qwen4_draft_programs(
             runtime,
-            sampler=sampler,
+            sampler=config,
             depth=depth,
             context_window=int(getattr(state, "context_window", 0) or 0) or None,
             memory_budget_bytes=mem_budget,
@@ -60463,17 +60463,19 @@ def _prove_inkling(state: Any, rows: int, should_stop: Callable[[], bool]) -> bo
 
 
 def _idle_generation(
-    state: Any, prompt_ids: list[int], *, max_tokens: int | None, chunk: int, seed: int = 0, vision_splice: Any = None
+    state: Any, prompt_ids: list[int], *, max_tokens: int | None, chunk: int, seed: int = 0, vision_splice: Any = None,
+    sampler: tuple[Any, ...] | None = None,
 ) -> dict[str, Any]:
     """An answer nobody asked for: it ends when a request arrives and is stored nowhere."""
 
+    temperature, top_p, top_k = sampler or (state.args.temperature, state.args.top_p, state.args.top_k)
     return _run_generation(
         state,
         prompt_ids,
         max_tokens=max_tokens,
-        temperature=state.args.temperature,
-        top_p=state.args.top_p,
-        top_k=state.args.top_k,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
         seed=int(seed),
         request_observability={"warmup": True, "warmup_background": True},
         cancel_event=_ForegroundYield(state),
@@ -60503,6 +60505,8 @@ class _BackgroundWarmup:
     LONGEST_REHEARSAL = 131072
     #: Sizes a chat past 65,536 tokens finds ready ahead of it. It may not pause again before it needs them.
     SIZES_AHEAD = 12
+    #: Samplers of their own that clients may bring. Somebody who tries out temperatures shall not keep the Mac busy.
+    SAMPLERS = 4
     NO_ROOM = "the Mac has no room for a chat of this size now"
 
     def __init__(
@@ -60551,6 +60555,10 @@ class _BackgroundWarmup:
         early = sum(s.order < 10 for s in _rehearsal.STEPS)
         self.steps[opening:opening] = lanes[:early]
         self.steps += lanes[early:]
+        if rehearsed is not None and state.args.temperature and not _proves_itself(state) and _block_drafter_drafts(state, state.runtime):
+            # At temperature 0, which coding tools like to send, a check has kernels of its own.
+            greedy = 0.0, *self._asked()[1:3]
+            self.steps += [{**step, "sampler": greedy} for step in self.steps if step["kind"] == "rehearsal"]
         # Few chats open this long, and each size takes gigabytes for a moment: after all the rest.
         self.steps += _rehearsal_steps(state, [rows for rows in longer if rows not in sizes])
         for ctx in _warmup_ladder_contexts(state):
@@ -60836,8 +60844,8 @@ class _BackgroundWarmup:
 
         return tuple(getattr(self.state.args, name, None) for name in ("temperature", "top_p", "top_k", "depth"))
 
-    def follow(self, tokens: int, picture: bool = False) -> None:
-        """A chat has reached ``tokens``: prove the sizes it is in and grows into next."""
+    def follow(self, tokens: int, picture: bool = False, sampler: tuple[Any, ...] | None = None) -> None:
+        """A chat has reached ``tokens``: prove the sizes it is in and grows into next, for what it asks for."""
 
         if self._rows_of is None:
             return
@@ -60845,15 +60853,27 @@ class _BackgroundWarmup:
         sizes = [self._rows_of(int(tokens))]
         for _ in range(self.SIZES_AHEAD if tokens > 65536 else 1):
             sizes.append(self._rows_of(sizes[-1]))
-        kind = "picture" if picture and self._shifted() else "rehearsal"
-        known = {s["rows"] for s in self.steps if s["kind"] == kind and s.get("error") != self.NO_ROOM
-                 and s.get("asked", asked) == asked}
-        if kind == "picture":  # after the first one, the sizes the next chat with a picture may open on
-            sizes += [s["rows"] for s in self.steps if s["kind"] == "rehearsal"]
-        steps = [{**s, "kind": kind} for s in _rehearsal_steps(self.state, [rows for rows in dict.fromkeys(sizes) if rows not in known])]
+        kind, own = "picture" if picture and self._shifted() else "rehearsal", None
+        if sampler and None not in sampler and sampler != asked[:3] and not _proves_itself(self.state) and not (
+            # The 35B's drafter takes a setting as an input. Only its check at temperature 0 is a step of its own.
+            sampler[0] and _block_drafter_drafts(self.state, self.state.runtime)
+        ):
+            own = sampler if sampler[0] else (0.0, *asked[1:3])  # at temperature 0 nothing else counts
+            if own not in (met := {s.get("sampler") for s in self.steps}) and len(met) > self.SAMPLERS:
+                return
+        of = lambda s: (s["rows"], *s.get("bank", ()))  # noqa: E731
+        known = {of(s) for s in self.steps if s["kind"] == kind and s.get("sampler") == own
+                 and s.get("error") != self.NO_ROOM and s.get("asked", asked) == asked}
+        banks = [(rows,) for rows in sizes]
+        if kind == "picture" or (own and not own[0]):  # after the first one, those the next answer of its kind may need
+            banks += [of(s) for s in self.steps if s["kind"] == "rehearsal" and "sampler" not in s]
+        more = {"kind": kind, **({"sampler": own} if own else {})}
+        steps = [{**step, **more, **({"bank": bank} if bank else {})}
+                 for rows, *bank in dict.fromkeys(banks) if (rows, *bank) not in known
+                 for step in _rehearsal_steps(self.state, [rows])]
         if not steps:
             return
-        near = sum(step["rows"] in sizes[:2] for step in steps)
+        near = sum(of(step) in banks[:2] for step in steps)
         at, ladder = self._next(), self._next("ladder")
         resting = self.state_label in ("done", "abandoned_busy") or (
             at == ladder < len(self.steps) and self.steps[at]["state"] != "pending")
@@ -60896,7 +60916,8 @@ class _BackgroundWarmup:
         context, reserve, past = step.get("bank") or (0 if rows <= 2048 else rows - spare, 0, 0)
         with _rehearsal.rehearsing(context, reserve=reserve, past=past) as rehearsal:
             generated = _idle_generation(
-                self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
+                self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice,
+                sampler=step.get("sampler"),
             )
         if rows > 32768:  # gigabytes the next message has no use for
             _release_allocator_pool()
@@ -60907,7 +60928,8 @@ class _BackgroundWarmup:
         proved = rehearsal.walk is not None and rehearsal.walk.proved
         if _qwen4_heads_draft(self.state):
             # Their drafts have a program for each number of words just accepted, and sizes of their own.
-            made = _prewarm_qwen4_draft_for_state(self.state, cancel_event=stop, rows=rows, picture=splice is not None)
+            made = _prewarm_qwen4_draft_for_state(
+                self.state, cancel_event=stop, rows=rows, picture=splice is not None, sampler=step.get("sampler"))
             if made.get("cancelled"):
                 raise _StreamCancelled()
             proved = proved and bool(made.get("ran")) and made["keys_live"] == made["keys_total"]

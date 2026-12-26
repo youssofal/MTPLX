@@ -328,6 +328,76 @@ def test_a_server_started_with_a_sliders_number_prepares_what_agents_ask_for(mon
         assert server._qwen4_sampler_key(idle) == server._qwen4_sampler_key(agent)
 
 
+@pytest.mark.parametrize("block", [True, False], ids=["the 35B", "a smaller pack"])
+def test_temperature_0_finds_its_sizes_ready(block, monkeypatch):
+    """Its check has kernels of its own. The 35B proves them after every start, behind the first agents. The packs of small
+    Macs do once a chat has asked for it: a second plan of nine sizes is half a minute of full load on an M1."""
+
+    ran = []
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: (tokens // 4096 + 1) * 4096, (4096, 8192, 12288)))
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: block)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    rehearsal.add("several agents", 20, lambda state, stop: ran.append("agents") or True)
+
+    def generate(state, prompt_ids, **kwargs):
+        ran.append((rehearsal.active().context // 4096 * 4096 + 4096, kwargs["temperature"]))
+        rehearsal.active().walk, rehearsal.active().held = SimpleNamespace(proved=True), rehearsal.active().context
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    warming = server._BackgroundWarmup(make_state(scheduler), {}, [1])
+    warming.submit(0)
+    scheduler.drain()
+    usual, greedy = [(4096, 0.6), (8192, 0.6), (12288, 0.6)], [(4096, 0.0), (8192, 0.0), (12288, 0.0)]
+    assert ran == [*usual, "agents", *(greedy if block else ())]
+    ran.clear()
+    for _ in range(2):
+        warming.follow(5000, sampler=(0, 1.0, 0))  # the size it is in and the next one, then the others
+        scheduler.drain()
+    assert ran == ([] if block else [greedy[1], greedy[2], greedy[0]])
+    ran.clear()
+    warming.follow(5000, sampler=(0.7, 0.8, 20))  # an input of the 35B's steps, a name of the others'
+    scheduler.drain()
+    assert ran == ([] if block else [(8192, 0.7), (12288, 0.7)])
+
+
+def test_a_clients_own_sampler_finds_its_rounds_ready_after_the_first_answer(monkeypatch):
+    """It is part of a step's key on most packs. A new one waits 96 words before anything is recorded, so the short answers of
+    a client with a temperature of its own never ran compiled. One that sends another with every request costs four trials."""
+
+    ran = []
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: (tokens // 4096 + 1) * 4096, (4096, 8192, 12288)))
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: False)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        ran.append((rehearsal.active().context // 4096 * 4096 + 4096, kwargs["temperature"], kwargs["top_p"], kwargs["top_k"]))
+        rehearsal.active().walk, rehearsal.active().held = SimpleNamespace(proved=True), rehearsal.active().context
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    state = make_state(scheduler)
+    args = state.args.temperature, state.args.top_p, state.args.top_k
+    warming = server._BackgroundWarmup(state, {}, [1])
+    warming.submit(0)
+    scheduler.drain()
+    assert ran == [(rows, *args) for rows in (4096, 8192, 12288)]
+    ran.clear()
+    for asked in (args, (None, None, None), (0.7, 0.8, 20), (0.7, 0.8, 20)):  # the server's, a row without one, its own
+        warming.follow(5000, sampler=asked)
+        scheduler.drain()
+    assert ran == [(8192, 0.7, 0.8, 20), (12288, 0.7, 0.8, 20)]
+    ran.clear()
+    for step in range(20):
+        warming.follow(100, sampler=(0.1 + step / 100, 0.95, 20))
+        scheduler.drain()
+    assert len({tuple(sampler) for _, *sampler in ran}) == server._BackgroundWarmup.SAMPLERS - 1
+
+
 @pytest.fixture
 def his_mac(monkeypatch):
     """The 35B beside a day's other apps, with 37 GB free. Returns (the Mac, the sizes that ran, a new server's state)."""
@@ -615,6 +685,11 @@ def test_built_in_heads_rehearse_what_answers_open_on_and_a_long_one_grows_into(
         assert of(warming.steps) == [
             *opened(2048, 16384), (1020, 0, 256, 0), (4092, 1048, 2048, 0), (4092, 2047, 2044, 2048),
             *opened(24576, 32768, 8192, 3072), (3072, 2047, 1024, 2048)]
+    # After its first picture, and after the first answer at temperature 0, the same banks are proved for those.
+    planned = set(of(warming.steps))
+    warming.follow(100, picture=True)
+    warming.follow(100, sampler=(0, 1.0, 0))
+    assert set(of(s for s in warming.steps if s["kind"] == "picture")) == set(of(s for s in warming.steps if "sampler" in s)) == planned
 
 
 def test_built_in_heads_prove_the_drafts_of_each_size_with_it(heads, monkeypatch):
