@@ -228,6 +228,17 @@ def test_release_mlx_thread_state_swallows_missing_and_raising(monkeypatch):
 # --- idle keepalive (GPU residency) -----------------------------------------
 
 
+def _comes(what, within_s: float = 5.0) -> bool:
+    """Wait for a beat instead of expecting it by the clock: macOS wakes a program of low
+    priority up to 150 ms late, one that was started over ssh for example."""
+    end = time.monotonic() + within_s
+    while not what():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.005)
+    return True
+
+
 def test_idle_keepalive_beats_on_owner_thread_only_while_attentive():
     scheduler = ModelWorkScheduler(name="test-model-scheduler", idle_grace_s=0.01)
     beat_threads: list[int] = []
@@ -235,25 +246,26 @@ def test_idle_keepalive_beats_on_owner_thread_only_while_attentive():
         scheduler.arm_idle_keepalive(
             lambda: beat_threads.append(get_ident()),
             interval_s=0.05,
-            attentive_s=0.4,
+            attentive_s=1.0,
         )
+        state = scheduler.keepalive_state
+
+        def beats_beyond(count: int) -> bool:
+            now = state()
+            return now["armed"] and now["attentive"] and now["beats"] > count
+
         # Arming starts the attentive window: beats begin without any request.
-        time.sleep(0.3)
-        state = scheduler.keepalive_state()
-        assert state["armed"] and state["attentive"]
-        assert state["beats"] >= 3, state
+        assert _comes(lambda: beats_beyond(2)), state()
         assert set(beat_threads) == {scheduler.owner_thread_id}
         # The window expires: the owner thread parks and beats stop.
-        time.sleep(0.4)
-        settled = scheduler.keepalive_state()["beats"]
-        assert not scheduler.keepalive_state()["attentive"]
-        time.sleep(0.2)
-        assert scheduler.keepalive_state()["beats"] == settled
+        assert _comes(lambda: not state()["attentive"])
+        time.sleep(0.05)  # a beat that was due before the end is through
+        settled = state()["beats"]
+        time.sleep(0.25)
+        assert state()["beats"] == settled
         # A foreground completion re-opens the window and beats resume.
         scheduler.submit_foreground(lambda: None).result(timeout=2)
-        time.sleep(0.25)
-        assert scheduler.keepalive_state()["beats"] > settled
-        assert scheduler.keepalive_state()["attentive"]
+        assert _comes(lambda: beats_beyond(settled)), state()
     finally:
         scheduler.shutdown(wait=True, cancel_futures=True)
 
@@ -279,8 +291,8 @@ def test_idle_keepalive_never_runs_while_work_is_queued_and_yields_to_foreground
         assert events.count("beat") <= events.index("fg-start")
         release.set()
         future.result(timeout=2)
-        time.sleep(0.1)
-        assert events.index("fg-end") < len(events) - 1, "beats resume after the item"
+        ended = events.index("fg-end")
+        assert _comes(lambda: "beat" in events[ended:]), "beats resume after the item"
         # Everything the keepalive did happened strictly between items.
         assert events[events.index("fg-start") + 1] == "fg-end"
     finally:
@@ -295,10 +307,9 @@ def test_idle_keepalive_disarms_after_repeated_failures_and_reports_them():
 
     try:
         scheduler.arm_idle_keepalive(boom, interval_s=0.02, attentive_s=10.0)
-        time.sleep(0.3)
+        assert _comes(lambda: not scheduler.keepalive_state()["armed"])
         state = scheduler.keepalive_state()
         assert state["errors"] == 3
-        assert state["armed"] is False
         assert "no metal device" in (state["last_error"] or "")
         # The owner thread is still healthy for real work.
         assert scheduler.submit_foreground(lambda: 7).result(timeout=2) == 7
@@ -311,8 +322,12 @@ def test_idle_keepalive_warm_flag_tracks_recent_owner_activity():
     try:
         assert scheduler.keepalive_state()["warm"] is False  # not armed
         scheduler.arm_idle_keepalive(lambda: None, interval_s=0.05, attentive_s=10.0)
-        time.sleep(0.2)
-        assert scheduler.keepalive_state()["warm"] is True
+        armed = time.monotonic()
+
+        def kept_warm() -> bool:  # arming alone keeps it warm for 75 ms
+            return time.monotonic() - armed > 0.2 and scheduler.keepalive_state()["warm"]
+
+        assert _comes(kept_warm), scheduler.keepalive_state()
         scheduler.disarm_idle_keepalive()
         assert scheduler.keepalive_state()["armed"] is False
         assert "idle_keepalive" in scheduler.stats()
