@@ -11,6 +11,7 @@ import asyncio
 from types import SimpleNamespace
 
 import mtplx.server.openai as srv
+from tests.test_memguard_admission import _run_loop
 
 
 class FakeBank:
@@ -39,20 +40,7 @@ def make_state(bank):
 
 
 def run_one_tick(state, level, monkeypatch):
-    monkeypatch.setattr(srv, "_memory_pressure_level", lambda: level)
-
-    async def one_tick():
-        task = asyncio.ensure_future(
-            srv._memory_pressure_loop(state, interval_s=3600)
-        )
-        await asyncio.sleep(0.05)
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-    asyncio.run(one_tick())
+    _run_loop(state, monkeypatch, seconds=0.0, macos_level=level)
 
 
 def test_warning_shrinks_bank_to_half_budget(monkeypatch):

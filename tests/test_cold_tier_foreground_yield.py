@@ -11,6 +11,7 @@ Two halves, both measured in the gate254-c4s receipts:
 
 from __future__ import annotations
 
+import threading
 import time
 
 import mlx.core as mx
@@ -158,12 +159,12 @@ def test_writer_pause_expiry_into_busy_traffic_is_counted(tmp_path, monkeypatch)
     tier = SessionBankColdTier(
         base_dir=tmp_path / "bank", mode="on", min_prefix_tokens=1
     )
-    busy = {"value": False}
-    tier.foreground_busy = lambda: busy["value"]
+    # The engine is busy whenever the writer looks, from its first look on.
+    owner = threading.current_thread()
+    tier.foreground_busy = lambda: threading.current_thread() is not owner
     entry = _make_entry()
     assert tier.put_entry(entry, capabilities=["ar_insert"]) is True
-    busy["value"] = True
-    deadline = time.time() + 5.0
+    deadline = time.time() + 30.0
     while time.time() < deadline:
         if tier.stats()["writes_completed"] >= 1:
             break

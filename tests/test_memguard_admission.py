@@ -22,6 +22,7 @@ Plus the per-chunk supply check, the pressure loop's death signature and
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1663,16 +1664,27 @@ class _LoopBank:
 def _run_loop(
     state, monkeypatch, *, seconds: float, interval_s: float = 3600, macos_level: int = 1
 ):
+    """The guard's loop for ``seconds``, or for the looks that fit in them on a
+    Mac with nothing else to do: a busy one gets the time it needs."""
+
     monkeypatch.setattr(srv, "_memory_pressure_level", lambda: macos_level)
+    looks, sleep = [], asyncio.sleep
 
     async def run():
-        task = asyncio.ensure_future(srv._memory_pressure_loop(state, interval_s=interval_s))
-        await asyncio.sleep(seconds)
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        async def counting(delay, *rest):
+            if asyncio.current_task() is loop:
+                looks.append(delay)
+            return await sleep(delay, *rest)
+
+        loop = asyncio.ensure_future(srv._memory_pressure_loop(state, interval_s=interval_s))
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "sleep", counting)
+            await sleep(seconds)
+            end = time.monotonic() + 30
+            while len(looks) < max(1, seconds / interval_s / 3) and time.monotonic() < end:
+                await sleep(0.005)
+        loop.cancel()
+        await asyncio.wait([loop])
 
     asyncio.run(run())
 
