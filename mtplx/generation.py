@@ -14021,7 +14021,7 @@ def prewarm_qwen4_draft_programs(
     include_vision_delta: bool = True,
     include_tail_depth1: bool = True,
     cancel_event: Any | None = None,
-    max_calls_per_key: int = 10,
+    max_calls_per_key: int = 16,
     picture: bool | None = None,
 ) -> dict[str, Any]:
     """Seal ``ReplaySite("qwen4.draft")`` across ``adv_rows=0..depth`` and coarse QSA buckets.
@@ -14029,7 +14029,9 @@ def prewarm_qwen4_draft_programs(
     Runs only the lightweight MTP draft layer on a temporary synthetic cache
     (zero trunk prefill), walking every geometry through the full ``ReplaySite``
     warm -> record -> seal -> bit-check lifecycle (including double bit-check
-    ``checks_left=2`` on copy-settled pairs) until ``native_used`` is True.
+    ``checks_left=2`` on copy-settled pairs) until ``native_used`` is True. That
+    takes four or five calls, and up to 14 when MLX copies a bank in one recording
+    and not in the next: the site records eight more times then.
 
     ``picture`` comes from a rehearsal, which has made sure of the memory: only the
     programs of a chat with a picture (True) or without one (False). None takes text
