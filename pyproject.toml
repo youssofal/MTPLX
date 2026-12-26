@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mtplx"
 version = "3.2.0"
-description = "MTPLX V3: native Metal inference engine for Apple Silicon running Qwen 4, Inkling 2 Mini, and Flash-Next with exact speculative decoding at any temperature."
+description = "MTPLX V3: native Metal inference engine for Apple Silicon running Qwen 4, Mistral 5 Nano, Inkling 2 Mini, and Flash-Next with exact speculative decoding at any temperature."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -106,7 +106,7 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-keywords = ["mlx", "apple-silicon", "macos", "speculative-decoding", "mtp", "inkling", "inkling-2-mini", "qwen", "local-llm", "local-ai", "llm-inference", "openai-compatible"]
+keywords = ["mlx", "apple-silicon", "macos", "speculative-decoding", "mtp", "inkling", "inkling-2-mini", "mistral", "mistral-5-nano", "qwen", "local-llm", "local-ai", "llm-inference", "openai-compatible"]
 
 [project.urls]
 Homepage = "https://mtplx.com"
