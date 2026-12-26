@@ -4704,8 +4704,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_p.add_argument(
         "topic",
         nargs="?",
-        choices=["opencode", "pi", "android-studio"],
-        help="Optional focused doctor target",
+        choices=["opencode", "pi", "android-studio", "kernels"],
+        help=(
+            "Optional focused doctor target. kernels: test this Mac's GPU in "
+            "3 minutes, without a model, and save the result as one file"
+        ),
     )
     doctor_p.add_argument("--project-root", default=".")
     doctor_p.add_argument("--host", default="127.0.0.1")
@@ -4758,7 +4761,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Write a redacted doctor bundle under ~/.mtplx/reports",
     )
-    doctor_p.add_argument("--output-dir", help="Directory for --bundle output")
+    doctor_p.add_argument(
+        "--output-dir", help="Directory for the file of --bundle or of kernels"
+    )
     doctor_p.add_argument(
         "--include-paths",
         action="store_true",

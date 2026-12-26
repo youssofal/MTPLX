@@ -2994,7 +2994,28 @@ def _compiled_verify_fence_report(args: Any, health: dict[str, Any] | None = Non
     }
 
 
+def _cmd_doctor_kernels(args: Any) -> int:
+    """``mtplx doctor kernels``: the compiled engine and every kernel, tested on this Mac."""
+
+    from mtplx.engine import selftest
+
+    report = selftest.check_mac(lambda line: print(line, file=sys.stderr, flush=True))
+    if args.json:
+        _print(report)
+    else:
+        mac = report["machine"]
+        chip = re.sub("[^a-z0-9]+", "-", mac["chip"].lower().removeprefix("apple ")).strip("-")
+        path = Path(args.output_dir or ".").expanduser().resolve() / f"mtplx-check-{chip}-{mac['memory_gb']}gb.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, indent=1) + "\n")
+        print("\n".join(report["summary"]))
+        print(f"Saved, with nothing personal in it: {path}")
+    return 0 if report["passed"] else 1
+
+
 def cmd_doctor(args: Any) -> int:
+    if getattr(args, "topic", None) == "kernels":
+        return _cmd_doctor_kernels(args)
     _, key_error = _resolve_client_api_key(args)
     if key_error is not None:
         if getattr(args, "json", False):
