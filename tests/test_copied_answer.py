@@ -14,7 +14,8 @@ from mtplx.block_draft import FastBlockDrafterRuntime, TargetHead, generate_bloc
 from mtplx.block_draft.chain import Sampler
 from mtplx.block_draft.depth import context_bucket, get_shared_depth_stats
 from mtplx.engine import runtime as engine
-from test_block_draft_serve import VOCAB, _build_widened_qwen4_runtime, _make_drafter
+from mtplx.rehearsal import rehearsing
+from test_block_draft_serve import VOCAB, _build_packed_qwen4_runtime, _build_widened_qwen4_runtime, _make_drafter
 
 pytestmark = pytest.mark.skipif(not engine.available(), reason="needs the native engine and a GPU")
 
@@ -155,6 +156,8 @@ def test_a_copy_may_break_at_any_place(runtimes, monkeypatch, sampler):
     """The words that follow show the state: this model is random, and a wrong one sends it elsewhere at once."""
     rt, drafter_rt = runtimes
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    # As behind the idle server's trial run: a copy of four rows need not wait for its check.
+    monkeypatch.setattr(serve_loop.BlockDraftTargetAdapter, "proved_checks", lambda self, sizes, candidates: tuple(sizes))
     known = _answer(rt, drafter_rt, sampler, words=60).tokens
     for rows in (4, 8):
         for right in range(rows):
@@ -167,3 +170,39 @@ def test_a_copy_may_break_at_any_place(runtimes, monkeypatch, sampler):
             monkeypatch.setattr(serve_loop, "_copy_lane", lane)
             assert _answer(rt, drafter_rt, sampler, words=60).tokens == known, (rows, right)
             assert made[0].kept == (rows, right), (rows, right, made[0].kept)
+
+
+def test_a_short_copy_waits_until_its_check_is_recorded(tmp_path, monkeypatch):
+    """On memory no trial run has been in, a check of four rows would be recorded in the middle of the text, once for every
+    size the round before it can have: a dozen slow rounds. Copied words leave that to the idle server, as drafted ones do."""
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    monkeypatch.setenv(serve_loop._FUSED_ROUND_ENV, "0")  # draft and check apart, as with the n-gram table on the SSD
+    monkeypatch.setattr(serve_loop, "_check_sizes", lambda rt, spec, *, greedy, always=False: {2: 0.86, 4: 1.0, 8: 1.29})
+    rt = _build_packed_qwen4_runtime(tmp_path)
+    drafter_rt = FastBlockDrafterRuntime(_make_drafter(
+        "pairwise", seed=509, dtype=mx.bfloat16, hidden_size=128, intermediate_size=256, num_heads=4, num_kv_heads=2,
+        head_dim=32, num_target_layers=4, tap_layers=[0, 2], block_size=8, window=12, is_causal=True, candidates=4,
+    ), TargetHead(rt.model))
+    ran = []
+
+    class Short(_Ordered):
+        """Offers three words at every second look."""
+
+        def propose(self, room):
+            self.kept = not self.kept
+            return engine.native_module().CopyDraft([5, 6, 7], VOCAB) if self.kept and room >= 4 else None
+
+        def result(self, rows, kept, ms):
+            ran.append(rows)
+
+    monkeypatch.setattr(serve_loop, "_copy_lane", lambda rt, adapter, chat, widths, **more: (Short(chat, [], 4, 0), None))
+    answer = lambda **more: _answer(rt, drafter_rt, Sampler(temperature=0.7, top_p=1.0, top_k=4), words=150, **more)
+    outside = lambda out: out.rounds - out.native_verify_rounds
+    first = answer(seed_explicit=False)
+    assert not ran and outside(first) <= 8, (len(ran), outside(first))
+    with rehearsing() as trial:
+        answer(walk=trial.start((8, 4, 2)))
+    assert trial.walk.proved, (trial.walk.left, trial.walk.unproved)
+    again = answer(seed_explicit=False)
+    assert len(ran) > 5 and outside(again) == 0, (len(ran), outside(again))

@@ -10085,6 +10085,11 @@ def generate_block_draft(
                             if not is_depth_probe:
                                 most = adapter.most_copied_rows(cur_ctx_len, max(copied_rows))
                                 copied = copy_lane.propose(min(max_tokens - len(tokens), most))
+                                if copied is not None and learns and row_rule is not None and copied.rows < row_rule.sizes[-1]:
+                                    # Like the drafter's words: no size of a check is recorded in the middle of a text.
+                                    _flush_pending_commit()
+                                    if copied.rows not in adapter.proved_checks(row_rule.sizes, int(resolved_cand_width or 1)):
+                                        copied = None
                         elif rehearsed_copy:
                             words = list(islice(cycle(prompt_ids), verify_width - 1))
                             copied = _engine_runtime.native_module().CopyDraft(words, 2**31 - 1)
