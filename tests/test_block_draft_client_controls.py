@@ -14,9 +14,10 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mtplx import generation as gen
+from mtplx import copied_rounds, generation as gen
 from mtplx.block_draft import serve_loop as bd_serve
 from mtplx.sampling import SamplerConfig, SparseDistribution, min_p_filter
+from tests import copied_walk
 from tests.test_penalty_native_draft import _E2E_ROW, _T_TOKENS, _chi_square, _make_stub_block_drafter
 
 PROMPT = [1]
@@ -100,7 +101,7 @@ def _own_heads(sampler: SamplerConfig, *, seed: int, tokens: int, drafted: int, 
     )
 
 
-@pytest.mark.parametrize("name, strategy", zip(CASES, ["capture_commit", "batched"] * len(CASES)))
+@pytest.mark.parametrize("name, strategy", list(zip(CASES, ["capture_commit", "batched"] * len(CASES))))
 def test_answers_drafted_by_the_models_own_heads_follow_the_same_law(monkeypatch, name: str, strategy: str) -> None:
     monkeypatch.setattr(gen, "generate_ar", lambda *a, **k: pytest.fail("decoded word by word"))
     sampler, n, stood = SamplerConfig(**{**SHAPE, **CASES[name]}), 300, 0
@@ -119,6 +120,24 @@ def test_answers_drafted_by_the_models_own_heads_follow_the_same_law(monkeypatch
         want.append(draw.draw(mx.array(_E2E_ROW, dtype=mx.float32), np.random.default_rng(0), token_counts=Counter(want)))
     for drafted in (0, 1):
         assert _own_heads(greedy, seed=0, tokens=12, drafted=drafted, strategy=strategy).tokens == want
+
+
+@pytest.mark.parametrize("name, strategy", [("min_p", "capture_commit"), ("everything", "capture_commit"), ("everything without a top-k", "batched")])
+def test_copied_words_follow_the_same_law(monkeypatch, name: str, strategy: str) -> None:
+    """Whatever the text offers, likely or not, the words come as often as the settings say."""
+    if copied_rounds.rounds(SimpleNamespace(tokenizer=None), PROMPT, {4: 1.0}) is None:
+        pytest.skip("the engine's file is not built")
+    monkeypatch.setattr(copied_rounds, "ladder", lambda *_, **__: {2: 1.0, 3: 1.0})
+    sampler, n, copied = SamplerConfig(**{**SHAPE, **CASES[name]}), 300, 0
+    counts: Counter = Counter()
+    for seed in range(n):
+        copied_walk.offer(monkeypatch, lambda words: [(seed + i) % 4 for i in range(words)])
+        out = _own_heads(sampler, seed=seed, tokens=_T_TOKENS, drafted=0, strategy=strategy)
+        counts[tuple(out.tokens)] += 1
+        copied += out.stats.context_copy_rounds
+    assert copied >= n
+    stat, dof = _chi_square(counts, _law(sampler), n)
+    assert stat < 3 * dof, (stat, dof)
 
 
 def test_the_server_keeps_drafting_with_a_clients_controls_but_on_gemma() -> None:

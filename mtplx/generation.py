@@ -24150,10 +24150,20 @@ def generate_mtpk(
         )
 
     step = 0
+    # Decided on the GPU by the request's whole law (kernels/sampler_law.py): every round of Nano's, and on
+    # the other models those of a request with a penalty, a bias, min-p or a grammar. The grammar's mask and
+    # a guard's steering are in the rows already.
+    _law_decides = (
+        (_nemochonk_verify or _penalties_active or constraint is not None)
+        and not online_correction_cache
+        and not _QWEN4_BLOCK_VERIFY
+    )
+    _law = sampler_law.laws([sampler]) if _law_decides else None
+    _told = sampler_law.Shape(sampler, prompt_ids, int(logits.shape[-1])) if _law_decides else None
+
     # Text the answer repeats, from its chat or from itself, is checked in the ordinary round in place of
     # the drafts of the model's own head: one way for every model whose rounds keep their rows
-    # (mtplx/copied_rounds.py). On at any temperature; MTPLX_CONTEXT_COPY=0 switches it off. The
-    # penalties count words row by row, which a copied round does not do.
+    # (mtplx/copied_rounds.py). On at every sampler setting; MTPLX_CONTEXT_COPY=0 switches it off.
     from . import nax_detect
 
     # Flash-Next, and the 35B on its built-in heads: a round that breaks goes back through the
@@ -24162,7 +24172,7 @@ def generate_mtpk(
     _copies_captured = verify_strategy in {"capture_commit", "graphbank_capture_commit"}
     _copy_lane = None
     _others_s = 0.0  # what the turns of other chats took between this answer's rounds
-    if (_copies_captured or _copies_batched) and copied_text.enabled() and not _penalties_active:
+    if (_copies_captured or _copies_batched) and copied_text.enabled() and (_law_decides or not _penalties_active):
         _streamed = getattr(rt.model, "expert_stream", None)
         _copy_ladder = copied_rounds.ladder(
             "nano" if _nemochonk_verify else "flash" if _copies_batched else "routed" if routed_verify else "dense",
@@ -25030,16 +25040,6 @@ def generate_mtpk(
     _omit_bonus_enabled = _omit_speculative_bonus_enabled()
     _batched_greedy_accept_enabled = _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
     _v3_verifier_env_enabled = _env_truthy("MTPLX_V3_VERIFIER")
-    # Decided on the GPU by the request's whole law (kernels/sampler_law.py): every round of Nano's, and on
-    # the other models those of a request with a penalty, a bias, min-p or a grammar. The grammar's mask and
-    # a guard's steering are in the rows already.
-    _law_decides = (
-        (_nemochonk_verify or _penalties_active or constraint is not None)
-        and not online_correction_cache
-        and not _QWEN4_BLOCK_VERIFY
-    )
-    _law = sampler_law.laws([sampler]) if _law_decides else None
-    _told = sampler_law.Shape(sampler, prompt_ids, int(logits.shape[-1])) if _law_decides else None
 
     def _coins(count: int, setting: SamplerConfig) -> list[float]:
         """One draw each. At temperature 0 there is one word to draw."""

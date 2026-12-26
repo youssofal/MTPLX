@@ -3,6 +3,7 @@
 """Copied rounds of every model the shared answer loop writes for: any width, broken anywhere, and the answer stays the same."""
 
 import random
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from tests.a3b_tiny_synth import prompt, tiny_model_with_draft_head
 
 load_early()
 GREEDY = SamplerConfig(temperature=0.0)
+SHAPED = dict(presence_penalty=0.7, frequency_penalty=0.2, repetition_penalty=1.3, logit_bias=((5, 1.5), (9, -2.0)))
 SAMPLED = SamplerConfig(temperature=1.0, top_p=0.95, top_k=20)
 #: name: (dense trunk, in the dense compiled lane). The experts need the GPU.
 FAMILIES = {"dense": (True, True), "experts": (False, False), "dense, other packing": (True, False)}
@@ -65,19 +67,22 @@ class Forced(copied_rounds.CopiedRounds):
         return block
 
 
-def test_a_copied_round_of_any_width_and_break_leaves_the_greedy_answer_as_it_was(pack, monkeypatch):
+@pytest.mark.parametrize("shaped", [{}, SHAPED], ids=["plain", "penalties and a bias"])
+def test_a_copied_round_of_any_width_and_break_leaves_the_greedy_answer_as_it_was(pack, monkeypatch, shaped):
+    greedy = replace(GREEDY, **shaped)
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    alone = write(pack, GREEDY, 150)
+    alone = write(pack, greedy, 150)
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
     monkeypatch.setattr(copied_rounds, "CopiedRounds", Forced)
     Forced.answer = list(alone.tokens)
     Forced.script = [(7, 7), (0, 0), (7, 0), (7, 3), (0, 0), (0, 0), (7, 6), (7, 7), (7, 7), (0, 0), (7, 1), (0, 0), (7, 5)]
-    copied = write(pack, GREEDY, 150)
+    copied = write(pack, greedy, 150)
     assert Forced.script == [] and copied.stats.context_copy_rounds == 8 and copied.stats.context_copy_accepted_tokens == 36
     assert list(copied.tokens) == list(alone.tokens)
 
 
-def test_the_answer_goes_on_after_wide_sampled_copies(pack, monkeypatch):
+@pytest.mark.parametrize("shaped", [{}, {**SHAPED, "min_p": 0.02, "top_k": 0}], ids=["plain", "every setting"])
+def test_the_answer_goes_on_after_wide_sampled_copies(pack, monkeypatch, shaped):
     """At temperature 1 the draws move, so words are compared up to the first copy only; the rest must be a whole answer
     that the model itself calls possible, with every check compiled."""
     monkeypatch.setattr(copied_rounds, "CopiedRounds", Forced)
@@ -85,7 +90,7 @@ def test_the_answer_goes_on_after_wide_sampled_copies(pack, monkeypatch):
     rng = random.Random(3)
     Forced.answer = [rng.randrange(100) for _ in range(400)]
     Forced.script = [(0, 0), (7, 7), (15, 15), (0, 0), (31, 31), (31, 31), (0, 0), (127, 127), (7, 7), (0, 0)]
-    out = write(pack, SAMPLED, 60)
+    out = write(pack, replace(SAMPLED, **shaped), 60)
     bank = out.stats.graphbank["compiled_verify"]
     assert Forced.script == [] and out.stats.context_copy_verify_rows == {"8": 2, "16": 1, "32": 2, "128": 1} and len(out.tokens) == 60
     assert bank["fallback_calls"] == 0, bank["fallback_reasons"]
