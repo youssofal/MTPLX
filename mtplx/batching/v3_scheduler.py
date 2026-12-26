@@ -124,8 +124,7 @@ _WRITER_GAP_S: float = 0.075
 #: 70 ms up to the limit are left for a join, or a layer that takes longer than expected.
 _AGENTS_GAP_S: float = 0.180
 #: With many writers one round alone nears that pause. Reading still gets this much GPU time per
-#: second of writing, but never more than that pause at once, so a newcomer does not wait for the
-#: others to finish and one slow round is not followed by a long read.
+#: second of writing, so a newcomer never waits for the others to finish.
 _READ_PER_ROUND: float = 0.6
 #: A wide chunk. From this width on an M5 has the faster attention, at any depth.
 _WIDE_READ_TOKENS: int = 2048
@@ -4122,8 +4121,10 @@ class V3ContinuousScheduler:
         if not writers:
             return 0.0, 0.0
         round_s = sum(self._group_round_s if who == "group" else self._solo_round_s for who in writers)
-        gap = _WRITER_GAP_S if self._is_watched_locked() else _AGENTS_GAP_S
-        return max(gap - round_s, min(gap, _READ_PER_ROUND * round_s)), round_s
+        gap, share = _WRITER_GAP_S if self._is_watched_locked() else _AGENTS_GAP_S, _READ_PER_ROUND * round_s
+        if any(len(self._recent_rounds_s if who == "group" else self._recent_solo_rounds_s) < 3 for who in writers):
+            share = min(gap, share)  # The first rounds record their steps, and there is no median yet.
+        return max(gap - round_s, share), round_s
 
     def _is_watched_locked(self) -> bool:
         """Whether somebody watches one of the writers: a chat, not an agent of one."""

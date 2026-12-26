@@ -338,6 +338,21 @@ def test_a_chats_slow_first_round_does_not_stop_it_again(_virtual_time):
     assert newcomer.first_token_s is None and max(reads) <= 0.085 and max(reads[4:]) <= 0.060
 
 
+def test_a_newcomer_keeps_its_share_beside_a_chat_whose_rounds_are_long(_virtual_time):
+    """A round of 200 ms, as on a slower Mac with two or three chats: reading gets 0.6 of that, not one pause of 75 ms."""
+    gpu = Gpu(_virtual_time, tokens_per_s=1100.0, m5=False)
+    gpu.round_s = lambda _writers: 0.200
+    sched = _scheduler(_virtual_time, gpu, chip="Apple M4 Max", width=2048)
+    writer = _submit(sched, "w", 256)
+    while writer.tokens_generated < 10:
+        assert sched.step()
+    slot = _submit(sched, "new", 12_000)
+    while slot.first_token_s is None:
+        assert sched.step()
+    reads = sorted(seconds for name, seconds in gpu.runs if name == "new")
+    assert reads[len(reads) // 2] >= 0.090
+
+
 @pytest.mark.parametrize("tokens", [12_000, 60_000])
 def test_one_writer_and_a_newcomer_on_a_cool_mac_keep_both_limits(_virtual_time, tokens):
     alone = _alone_s(tokens)
