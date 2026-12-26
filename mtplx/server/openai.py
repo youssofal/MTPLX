@@ -20305,6 +20305,53 @@ def _scrub_inbound_committed_reasoning(message: ChatMessage) -> ChatMessage:
     return ChatMessage(**data)
 
 
+def _reasoning_inside_the_saved_chat(
+    state: "ServerState",
+    messages: list[ChatMessage],
+    canon_messages: list[ChatMessage],
+    committed: Sequence[int],
+    encode: Callable[[list[ChatMessage]], list[int] | None],
+) -> tuple[list[ChatMessage], int]:
+    """Of the thinking put back into Qwen4's ``canon_messages``, only what stands in the part that the prompt and the
+    saved chat have in common: every word before it is one it was written for. The gate before this compares answers and
+    calls by their place, so with the same short answer under an edited question, another tool result or another chat of
+    the same user it let a thought about the old words stand before the new ones. Nothing is lost by the limit: what
+    follows the first difference is read again anyway. An answer that came with its own thinking keeps it, as with
+    the store. Returns the messages and how many thoughts they got back."""
+    from mtplx.tokenizers.qwen4_encoder import IM_START, THINK_CLOSE, _resolve_control_token_id
+
+    def sent_with_it(message: ChatMessage) -> bool:
+        own = _message_extra(message, "reasoning_content") or _message_extra(message, "reasoning")
+        text = message.content if isinstance(message.content, str) else ""
+        return bool(str(own or "").strip()) or "<think>" in text or "</think>" in text
+
+    canon = [sent if sent_with_it(sent) else back for sent, back in zip(messages, canon_messages, strict=True)]
+    ids = encode(canon)
+    if ids is None:
+        return list(messages), 0
+    spliced = _committed_splice_reach(state, ids, committed)
+    common = spliced[1] if spliced is not None else common_prefix_len(ids, committed)
+    turn_open, think_close = (_resolve_control_token_id(state.runtime.tokenizer, mark) for mark in (IM_START, THINK_CLOSE))
+    proven, in_turn = 0, False  # answers whose thinking ends in the common part
+    for token in committed[:common]:
+        if token == turn_open:
+            in_turn = True
+        elif token == think_close and in_turn:
+            proven, in_turn = proven + 1, False
+    answer = kept = 0
+    for at, message in enumerate(canon):
+        if message.role != "assistant" or _qwen4_message_to_encoder_dict(
+            message, strip_assistant_reasoning_history=False, allow_committed_reasoning=True
+        ) is None:
+            continue
+        if answer >= proven:
+            canon[at] = messages[at]
+        elif message is not messages[at]:
+            kept += 1
+        answer += 1
+    return canon, kept
+
+
 def _maybe_canonicalize_committed_reasoning(
     state: "ServerState",
     *,
@@ -20611,12 +20658,11 @@ def _maybe_canonicalize_committed_reasoning(
         committed_text = _committed_stream_text(state, committed)
     except Exception:
         return None
+    # While the server runs, Qwen4's thinking is back before this gate, out of its own
+    # store. That store is empty after a restart; the banked stream has it.
+    qwen4 = committed_source == "bank" and _qwen4_model_type_for_state(state) is not None
     committed_turns = _committed_assistant_turns(
-        committed_text,
-        gemma4=_reasoning_parser_for_state(state) == "gemma4",
-        # While the server runs, Qwen4's thinking is back before this gate, out of its
-        # own store. That store is empty after a restart; the banked stream has it.
-        qwen4=committed_source == "bank" and _qwen4_model_type_for_state(state) is not None,
+        committed_text, gemma4=_reasoning_parser_for_state(state) == "gemma4", qwen4=qwen4
     )
     if not any(interior for interior, _gate, _markup in committed_turns):
         spliced = _splice_prompt_onto_committed(
@@ -20627,11 +20673,35 @@ def _maybe_canonicalize_committed_reasoning(
             _record(request_observability)
         return spliced
 
+    canon_observability: dict[str, Any] = {}
+
+    def _encode_canon(canon: list[ChatMessage]) -> list[int]:
+        return _encode_messages(
+            state.runtime.tokenizer,
+            canon,
+            enable_thinking=thinking_enabled,
+            reasoning_effort=reasoning_effort,
+            strip_assistant_reasoning_history=False,
+            scoped_reasoning_history=False,
+            preserve_reasoning_history=_reasoning_history_preserve_echo_active(state),
+            tools=tools,
+            tool_choice=tool_choice,
+            tool_prompt_mode=tool_prompt_mode,
+            template_observability=canon_observability,
+            allow_committed_reasoning=True,
+            qwen4_model_type=_qwen4_model_type_for_state(state),
+        )
+
     canon_messages, substituted = _substitute_committed_reasoning_messages(
         messages,
         committed_turns,
         strip_tool_call_preamble_text=strip_tool_call_preamble_text,
     )
+    if qwen4 and substituted:
+        canon_messages, substituted = _reasoning_inside_the_saved_chat(
+            state, messages, canon_messages, committed,
+            _encode_canon if prompt_view is None else lambda canon: prompt_view(_encode_canon(canon)),
+        )
     outcome["turns_substituted"] = int(substituted)
 
     def _keep_qwen4_reasoning() -> None:
@@ -20646,22 +20716,7 @@ def _maybe_canonicalize_committed_reasoning(
         _record(template_observability)
         _record(request_observability)
         return spliced
-    canon_observability: dict[str, Any] = {}
-    canon_ids = _encode_messages(
-        state.runtime.tokenizer,
-        canon_messages,
-        enable_thinking=thinking_enabled,
-        reasoning_effort=reasoning_effort,
-        strip_assistant_reasoning_history=False,
-        scoped_reasoning_history=False,
-        preserve_reasoning_history=_reasoning_history_preserve_echo_active(state),
-        tools=tools,
-        tool_choice=tool_choice,
-        tool_prompt_mode=tool_prompt_mode,
-        template_observability=canon_observability,
-        allow_committed_reasoning=True,
-        qwen4_model_type=_qwen4_model_type_for_state(state),
-    )
+    canon_ids = _encode_canon(canon_messages)
     if prompt_view is not None:
         # The substituted encode, in the view the session's stream is held in.
         canon_ids = prompt_view(canon_ids)

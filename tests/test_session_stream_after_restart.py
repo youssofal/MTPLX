@@ -221,6 +221,51 @@ def test_a_chat_is_read_once_when_its_thinking_comes_back(monkeypatch):
     assert len(read) == 4
 
 
+def test_a_thought_comes_back_only_where_everything_before_it_is_the_same():
+    """Answers and calls are compared by their place, and short ones repeat. A thought about a question that was edited
+    since, about another tool result, or from another chat of the same user stood before the new words, and the store
+    kept it there. The thinking a client sends itself was replaced by that of another try."""
+    tokenizer = Qwen4Tokenizer()
+    call = {"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path": "log.txt"}'}}
+
+    def turn(role, content, thinking=None, **more):
+        return {"role": role, "content": content, **({"reasoning_content": thinking} if thinking else {}), **more}
+
+    def told(turns, **kwargs):
+        turns = [oa.ChatMessage(**one) for one in turns]
+        return turns, oa._encode_messages(
+            tokenizer, turns, enable_thinking=True, reasoning_effort="xhigh", qwen4_model_type="qwen4_moe", **kwargs)
+
+    def ask(saved, sent):
+        state = _restarted(told(saved, add_generation_prompt=False)[1], tokenizer=tokenizer)
+        state.runtime.config = {"model_type": "qwen4_moe"}
+        messages, prompt = told(sent)
+        result = oa._maybe_canonicalize_committed_reasoning(
+            state, messages=messages, prompt_ids=prompt, headers={"x-mtplx-session-id": "s1"}, metadata={},
+            request=oa.ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "x"}]),
+            thinking_enabled=True, reasoning_effort="xhigh", tools=None, tool_choice=None, tool_prompt_mode="native",
+            template_observability={}, session_id="s1", session_source="header.x-mtplx-session-id")
+        bare = [oa.ChatMessage(**{k: v for k, v in one.items() if k != "reasoning_content"}) for one in sent]
+        return result[1] if result else prompt, oa._qwen4_reasoning_store(state).lookup_for_messages(bare, session_id="s1")
+
+    first, why = [turn("user", "Is water wet?"), turn("assistant", "Mostly.", "Covered by liquid.")], turn("user", "Why?")
+    paul, fire = turn("user", "Is Paul nice?"), turn("user", "Is fire hot?")
+    asked = [first[0], turn("assistant", "Mostly.")]
+    served, store = ask([*first, paul, turn("assistant", "Yes.", "They mean Paul.")], [*asked, fire, turn("assistant", "Yes."), why])
+    assert served == told([*first, fire, turn("assistant", "Yes."), why])[1]
+    assert store == {1: "Covered by liquid."}
+
+    look = [turn("user", "Look."), turn("assistant", "", "I open it.", tool_calls=[call])]
+    seen = [look[0], turn("assistant", "", tool_calls=[call])]
+    full, fine = (turn("tool", text, tool_call_id="c1") for text in ("disk full", "all fine"))
+    served, store = ask([*look, full, turn("assistant", "Done.", "The disk is full.")], [*seen, fine, turn("assistant", "Done."), why])
+    assert served == told([*look, fine, turn("assistant", "Done."), why])[1]
+    assert store == {1: "I open it."}
+
+    own = [first[0], turn("assistant", "Mostly.", "Another try, which the user saw."), why]
+    assert ask(first, own) == (told(own)[1], {})
+
+
 def test_an_image_conversation_restored_after_a_restart_keeps_its_repair():
     """The image gate checks a repaired prompt against the stream the gate compared with: the
     bank's, when the conversation is not in the registry (otherwise every repair that crosses an
