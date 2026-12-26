@@ -459,9 +459,9 @@
 "DECODE TPS · LAST 5 MIN" = "TPS DE DECODIFICACIÓN · ÚLTIMOS 5 MIN";
 "DeepSeek" = "DeepSeek";
 "DeepSeek MTP" = "MTP de DeepSeek";
-"Default" = "Predeterminado";
-"Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Predeterminado usa la curva de Apple. Inteligente acelera durante las solicitudes. Máximo fija los ventiladores al máximo verificado.";
-"Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Predeterminado usa la curva de ventiladores de Apple; Inteligente acelera durante la generación; Máximo fija el máximo verificado.";
+"Default" = "Estándar";
+"Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Estándar usa la curva de Apple. Inteligente acelera durante las solicitudes. Máximo fija los ventiladores al máximo verificado.";
+"Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Estándar usa la curva de ventiladores de Apple; Inteligente acelera durante la generación; Máximo fija el máximo verificado.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Los valores predeterminados se eligen para tu Mac. Abre Avanzado si quieres afinarlos.";
 "Defaults to mtplx in PATH if blank." = "Si se deja vacío, usa mtplx del PATH.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Si se deja vacío, usa ~/.mtplx/session-bank.";
@@ -1917,10 +1917,10 @@
 
 /* Model controls, runtime receipt and model picker families (3.0) */
 "Exact. Every token is verified against the model's weights." = "Exacto. Cada token se verifica con los pesos del modelo.";
-"Faster decode and prefill. Output can differ slightly from Default." = "Decodificación y prefill más rápidos. La salida puede diferir un poco de Predeterminado.";
-"Default is exact. S-Mode is faster. Applies when MTPLX restarts." = "Predeterminado es exacto. Modo S es más rápido. Se aplica al reiniciar MTPLX.";
-"S-Mode is on. Faster, and output can differ slightly from Default." = "Modo S activado. Más rápido, y la salida puede diferir un poco de Predeterminado.";
-"Switch to Default" = "Cambiar a Predeterminado";
+"Faster decode and prefill. Output can differ slightly from Default." = "Decodificación y prefill más rápidos. La salida puede diferir un poco de Estándar.";
+"Default is exact. S-Mode is faster. Applies when MTPLX restarts." = "Estándar es exacto. Modo S es más rápido. Se aplica al reiniciar MTPLX.";
+"S-Mode is on. Faster, and output can differ slightly from Default." = "Modo S activado. Más rápido, y la salida puede diferir un poco de Estándar.";
+"Switch to Default" = "Cambiar a Estándar";
 "Exact" = "Exacto";
 "Faster" = "Más rápido";
 "How it runs" = "Cómo se ejecuta";
@@ -1929,7 +1929,7 @@
 "Apple's own cooling and power. Nothing is changed." = "La refrigeración y la energía propias de Apple. No se cambia nada.";
 "Starts the fans early, at about 80%, so speed holds steadier on long runs." = "Arranca los ventiladores pronto, a un 80 % aproximadamente, para que la velocidad se mantenga más estable en sesiones largas.";
 "Runs the fans at full speed and turns on High Power Mode on AC power. Steps back on its own if the Mac runs hot." = "Pone los ventiladores a máxima velocidad y activa el modo de alto rendimiento con el Mac enchufado. Se retira por sí solo si el Mac se calienta.";
-"Starts the fans early. Max also turns on High Power Mode on AC and battery. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Arranca los ventiladores antes. Máx. activa además el modo de alto rendimiento, con corriente y con batería. Funciona igual en Predeterminado y en Modo S. Se aplica al reiniciar MTPLX.";
+"Starts the fans early. Max also turns on High Power Mode on AC and battery. Works the same on Default and S-Mode. Applies when MTPLX restarts." = "Arranca los ventiladores antes. Máx. activa además el modo de alto rendimiento, con corriente y con batería. Funciona igual en Estándar y en Modo S. Se aplica al reiniciar MTPLX.";
 "Overdrive is on and manages the fans while MTPLX runs. Change it under Model." = "Overdrive está activado y gestiona los ventiladores mientras MTPLX está en marcha. Cámbialo en Modelo.";
 "S-Mode Dial" = "Dial del Modo S";
 "Compute Mode" = "Modo de cómputo";
@@ -1971,15 +1971,15 @@
 "How the engine drafts tokens ahead of the model." = "Cómo el motor adelanta tokens en borrador antes que el modelo.";
 "Native MTP" = "MTP nativo";
 "Block Drafter" = "Borrador por bloques";
-"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head." = "El motor elige. En el modo Predeterminado, Qwen 4 35B-A3B e Inkling 2 Mini generan borradores con DFlash2, el borrador por bloques, en ordenadores Mac con Apple Silicon y suficiente memoria, manteniéndose exactos. Todo lo demás usa la cabeza MTP del propio modelo.";
+"The engine picks. In Default mode, Qwen 4 35B-A3B and Inkling 2 Mini draft with DFlash2, the block drafter, on Apple Silicon Macs with enough memory, and stay exact. Everything else drafts with the model's own MTP head." = "El motor elige. En el modo Estándar, Qwen 4 35B-A3B e Inkling 2 Mini generan borradores con DFlash2, el borrador por bloques, en ordenadores Mac con Apple Silicon y suficiente memoria, manteniéndose exactos. Todo lo demás usa la cabeza MTP del propio modelo.";
 "Always drafts with the model's own MTP head, even where DFlash2 is the default. Exact." = "Usa siempre la cabeza MTP del propio modelo para el borrador, incluso donde DFlash2 es la opción predeterminada. Exacto.";
-"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "Adelanta bloques enteros con un borrador aparte. En el modo Predeterminado, cada token se sigue verificando con los pesos del modelo.";
+"Drafts whole blocks with a separate drafter. In Default mode every token is still verified against the model's weights." = "Adelanta bloques enteros con un borrador aparte. En el modo Estándar, cada token se sigue verificando con los pesos del modelo.";
 "No drafting. One token at a time, the slowest and simplest path." = "Sin borrador. Un token cada vez, el camino más lento y más simple.";
 "Draft depth" = "Profundidad de borrador";
 "How many tokens are drafted per step. Auto keeps the depth measured for this model." = "Cuántos tokens se adelantan por paso. Automático mantiene la profundidad medida para este modelo.";
 "Attention quant" = "Cuantización de atención";
-"The width attention verification runs at. Auto is exact on Default." = "El ancho con el que se ejecuta la verificación de atención. Automático es exacto en Predeterminado.";
-"The engine picks. Default mode verifies attention exactly." = "El motor elige. El modo Predeterminado verifica la atención de forma exacta.";
+"The width attention verification runs at. Auto is exact on Default." = "El ancho con el que se ejecuta la verificación de atención. Automático es exacto en Estándar.";
+"The engine picks. Default mode verifies attention exactly." = "El motor elige. El modo Estándar verifica la atención de forma exacta.";
 "Full-width attention verification. Exact." = "Verificación de atención a ancho completo. Exacta.";
 "8-bit attention verification. Faster, with small numerical differences." = "Verificación de atención de 8 bits. Más rápida, con pequeñas diferencias numéricas.";
 "4-bit attention verification. Fastest, with larger numerical differences." = "Verificación de atención de 4 bits. La más rápida, con diferencias numéricas mayores.";
@@ -2027,14 +2027,14 @@
 "Only the drafter" = "Solo el borrador";
 "Faster drafter available" = "Borrador más rápido disponible";
 "This model is in a folder the app only reads. Add the drafter from Terminal: %@" = "Este modelo está en una carpeta que la app solo lee. Añade el borrador desde Terminal: %@";
-"An optional add-on that makes S-Mode draft faster on this model. %@ Default mode stays exact and does not use it." = "Un complemento opcional que hace que el Modo S genere borradores más rápido en este modelo. %@ El modo Predeterminado sigue siendo exacto y no lo usa.";
+"An optional add-on that makes S-Mode draft faster on this model. %@ Default mode stays exact and does not use it." = "Un complemento opcional que hace que el Modo S genere borradores más rápido en este modelo. %@ El modo Estándar sigue siendo exacto y no lo usa.";
 "Downloading the drafter. The model keeps running as it is and is not downloaded again." = "Descargando el borrador. El modelo sigue funcionando tal cual y no se vuelve a descargar.";
 "The drafter download stopped. %@" = "La descarga del borrador se detuvo. %@";
 "What it fetched is kept, so trying again resumes." = "Lo descargado se conserva, así que al reintentar se reanuda.";
-"Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "Instalado. El Modo S lo usa para los borradores de este modelo desde el próximo inicio. El modo Predeterminado sigue siendo exacto y no lo usa.";
+"Installed. S-Mode drafts with it on this model at the next start. Default mode stays exact and does not use it." = "Instalado. El Modo S lo usa para los borradores de este modelo desde el próximo inicio. El modo Estándar sigue siendo exacto y no lo usa.";
 "An optional add-on that makes S-Mode draft faster is available for this model. Its folder is one the app only reads, so add it from Terminal:" = "Hay disponible para este modelo un complemento opcional que hace que el Modo S genere borradores más rápido. La app solo lee su carpeta, así que añádelo desde Terminal:";
-"The block drafter for this model. %@ Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact, and S-Mode drafts with it too." = "El borrador por bloques de este modelo. %@ El modo Predeterminado lo usa en ordenadores Mac con Apple Silicon y suficiente memoria y sigue siendo exacto, y el Modo S también.";
-"Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory, and S-Mode drafts with it too. Default stays exact." = "Instalado. Desde el próximo inicio, el modo Predeterminado lo usa en ordenadores Mac con Apple Silicon y suficiente memoria, y el Modo S también. Predeterminado sigue siendo exacto.";
+"The block drafter for this model. %@ Default mode drafts with it on Apple Silicon Macs with enough memory and stays exact, and S-Mode drafts with it too." = "El borrador por bloques de este modelo. %@ El modo Estándar lo usa en ordenadores Mac con Apple Silicon y suficiente memoria y sigue siendo exacto, y el Modo S también.";
+"Installed. From the next start, Default mode drafts with it on Apple Silicon Macs with enough memory, and S-Mode drafts with it too. Default stays exact." = "Instalado. Desde el próximo inicio, el modo Estándar lo usa en ordenadores Mac con Apple Silicon y suficiente memoria, y el Modo S también. Estándar sigue siendo exacto.";
 "The block drafter for this model is available. Its folder is one the app only reads, so add it from Terminal:" = "El borrador por bloques de este modelo está disponible. La app solo lee su carpeta, así que añádelo desde Terminal:";
 "This Mac has an Intel processor" = "Este Mac tiene un procesador Intel";
 "No recommended model fits this Mac" = "Ningún modelo recomendado encaja en este Mac";
@@ -2086,7 +2086,7 @@
 "Paste a Hugging Face link, or the path of a model folder on this Mac. It is checked before anything downloads." = "Pega un enlace de Hugging Face o la ruta de una carpeta de modelo en este Mac. Se comprueba antes de descargar nada.";
 "SoC Energy" = "Energía del SoC";
 "Pins fans at full speed and requests High Power Mode on AC and battery. macOS still manages GPU clocks and thermal limits." = "Fija los ventiladores a máxima velocidad y solicita el modo de alto rendimiento con corriente y con batería. macOS sigue gestionando las frecuencias de GPU y los límites térmicos.";
-"Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "Fija los ventiladores a máxima velocidad y solicita el modo de alto rendimiento con corriente y con batería. Funciona igual en Predeterminado y en Modo S. macOS sigue gestionando las frecuencias de GPU. Se aplica al reiniciar MTPLX.";
+"Pins fans at full speed and requests High Power Mode on AC and battery. Works the same on Default and S-Mode. macOS still manages GPU clocks. Applies when MTPLX restarts." = "Fija los ventiladores a máxima velocidad y solicita el modo de alto rendimiento con corriente y con batería. Funciona igual en Estándar y en Modo S. macOS sigue gestionando las frecuencias de GPU. Se aplica al reiniciar MTPLX.";
 "High Power Mode is off: turn it on in System Settings > Battery." = "El modo de alto rendimiento está desactivado: actívalo en Ajustes del Sistema > Batería.";
 "Hadamard" = "Hadamard";
 "Affine" = "Afín";

@@ -57,6 +57,24 @@ final class WholeWordsTests: XCTestCase {
         }
     }
 
+    /// "Predeterminado" and "По умолчанию" were cut beside the mode's knob,
+    /// and three keys of that width made the model controls wider than their
+    /// frame. A name has 64 points there and shrinks to four fifths; three
+    /// equal keys share 312, each with 24 around its word.
+    func testTheModelControlsShortChoicesFit() {
+        func width(_ text: String, _ font: NSFont) -> CGFloat { (text as NSString).size(withAttributes: [.font: font]).width }
+        for language in AppLanguage.allCases {
+            L10n.activate(language)
+            for mode in MTPLXComputeMode.allCases {
+                XCTAssertLessThanOrEqual(width(mode.title, .systemFont(ofSize: 12.5, weight: .semibold)) * 0.8, 64, "\(language.rawValue): \(mode.title)")
+            }
+            for choices in [[tr("Auto"), tr("On"), tr("Off")], [MTPLXFanMode.default, .smart, .max].map(\.title)] {
+                let widest = choices.map { width($0, .systemFont(ofSize: 13)) }.max() ?? 0
+                XCTAssertLessThanOrEqual((widest + 24) * 3, 312, "\(language.rawValue): \(choices)")
+            }
+        }
+    }
+
     /// Ten rows are taller than a small window. They scroll there, or "Other"
     /// could not be reached; in a window with room nothing scrolls.
     func testTheStartMenuScrollsInASmallWindow() async throws {
