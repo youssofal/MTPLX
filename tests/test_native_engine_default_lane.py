@@ -119,7 +119,7 @@ def test_with_nothing_set_the_proven_set_is_what_runs(unset):
         "qsa_rows_attend", "qsa_select_widths", "ranked_draft_read", "recurrent_projections",
         "moe_prefill_combine", "draft_expert_block", "packed_verify_attention",
         "compact_draft_vocabulary", "compact_draft_weights", "sampled_draft_chain",
-        "one_read_group", "packed_products",
+        "one_read_group", "packed_products", "wide_experts", "wide_products",
     }
     # The cuts outside the default set have no real-pack row yet: named only.
     for name in ("topk_select", "qsa_draft_rows"):
