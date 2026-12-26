@@ -24,6 +24,8 @@ from mtplx.kernels import (
     hc_verify_read,
     launch_cuts,
     moe_shared,
+    one_read_group,
+    packed_products,
     qsa_block_topk,
     qsa_epilogue,
     qsa_indexer_prepare,
@@ -67,6 +69,7 @@ DEFAULT_SET = {
     "moe_one_row",
     "moe_shared",
     "one_read_group",
+    "packed_products",
     "qsa_block_topk",
     "qsa_epilogue",
     "qsa_epilogue_row",
@@ -80,6 +83,10 @@ DEFAULT_SET = {
 
 #: Class A cuts that are built and proven here but have no real-pack row yet: named only.
 NAMED_ONLY = ("topk_select", "qsa_draft_rows")
+
+
+#: Checked when a model loads, in the model's own number type, not on import.
+CHECKED_AT_LOAD = {kernel.CUT: kernel for kernel in (one_read_group, packed_products)}
 
 
 APPROVED_ATTENTION = {"packed_verify_attention"}
@@ -248,6 +255,10 @@ def test_every_requested_cut_is_proven_on_this_gpu(monkeypatch):
         assert report[name]["requested"], name
         if name in {"draft_expert_block", "moe_prefill_combine"}:
             assert report[name]["proven"] is None  # the draft layer supplies its operands at install
+        elif name in CHECKED_AT_LOAD:
+            kernel = CHECKED_AT_LOAD[name]
+            for dtype in (mx.bfloat16, mx.float16):
+                assert not kernel.available() or kernel.check(dtype) == (0, None), (name, dtype)
         elif not native_ready and name in native_only_cuts:
             assert report[name]["proven"] is False
             assert report[name]["off_reason"] == native_only_cuts[name]
@@ -996,9 +1007,14 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     env.pop(launch_cuts.ENV, None)
     code = (
         "import json\n"
+        "import mlx.core as mx\n"
         "import mtplx.models.qwen4_exp\n"
-        "from mtplx.kernels import launch_cuts\n"
-        "print('REPORT ' + json.dumps(launch_cuts.prove_all()))\n"
+        "from mtplx.kernels import launch_cuts, one_read_group, packed_products\n"
+        "report = launch_cuts.prove_all()\n"
+        "for kernel in (one_read_group, packed_products):\n"
+        "    checks = [kernel.check(t) for t in (mx.bfloat16, mx.float16)] if kernel.available() else None\n"
+        "    report[kernel.CUT]['at_load'] = checks\n"
+        "print('REPORT ' + json.dumps(report))\n"
     )
     out = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=600
@@ -1006,8 +1022,11 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     assert out.returncode == 0, out.stderr[-2000:]
     line = next(l for l in out.stdout.splitlines() if l.startswith("REPORT "))
     report = json.loads(line[len("REPORT "):])
+    # The same bits on an M4; the matrix units of the other one begin with M5.
+    assert report["one_read_group"]["at_load"] == [[0, None], [0, None]]
+    assert report["packed_products"]["at_load"] is None
     for name, entry in report.items():
-        if name in APPROVED_ATTENTION | APPROVED_DRAFT | {"draft_expert_block", "moe_prefill_combine"}:
+        if name in APPROVED_ATTENTION | APPROVED_DRAFT | {"draft_expert_block", "moe_prefill_combine"} | set(CHECKED_AT_LOAD):
             assert entry["proven"] is None  # no model or request in this process
             continue
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":
