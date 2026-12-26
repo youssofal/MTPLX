@@ -522,7 +522,7 @@ def test_qwen4_35b_gdn_layer_install_forward_and_commit(monkeypatch, _fresh_cuts
         assert launch_cuts.bits_equal(want[0], got[0])
         assert launch_cuts.bits_equal(want[1], got[1])
 
-    # Wider window (6 rows, keep 5) proves itself under geometry-scoped verdict key.
+    # Wider window (6 rows, keep 5): one kernel serves every number of kept rows, proved once at the most it takes, for this geometry.
     x6 = (mx.random.normal((1, 6, 2048), key=mx.random.key(5)) * 0.5).astype(mx.bfloat16)
     cache6 = _LayerCache()
     cache6[0], cache6[1] = conv_pre, delta_pre
@@ -531,7 +531,7 @@ def test_qwen4_35b_gdn_layer_install_forward_and_commit(monkeypatch, _fresh_cuts
     qkv6, q6, k6, v6, a6, b6 = cache6._mtplx_verify_rows
     got6 = gdn_commit.replay(layer, qkv6, k6, v6, a6, b6, conv_pre, delta_pre, 5)
     assert got6 is not None
-    assert (str(mx.bfloat16), str(a_log_dtype), 5, 32, 16, 128) in gdn_commit._VERDICTS
+    assert (str(mx.bfloat16), str(a_log_dtype), gdn_commit.MAX_KEEP, 32, 16, 128) in gdn_commit._VERDICTS
     want6 = gdn_commit.stock_replay(qkv6, q6, k6, v6, a6, b6, conv_pre, layer.A_log, layer.dt_bias, delta_pre, 5)
     mx.eval(*got6, *want6)
     assert launch_cuts.bits_equal(want6[0], got6[0])
