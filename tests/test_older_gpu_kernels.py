@@ -46,7 +46,8 @@ def layer(k, n, bits, group, dtype, seed):
 # router, whose one-row product took a form of its own on newer GPUs.
 for dtype in (mx.float16, mx.bfloat16):
     for bits, group, k, n in ((8, 64, 2048, 768), (4, 64, 2048, 1024), (4, 32, 1024, 512), (8, 64, 1024, 33), (4, 64, 512, 20),
-                              (8, 64, 768, 3072), (4, 64, 2816, 2048), (8, 32, 1280, 1024)):
+                              (8, 64, 768, 3072), (4, 64, 2816, 2048), (8, 32, 1280, 1024),
+                              (6, 64, 4096, 1024), (6, 64, 12288, 64), (6, 32, 1024, 256)):  # the 9B: six bits
         linear = layer(k, n, bits, group, dtype, bits * n)
         pack = dict(scales=linear.scales, biases=linear.biases, transpose=True, group_size=group, bits=bits)
         for rows in (2, 3, 4, 5, 9, 13):
@@ -64,16 +65,18 @@ for dtype in (mx.float16, mx.bfloat16):
                     same(got, want), same(traced, want), same(stock, want), served == 2]
 
 out["classes"] = sum(one.proven(bits, group, fast, dtype) for bits in (4, 8) for group in (32, 64, 128) for fast in (True, False)
-                     for dtype in (mx.float16, mx.bfloat16))
+                     for dtype in (mx.float16, mx.bfloat16)) + sum(one.proven(6, group, True, dtype) for group in (32, 64, 128) for dtype in (mx.float16, mx.bfloat16))
 
 out["one_row_untouched"] = (lambda b: (layer(1024, 64, 4, 64, mx.float16, 1)(mx.ones((1, 1, 1024), mx.float16)), one.report()["products"] == b)[1])(one.report()["products"])
 
 # A fused launch settles on the library's one-row form and streams its rows over one read.
-pair = (layer(2048, 1024, 4, 64, mx.float16, 5), layer(2048, 512, 4, 64, mx.float16, 6))
-shapes = tuple(dense_product(l, name) for l, name in zip(pair, "ab"))
-forms, why = parallel_projections.prove(pair, shapes, 4, "compiled", names=("a", "b"), kind="t")
-text = products.every_row(forms[0], shapes[0], "A", ("w", "s", "b"), "x", "y", "block", 4) if forms else why
-out["fused"] = [forms is not None and all(f != products.WIDE for f in forms), "mtplx_one_read::product" in str(text)]
+out["fused"] = []
+for bits, k in ((4, 2048), (6, 4096)):
+    pair = (layer(k, 1024, bits, 64, mx.float16, 5), layer(k, 512, bits, 64, mx.float16, 6))
+    shapes = tuple(dense_product(l, name) for l, name in zip(pair, "ab"))
+    forms, why = parallel_projections.prove(pair, shapes, 4, "compiled", names=("a", "b"), kind="t")
+    text = products.every_row(forms[0], shapes[0], "A", ("w", "s", "b"), "x", "y", "block", 4) if forms else why
+    out["fused"] += [forms is not None and all(f != products.WIDE for f in forms), "mtplx_one_read::product" in str(text)]
 out["report"] = one.report()
 
 # The hyper-connection read with 16-bit mixers (off before M3 until now): three launches, every bit of the library's chain.
@@ -219,8 +222,8 @@ def test_m1_checks_read_the_weights_once_with_the_library_bits():
     out = json.loads(run.stdout.split("RESULT", 1)[1])
     assert out["repeats"] and out["installed"] and out["one_row_untouched"]
     wrong = {name: checks for name, checks in out["bits"].items() if not all(checks)}
-    assert len(out["bits"]) == 184 and not wrong
-    assert all(out["fused"]) and not out["report"]["refused"] and out["classes"] == 24
+    assert len(out["bits"]) == 244 and not wrong, wrong
+    assert out["fused"] == [True] * 4 and not out["report"]["refused"] and out["classes"] == 30
     for name, row in out["read"].items():
         assert row.pop("served"), (name, row)
         row.pop("reason")
@@ -372,4 +375,5 @@ def test_every_launch_fits_a_real_m1():
 
     assert one_read_rows._THREADS == 64
     assert one_read_rows.lanes(4, 2048, 8192) == 16 and one_read_rows.lanes(8, 4096, 2048) == 8
-    assert one_read_rows.lanes(4, 2048, 1) == 8 and one_read_rows.lanes(4, 128, 64) == 0 and one_read_rows.lanes(6, 2048, 8) == 0
+    assert one_read_rows.lanes(4, 2048, 1) == 8 and one_read_rows.lanes(4, 128, 64) == 0 and one_read_rows.lanes(5, 2048, 8) == 0
+    assert one_read_rows.lanes(6, 4096, 12288) == 8 and one_read_rows.lanes(6, 4096, 1) == 0

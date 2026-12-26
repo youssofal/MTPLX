@@ -278,7 +278,7 @@ def _one_read(form: str, product: Product, pack: tuple[str, str, str], x: str, y
 
     bits, group = product.packing.bits, product.packing.group
     lane = one_read_rows.lanes(bits, product.inputs, product.outputs)
-    if lane != (64 if form == FAST else 32) // bits or not all(
+    if lane != (2 if form == FAST else 1) * one_read_rows.packed(bits) or not all(
         one_read_rows.serves(bits, group, product.inputs, product.outputs, dtype) for dtype in (mx.float16, mx.bfloat16)
     ):
         return None

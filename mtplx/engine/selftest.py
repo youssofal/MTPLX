@@ -241,7 +241,7 @@ WALK = 128 << 20
 #: The dense products of the models: bits, group, and the two sizes a chain goes to and from.
 PRODUCTS = {
     "35B": (8, 64, 2048, 4096), "4B": (4, 64, 2560, 4096), "9B": (4, 64, 4096, 12288), "27B": (4, 32, 5120, 8192),
-    "Nano": (4, 64, 3072, 8192),
+    "Nano": (4, 64, 3072, 8192), "9B Speed": (6, 64, 4096, 12288),
 }  # fmt: skip
 
 

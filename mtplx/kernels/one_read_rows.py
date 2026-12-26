@@ -59,7 +59,7 @@ MAX_ROWS = 16
 #: Output rows a 64-thread group owns, four per simdgroup, as in the library's one-row product.
 _BLOCK = 8
 _THREADS = 64
-_BITS = (4, 8)
+_BITS = (4, 6, 8)
 _GROUPS = (32, 64, 128)
 _DTYPES = (mx.float16, mx.bfloat16)
 
@@ -88,12 +88,25 @@ inline void decode(uint word, thread half* c) {
     }
 }
 
+// What the library multiplies by for each four 6-bit codes, for two neighbouring fours at once: a code that lies in two
+// bytes is added in two steps.
+inline void decode_six(ushort3 at, thread half2* part) {
+    const uint a = uint(at.x) | (uint(at.y) << 16), b = (uint(at.y) >> 8) | (uint(at.z) << 8);
+    const uint low = (a & 0xFFFu) | ((b & 0xFFFu) << 16), high = ((a >> 12) & 0xFFFu) | (((b >> 12) & 0xFFFu) << 16);
+    part[0] = pair(low & 0x003F003Fu);
+    part[1] = pair((low >> 6) & 0x00030003u);
+    part[2] = pair((low >> 6) & 0x003C003Cu);
+    part[3] = pair(high & 0x000F000Fu);
+    part[4] = pair(high & 0x00300030u);
+    part[5] = pair((high >> 6) & 0x003F003Fu);
+}
+
 // One simdgroup's four output rows of x[ROWS, K] @ W[N, K].T.
 template <typename T, int K, int N, int BITS, int G, int VPT, int ROWS,
           typename WP, typename SP, typename XP>
 inline void product(WP w, SP scales, SP biases, XP x, device T* y, uint block, uint sg, uint lane) {
     constexpr int OUT = 4;
-    constexpr int SPAN = 32 / BITS;
+    constexpr int SPAN = BITS == 6 ? 8 : 32 / BITS;
     constexpr int WORDS = VPT / SPAN;
     constexpr int STEP = VPT * 32;
     constexpr int WPR = K * BITS / 32;
@@ -130,15 +143,34 @@ inline void product(WP w, SP scales, SP biases, XP x, device T* y, uint block, u
                     auto from = x + size_t(r) * K + col + h * SPAN + 4 * q;
                     const vec<T, 4> u = vec<T, 4>(from[0], from[1], from[2], from[3]);
                     v[r][q] = u;
-                    if constexpr (BITS == 4) {
-                        tot[r] += u[0] + u[1] + u[2] + u[3];
-                    } else {
+                    if constexpr (BITS == 8) {
                         tot[r] = (((tot[r] + float(u[0])) + float(u[1])) + float(u[2])) + float(u[3]);
+                    } else {
+                        tot[r] += u[0] + u[1] + u[2] + u[3];
                     }
                 }
             }
             #pragma unroll
             for (int o = 0; o < OUT; ++o) {
+                if constexpr (BITS == 6) {
+                    half2 part[6];
+                    decode_six(ushort3(*reinterpret_cast<const device packed_ushort3*>(
+                        reinterpret_cast<const device ushort*>(w) + size_t(row[o]) * (K * 3 / 8) + col * 3 / 8)), part);
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        #pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+                            const vec<T, 4> u = v[r][q];
+                            dot[o][r] += float(u[0]) * float(part[0][q]);
+                            dot[o][r] += float(u[1]) * float(part[1][q]);
+                            dot[o][r] += float(u[1]) * float(part[2][q]);
+                            dot[o][r] += float(u[2]) * float(part[3][q]);
+                            dot[o][r] += float(u[2]) * float(part[4][q]);
+                            dot[o][r] += float(u[3]) * float(part[5][q]);
+                        }
+                    }
+                    continue;
+                }
                 half c[SPAN];
                 decode<BITS>(w[size_t(row[o]) * WPR + col * BITS / 32 + h], c);
                 #pragma unroll
@@ -211,13 +243,21 @@ def _library_rows(k: int, n: int) -> int:
     return 12 if dual else 6
 
 
+def packed(bits: int) -> int:
+    """Codes the library unpacks together: a word of them, or the four 6-bit codes in three bytes."""
+
+    return 4 if bits == 6 else 32 // bits
+
+
 def lanes(bits: int, k: int, n: int) -> int:
     """How many inputs a lane of the library's one-row product takes per step for this shape (0: another kernel)."""
 
     if bits not in _BITS or k <= 128:  # 64 and 128 inputs take a third library kernel
         return 0
-    word = 32 // bits
+    word = packed(bits)
     lane = 2 * word if n % _BLOCK == 0 and k % (word * 64) == 0 else word
+    if bits == 6 and lane == word:  # no pack of ours has 6 bits in such a shape
+        return 0
     return lane if k % (lane * 32) == 0 else 0
 
 
@@ -319,7 +359,7 @@ def serves(bits: int, group: int, k: int, n: int, dtype: mx.Dtype) -> bool:
     lane = lanes(bits, k, n)
     if not lane or group not in _GROUPS or k % group or dtype not in _DTYPES or not launch_cuts.requested(CUT):
         return False
-    return proven(bits, group, lane == 64 // bits, dtype)
+    return proven(bits, group, lane == 2 * packed(bits), dtype)
 
 
 # ------------------------------------------------------------------ behind mx.quantized_matmul
