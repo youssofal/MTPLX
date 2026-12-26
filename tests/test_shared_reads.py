@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+import mtplx.server.openai  # noqa: F401  first: it gives the recurrent layers their class, and a model file that is loaded before it keeps the library's
 from mtplx import checkpoint_anchors
 from mtplx.batching import layer_slices
 from mtplx.batching.admission import Qwen4PagedCapacity
