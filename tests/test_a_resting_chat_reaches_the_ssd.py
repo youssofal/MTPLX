@@ -18,7 +18,7 @@ import pytest
 from test_a_chat_at_rest_in_its_groups_pages import OTHER, _third_turn
 from test_chat_rows_held_once import Agents, _attention, _on_the_processor, _spells  # noqa: F401
 
-from mtplx.cache_bank import SessionBankColdTier, chat_save
+from mtplx.cache_bank import SessionBankColdTier, chat_save, cold_tier
 from mtplx.cache_bank.chat_save import REST_S, in_host_memory
 from mtplx.cache_bank.codec import TreeCodec
 from mtplx.model_scheduler import ModelWorkScheduler
@@ -229,6 +229,23 @@ def test_the_pieces_of_a_chat_are_written_side_by_side(ssd, monkeypatch, the_dis
         assert not under_way.broken and not tier.stats()["entries"] and tier.stats()["write_failures"] == 1
         assert _spells((again := agents.restore(longest + [5])).cache, again.mtp_history_cache, longest)
     assert not tier._inflight_blob_hashes and not tier._inflight_entry_dirs
+
+
+def test_a_chat_the_ssd_has_is_not_copied_for_it_once_more(ssd, monkeypatch):
+    """Every commit leaves a job for the first idle moment. For a chat that memory holds as a copy, as all of a dense
+    model's, that job copied gigabytes that were on the SSD already."""
+
+    agents, jobs, copied, copy = ssd(), [], [], cold_tier.stage_payload
+    agents.bank.cold_enqueue_dispatch = jobs.append
+    agents.put(tokens := [1 + i % 700 for i in range(900)], lease=False)
+    _waited(agents)
+    _rounds(agents)
+    monkeypatch.setattr(cold_tier, "stage_payload", lambda **whole: (copied.append(whole), copy(**whole))[1])
+    left = [job for job in jobs if job.coalesce_key != "chat_save"]
+    for job in left:
+        job()
+    assert left and not copied
+    _comes_back_from_the_ssd(ssd, tokens)
 
 
 def test_an_engine_that_falls_idle_finishes_the_save_by_itself(ssd):

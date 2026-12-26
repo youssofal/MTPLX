@@ -8474,6 +8474,8 @@ class SessionBank:
         key = cold_persistence_key(entry)
         if not self._persistence_generation_current(key, generation) or self._is_being_saved(entry):
             return
+        if entry.cold_encode_completed_at is not None and self.entry_is_durable(entry):
+            return  # it was written beside other work
         # The tier serializes only MATERIALIZED boundary records. An entry
         # whose records still sit behind the lazy loader (inherited from an
         # SSD-restored donor) would persist a boundary-less package and
