@@ -2683,9 +2683,10 @@ def _expert_stream_for(path: Path, config: dict[str, Any]) -> Any | None:
     A Mac too small to run it at all is refused here, before any weight is read."""
 
     from . import expert_stream
+    from .engine_session import _is_ngram_table_filename
     from .expert_stream_qwen4 import RoutedStream
 
-    shards = [shard for shard in sorted(path.glob("*.safetensors")) if shard.name != "ngram-table.safetensors"]
+    shards = [shard for shard in sorted(path.glob("*.safetensors")) if not _is_ngram_table_filename(shard.name)]
     slots = expert_stream.slots_for_this_mac(config, shards)
     if not slots:
         return None

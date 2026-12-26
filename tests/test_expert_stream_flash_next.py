@@ -287,6 +287,19 @@ def test_what_each_mac_gets(monkeypatch, bits, group, pack_gb, on_64):
     assert placed[96].resident_bytes == pack
 
 
+def test_a_table_in_parts_does_not_count_as_weights(tmp_path, monkeypatch):
+    """In one file or in several, the n-gram table is read from the SSD and never decides whether a model fits."""
+
+    from mtplx import runtime
+
+    for name in ("model-00001-of-00001", "ngram-table", "ngram-table-shard-00001-of-00002", "ngram-table-layer-03"):
+        (tmp_path / f"{name}.safetensors").touch()
+    counted = []
+    monkeypatch.setattr(expert_stream, "slots_for_this_mac", lambda config, shards: counted.extend(shards))
+    assert runtime._expert_stream_for(tmp_path, _config()) is None
+    assert [shard.name for shard in counted] == ["model-00001-of-00001.safetensors"]
+
+
 @pytest.mark.parametrize("gib", [32, 48, 64, 96, 128, 256])
 def test_the_catalog_says_what_the_engine_does(monkeypatch, gib):
     from mtplx.model_catalog import catalog_model_with_id, evaluate_feasibility, recommended_catalog_ids
