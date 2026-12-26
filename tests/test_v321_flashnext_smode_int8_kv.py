@@ -2714,13 +2714,23 @@ def test_v321_flashnext_int8_kv_zero_future_token_leakage_s4(dtype: mx.Dtype) ->
         mx.set_default_device(prev_dev)
 
 
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
-def test_v321_flashnext_int8_kv_multistep_s4_over_4096_kl_bound(dtype: mx.Dtype) -> None:
-    """Multi-step S=4 over prefix=4096 + 256 eval tokens matches Lossless well under 0.002 nats."""
+@pytest.mark.parametrize(
+    ("dtype", "step", "mean_limit", "max_limit"),
+    [(mx.bfloat16, 1 / 256, 1e-6, 2e-6), (mx.float16, 1 / 2048, 7e-8, 1.1e-7)],
+    ids=["bf16", "fp16"],
+)
+def test_v321_flashnext_int8_kv_multistep_s4_over_4096_kl_bound(
+    dtype: mx.Dtype, step: float, mean_limit: float, max_limit: float
+) -> None:
+    """Multi-step S=4 over prefix=4096 + 256 eval tokens matches Lossless well under 0.002 nats.
+
+    The limits are 1.5 to 2 times what the kernel and plain arithmetic on the same 8-bit cache give (BF16 6.5e-7 and 6.0e-7
+    nats, FP16 3.7e-8 and 2.1e-8). In FP16, whose own rounding hides less, a score or a value off by one percent, or one
+    wrong token among the 2,048 of a row, is past them. ``step`` is the format's rounding step at the size of the best score.
+    """
     from contextlib import ExitStack
     from unittest.mock import patch
 
-    import mlx.nn as nn
     from mtplx.kernels import launch_cuts, qsa_kv_int8_cache as ik
 
     prev_dev = mx.default_device()
@@ -2763,21 +2773,19 @@ def test_v321_flashnext_int8_kv_multistep_s4_over_4096_kl_bound(dtype: mx.Dtype)
 
             eng_before = int(launch_cuts.engagement_count("kv_int8_nax_attend"))
             kls: list[np.ndarray] = []
-            top1_matches = 0
-            total_toks = 0
+            leads: list[np.ndarray] = []
+            same_word: list[np.ndarray] = []
             for s0 in range(0, eval_len, step_size):
                 x = mx.array([ids_eval[s0 : s0 + step_size]], dtype=mx.int32)
                 lr = model(x, cache=c_ref, emit_logits=True)
                 lc = model(x, cache=c_cand, emit_logits=True)
-                lpr = nn.log_softmax(lr[0].astype(mx.float32), axis=-1)
-                lpc = nn.log_softmax(lc[0].astype(mx.float32), axis=-1)
-                mx.eval(lpr, lpc)
-                lpr_np = np.asarray(lpr, dtype=np.float32)
-                lpc_np = np.asarray(lpc, dtype=np.float32)
-                kl = np.maximum(np.sum(np.exp(lpr_np) * (lpr_np - lpc_np), axis=-1), 0.0)
-                kls.append(kl)
-                top1_matches += int(np.sum(np.argmax(lpr_np, axis=-1) == np.argmax(lpc_np, axis=-1)))
-                total_toks += step_size
+                # In 64 bits: logarithms in 32 lose more than the difference that is measured here.
+                ref, cand = (np.asarray(z[0].astype(mx.float32)).astype(np.float64) for z in (lr, lc))
+                lpr, lpc = (z - np.logaddexp.reduce(z, axis=-1, keepdims=True) for z in (ref, cand))
+                kls.append(np.sum(np.exp(lpr) * (lpr - lpc), axis=-1))
+                best = np.sort(ref, axis=-1)[:, -2:]
+                leads.append(best[:, 1] - best[:, 0])
+                same_word.append(ref.argmax(axis=-1) == cand.argmax(axis=-1))
             eng_after = int(launch_cuts.engagement_count("kv_int8_nax_attend"))
 
             expected_steps = eval_len // step_size
@@ -2786,10 +2794,14 @@ def test_v321_flashnext_int8_kv_multistep_s4_over_4096_kl_bound(dtype: mx.Dtype)
             kl_all = np.concatenate(kls, axis=0)
             mean_kl = float(np.mean(kl_all))
             max_kl = float(np.max(kl_all))
-            top1_pct = 100.0 * top1_matches / max(1, total_toks)
-            assert mean_kl < 5e-4, f"Expected mean KL << 0.002 nats ({dtype}), got {mean_kl:.6f}"
-            assert max_kl < 1e-3, f"Expected max KL << 0.002 nats ({dtype}), got {max_kl:.6f}"
-            assert top1_pct >= 97.5, f"Expected top-1 agreement >= 97.5% ({dtype}), got {top1_pct:.2f}%"
+            assert mean_kl < mean_limit, f"mean KL {mean_kl:.2e} nats ({dtype})"
+            assert max_kl < max_limit, f"max KL {max_kl:.2e} nats ({dtype})"
+            # The weights are random: in BF16 the two best words of every tenth place lie within one rounding step, and which
+            # comes first there is chance. A word that leads by four steps has to come first every time.
+            lead, same = np.concatenate(leads), np.concatenate(same_word)
+            clear = lead >= 4 * step
+            assert clear.sum() >= 192, int(clear.sum())
+            assert same[clear].all(), f"another first word ({dtype}) where the lossless one led by {lead[clear & ~same]} nats"
             assert int(qsa_cand[0].offset) == prefix_len + eval_len
             assert int(qsa_cand[0].pooled_len) == int(qsa_ref[0].pooled_len)
     finally:
