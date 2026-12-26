@@ -921,6 +921,30 @@ def test_lint_hf_pack_validates_tensor_byte_spans_and_serving_vision(
     assert any("incomplete_gemma4_vision_prefixes" in e for e in res_g4["errors"])
 
 
+def test_lint_hf_pack_counts_every_picture_tensor_of_mistral_5_nano(tmp_path: pathlib.Path) -> None:
+    from mtplx.vision_graft import expected_nemochonk_vision_keys
+
+    lhp = _load_script("lint_hf_pack")
+    config = {"model_type": "nemochonk", "vision_config": {"num_hidden_layers": 30}}
+    keys = sorted(expected_nemochonk_vision_keys(config))
+    pack = tmp_path / "Mistral-5-Nano-MTPLX-Bare-Speed"
+    pack.mkdir()
+    (pack / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def lint(present: list[str]) -> dict:
+        header = {
+            key: {"dtype": "BF16", "shape": [2, 2], "data_offsets": [8 * at, 8 * at + 8]}
+            for at, key in enumerate(present)
+        }
+        _write_safetensors(pack / "model.safetensors", header, b"\x00" * 8 * len(present))
+        return lhp.lint_pack(pack, skip_readme=True)
+
+    assert lint(keys)["errors"] == []
+    # The projector is part of the tower: a pack without it cannot read a picture.
+    without = [key for key in keys if not key.startswith("vision_language_adapter.")]
+    assert lint(without)["errors"] == ["vision_tensor_count_mismatch: found 274, expected 276"]
+
+
 # ---------------------------------------------------------------------------
 # 12. scripts/check_ci_integrity.py
 # ---------------------------------------------------------------------------

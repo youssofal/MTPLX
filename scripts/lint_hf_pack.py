@@ -5,12 +5,12 @@ Checks performed:
 1. ``config.json`` validity and ``vision_config`` presence for multimodal packs.
 2. Real ``.safetensors`` binary headers (never trusting index JSON alone):
    - Verifies tensor byte offsets fit inside each shard file.
-   - Counts actual vision tensors (``vision_tower.*``, ``model.visual.*``,
-     ``model.vision_tower.*``, ``embed_vision.*``, ``model.embed_vision.*``):
+   - Counts actual vision tensors (``VISION_PREFIXES``):
        * Qwen 9B / 27B / 35B-A3B / Flash-Next: 333 tensors
        * Qwen 4B: 297 tensors
        * Inkling-2-Mini (``inkling2_loop`` / ``inkling2_vision``): 422 tensors
          (noted with live runtime image-test advisory)
+       * Mistral 5 Nano: 276 tensors
    - Enforces BF16 dtype on standard packs or F16 on FP16 siblings.
    - Optionally cross-checks exact normalized vision keys against ``--upstream-dir``.
 3. ``README.md`` hygiene:
@@ -44,11 +44,17 @@ VISION_PREFIXES = (
     "model.vision_tower.",
     "embed_vision.",
     "model.embed_vision.",
+    # Mistral 5 Nano: the tower, then the three parts that hand its pictures to the text model.
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
 )
 
 EXPECTED_VISION_TENSORS_QWEN_LARGE = 333  # Qwen 9B / 27B / 35B-A3B / Flash-Next
 EXPECTED_VISION_TENSORS_QWEN_4B = 297     # Qwen 4B
 EXPECTED_VISION_TENSORS_INKLING_2_MINI = 422  # Inkling-2-Mini (model.visual.*)
+EXPECTED_VISION_TENSORS_MISTRAL_5_NANO = 276
 
 MEASURED_PLACEHOLDER_RE = re.compile(r"\{MEASURED_[A-Z0-9_]*\}")
 GENERIC_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]*[a-z0-9]|[a-z0-9]")
@@ -83,6 +89,7 @@ SERVED_VISION_MODEL_TYPE_PREFIXES: tuple[str, ...] = (
     "prism_hadamard_qwen35",
     "gemma4",
     "inkling2_loop",
+    "nemochonk",
 )
 NON_VISION_MODEL_TYPES: frozenset[str] = frozenset({"inkling_2_mini"})
 _INKLING_VISION_REQUIRED_KEYS: tuple[str, ...] = (
@@ -141,6 +148,9 @@ def infer_expected_vision_count(
 
     if model_type in NON_VISION_MODEL_TYPES:
         return None, f"{model_type} (non-vision model_type)"
+
+    if model_type == "nemochonk":
+        return EXPECTED_VISION_TENSORS_MISTRAL_5_NANO, "mistral_5_nano (276 vision tensors)"
 
     if "inkling" in model_type or "inkling" in v_type or "inkling" in name_lower:
         return (
