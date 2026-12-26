@@ -2132,8 +2132,9 @@ struct ModelRowView: View {
         }
     }
 
-    /// What the accessory slot shows. The spinner comes first. Otherwise
-    /// a row with a removable download leaves the slot empty, and
+    /// What the accessory slot shows. The spinner comes first. Only the
+    /// chosen row wears a check; the arrow says that a pick restarts the
+    /// server. A row with a removable download leaves the slot empty, and
     /// ModelRowRemovalAccessory reveals its trash there on hover.
     @ViewBuilder
     private var trailingIcon: some View {
@@ -2147,8 +2148,8 @@ struct ModelRowView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .symbolRenderingMode(.monochrome)
                 .foregroundStyle(Brand.accentChrome)
-        } else if removalAction == nil {
-            Image(systemName: restartRequired ? "arrow.clockwise" : "checkmark.circle")
+        } else if restartRequired, removalAction == nil {
+            Image(systemName: "arrow.clockwise")
                 .font(.system(size: 14, weight: .semibold))
                 .symbolRenderingMode(.monochrome)
                 .foregroundStyle(Brand.typeTertiary)

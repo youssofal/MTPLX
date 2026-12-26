@@ -4,11 +4,11 @@ import XCTest
 
 @testable import MTPLXAppHost
 
-/// Every trailing icon in a model-picker row (the filled check, the
-/// outlined check, the restart arrow, the spinner and the trash) is drawn
-/// centred in one accessory slot on the trash can's axis. The checks, the
-/// arrow and the spinner used to sit 4.9 to 6.4 pt right of the trash cans
-/// because they kept their own width while the trash had a 28 pt frame.
+/// Every trailing icon in a model-picker row (the check, the restart
+/// arrow, the spinner and the trash) is drawn centred in one accessory
+/// slot on the trash can's axis. The check, the arrow and the spinner used
+/// to sit 4.9 to 6.4 pt right of the trash cans because they kept their
+/// own width while the trash had a 28 pt frame.
 /// These tests render real rows with ImageRenderer and measure where each
 /// icon's ink lands, in both layout directions (Arabic is right to left).
 @MainActor
@@ -23,8 +23,7 @@ final class ModelRowAccessorySlotTests: XCTestCase {
 
     func testEveryTrailingIconIsCentredOnTheTrashAxis() throws {
         let states: [(name: String, row: ModelRowView)] = [
-            ("filled check", row(selected: true)),
-            ("outlined check", row()),
+            ("check", row(selected: true)),
             ("restart arrow", row(restartRequired: true)),
             ("spinner", row(applying: true)),
             ("spinner on a removable row", row(applying: true, removable: true)),
@@ -46,6 +45,15 @@ final class ModelRowAccessorySlotTests: XCTestCase {
                     "\(state.name), \(direction): off the row's middle"
                 )
             }
+        }
+    }
+
+    // While the old server saved its chats every row wore a check, as if
+    // all of them were chosen. Only the chosen one does, in every state.
+    func testOnlyTheChosenRowWearsACheck() throws {
+        for direction in [LayoutDirection.leftToRight, .rightToLeft] {
+            XCTAssertNotNil(try trailingInk(row(selected: true), direction: direction))
+            XCTAssertNil(try trailingInk(row(), direction: direction), "\(direction): a mark on a row nobody chose")
         }
     }
 
