@@ -143,6 +143,34 @@ def test_a_mac_that_stays_short_does_not_wait_for_the_ssd(evening, monkeypatch, 
 
 
 @pytest.mark.parametrize("the_disk_is", ["slow", "stuck"])
+def test_a_chat_has_ten_seconds_for_the_ssd_however_often_the_guard_looks(evening, monkeypatch, the_disk_is):
+    """The guard looks every two seconds while the Mac itself is short, and his chat of 3 GB needs about five. Until the
+    chat has gone, the trim is not over: no request that runs is stopped for want of what it holds."""
+
+    write, moves, happened, looks = cold_tier.write_file, threading.Event(), [], []
+    pause = 0.04 if the_disk_is == "slow" else 5
+    monkeypatch.setattr(cold_tier, "write_file", lambda *a, **k: (moves.wait(pause), write(*a, **k))[1])
+    monkeypatch.setattr(srv, "_record_guard_event", lambda _, event: happened.append((time.monotonic(), event["action"])))
+    short = guard.TestPerChunkSupplyCheck._reading(None, available_gib=2, free_gib=1, compressor_gib=10, at_s=0.0)
+    monkeypatch.setattr(sm, "_reader", lambda: (looks.append(time.monotonic()), short)[1])
+    monkeypatch.setattr(srv, "_SYSTEM_SHORT_INTERVAL_S", 0.01)
+    monkeypatch.setattr(srv, "_engine_busy_signal", lambda _: True)
+    main = evening.on_the_models_thread(evening.commit, "main", MAIN)
+    evening.scheduler.submit_foreground(evening.write)
+    guard._run_loop(evening.state, monkeypatch, seconds=1.0, interval_s=0.6)
+    moves.set()
+    assert main.token_ids not in evening.bank._entries
+    got = evening.the_main_chat_returns()
+    if the_disk_is == "slow":
+        assert [action for _, action in happened] == ["pressure_trim", "pressure_abort_armed"]
+        assert got is not None and got.entry.prefix_len == len(MAIN)
+    else:
+        assert [action for _, action in happened] == ["pressure_trim", "pressure_unsaved_dropped", "pressure_abort_armed"]
+        trimmed, dropped = happened[0][0], happened[1][0]
+        assert dropped - trimmed >= 0.6 and sum(trimmed < look < dropped for look in looks) > 10 and got is None
+
+
+@pytest.mark.parametrize("the_disk_is", ["slow", "stuck"])
 def test_stop_waits_for_the_chat_that_is_on_its_way(evening, monkeypatch, capsys, the_disk_is):
     """The idle writer has nothing to do for it, so Stop used to see nothing to wait for. At its time limit Stop used to
     count a chat that was still being written as one the SSD has."""

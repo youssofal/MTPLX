@@ -33649,7 +33649,7 @@ async def _memory_pressure_loop(
     and the only party that can shed reusable weight cheaply: under WARNING
     the bank shrinks to half its budget; under CRITICAL it empties. What the
     SSD has goes at once, and the only copy of a chat as soon as it is
-    written. A second CRITICAL reading in a row no longer waits for that.
+    written, or after ``interval_s`` if the Mac is still CRITICAL then.
 
     Redesigned for v2.0.3: the first cut ran shrink + mx.clear_cache() on
     EVERY 10 s tick while pressure stayed elevated — a standing allocator
@@ -33832,15 +33832,18 @@ async def _memory_pressure_loop(
             busy = bool(engine_busy) if 2 <= level < 4 else False
             # The guard's own busy is deliberately not computed at CRITICAL
             # (CRITICAL trims never defer); the abort tracker needs it there.
-            critical_busy = bool(engine_busy) if abort_level >= 4 else False
+            # Nor is a running request in question while chats still leave: that trim is not over.
+            unsaved = int(getattr(bank, "leaving_nbytes", 0) or 0) > 0
+            critical_busy = bool(engine_busy) and not unsaved if abort_level >= 4 else False
             abort_streak = _note_critical_pressure_tick(
                 state, abort_level, critical_busy, abort_streak
             )
             deferred_s = guard.deferred_for_s(time.monotonic())
             still_critical = level >= 4 and guard.prev_level >= 4
             acts = guard.decide(level, time.monotonic(), busy)
-            if still_critical and int(getattr(bank, "leaving_nbytes", 0) or 0) > 0:
-                # The last trim left the only copies of chats to their writer. It had until now.
+            if still_critical and unsaved and time.monotonic() - (guard.last_action_ts or 0.0) >= interval_s:
+                # The last trim left the only copies of chats to their writer. It had this long, however often the
+                # loop has looked since.
                 _record_guard_event(
                     state,
                     {
