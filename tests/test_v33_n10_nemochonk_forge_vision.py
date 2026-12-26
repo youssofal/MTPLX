@@ -28,6 +28,7 @@ from mtplx.vision_graft import (
     is_nemochonk_vision_config,
     validate_nemochonk_vision_artifact,
 )
+from tests import mistral_files
 
 
 def _tiny_nemochonk_params(
@@ -486,12 +487,9 @@ def test_disk_space_floor_fails_closed(tmp_path: Path, monkeypatch: pytest.Monke
     # Simulate exactly 60 GiB free on the real official snapshot: non-symlink packs
     # MUST fail disk_ok and refuse before writing, while zero-copy BF16 Opt-Quality
     # excludes symlinked weights and needs only 60 GiB + metadata (~103 MiB).
-    real_snap = Path(
-        "/Users/youssof/Models/hf/hub/"
-        "models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/"
-        "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"
-    )
-    assert real_snap.is_dir()
+    real_snap = mistral_files.NANO
+    if not real_snap.is_dir():
+        pytest.skip("Mistral's own download is not on this Mac")
 
     sixty_gib = 60 * (1024**3)
     monkeypatch.setattr(

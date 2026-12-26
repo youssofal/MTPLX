@@ -20,10 +20,8 @@ Tests run purely on small synthetic weights (zero full checkpoint load):
 from __future__ import annotations
 
 import dataclasses
-import importlib.util
+import importlib
 import math
-import pathlib
-import sys
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -842,22 +840,10 @@ def test_n9_kernel_hooks_dispatch_admission_and_real_n9_binding() -> None:
     )
     mx.eval(model.parameters())
 
-    # Try importing real N9 modules (either installed in mtplx.kernels or in sibling v33-n9 worktree).
     n9_mods: dict[str, object] = {}
     n9_names = ("nemochonk_gdp", "nemochonk_dsa", "nemochonk_moe", "nemochonk_lm_head")
-    n9_wt = pathlib.Path("/Users/youssof/Projects/mtplx.wt/v33-n9/mtplx/kernels")
     for mod_name in n9_names:
-        try:
-            n9_mods[mod_name] = __import__(f"mtplx.kernels.{mod_name}", fromlist=[mod_name])
-        except ImportError:
-            cand = n9_wt / f"{mod_name}.py"
-            if cand.is_file():
-                spec = importlib.util.spec_from_file_location(f"_real_n9_{mod_name}", cand)
-                assert spec is not None and spec.loader is not None
-                loaded_mod = importlib.util.module_from_spec(spec)
-                sys.modules[f"_real_n9_{mod_name}"] = loaded_mod
-                spec.loader.exec_module(loaded_mod)
-                n9_mods[mod_name] = loaded_mod
+        n9_mods[mod_name] = importlib.import_module(f"mtplx.kernels.{mod_name}")
 
     if len(n9_mods) == 4 and mx.metal.is_available() and mx.default_device() == mx.gpu:
         hooks = build_nemochonk_kernel_hooks(

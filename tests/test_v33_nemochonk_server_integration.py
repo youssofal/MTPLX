@@ -24,6 +24,7 @@ import mlx.nn as nn
 import numpy as np
 from PIL import Image
 import pytest
+from tests import mistral_files
 
 
 @pytest.fixture(autouse=True)
@@ -38,16 +39,8 @@ def _force_cpu_device():
         mx.set_default_device(prev_device)
         mx.set_default_stream(prev_stream)
 
-REAL_NANO_SNAPSHOT = Path(
-    "/Users/youssof/Models/hf/hub/"
-    "models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/"
-    "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"
-)
-REAL_DFLASH2_SNAPSHOT = Path(
-    "/Users/youssof/Models/hf/hub/"
-    "models--TensorFold--NemoChonk-Nano-95B-A7B-DFlash2/snapshots/"
-    "58774b4a72a121a0ed1dfdb33de1504649b11a3f"
-)
+REAL_NANO_SNAPSHOT = mistral_files.NANO
+REAL_DFLASH2_SNAPSHOT = mistral_files.DFLASH2
 
 
 def _make_png_bytes(width: int = 56, height: int = 56, color: tuple[int, int, int] = (20, 120, 220)) -> bytes:
@@ -387,6 +380,7 @@ def test_daemon_parser_live_settings_and_mistral_think_split(
         ("qwen4_moe", True, True, "auto", "block-drafter"),
     ],
 )
+@mistral_files.needs_nano
 def test_nano_auto_drafter_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     family: str, tensor_units: bool, smode: bool, spec: str, expected: str,
@@ -608,6 +602,7 @@ def test_min_p_inheritance_explicit_zero_and_zero_ar_fallback(
 # ---------------------------------------------------------------------------
 
 
+@mistral_files.needs_nano
 def test_tekken_v15_encoding_mistral_tools_and_pixtral_vision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1169,6 +1164,7 @@ def test_nemochonk_mixed_ring_bounded_sliding_and_chunked_taps() -> None:
     assert unbounded_ring_capacity(1_048_576 + 16) == 1_048_576 + 65_536
 
 
+@mistral_files.needs_nano
 def test_nemochonk_compiled_mtp_and_zero_host_dflash2_multiturn(tmp_path: Path) -> None:
     """P0 #1 + P0 #3: compiled MTP verify + 0 host draft_chain calls + 45/45 cached turn 2."""
     import os
@@ -1298,6 +1294,7 @@ def test_nemochonk_compiled_mtp_and_zero_host_dflash2_multiturn(tmp_path: Path) 
                     prompt = prompt + out["tokens"] + [3, 65, 4]
 
 
+@mistral_files.needs_nano
 def test_mistral_batch_sse_tool_extraction_and_qwen4_isolation(tmp_path: Path) -> None:
     """P1 #4: batch + SSE Mistral tool extraction + Qwen4 stream/batch isolation."""
     from unittest.mock import patch
@@ -1542,6 +1539,7 @@ def test_nemochonk_declines_propagate_to_health_without_warmup_leak() -> None:
         nm.reset_nemochonk_decline_counters()
 
 
+@mistral_files.needs_nano
 def test_nemochonk_96gb_1m_preadmission_reaches_mtp_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1735,6 +1733,7 @@ def test_nemochonk_96gb_1m_preadmission_reaches_mtp_fallback(
     assert geom_bd.flat_transient_bytes - geom_mtp.flat_transient_bytes == tap_bytes
 
 
+@mistral_files.needs_nano
 def test_nemochonk_unbounded_ring_supersession_and_session_eviction(tmp_path: Path) -> None:
     """P0 #2b: 6-turn session retains <=1 unbounded ring, 0 clones on exclusive hits, 0 bytes after release."""
     import contextlib
@@ -1873,6 +1872,7 @@ def test_nemochonk_unbounded_ring_supersession_and_session_eviction(tmp_path: Pa
         assert sum(v.nbytes for v in rings.values()) == 0
 
 
+@mistral_files.needs_nano
 def test_nemochonk_explicit_weight_only_unified_admission_across_contexts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

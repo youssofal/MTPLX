@@ -24,13 +24,10 @@ from mtplx.model_catalog import (
     catalog_model_with_id,
     pack_identity_problem,
 )
+from tests import mistral_files
 
 NANO_PACKS = [m for m in OFFICIAL_CATALOG if m.id.startswith("mistral5-nano-")]
-OFFICIAL_NANO_SNAPSHOT = Path(
-    "/Users/youssof/Models/hf/hub/"
-    "models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/"
-    "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"
-)
+OFFICIAL_NANO_SNAPSHOT = mistral_files.NANO
 
 
 def _sample_nemochonk_params() -> dict:
@@ -343,11 +340,11 @@ def test_registry_recognizes_nemochonk_from_params_and_config(tmp_path: Path) ->
     assert raw_verdict.exit_code == 0
 
 
+@mistral_files.needs_nano
 def test_inspect_real_official_nemochonk_snapshot_headers_only(capsys: pytest.CaptureFixture[str]) -> None:
     """Exercise artifacts.inspect_model + public inspect directly on the pinned
     official snapshot (headers ONLY, zero model load).
     """
-    assert OFFICIAL_NANO_SNAPSHOT.is_dir(), f"Expected downloaded snapshot at {OFFICIAL_NANO_SNAPSHOT}"
 
     insp = artifacts.inspect_model(OFFICIAL_NANO_SNAPSHOT)
     assert insp.config_exists is True
@@ -479,6 +476,7 @@ def test_public_inspect_forged_nemochonk_pack_and_missing_vision_exit_2(
     assert fail_payload["vision_gate"]["ok"] is False
 
 
+@mistral_files.needs_nano
 def test_hf_loader_completeness_for_forged_and_raw_nemochonk(tmp_path: Path) -> None:
     """Verify hf_loader accepts tekken.json + embedded Nano MTP while enforcing pack stamps."""
     from tests.test_v33_n10_nemochonk_forge_vision import _make_synthetic_nemochonk_checkpoint
@@ -517,7 +515,6 @@ def test_hf_loader_completeness_for_forged_and_raw_nemochonk(tmp_path: Path) -> 
         assert hf_loader._cached_model_ready_for_repo(snap, pack.hf_model_id) is False
 
     # 2. Raw official Mistral snapshot passes completeness checks too.
-    assert OFFICIAL_NANO_SNAPSHOT.is_dir()
     assert hf_loader._has_tokenizer_files(OFFICIAL_NANO_SNAPSHOT) is True
     assert hf_loader._index_contains_embedded_mtp(OFFICIAL_NANO_SNAPSHOT) is True
     assert hf_loader.cached_model_is_complete(OFFICIAL_NANO_SNAPSHOT) is True

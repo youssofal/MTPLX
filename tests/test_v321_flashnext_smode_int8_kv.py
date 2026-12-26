@@ -2977,9 +2977,9 @@ def test_v321_r2_p1_smode_int8_kv_telemetry_no_507_leak_or_partial_overstate(
     assert cold_507["smode_runtime"]["kv_quant_active"] == "off"
 
     # Replay archived Flash-Next S-Mode receipts (hermetic mirror + live archive if present).
-    archived_path = Path(
-        "/Users/youssof/Projects/MTPLX-release/mtplx/outputs/v32-plan-20261219/"
-        "gpu_cell3_v321/phase1_flashnext_smode_20261220T032409Z.req.jsonl"
+    archived_path = (
+        Path(__file__).parents[1]
+        / "outputs/v32-plan-20261219/gpu_cell3_v321/phase1_flashnext_smode_20261220T032409Z.req.jsonl"
     )
     if archived_path.is_file():
         archived_rows = [
