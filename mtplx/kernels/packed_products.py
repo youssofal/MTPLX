@@ -35,8 +35,8 @@ from mtplx.kernels.first_use import Mismatch
 CUT = "packed_products"
 GROUP = 64
 MAX_K = 4096
-#: Row counts served. The library sums up to ANY rows of every matrix as its many-row product does, and more
-#: rows while no side is above SMALL. Past WIDE outputs these go to a matrix-unit product of its own
+#: Row counts served. The library sums up to ANY rows of every matrix as its many-row product does (``_every``),
+#: and more rows while no side is above SMALL. Past WIDE outputs these go to a matrix-unit product of its own
 #: (``_ROUNDED``). Between the two it adds two halves of the inputs apart, and nothing here serves.
 ROWS = range(4, 17)
 ANY = 12
@@ -259,10 +259,17 @@ def _kernel(rounded: bool = False):
     )
 
 
-def _rounded(rows: int, n: int) -> bool:
-    """Whether the library rounds the unpacked weights of this product."""
+@cache
+def _every() -> int:
+    """Up to how many rows the library's many-row product takes every matrix: one fewer on a chip of two dies."""
 
-    return rows > ANY and n > WIDE
+    return ANY - nax_detect.dual_die_gpu()
+
+
+def _rounded(rows: int, n: int) -> bool:
+    """Whether the library's many-row call rounds the unpacked weights of this product."""
+
+    return rows > _every() and n > WIDE
 
 
 def product(x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array, *, one_row: bool) -> mx.array:
@@ -271,7 +278,7 @@ def product(x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array, *
 
     (rows, _), n = x.shape, weight.shape[0]
     launch_cuts.engaged(CUT)
-    if _rounded(rows, n):
+    if not one_row and _rounded(rows, n):
         return _kernel(True)(
             inputs=[x, weight, scales, biases], template=[("T", x.dtype)], grid=(64 * ((n + 63) // 64), 1, 1), threadgroup=(64, 1, 1),
             output_shapes=[(rows, n)], output_dtypes=[x.dtype],
@@ -296,7 +303,7 @@ PROVEN: set = set()  # types whose products kept their bits on this Mac, see ``q
 def serves(rows: int, k: int, n: int, dtype, *, bits: int, group_size: int, mode: str = "affine", one_row: bool = False) -> bool:
     return (
         dtype in PROVEN and rows in ROWS and (rows > 4 or n in FOUR)
-        and (rows <= ANY or not one_row and (max(k, n) <= SMALL or _rounded(rows, n)))
+        and (rows <= ANY if one_row else rows <= _every() or max(k, n) <= SMALL or _rounded(rows, n))
         and bits == 8 and group_size == GROUP and mode == "affine" and k % (512 if one_row else 256) == 0 and k <= MAX_K and n % 32 == 0
     )
 
@@ -305,8 +312,8 @@ def check(dtype) -> tuple[int | None, Mismatch | None]:
     """0 when every row count and both orders give the library's bits, else why it must not serve."""
 
     # Narrow and wide blocks of columns: 96 past NARROW leave the last thread group half empty.
-    shapes = [(rows, 1024, n, one_row) for rows in ROWS if rows <= ANY for n in (96, NARROW + 96) for one_row in (False, True)]
-    shapes += [(rows, k, n, False) for rows in ROWS if rows > ANY for k, n in ((SMALL, 2048), (1024, WIDE + 96))]
+    shapes = [(rows, 1024, n, one_row) for rows in ROWS for n in (96, NARROW + 96) for one_row in (False, True) if rows <= (ANY if one_row else _every())]
+    shapes += [(rows, k, n, False) for rows in ROWS if rows > _every() for k, n in ((SMALL, 2048), (1024, WIDE + 96))]
     wrong = [
         f"{rows} rows of {k} by {n}{', one-row sums' if one_row else ''}"
         for rows, k, n, one_row in shapes if differing(rows, k, n, dtype, one_row)

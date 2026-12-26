@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 import mlx.core as mx
 from mlx import nn
 import pytest
@@ -42,6 +46,13 @@ def test_the_matrix_units_take_every_check_that_pays(served) -> None:
     assert _ask(8, 2, one_row=True) is None and _ask(5, 3, n=12352, one_row=True) is None
     assert _ask(1, 17, n=12352) is None and _ask(1, 8, bits=4) is None and _ask(1, 8, k=2048 + 64) is None
     assert served == [("units", 8, False), ("units", 12, True), ("units", 4, False), ("units", 16, False), ("units", 15, False)]
+
+
+def test_on_two_dies_the_library_changes_its_product_one_row_sooner(served, monkeypatch) -> None:
+    monkeypatch.setattr(packed_products, "_every", lambda: 11)
+    assert _ask(1, 11, n=8192).shape == (1, 11, 8192) and _ask(4, 3).shape == (4, 3, 4096)
+    assert _ask(4, 3, n=8192) is None and _ask(4, 3, n=8192, one_row=True).shape == (4, 3, 8192)
+    assert _ask(4, 3, n=12352).shape == (4, 3, 12352) and packed_products._rounded(12, 12352)
 
 
 def test_a_shared_round_reads_the_weights_once_where_there_are_no_matrix_units(served, monkeypatch) -> None:
@@ -107,6 +118,15 @@ def test_other_bits_turn_a_kernel_off_by_name(tmp_path, monkeypatch) -> None:
 SHAPES = ((2048, 12352), (2048, 9856), (4096, 2048), (2048, 1024), (512, 2048))
 units = pytest.mark.skipif(not (launch_cuts.on_gpu() and packed_products.available()), reason="needs the GPU of an M5")
 later = pytest.mark.skipif(not (launch_cuts.on_gpu() and one_read_group.available()), reason="needs the GPU of an M3 or later")
+
+
+@units
+def test_a_chip_of_two_dies_does_not_lose_the_matrix_units() -> None:
+    """The library picks its products by the chip's name, so on an M5 the name alone shows what an M5 Ultra gets."""
+
+    code = "import mlx.core as mx; from mtplx.kernels import packed_products as p; print(p._every(), p.check(mx.bfloat16))"
+    done = subprocess.run([sys.executable, "-c", code], env={**os.environ, "MLX_METAL_GPU_ARCH": "applegpu_g17d"}, capture_output=True, text=True)
+    assert done.stdout.strip() == "11 (0, None)", done.stdout + done.stderr[-600:]
 
 
 @units
