@@ -3459,6 +3459,7 @@ class InklingMTPBatchService:
         self._accepted_drafts = 0
         self._rejected_drafts = 0
         self._admission_deferred = 0
+        self.unproved: list[Any] | None = None  # what the idle server still has to prove (``group_rehearsal``)
 
     def snapshot(self) -> dict[str, Any]:
         with self._condition:

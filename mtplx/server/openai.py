@@ -7267,6 +7267,7 @@ class ServerState:
             getattr(self.runtime, "backend_id", None) == "inkling2_loop"
             and getattr(self.runtime, "drafter", None) is not None
         ):
+            from mtplx.models.inkling import group_rehearsal
             from mtplx.models.inkling.batch_generation import InklingMTPBatchService
 
             sched_dict = scheduler_config.to_dict()
@@ -7284,6 +7285,7 @@ class ServerState:
                     self, growth_bytes=growth_bytes
                 ),
             )
+            group_rehearsal.add(_rehearsal_room)  # the idle server proves a group's rounds before there is a group
             if scheduler_config.mode == SchedulerMode.MTP_BATCH:
                 _startup_line(
                     "[5/6] Scheduler: Inkling batched speculative decoding enabled "
@@ -60375,16 +60377,13 @@ def _race_kernels_again(state: Any, stop: Callable[[], bool]) -> bool:
     return state.runtime.kernel_proofs.race_again(stop) == 0
 
 
-def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
-    """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
+def _rehearsal_room(state: Any) -> int:
+    """Bytes an invented chat may take now."""
 
     from mtplx.system_memory import read_system_memory
 
-    window = int(getattr(state, "context_window", 0) or 0)
-    row = int(_admission_geometry(state).live_bytes_per_token) or 65536
     reading = read_system_memory()
-    # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now. A long
-    # chat is laid out in its bank and not put away: 1.2 to 1.5 times its rows, as measured.
+    # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
     room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
     # And out of what the engine has left. Past its limit the store of saved chats would shrink for an
     # invented one and stay small: from 31 to 18 GB on a 96 GB Mac (``memory_plan.transient_reserve_bytes``).
@@ -60393,6 +60392,16 @@ def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
         import mlx.core as mx
 
         room = min(room, limit - int(mx.get_active_memory()))
+    return room
+
+
+def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
+    """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
+
+    window = int(getattr(state, "context_window", 0) or 0)
+    row = int(_admission_geometry(state).live_bytes_per_token) or 65536
+    # A long chat is laid out in its bank and not put away: 1.2 to 1.5 times its rows, as measured.
+    room = _rehearsal_room(state)
     return [
         {"kind": "rehearsal", "rows": int(rows), "state": "pending", "elapsed_s": 0.0, "yields": 0}
         for rows in sizes

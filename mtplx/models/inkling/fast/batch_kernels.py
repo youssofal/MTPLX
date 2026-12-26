@@ -1329,6 +1329,11 @@ def _batch_rel_attend_merge_kernel():
     )
 
 
+#: How many ways a group's attention splits a history of up to so many rows (longer ones: 64). At four chats,
+#: 32 slices of the key heads, 8 ways keep 256 thread groups busy in the window and 16 ways 512 in a long read.
+BATCH_SPLITS = ((128, 1), (1024, 8), (4096, 16), (16384, 32))
+
+
 def _choose_attention_splits(
     max_hist: int,
     window: int,
@@ -1337,18 +1342,7 @@ def _choose_attention_splits(
 ) -> int:
     effective = min(max_hist, window) if window > 0 else max_hist
     if batch_size is not None:
-        # High-occupancy 5-tier bucketing for batched decode (grid.y = B * KH):
-        # at B=4, KH=8 (32 y-slices), splits=8 yields 256 TGs for window=1024 and
-        # splits=16 yields 512 TGs for global ctx<=4096, saturating 40+ GPU cores.
-        if effective <= 128:
-            return 1
-        if effective <= 1024:
-            return 8
-        if effective <= 4096:
-            return 16
-        if effective <= 16384:
-            return 32
-        return 64
+        return next((ways for rows, ways in BATCH_SPLITS if effective <= rows), 64)
     if effective <= 128:
         return 1
     if effective <= 1024:
@@ -6108,7 +6102,6 @@ class BatchTreeVerifyPrepared:
     flat_inputs: list[mx.array]
     geometry: tuple[Any, ...]
     family: tuple[Any, ...]
-    kin: tuple[Any, ...]
     kv_caps: tuple[int, ...]
     nsplits_per_visit: tuple[int, ...]
     capture_tuple: tuple[int, ...]
@@ -6187,6 +6180,7 @@ def batch_tree_verify_site(model: Any):
             fence_strided=False,
             settle_copies=True,
             split=0,
+            family_spans_rows=True,
         )
         replay.pin_before_each_recording(_batch_verify_extra_tables)
     return replay
@@ -6298,13 +6292,12 @@ def prepare_batch_tree_verify_inputs(
     geometry = batch_tree_verify_program_key(
         B, W, stream_dtype, kv_caps_tuple, nsplits_tuple, capture_tuple
     )
-    family = ("tree", B, W, str(stream_dtype), capture_tuple)
-    kin = ("tree", B, W, str(stream_dtype), nsplits_tuple, capture_tuple)
+    # Chats join, leave and grow: the same step at other row counts and bank sizes (``family_spans_rows``).
+    family = ("tree", str(stream_dtype), capture_tuple)
     return BatchTreeVerifyPrepared(
         flat_inputs=flat_inputs,
         geometry=geometry,
         family=family,
-        kin=kin,
         kv_caps=kv_caps_tuple,
         nsplits_per_visit=nsplits_tuple,
         capture_tuple=capture_tuple,
@@ -6740,7 +6733,7 @@ def batch_tree_verify_step(
                 flat_inputs,
                 planned=True,
                 started=started,
-                kin=prepared.kin,
+                kin=prepared.family,
             )
             if ticket.native:
                 outputs = ticket.outputs
