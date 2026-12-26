@@ -3522,6 +3522,7 @@ class SessionBank:
         # The group driver, whose page pools chats that ended beside others still live in.
         self.page_pools: Any = None
         self.last_dynamic_ceiling_bytes: int | None = None
+        self.ceiling_before_rehearsal: int | None = None
         self.dynamic_ceiling_errors: int = 0
         self.file_cache_headroom_bytes: int = 0
         # MTPLX_SESSION_BANK_PROTECTED_TERMINAL, resolved ONCE here so a bank keeps
@@ -4114,6 +4115,14 @@ class SessionBank:
             self._sync_entry_hits(entry)
         return int(self.ram_hits + self.ssd_hits)
 
+    def rehearse(self, on: bool) -> None:
+        """While an invented chat runs (``rehearsal.spare``) its memory is no reason for a saved one to leave. It asked
+        the Mac and the engine for its room before it began, and gives it back in a second or two."""
+
+        self.ceiling_before_rehearsal = None
+        if on:
+            self.ceiling_before_rehearsal = self.effective_max_bytes()
+
     def effective_max_bytes(self) -> int:
         """The byte budget in force right now.
 
@@ -4126,6 +4135,8 @@ class SessionBank:
         fn = self.dynamic_ceiling_fn
         if fn is None:
             return limit
+        if self.ceiling_before_rehearsal is not None:
+            return self.ceiling_before_rehearsal
         try:
             ceiling = int(fn())
         except Exception:

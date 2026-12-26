@@ -2369,6 +2369,7 @@ class EngineSessionManager:
                 # reports. mlx is imported lazily so plan-carrying tests
                 # without a GPU fall back to the static budget (the bank
                 # counts, not swallows, ceiling failures).
+                from mtplx import rehearsal
                 from mtplx.memory_plan import (
                     bank_dynamic_ceiling,
                     transient_reserve_bytes,
@@ -2408,6 +2409,7 @@ class EngineSessionManager:
                     )
 
                 bank.dynamic_ceiling_fn = _dynamic_ceiling
+                rehearsal.spare(bank)
             # Visible on the daemon console on purpose (#229/#230): the
             # 2.4.2 notes promised this line but it shipped as logger.info,
             # which default logging swallows — users debugging "the cache

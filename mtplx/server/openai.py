@@ -60430,35 +60430,62 @@ def _race_kernels_again(state: Any, stop: Callable[[], bool]) -> bool:
     return state.runtime.kernel_proofs.race_again(stop) == 0
 
 
-def _rehearsal_room(state: Any) -> int:
-    """Bytes an invented chat may take now."""
+def _dense_rehearsal_bytes(state: Any, chat_bytes: int) -> int:
+    """The most a trial of a dense Qwen pack takes, for a chat of ``chat_bytes``: the chat, moments in which layers of it
+    are there twice, the recurrent states and the working memory of the widest check. From 8,192 tokens on it covers all
+    that was measured on the real 9B as a 16 GB Mac (whole process: 1.2 GB there, 1.3 at 12,288, 2.3 at 20,480; this says
+    1.3, 1.7 and 2.3) and on the real 4B (MLX's own part: 2.1 GB at 32,768; this says 3.2)."""
+
+    from mtplx.memory_plan import gdn_state_bytes_from_config
+
+    return int(2.1 * chat_bytes + 7.5 * gdn_state_bytes_from_config(getattr(state.runtime, "config", None))) + (300 << 20)
+
+
+def _rehearsal_memory(state: Any) -> tuple[Any, int, int]:
+    """The Mac's memory now, the engine's limit (0: none) and what is left of it. Past its limit the store of saved chats
+    would shrink for an invented one and stay small: from 31 to 18 GB on a 96 GB Mac (``memory_plan.transient_reserve_bytes``)."""
 
     from mtplx.system_memory import read_system_memory
 
-    reading = read_system_memory()
-    # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
-    room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
-    # And out of what the engine has left. Past its limit the store of saved chats would shrink for an
-    # invented one and stay small: from 31 to 18 GB on a 96 GB Mac (``memory_plan.transient_reserve_bytes``).
-    limit = int(getattr(getattr(state, "memory_plan", None), "usable_bytes", 0) or 0)
+    limit, left = int(getattr(getattr(state, "memory_plan", None), "usable_bytes", 0) or 0), 1 << 40
     if limit > 0:
         import mlx.core as mx
 
-        room = min(room, limit - int(mx.get_active_memory()))
-    return room
+        left = limit - int(mx.get_active_memory())
+    return read_system_memory(), limit, left
+
+
+def _rehearsal_room(state: Any) -> int:
+    """Bytes an invented chat may take now: the chat, its bank and the drafts' leftovers, out of a quarter of what is
+    free, and out of what the engine has left."""
+
+    reading, _, left = _rehearsal_memory(state)
+    return min(int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40, left)
 
 
 def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
     """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
 
+    from mtplx.system_memory import admission_shortfall_bytes
+
     window = int(getattr(state, "context_window", 0) or 0)
     row = int(_admission_geometry(state).live_bytes_per_token) or 65536
-    # A long chat is laid out in its bank and not put away: 1.2 to 1.5 times its rows, as measured.
-    room = _rehearsal_room(state)
+    room, (reading, limit, left) = _rehearsal_room(state), _rehearsal_memory(state)
+
+    def fits(rows: int) -> bool:
+        if rows > 4095 and getattr(state.runtime, "dense_verify_default", False):
+            # The first offer on Macs with 8 to 24 GB. The rule below left a 16 GB one with 3 GB free no size over 4,095
+            # tokens, and a coding client opens with 10,000 to 30,000. It stays for the two sizes every chat begins in.
+            # Above this floor, a real chat's, nothing yields. The engine's own alarm goes off at 97% of its limit.
+            need = _dense_rehearsal_bytes(state, rows * row)
+            return need <= left - limit // 32 and not admission_shortfall_bytes(reading, growth_bytes=need, floor="shed")
+        # A long chat is laid out in its bank and not put away: 1.2 to 1.5 times its rows, as measured.
+        return rows * row * (3 if rows <= 32768 else 1.5) <= room
+
     return [
         {"kind": "rehearsal", "rows": int(rows), "state": "pending", "elapsed_s": 0.0, "yields": 0}
         for rows in sizes
-        if (window <= 0 or rows <= window) and rows * row * (3 if rows <= 32768 else 1.5) <= room
+        if (window <= 0 or rows <= window) and fits(rows)
     ]
 
 

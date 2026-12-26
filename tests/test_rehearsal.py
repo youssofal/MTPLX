@@ -790,6 +790,7 @@ def test_the_older_qwen_packs_rehearse_where_their_banks_grow_in_steps(dense, si
 
     from mtplx.engine import sites_qwen35
 
+    monkeypatch.setattr("mtplx.system_memory.read_system_memory", lambda: None)  # not what this Mac has free just now
     monkeypatch.setattr(sites_qwen35, "serves", lambda runtime: not dense)
     monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: False)
     state = make_state(FakeScheduler(), generation_mode="mtp")
@@ -812,6 +813,48 @@ def test_the_older_qwen_packs_rehearse_where_their_banks_grow_in_steps(dense, si
     assert met("picture") == [*here, *(rows for rows in sizes if rows not in here)]
     warming.follow(9000, picture=True)
     assert len(met("picture")) == len(sizes)
+
+
+@pytest.mark.parametrize("ram, free, pack, alone, beside_saved", [
+    (8, 1.2, 2.45e9, 1023, 1023), (8, 3, 2.45e9, 12288, 12288), (16, 2, 8.67e9, 4095, 4095), (16, 3, 8.67e9, 12288, 12288),
+    (16, 4, 8.67e9, 24576, 24576), (24, 6, 8.67e9, 32768, 24576)])
+def test_a_small_mac_prepares_the_chats_a_coding_client_opens(ram, free, pack, alone, beside_saved, monkeypatch):
+    """The 4B and 9B FP16 are the first offer on Macs with 8 to 24 GB. A 16 GB one with 3 GB free prepared nothing over
+    4,095 tokens, and a coding client opens with 10,000 to 30,000. No trial goes under the floor a real chat keeps to, and
+    no saved chat leaves for one, neither while it runs nor after it, with an empty store or a full one."""
+
+    from mtplx import engine_session, system_memory
+    from mtplx.memory_plan import GIB, plan_memory
+    from mtplx.session_bank import SessionBank
+
+    for name in ("MTPLX_SESSION_BANK_MAX_BYTES", "MTPLX_SESSION_BANK_PER_SESSION_BYTES"):
+        monkeypatch.delenv(name, raising=False)
+    pack, sizes = int(pack), [1023, 4095, 8192, 12288, 16383, 20480, 24576, 28672, 32768]
+    state = make_state(FakeScheduler(), generation_mode="mtp")
+    state.runtime = SimpleNamespace(dense_verify_default=True, config=dict(
+        num_hidden_layers=32, full_attention_interval=4, linear_num_value_heads=32, linear_num_key_heads=16,
+        linear_key_head_dim=128, linear_value_head_dim=128, linear_conv_kernel_dim=4))
+    plan = state.memory_plan = plan_memory(
+        total_ram_bytes=ram * GIB, model_weights_bytes=pack, kv_bytes_per_token=32768, mtp_history_bytes_per_token=4096,
+        model_max_context=262144)
+    mac = system_memory.SystemMemory(int(free * GIB), ram * GIB, 30, wired_bytes=pack + int(1.6 * GIB))
+    monkeypatch.setattr(system_memory, "read_system_memory", lambda: mac)
+    held = invented = peak = 0
+    monkeypatch.setattr(mx, "get_active_memory", lambda: pack + held + invented)
+    monkeypatch.setattr(mx, "get_peak_memory", lambda: pack + peak)
+    monkeypatch.setattr(SessionBank, "total_nbytes", property(lambda bank: held))
+    bank = engine_session.EngineSessionManager(model_weights_bytes=pack, memory_plan=plan).bank
+    for held, longest in ((0, alone), (bank.effective_max_bytes(), beside_saved)):
+        prepared = [s["rows"] for s in server._rehearsal_steps(state, sizes)]
+        assert prepared == [rows for rows in sizes if rows <= longest]
+        with rehearsal.rehearsing(longest):
+            invented = server._dense_rehearsal_bytes(state, longest * 36864)
+            peak = max(peak, held + invented)
+            assert bank.effective_max_bytes() >= held
+        if longest and held:  # a real chat's memory counts, as before
+            assert bank.effective_max_bytes() < held
+        invented = 0
+        assert bank.effective_max_bytes() >= held
 
 
 @pytest.mark.parametrize("dense", [True, False], ids=["dense", "experts"])
