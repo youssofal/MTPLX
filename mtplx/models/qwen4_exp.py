@@ -6711,9 +6711,10 @@ class QSACache:
         """Drop redundant dense shared-prefix rows once immutable COW pages are bound."""
         if self._cow_parked_tail_only or not self._cow_prefix_pages or self.kv_i8 is not None:
             return False
-        pages = self._cow_prefix_pages
-        if any(page.keys is None for page in pages):
-            return False  # only their names came along: these rows are the ones this chat reads
+        # Pages it has by name alone are no copy: those rows are the ones this chat reads.
+        pages = tuple(itertools.takewhile(lambda page: page.keys is not None, self._cow_prefix_pages))
+        if not pages:
+            return False
         pg = int(pages[0].page_size)
         ratio = max(1, int(self.ratio))
         bpp = pg // ratio
@@ -6751,7 +6752,7 @@ class QSACache:
         self.kv.offset = off
         self.pooled_len = nb
         self.pooled_f32_t = None
-        self._cow_parked_tail_only = True
+        self._cow_prefix_pages, self._cow_parked_tail_only = pages, True
         return True
 
     def estimated_materialized_nbytes(self) -> int:
@@ -7388,6 +7389,7 @@ class QSACache:
     @state.setter
     def state(self, v):
         if isinstance(v, HeldQSACache):
+            v.name_pages()
             v.lend_to(self)
             return
         if isinstance(v, QSACache):  # it was saved in a group's pages and has had to leave them since
@@ -7621,7 +7623,8 @@ class BatchedQSACache:
             if t > 0:
                 self.offsets[b] = max(0, self.offsets[b] - t)
                 self.pooled_lens[b] = min(self.pooled_lens[b], self.offsets[b] // self.ratio)
-                if b < len(self._slot_cow_prefix_pages) and self._slot_cow_prefix_pages[b]:
+                pages = self._slot_cow_prefix_pages[b] if b < len(self._slot_cow_prefix_pages) else None
+                if pages and self.offsets[b] < len(pages) * int(pages[0].page_size):  # asked in every round
                     self._slot_cow_prefix_pages[b] = self._valid_slot_cow_pages(b) or None
 
     def is_trimmable(self) -> bool:
@@ -7832,6 +7835,7 @@ class BatchedQSACache:
 
 
 _HELD_SINCE = itertools.count()
+_PAGE_NAMES = itertools.count()
 
 
 class _HeldKV(QSAKVCache):
@@ -7872,6 +7876,24 @@ class HeldQSACache(QSACache):
             pool._page_refcounts[pid] += 1
         self._since = next(_HELD_SINCE)
         pool._held.add(self)
+
+    def name_pages(self) -> None:
+        """Whoever goes on from this chat finds its whole pages again by their names, and shares them when it joins.
+
+        Five agents that began with the same 11,822 tokens each brought a copy of them into the pool, 1.3 GB too
+        many on the 35B (26 December 2026). A named page is never written again, only copied.
+        """
+
+        pool, names = self._pool, []
+        for pid in self._pids[: min(int(self.kv.offset) // pool.page_size, self.pooled_len // pool.bpp)]:
+            key = pool._pid_to_shared_key.get(pid)
+            if key is None:
+                key = "page", next(_PAGE_NAMES)
+                pool._page_immutable[pid] = True
+                pool._shared_key_to_pid[key], pool._pid_to_shared_key[pid] = pid, key
+                pool._shared_key_to_page[key] = PagedQSAPage(key=key, page_size=pool.page_size, valid_tokens=pool.page_size)
+            names.append(pool._shared_key_to_page[key])
+        self._cow_prefix_pages = tuple(names) or None
 
     def lend_to(self, other: QSACache) -> None:
         """``other`` starts from this chat, in the same pages. Its first write copies them, once and with
@@ -8004,6 +8026,7 @@ class PagedQSAPage:
     values: Optional[mx.array] = None  # [H_kv, page_size, D]
     raw_keys: Optional[mx.array] = None  # [page_size, D_idx]
     pooled: Optional[mx.array] = None  # [page_size // ratio, D_idx]
+    handed_over: bool = False  # it came in the copy a first agent leaves for the others
 
     @property
     def rows(self) -> tuple[Optional[mx.array], ...]:
@@ -8014,7 +8037,9 @@ class PagedQSAPage:
         return sum(int(leaf.nbytes) for leaf in self.rows if leaf is not None)
 
     def name(self) -> "PagedQSAPage":
-        return PagedQSAPage(key=self.key, page_size=self.page_size, valid_tokens=self.valid_tokens)
+        if self.keys is None:
+            return self
+        return PagedQSAPage(self.key, self.page_size, self.valid_tokens, handed_over=self.handed_over)
 
 
 def pack_qsa_cow_pages(
@@ -8059,9 +8084,36 @@ def pack_qsa_cow_pages(
                 values=mx.array(cache.kv.values[0, :, t0:t1, :]),
                 raw_keys=mx.array(cache.raw_keys[0, t0:t1, :]),
                 pooled=mx.array(cache.pooled[0, b0:b1, :]),
+                handed_over=True,
             )
         )
     return tuple(out)
+
+
+def name_rows(cache: Sequence[Any], known: Sequence[Any] = (), *, page_size: int = 256) -> list[tuple[PagedQSAPage, ...]]:
+    """Name the whole pages of a chat that has rows of its own, and return all names, layer by layer.
+
+    A group's pool takes a page it knows by name once, whoever brings it. So the names stay with the saved chat
+    (``HistoryRows.names``), and an agent that goes on from it takes them along as ``known``. Five agents that began
+    with the same 11,822 tokens, each from the chat its neighbour had just saved, brought them five times.
+    """
+
+    fresh: list[PagedQSAPage] = []
+    told = []
+    for at, layer in enumerate(cache):
+        names = tuple(known[at]) if at < len(known) else ()
+        if type(layer) is QSACache and layer.kv_i8 is None and not layer._cow_parked_tail_only:
+            names = layer._cow_prefix_pages or names
+            whole = min(int(layer.offset) // page_size, int(layer.pooled_len) * int(layer.ratio) // page_size)
+            while len(fresh) < whole:
+                fresh.append(PagedQSAPage(key=("rows", next(_PAGE_NAMES)), page_size=page_size, valid_tokens=page_size))
+            names = (*names, *fresh[len(names) : whole])
+            layer._cow_prefix_pages = names[:whole] or None
+        # Who goes on from this chat gets its rows, and no copy that a first agent left.
+        told.append(tuple(
+            PagedQSAPage(page.key, page.page_size, page.valid_tokens) if page.handed_over else page for page in names
+        ))
+    return told
 
 
 def attach_qsa_cow_pages(
@@ -8878,27 +8930,35 @@ class PagedBatchedQSACache(BatchedQSACache):
             )
 
         slot_pages: list[int] = []
-        unknown: list[tuple[int, tuple[mx.array, ...]]] = []  # shared pages this pool does not have yet
+        unknown: list[tuple[int, PagedQSAPage]] = []  # shared pages this pool does not have yet
+        named: list[int] = []  # the same, and only their names came: their places among this chat's own rows
         self._free_pages.sort(reverse=True)
         for at, page in enumerate(shared_raw[:n_shared]):
-            if page.key not in self._shared_key_to_page:
+            if page.handed_over or page.key not in self._shared_key_to_page:
                 self._shared_key_to_page[page.key] = page.name()
             pid = self._shared_key_to_pid.get(page.key)
             if pid is not None:
                 self._page_refcounts[pid] += 1
             else:
                 pid = self._alloc_page(immutable=True, shared_key=page.key)
-                rows, blocks = slice(at * pg, (at + 1) * pg), slice(at * bpp, (at + 1) * bpp)
-                own = page.keys is None
-                unknown.append((pid, (k_s[0, :, rows], v_s[0, :, rows], r_s[0, rows], p_s[0, blocks]) if own else page.rows))
+                if page.keys is None:
+                    named.append(at)
+                else:
+                    unknown.append((pid, page))
             slot_pages.append(pid)
         # Neighbours in one write. Page by page every write waits for the one before it, 2,320 of them for a start of 15,000 tokens.
         for at, pid, n in _page_runs([pid for pid, _ in unknown]):
-            keys, values, raw_keys, pooled = zip(*(rows for _, rows in unknown[at : at + n]))
-            self.k_pages[pid : pid + n] = mx.stack(keys)
-            self.v_pages[pid : pid + n] = mx.stack(values)
-            self.raw_pages[pid : pid + n] = mx.stack(raw_keys)
-            self.pooled_pages[pid : pid + n] = mx.stack(pooled)
+            pages = [page for _, page in unknown[at : at + n]]
+            self.k_pages[pid : pid + n] = mx.stack([page.keys for page in pages])
+            self.v_pages[pid : pid + n] = mx.stack([page.values for page in pages])
+            self.raw_pages[pid : pid + n] = mx.stack([page.raw_keys for page in pages])
+            self.pooled_pages[pid : pid + n] = mx.stack([page.pooled for page in pages])
+        for _, first, n in _page_runs(named):
+            for pool, rows, per_page in (
+                (self.k_pages, k_s, pg), (self.v_pages, v_s, pg), (self.raw_pages, r_s, pg), (self.pooled_pages, p_s, bpp),
+            ):
+                stretch = rows[0, ..., first * per_page : (first + n) * per_page, :]
+                _rows_into_pages(pool, slot_pages[first : first + n], stretch)
 
         # Rows ahead of the private pages: a parked slot holds only what follows its shared prefix.
         tail_only = bool(getattr(src, "_cow_parked_tail_only", False))

@@ -2731,6 +2731,7 @@ class HistoryRows:
     nbytes: int
     payer: int = 0  # the id of the entry that is charged for them
     in_pages: int = 0  # the part of them in the pages an answer is written in
+    names: Sequence[Any] = ()  # of their whole pages, layer by layer: who goes on from them shares the pages (``name_rows``)
 
 
 @dataclass

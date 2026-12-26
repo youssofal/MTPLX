@@ -41590,9 +41590,23 @@ class _Qwen4BatchedExecutionDriver:
             )
             if entry is not None:
                 self.session_bank_commits += 1
+                self._name_pages_of(entry, cache)
             return entry
         except Exception:
             return None
+
+    @staticmethod
+    def _name_pages_of(entry: Any, cache: Sequence[Any]) -> None:
+        """``cache`` was just saved as ``entry``, or goes on from it: both know their common pages by the same names."""
+        from mtplx.models.qwen4_exp import name_rows
+
+        rows = getattr(entry, "rows", None)
+        if rows is None:
+            return
+        left = entry.cache_ref or () if entry.live_ref_only else ()  # a chat that left a group carries them itself
+        known = rows.names or [getattr(layer, "_cow_prefix_pages", None) or () for layer in left]
+        told = name_rows(cache, known)
+        rows.names = [max(told[at], known[at] if at < len(known) else (), key=len) for at in range(len(told))]
 
     @classmethod
     def _is_pure_greedy(cls, slot: Any) -> bool:
@@ -42818,9 +42832,11 @@ class _Qwen4BatchedExecutionDriver:
                     if mp_sl is not None:
                         eval_leaves.append(mp_sl)
                     mtp_rows.append((layer_idx, mk_sl, mv_sl, mr_sl, mp_sl))
+            names = {at: q._cow_prefix_pages[pidx].key for at, q in qsa_layers if pidx < len(q._cow_prefix_pages or ())}
             page_payloads.append(
                 {
                     "kind": "qwen4_qsa_pages_v1",
+                    "names": names,  # the pool has these rows already, under the names the first agent brought
                     "page_size": pg,
                     "valid_tokens": n_tok,
                     "mtp_valid_tokens": max(0, mt1 - mt0) if mtp_aligned else 0,
@@ -43035,15 +43051,16 @@ class _Qwen4BatchedExecutionDriver:
 
             cache = self.model.make_cache()
             cid = int(ckpt.checkpoint_id)
-            by_layer: dict[int, list[tuple[int, int, Any, Any, Any, Any]]] = {}
+            by_layer: dict[int, list[tuple[Any, int, Any, Any, Any, Any]]] = {}
             mtp_by_layer: dict[int, list[tuple[int, int, Any, Any, Any, Any]]] = {}
             for sp in ckpt.pages:
                 pl = sp.read()
                 vtok = int(pl.get("valid_tokens", 0) or 0)
                 mvtok = int(pl.get("mtp_valid_tokens", 0) or 0)
+                names = pl.get("names") or {}
                 for layer_idx, k_sl, v_sl, r_sl, p_sl in pl.get("model_layers", ()):
                     by_layer.setdefault(int(layer_idx), []).append(
-                        (int(sp.physical_page_id), vtok, k_sl, v_sl, r_sl, p_sl)
+                        (names.get(int(layer_idx)) or (cid, int(sp.physical_page_id)), vtok, k_sl, v_sl, r_sl, p_sl)
                     )
                 for layer_idx, mk_sl, mv_sl, mr_sl, mp_sl in pl.get("mtp_layers", ()):
                     mtp_by_layer.setdefault(int(layer_idx), []).append(
@@ -43057,17 +43074,18 @@ class _Qwen4BatchedExecutionDriver:
                         _reject()
                         return None
                     full_cow: list[PagedQSAPage] = []
-                    for phys_pid, vtok, k_sl, v_sl, r_sl, p_sl in parts:
+                    for key, vtok, k_sl, v_sl, r_sl, p_sl in parts:
                         if vtok == pg and p_sl is not None:
                             full_cow.append(
                                 PagedQSAPage(
-                                    key=(cid, phys_pid),
+                                    key=key,
                                     page_size=pg,
                                     valid_tokens=pg,
                                     keys=k_sl,
                                     values=v_sl,
                                     raw_keys=r_sl,
                                     pooled=p_sl,
+                                    handed_over=True,
                                 )
                             )
                         else:
@@ -43299,13 +43317,14 @@ class _Qwen4BatchedExecutionDriver:
                 if p_sl is not None:
                     by_layer.setdefault(int(layer_idx), []).append(
                         PagedQSAPage(
-                            key=(cid, int(sp.physical_page_id)),
+                            key=(pl.get("names") or {}).get(int(layer_idx)) or (cid, int(sp.physical_page_id)),
                             page_size=pg,
                             valid_tokens=pg,
                             keys=k_sl,
                             values=v_sl,
                             raw_keys=r_sl,
                             pooled=p_sl,
+                            handed_over=True,
                         )
                     )
             if mvtok == pg:
@@ -43320,6 +43339,7 @@ class _Qwen4BatchedExecutionDriver:
                                 values=mv_sl,
                                 raw_keys=mr_sl,
                                 pooled=mp_sl,
+                                handed_over=True,
                             )
                         )
         if not by_layer and not mtp_by_layer:
@@ -43380,13 +43400,14 @@ class _Qwen4BatchedExecutionDriver:
                         return False
                     by_layer.setdefault(int(layer_idx), []).append(
                         PagedQSAPage(
-                            key=(cid, int(sp.physical_page_id)),
+                            key=(pl.get("names") or {}).get(int(layer_idx)) or (cid, int(sp.physical_page_id)),
                             page_size=pg,
                             valid_tokens=pg,
                             keys=k_sl,
                             values=v_sl,
                             raw_keys=r_sl,
                             pooled=p_sl,
+                            handed_over=True,
                         )
                     )
                 n_full_pages += 1
@@ -43492,9 +43513,9 @@ class _Qwen4BatchedExecutionDriver:
             return
         by_layer, mtp_by_layer, pg = resolved
         for layer_idx, entry in enumerate(cache):
-            if isinstance(entry, QSACache) and not entry._cow_prefix_pages:
+            if isinstance(entry, QSACache):
                 pages = by_layer.get(layer_idx)
-                if pages and int(entry.offset) >= len(pages) * pg:
+                if pages and len(entry._cow_prefix_pages or ()) < len(pages) and int(entry.offset) >= len(pages) * pg:
                     entry._cow_prefix_pages = tuple(pages)
         mtp_cache = self._slot_single_mtp_caches.get(sid)
         if mtp_cache is not None:
@@ -44211,6 +44232,8 @@ class _Qwen4BatchedExecutionDriver:
                                     can_use = False
                         if can_use:
                             cache = restored.cache
+                            if not getattr(restored, "is_reference_lease", False):
+                                self._name_pages_of(restored.entry, cache)
                             self._slot_single_caches[sid] = cache
                             if "prompt_gdn_boundaries" not in slot_state.extra:
                                 entry_gdn = [
@@ -44617,9 +44640,9 @@ class _Qwen4BatchedExecutionDriver:
             if getattr(entry, "_pool", None) is not None or getattr(entry, "_came_back", False):
                 return 0  # still in the pool, or a chat that came back and is priced with all its rows
             pages = getattr(entry, "_cow_prefix_pages", None)
-            if pages:
+            if pages and pages[0].handed_over:  # those come first
                 pg = max(4, int(getattr(pages[0], "page_size", 256) or 256))
-                return len(pages) * pg
+                return sum(page.handed_over for page in pages) * pg
         return 0
 
     def _pending_cow_handoff_rows(self, cand_slot: Any) -> int:
@@ -44643,8 +44666,9 @@ class _Qwen4BatchedExecutionDriver:
         rows = [self._dense_cow_rows_for_cache(c) for c in tuple(self._slot_single_caches.values())]
         lead = next((e for e in self._beside[0] or () if getattr(e, "is_batched_qsa", False)), None)
         if lead is not None:
-            pages = (lead._valid_slot_cow_pages(i) for i in range(lead.batch_size))
-            rows.extend(len(p) * int(p[0].page_size) for p in pages if p)
+            handed_over = [i for i, pages in enumerate(lead._slot_cow_prefix_pages) if pages and pages[0].handed_over]
+            pages = (lead._valid_slot_cow_pages(i) for i in handed_over)
+            rows.extend(sum(page.handed_over for page in p) * int(p[0].page_size) for p in pages if p)
         return [r for r in rows if r > 0]
 
     def retained_extra_dense_cow_rows(self) -> int:

@@ -1847,7 +1847,7 @@ def test_w2a5_r3_staggered_admission_accounts_for_retained_extra_dense_cow_copie
 
     # 5) Exact-hit and parked-tail caches stay exempt from retained_extra_dense_cow_rows().
     drv_unit = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
-    pg_stub = (types.SimpleNamespace(page_size=256), types.SimpleNamespace(page_size=256))
+    pg_stub = (types.SimpleNamespace(page_size=256, handed_over=True),) * 2  # pages of a copy a first agent left
     dense_a = [types.SimpleNamespace(_cow_prefix_pages=pg_stub, _cow_parked_tail_only=False)]
     dense_b = [types.SimpleNamespace(_cow_prefix_pages=pg_stub, _cow_parked_tail_only=False)]
     parked_or_exact = [types.SimpleNamespace(_cow_prefix_pages=pg_stub, _cow_parked_tail_only=True)]
