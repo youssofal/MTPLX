@@ -163,13 +163,50 @@ def test_a_flush_names_the_in_forward_boundary_captures(tiny, monkeypatch):
     assert sorted(captured) == [16, 32]
 
 
-def test_nothing_is_flushed_without_the_prefill_phase_or_below_the_width(tiny, monkeypatch):
+def test_a_short_piece_starts_on_the_gpu_while_python_builds_the_rest(tiny, monkeypatch):
+    """Until 26 December 2026 a piece under 1,024 rows reached the GPU when its last layer was built. Now its first
+    layer goes over alone and then every second one, each with the states its layers leave, and nobody waits."""
+
+    calls: list[list[mx.array]] = []
+    real = mx.async_eval
+    monkeypatch.setattr(qwen4_exp.mx, "async_eval", lambda *arrays: (calls.append(list(arrays)), real(*arrays))[1])
+    cache = tiny.make_cache()
+    with attention_phase("prefill"):
+        logits = tiny(mx.array([_prompt(40)]), cache=cache)
+    assert len(calls) == 2  # after the first and the third of four layers
+    handed = [{id(a) for a in arrays} for arrays in calls]
+    assert all(id(leaf) in handed[0] for leaf in _state_arrays(cache[0]))
+    assert all(id(leaf) in handed[1] for layer in (1, 2) for leaf in _state_arrays(cache[layer]))
+    mx.eval(logits)
+    calls.clear()
+    monkeypatch.setenv(SWITCH, "0")  # the switch turns every early hand-over off
+    with attention_phase("prefill"):
+        mx.eval(tiny(mx.array([_prompt(40)]), cache=tiny.make_cache()))
+    assert calls == []
+
+
+@pytest.mark.parametrize("rows", [5, 17, 60])
+def test_a_short_piece_keeps_every_bit(tiny, monkeypatch, rows):
+    prompt = _prompt(60 + rows)
+    seen = {}
+    for name, switch in (("late", "0"), ("early", "4")):
+        monkeypatch.setenv(SWITCH, switch)
+        cache = tiny.make_cache()
+        with attention_phase("prefill"):
+            first = tiny(mx.array([prompt[:60]]), cache=cache)
+            second = tiny(mx.array([prompt[60:]]), cache=cache)
+        mx.eval(first, second)
+        seen[name] = [np.array(a.astype(mx.float32)) for a in (first, second)], _cache_leaves(cache)
+    for got, want in zip(seen["early"][0], seen["late"][0]):
+        assert np.array_equal(got, want, equal_nan=True)
+    _assert_same_leaves(seen["early"][1], seen["late"][1])
+
+
+def test_nothing_is_flushed_without_the_prefill_phase(tiny, monkeypatch):
     calls: list[int] = []
     monkeypatch.setattr(qwen4_exp.mx, "async_eval", lambda *arrays: calls.append(len(arrays)))
     monkeypatch.setenv(SWITCH, "1")
     cache = tiny.make_cache()
-    with attention_phase("prefill"):
-        mx.eval(tiny(mx.array([_prompt(40)]), cache=cache))  # 40 rows < 1,024
     mx.eval(tiny(mx.array([_prompt(8)]), cache=cache))  # no phase
     monkeypatch.setattr(qwen4_exp, "_PREFILL_MIDLOOP_MIN_ROWS", 8)
     mx.eval(tiny(mx.array([_prompt(16)]), cache=cache))  # wide enough, no phase

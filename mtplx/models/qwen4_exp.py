@@ -6319,6 +6319,22 @@ def _prefill_midloop_eval_layers(rows: int, *, kv_offset: int = 0) -> int:
     return setting
 
 
+#: Layers a short prompt piece builds between two hand-overs. The first one goes over alone.
+_PREFILL_SHORT_LAYERS = 2
+
+
+def _short_piece_layers(rows: int) -> int:
+    """How often a prompt piece under the wide ones hands its finished layers to the GPU; 0 means never.
+
+    Python takes 40 to 130 ms to build the forty layers of a piece (512 tokens of the 35B on a hot M5 Max, 26 December
+    2026), and the GPU used to start when the last one was built. Nobody waits here and no launch changes: the same
+    graph starts earlier."""
+
+    if current_attention_phase() != "prefill" or in_compiled_step_body() or prefill_midloop_eval_setting() <= 0:
+        return 0
+    return _PREFILL_SHORT_LAYERS if int(rows) < _PREFILL_MIDLOOP_MIN_ROWS else 0
+
+
 def prefill_midloop_eval_setting() -> int:
     """The switch alone (the wide-chunk memory gate bills by it)."""
 
@@ -17092,6 +17108,7 @@ class Qwen4ExpTextModel(nn.Module):
                 )
                 last = len(self.layers) - 1
                 total_rows = int(h.shape[0]) * int(h.shape[1])
+                short = 0 if midloop else _short_piece_layers(total_rows)
                 slices = self._prompt_slices(total_rows)
                 defer_active = (
                     _deferred_combine_enabled()
@@ -17215,6 +17232,8 @@ class Qwen4ExpTextModel(nn.Module):
                         flush_fn(
                             h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
                         )
+                    elif short and index < last and index % short == 0:
+                        mx.async_eval(h, *(pending or ()), *_midloop_state_arrays(cache[max(0, index + 1 - short) : index + 1]))
                 if pending is not None:
                     h = _hyper_residual_write(h, *pending)
                     pending = None
@@ -17289,6 +17308,7 @@ class Qwen4ExpTextModel(nn.Module):
             midloop and _prefill_midloop_sync_required(kv_offset=max_kv_offset)
         )
         last = n_layers - 1
+        short = 0 if midloop else _short_piece_layers(t_total)
         slices = self._prompt_slices(t_total)
         defer_active = (
             _deferred_combine_enabled()
@@ -17336,12 +17356,15 @@ class Qwen4ExpTextModel(nn.Module):
                 h, pending = out_l
             else:
                 h, pending = out_l, None
-            if midloop_flush:
-                first = slices.first if pause else index + 1 - midloop
+            hand_over = short and index < last and index % short == 0 and not midloop_flush
+            if midloop_flush or hand_over:
+                first = slices.first if pause else max(0, index + 1 - (midloop or short))
                 state_arrs: list[Any] = []
                 for c in caches:
                     state_arrs.extend(_midloop_state_arrays(c[first : index + 1]))
-                if pause:
+                if hand_over:
+                    mx.async_eval(h, *(pending or ()), *state_arrs)
+                elif pause:
                     mx.eval(h, *state_arrs)
                     yield from slices.pause()
                 else:
