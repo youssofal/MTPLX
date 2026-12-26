@@ -51,13 +51,20 @@ def _make_speller(tokenizer: Any) -> Any:
         pieces = [None] * inner.num_special_tokens + inner._vocab_bytes
         return native.CopySpeller(pieces, **_cut(inner.pattern))
     rust = getattr(inner, "backend_tokenizer", None)
+    marks = set(inner.get_added_vocab().values()) if hasattr(inner, "get_added_vocab") else ()
+
+    def words() -> dict[str, int]:
+        """Every piece but the marks of a chat, which some vocabularies hold among their pieces."""
+
+        return {piece: word for piece, word in rust.get_vocab(with_added_tokens=False).items() if word not in marks}
+
     try:
         decoder = json.loads(rust.decoder.__getstate__())
         steps = [step["type"] for step in decoder.get("decoders", [decoder])]
         if steps == ["ByteLevel"]:
-            return native.CopySpeller.of(rust.get_vocab(with_added_tokens=False), **_cut(rust.pre_tokenizer.__getstate__().decode()))
+            return native.CopySpeller.of(words(), **_cut(rust.pre_tokenizer.__getstate__().decode()))
         if steps == ["Replace", "ByteFallback", "Fuse"]:
-            return native.CopySpeller.of(rust.get_vocab(with_added_tokens=False), byte_level=False, digits=0)
+            return native.CopySpeller.of(words(), byte_level=False, digits=0)
     except (AttributeError, KeyError, TypeError, ValueError):
         pass
     return None
