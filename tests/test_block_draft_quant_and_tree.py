@@ -1037,331 +1037,117 @@ def _make_compiled_stub_adapter(block_size: int = 8, vocab_size: int = 64):
     return rt, adapter
 
 
-def test_fused_sampled_accept_matches_unfused_and_fallback(monkeypatch) -> None:
-    """Fused compiled batched stochastic accept matches standalone bit-for-bit and
-    preserves clean fallback when ``ok_arr`` is False or ``read_out`` is empty."""
+def test_one_compiled_step_serves_every_sampler_setting(monkeypatch) -> None:
+    """The sampler is an input of the compiled steps, never part of their keys: every setting runs the
+    program that is already there and gets the draw ``sampler_law`` makes from the same scores."""
 
     from mtplx.block_draft import serve_loop as bd_serve
-    from mtplx.block_draft.chain import batched_stochastic_accept_from_step_read
-    from mtplx.fast_sampling import GREEDY_STEP_READ_PLAN
-    from mtplx.sampling import SparseDistribution
+    from mtplx.block_draft.chain import draft_params
+    from mtplx.kernels import sampler_law
+    from mtplx.sampling import NonFiniteLogitsError, SamplerConfig
 
-    assert bd_serve._FUSED_SAMPLED_ACCEPT_ENV == "MTPLX_BLOCK_DRAFT_FUSED_SAMPLED_ACCEPT"
-    assert bd_serve._TAP_UNPAD_ENV == "MTPLX_BLOCK_DRAFT_TAP_UNPAD"
-    assert bd_serve._MAX_ROUND_PROGRAMS == 16
-
-    vocab = 64
-    width = 4
+    vocab, width, k_top = 64, 4, 6
     drafts = width - 1
-    k_top = 6
+    settings = [
+        SamplerConfig(**{"temperature": 1.0, "top_p": 1.0, "top_k": 0, **more})
+        for more in (
+            {"top_p": 0.95, "top_k": 20},
+            {"temperature": 0.3, "top_p": 0.8, "top_k": 6},
+            {"temperature": 1.5},
+            {"top_k": 40},
+            {"top_p": 0.1},
+            {"min_p": 0.05},
+            {"top_p": 0.9, "top_k": 20, "min_p": 0.02, "presence_penalty": 0.7},
+            {"frequency_penalty": 0.4, "repetition_penalty": 1.2},
+            {"logit_bias": ((9, 4.0), (3, -100.0))},
+            {"temperature": 0.0, "presence_penalty": 1.5},
+        )
+    ]
     rng = np.random.default_rng(20261206)
-
-    # 1) Pure compiled graph parity vs standalone batched_stochastic_accept_from_step_read
-    #    for both top_p_active=True (4-tuple read_out) and top_p_active=False (3-tuple).
-    for plan, sampler in (
-        ((k_top, 1.0, True), Sampler(temperature=1.0, top_p=0.95, top_k=k_top)),
-        ((k_top, 0.8, False), Sampler(temperature=0.8, top_p=1.0, top_k=k_top)),
-    ):
-
-        def _compiled_step(d_ids, qi, qp, u_a, u_s, *r_out):
-            res = batched_stochastic_accept_from_step_read(
-                d_ids, qi, qp, r_out, plan, sampler, u_a, u_s, vocab_size=vocab
-            )
-            assert res is not None
-            dec, _alpha, ok = res
-            return dec, ok
-
-        compiled_accept = mx.compile(_compiled_step)
-        for _ in range(10):
-            top_idx_np = np.stack(
-                [rng.choice(vocab, size=k_top, replace=False) for _ in range(width)],
-                axis=0,
-            ).astype(np.int32)
-            raw_logits = rng.standard_normal((width, k_top)).astype(np.float32)
-            order = np.argsort(-raw_logits, axis=-1)
-            top_idx_np = np.take_along_axis(top_idx_np, order, axis=-1)
-            top_vals_np = np.take_along_axis(raw_logits, order, axis=-1)
-            shifted = top_vals_np - np.max(top_vals_np, axis=-1, keepdims=True)
-            probs_np = np.exp(shifted)
-            probs_np = (probs_np / np.sum(probs_np, axis=-1, keepdims=True)).astype(np.float32)
-            q_ids_np = np.stack(
-                [rng.choice(vocab, size=k_top, replace=False) for _ in range(drafts)],
-                axis=0,
-            ).astype(np.int32)
-            q_raw = rng.random((drafts, k_top)).astype(np.float32) + 0.05
-            q_probs_np = (q_raw / np.sum(q_raw, axis=-1, keepdims=True)).astype(np.float32)
-            draft_ids_np = np.array(
-                [q_ids_np[r, int(rng.integers(0, k_top))] for r in range(drafts)],
-                dtype=np.int32,
-            )
-            u_acc = mx.array(rng.random(drafts).astype(np.float32), dtype=mx.float32)
-            u_smp = mx.array(rng.random(1).astype(np.float32), dtype=mx.float32)
-            reach = mx.zeros((width,), dtype=mx.int32)
-            if plan[2]:
-                r_out = (
-                    mx.array(top_idx_np),
-                    mx.array(top_vals_np),
-                    mx.array(probs_np),
-                    reach,
-                )
-            else:
-                r_out = (mx.array(top_idx_np), mx.array(top_vals_np), reach)
-            d_mx = mx.array(draft_ids_np)
-            qi_mx = mx.array(q_ids_np)
-            qp_mx = mx.array(q_probs_np)
-
-            dec_f, ok_f = compiled_accept(d_mx, qi_mx, qp_mx, u_acc, u_smp, *r_out)
-            ref = batched_stochastic_accept_from_step_read(
-                d_mx, qi_mx, qp_mx, r_out, plan, sampler, u_acc, u_smp, vocab_size=vocab
-            )
-            assert ref is not None
-            dec_r, _alpha_r, ok_r = ref
-            mx.eval(dec_f, ok_f, dec_r, ok_r)
-            assert bool(ok_f.item()) is True
-            assert bool(ok_r.item()) is True
-            assert mx.array_equal(dec_f, dec_r)
-
-    # 2) Adapter compiled verify & fallback on cutoff tie (ok_arr=False) and empty read_out.
-    _rt, adapter = _make_compiled_stub_adapter(block_size=8, vocab_size=vocab)
-    orig_step_read = bd_serve.step_read
-    sr_cfg = {"reach": 0, "empty": False, "nan": False}
-
-    def _synthetic_step_read(logits_arr: mx.array, plan: tuple[int, float, bool]):
-        if plan == GREEDY_STEP_READ_PLAN:
-            return orig_step_read(logits_arr, plan)
-        if sr_cfg["empty"]:
-            return ()
-        k_s, temp_s, top_p_act = plan
-        rows2d = logits_arr.reshape(-1, int(logits_arr.shape[-1])).astype(mx.float32) / float(temp_s)
-        order = mx.argsort(-rows2d, axis=-1)[:, : int(k_s)].astype(mx.int32)
-        vals = mx.take_along_axis(rows2d, order, axis=-1)
-        if sr_cfg["nan"]:
-            vals = vals + mx.array(float("nan"), dtype=mx.float32)
-        probs = mx.exp(vals - mx.logsumexp(rows2d, axis=-1, keepdims=True))
-        reach = mx.full((int(rows2d.shape[0]),), int(sr_cfg["reach"]), dtype=mx.int32)
-        return (order, vals, probs, reach) if top_p_act else (order, vals, reach)
-
-    monkeypatch.setattr(bd_serve, "step_read", _synthetic_step_read)
-    monkeypatch.setattr(
-        adapter,
-        "_resolve_read_plan",
-        lambda s: (
-            GREEDY_STEP_READ_PLAN
-            if s.greedy
-            else (int(s.top_k), float(s.temperature), 0.0 < float(s.top_p) < 1.0)
-        ),
-    )
-
-    sampler_s = Sampler(temperature=1.0, top_p=0.95, top_k=k_top)
-    read_plan_s = (k_top, 1.0, True)
     block = [3, 7, 11, 15]
     q_ids_np = np.tile(np.arange(k_top, dtype=np.int32)[None, :], (drafts, 1))
     q_ids_np[:, 0] = np.array(block[1:], dtype=np.int32)
-    q_probs_np = np.full((drafts, k_top), 1.0 / k_top, dtype=np.float32)
-    q_ids_mx = mx.array(q_ids_np, dtype=mx.int32)
-    q_probs_mx = mx.array(q_probs_np, dtype=mx.float32)
-    u_acc_mx = mx.array(np.array([0.15, 0.55, 0.85], dtype=np.float32), dtype=mx.float32)
-    u_smp_mx = mx.array(np.array([0.42], dtype=np.float32), dtype=mx.float32)
+    q_ids = mx.array(q_ids_np)
+    q_probs = mx.full((drafts, k_top), 1.0 / k_top)
+    told = [5, 7, 3]
 
-    step_ok = adapter.verify(
-        block,
-        sampler=sampler_s,
-        committed_tokens=1,
-        q_ids=q_ids_mx,
-        q_probs=q_probs_mx,
-        u_accept=u_acc_mx,
-        u_sample=u_smp_mx,
-        accept_vocab_size=vocab,
-    )
-    assert step_ok.fused_accept_decision is not None
-    assert step_ok.fused_accept_ok is not None
-    assert bool(step_ok.fused_accept_ok.item()) is True
-    ref_v = batched_stochastic_accept_from_step_read(
-        mx.array(block[1:], dtype=mx.int32),
-        q_ids_mx,
-        q_probs_mx,
-        step_ok.read_out,
-        read_plan_s,
-        sampler_s,
-        u_acc_mx,
-        u_smp_mx,
-        vocab_size=vocab,
-    )
-    assert ref_v is not None
-    mx.eval(ref_v[0], ref_v[2])
-    assert mx.array_equal(step_ok.fused_accept_decision, ref_v[0])
+    def draw(sampler):
+        return dict(
+            u_accept=mx.array(rng.random(drafts).astype(np.float32)),
+            u_sample=mx.array(rng.random(1).astype(np.float32)),
+            law=sampler_law.laws([sampler]),
+            shape=sampler_law.Shape(sampler, [1, 5], vocab).told(told),
+        )
 
-    # Tie fallback: reach == tie_bound (4 * k_top = 24) sets ok=False without dropping data.
+    def outside(ids, q_ids, q_probs, logits, d):
+        decision, sound = sampler_law.accept(
+            logits.reshape(-1, vocab), ids, q_ids[None], q_probs[None], d["law"], d["shape"],
+            d["u_accept"][None], d["u_sample"][None])
+        assert sound.tolist() == [1]
+        return decision[0].tolist()
+
+    # 1) The check. Temperature 0 keeps a program of its own (its kernels round every sum as a plain
+    #    decoding does), whatever its other settings.
+    _rt, adapter = _make_compiled_stub_adapter(block_size=8, vocab_size=vocab)
+    seen = set()
+    for committed, sampler in enumerate(settings * 2, 1):
+        d = draw(sampler)
+        step = adapter.verify(block, sampler=bd_serve._to_sampler(sampler), committed_tokens=committed,
+                              q_ids=q_ids, q_probs=q_probs, **d)
+        assert (step.route, step.fused_accept_ok.tolist()) == ("compiled", [1])
+        got = step.fused_accept_decision.tolist()
+        assert got == outside(mx.array([block]), q_ids, q_probs, step.logits, d)
+        seen.add(tuple(got))
+    assert len(adapter._compiled_programs) == 2
+    assert len(seen) > 5
+
+    # Scores that hold no number are named by the loop, not drawn from.
     adapter._compiled_programs.clear()
-    sr_cfg["reach"] = 4 * k_top
-    step_tie = adapter.verify(
-        block,
-        sampler=sampler_s,
-        committed_tokens=2,
-        q_ids=q_ids_mx,
-        q_probs=q_probs_mx,
-        u_accept=u_acc_mx,
-        u_sample=u_smp_mx,
-        accept_vocab_size=vocab,
-    )
-    assert step_tie.fused_accept_decision is not None
-    assert step_tie.fused_accept_ok is not None
-    assert bool(step_tie.fused_accept_ok.item()) is False
-    q_rows = [
-        SparseDistribution(q_ids_np[r].astype(np.int64), q_probs_np[r].astype(np.float64), vocab)
-        for r in range(drafts)
-    ]
-    fb_outcome = bd_serve._accept_verify_step(block[1:], q_rows, step_tie, sampler_s, rng)
-    assert 0 <= fb_outcome.accepted <= drafts
-    assert 0 <= fb_outcome.next_token < vocab
+    adapter.text_model.lm_head.weight = mx.full((vocab, 128), float("nan"), mx.bfloat16)
+    d = draw(settings[0])
+    step = adapter.verify(block, sampler=bd_serve._to_sampler(settings[0]), committed_tokens=99,
+                          q_ids=q_ids, q_probs=q_probs, **d)
+    assert step.fused_accept_ok.tolist() == [0]
+    with pytest.raises(NonFiniteLogitsError):
+        bd_serve._decided(step.fused_accept_decision, step.fused_accept_ok, step.logits)
 
-    # Non-finite read_out also forces ok=False cleanly.
-    adapter._compiled_programs.clear()
-    sr_cfg["reach"] = 0
-    sr_cfg["nan"] = True
-    step_nan = adapter.verify(
-        block,
-        sampler=sampler_s,
-        committed_tokens=3,
-        q_ids=q_ids_mx,
-        q_probs=q_probs_mx,
-        u_accept=u_acc_mx,
-        u_sample=u_smp_mx,
-        accept_vocab_size=vocab,
-    )
-    assert step_nan.fused_accept_ok is not None
-    assert bool(step_nan.fused_accept_ok.item()) is False
+    # Without the drafter's own odds the step only reads its scores: the loop draws after it.
+    step = adapter.verify(block, sampler=bd_serve._to_sampler(settings[0]), committed_tokens=100)
+    assert step.fused_accept_decision is None and step.fused_accept_ok is None
 
-    # Empty read_out disables fused accept cleanly (None fields).
-    adapter._compiled_programs.clear()
-    sr_cfg["nan"] = False
-    sr_cfg["empty"] = True
-    step_empty = adapter.verify(
-        block,
-        sampler=sampler_s,
-        committed_tokens=4,
-        q_ids=q_ids_mx,
-        q_probs=q_probs_mx,
-        u_accept=u_acc_mx,
-        u_sample=u_smp_mx,
-        accept_vocab_size=vocab,
-    )
-    assert step_empty.fused_accept_decision is None
-    assert step_empty.fused_accept_ok is None
-
-    # 3) On Metal GPU, also verify adapter.fused_round_sampled single-CB fused accept end-to-end.
+    # 2) Drafting, checking and drawing in one step (a kernel: Metal only).
     if mx.metal.is_available() and mx.default_device() == mx.gpu:
-        sr_cfg["empty"] = False
-        sr_cfg["reach"] = 0
-        adapter._round_programs.clear()
+        _rt, adapter = _make_compiled_stub_adapter(block_size=8, vocab_size=vocab)
         drafter = _make_drafter(
-            "pairwise",
-            seed=91,
-            hidden_size=128,
-            intermediate_size=256,
-            block_size=8,
-            vocab_size=vocab,
-            window=32,
-        )
-        t_head = _SyntheticTargetHead(width=128, vocab_size=vocab, dtype=mx.bfloat16)
-        dr_rt = FastBlockDrafterRuntime(drafter, t_head, native_enabled=False, compiled_enabled=True)
-        ring = dr_rt.new_ring(headroom=8)
+            "pairwise", seed=91, hidden_size=128, intermediate_size=256, block_size=8, vocab_size=vocab, window=32)
+        dr_rt = FastBlockDrafterRuntime(
+            drafter, _SyntheticTargetHead(width=128, vocab_size=vocab, dtype=mx.bfloat16),
+            native_enabled=False, compiled_enabled=True)
         prompt_taps = (mx.random.normal((4, 256)) * 0.2).astype(mx.bfloat16)
-        dr_rt.observe(ring, prompt_taps, position=0, sync=True)
-        prev_taps = mx.zeros((1, width, 256), dtype=ring.dtype)
-        uniforms = mx.array(np.array([0.2, 0.5, 0.8], dtype=np.float32), dtype=mx.float32)
-        s_params = mx.array(np.array([1.0, 0.95, 0.0], dtype=np.float32), dtype=mx.float32)
-        mx.eval(prev_taps, uniforms, s_params)
+        for committed, sampler in enumerate(settings, 1):
+            ring = dr_rt.new_ring(headroom=8)
+            dr_rt.observe(ring, prompt_taps, position=0, sync=True)
+            d = draw(sampler)
+            ids, cand_ids, probs, logits, taps, route, (decision, sound) = adapter.fused_round_sampled(
+                drafter_rt=dr_rt,
+                ring=ring,
+                prev_taps_3d=mx.zeros((1, width, 256), dtype=ring.dtype),
+                prev_pos=4,
+                anchor=3,
+                pos=4,
+                candidates=k_top,
+                uniforms=mx.array(rng.random(drafts).astype(np.float32)),
+                sampler_params=mx.array(draft_params(bd_serve._to_sampler(sampler), nucleus=False)),
+                committed_tokens=committed,
+                verify_width=width,
+                propose_width=width,
+                **d,
+            )
+            assert (route, sound.tolist(), tuple(taps.shape)) == ("compiled", [1], (1, width, 256))
+            assert decision.tolist() == outside(ids, cand_ids, probs, logits, d)
+        assert len(adapter._round_programs) == 1
 
-        monkeypatch.delenv(bd_serve._TAP_UNPAD_ENV, raising=False)
-        b_ids, c_ids, q_p, _logits, r_out, new_taps, _route, f_acc = adapter.fused_round_sampled(
-            drafter_rt=dr_rt,
-            ring=ring,
-            prev_taps_3d=prev_taps,
-            prev_pos=4,
-            anchor=3,
-            pos=4,
-            candidates=k_top,
-            uniforms=uniforms,
-            sampler_params=s_params,
-            read_plan=read_plan_s,
-            committed_tokens=1,
-            verify_width=width,
-            propose_width=width,
-            u_accept=u_acc_mx,
-            u_sample=u_smp_mx,
-            accept_sampler=sampler_s,
-            vocab_size=vocab,
-        )
-        assert tuple(new_taps.shape) == (1, width, 256)
-        assert f_acc is not None
-        dec_arr, ok_arr = f_acc
-        assert bool(ok_arr.item()) is True
-        ref_fr = batched_stochastic_accept_from_step_read(
-            b_ids[0, 1:width],
-            c_ids,
-            q_p,
-            r_out,
-            read_plan_s,
-            sampler_s,
-            u_acc_mx,
-            u_smp_mx,
-            vocab_size=vocab,
-        )
-        assert ref_fr is not None
-        mx.eval(ref_fr[0])
-        assert mx.array_equal(dec_arr, ref_fr[0])
-
-        # Cutoff tie returns ok_arr=False while preserving cand_ids/q_probs/read_out.
-        adapter._round_programs.clear()
-        sr_cfg["reach"] = 4 * k_top
-        ring2 = dr_rt.new_ring(headroom=8)
-        dr_rt.observe(ring2, prompt_taps, position=0, sync=True)
-        _, c_ids2, q_p2, logits2, r_out2, _, _, f_acc2 = adapter.fused_round_sampled(
-            drafter_rt=dr_rt,
-            ring=ring2,
-            prev_taps_3d=prev_taps,
-            prev_pos=4,
-            anchor=3,
-            pos=4,
-            candidates=k_top,
-            uniforms=uniforms,
-            sampler_params=s_params,
-            read_plan=read_plan_s,
-            committed_tokens=1,
-            verify_width=width,
-            propose_width=width,
-            u_accept=u_acc_mx,
-            u_sample=u_smp_mx,
-            accept_sampler=sampler_s,
-            vocab_size=vocab,
-        )
-        assert f_acc2 is not None and bool(f_acc2[1].item()) is False
-        assert tuple(c_ids2.shape) == tuple(c_ids.shape) and c_ids2.shape[0] == drafts and c_ids2.shape[1] >= k_top
-        assert tuple(q_p2.shape) == tuple(q_p.shape) and q_p2.shape[0] == drafts and q_p2.shape[1] >= k_top
-        assert tuple(logits2.shape) == (1, width, vocab)
-        assert len(r_out2) == 4
-
-        # Unfused invocation (u_accept=None) returns fused_accept=None.
-        sr_cfg["reach"] = 0
-        _, _, _, _, _, _, _, f_acc_none = adapter.fused_round_sampled(
-            drafter_rt=dr_rt,
-            ring=ring2,
-            prev_taps_3d=prev_taps,
-            prev_pos=4,
-            anchor=3,
-            pos=4,
-            candidates=k_top,
-            uniforms=uniforms,
-            sampler_params=s_params,
-            read_plan=read_plan_s,
-            committed_tokens=1,
-            verify_width=width,
-            propose_width=width,
-        )
-        assert f_acc_none is None
-
-    # 4) Site key isolation across accept_spec, observe_rows, and tap_pad_max.
+    # 3) What does make another program: rows read back, rows of taps, sampled or greedy.
     drafter_k = _make_drafter("pairwise", seed=92, hidden_size=128, intermediate_size=256, block_size=8, vocab_size=vocab)
     dr_k = FastBlockDrafterRuntime(
         drafter_k,
@@ -1370,25 +1156,14 @@ def test_fused_sampled_accept_matches_unfused_and_fallback(monkeypatch) -> None:
         compiled_enabled=True,
     )
     ring_k = dr_k.new_ring(headroom=8)
-    fam_a, kin_a, _ = adapter._fused_round_site_keys(
-        drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4,
-        read_plan=read_plan_s, observe_rows=4, tap_pad_max=4, accept_spec=(0.95, vocab),
-    )
-    fam_b, kin_b, _ = adapter._fused_round_site_keys(
-        drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4,
-        read_plan=read_plan_s, observe_rows=4, tap_pad_max=4, accept_spec=(0.80, vocab),
-    )
-    fam_c, kin_c, _ = adapter._fused_round_site_keys(
-        drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4,
-        read_plan=read_plan_s, observe_rows=8, tap_pad_max=4, accept_spec=(0.95, vocab),
-    )
-    _, kin_d, _ = adapter._fused_round_site_keys(
-        drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4,
-        read_plan=read_plan_s, observe_rows=4, tap_pad_max=8, accept_spec=(0.95, vocab),
-    )
-    assert fam_a != fam_b
-    assert fam_a == fam_c
-    assert len({kin_a, kin_b, kin_c, kin_d}) == 4
+    keys = [
+        adapter._fused_round_site_keys(drafter_rt=dr_k, ring=ring_k, cand_width=6, width=4, sampled=sampled,
+                                       observe_rows=rows, tap_pad_max=pad)
+        for sampled, rows, pad in ((True, 4, 4), (False, 4, 4), (True, 8, 4), (True, 4, 8))
+    ]
+    assert keys[0][0] != keys[1][0]
+    assert keys[0][0] == keys[2][0]
+    assert len({kin for _, kin, _ in keys}) == 4
 
 
 def test_unpadded_observe_rows_matches_padded_ring_kv_and_transitions(monkeypatch) -> None:

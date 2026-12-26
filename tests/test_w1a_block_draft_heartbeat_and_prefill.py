@@ -294,9 +294,6 @@ def test_decode_rounds_tick_heartbeat_for_fused_and_fallback_greedy_and_sampled(
             logits[5] = 20.0
             return mx.array(logits), mx.zeros((len(prompt_ids), spec.hidden_size), dtype=mx.float32)
 
-        def _resolve_read_plan(self, sampler):
-            return (20, 0.95, True)
-
         def should_seal_full_width_first(self, **kwargs):
             return False
 
@@ -334,7 +331,7 @@ def test_decode_rounds_tick_heartbeat_for_fused_and_fallback_greedy_and_sampled(
             logits = mx.zeros((1, verify_width, spec.vocab_size), dtype=mx.float32)
             taps = mx.zeros((1, verify_width, spec.hidden_size), dtype=mx.float32)
             fused_accept = (mx.array([1, 9], dtype=mx.int32), mx.array(True))
-            return block_ids, cand_ids, q_probs, logits, (), taps, route, fused_accept
+            return block_ids, cand_ids, q_probs, logits, taps, route, fused_accept
 
         def verify(self, block, *, sampler, committed_tokens, **kwargs):
             self.round_hb_seen.append(progress_heartbeat.value())
@@ -492,9 +489,6 @@ def test_abort_check_skips_demote_final_cache_after_eos(monkeypatch) -> None:
             logits = np.full((spec.vocab_size,), -20.0, dtype=np.float32)
             logits[5] = 20.0
             return mx.array(logits), mx.zeros((len(prompt_ids), spec.hidden_size), dtype=mx.float32)
-
-        def _resolve_read_plan(self, sampler):
-            return None
 
         def verify(self, block, *, sampler, committed_tokens, **kwargs):
             self.eager_verify_rounds += 1
@@ -742,9 +736,6 @@ def test_bd_extra_telemetry_mixed_widths_and_early_returns(monkeypatch) -> None:
             logits[5] = 20.0
             return mx.array(logits), mx.zeros((len(prompt_ids), spec.hidden_size), dtype=mx.float32)
 
-        def _resolve_read_plan(self, sampler):
-            return (20, 0.95, True)
-
         def should_seal_full_width_first(self, **kwargs):
             return False
 
@@ -762,7 +753,7 @@ def test_bd_extra_telemetry_mixed_widths_and_early_returns(monkeypatch) -> None:
             logits = mx.zeros((1, verify_width, spec.vocab_size), dtype=mx.float32)
             taps = mx.zeros((1, verify_width, spec.hidden_size), dtype=mx.float32)
             fused_accept = (mx.array([acc, 11], dtype=mx.int32), mx.array(True))
-            return block_ids, cand_ids, q_probs, logits, (), taps, "native", fused_accept
+            return block_ids, cand_ids, q_probs, logits, taps, "native", fused_accept
 
         def commit(self, keep: int, *, committed_tokens: int) -> None:
             self.length += int(keep)
@@ -934,9 +925,6 @@ def test_thermal_pacing_runs_at_round_tail_after_token_emission_and_aborts(monke
             logits = np.full((spec.vocab_size,), -20.0, dtype=np.float32)
             logits[5] = 20.0
             return mx.array(logits), mx.zeros((len(prompt_ids), spec.hidden_size), dtype=mx.float32)
-
-        def _resolve_read_plan(self, sampler):
-            return None
 
         def verify(self, block, *, sampler, committed_tokens, **kwargs):
             self.eager_verify_rounds += 1

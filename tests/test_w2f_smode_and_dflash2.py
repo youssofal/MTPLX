@@ -21,8 +21,7 @@ Covers all 6 levers strictly on CPU with zero skips under ``pytest -rs``:
 5. Block-drafter next-layer HC tap capture (``next_attn_hc`` vs opt-in
    ``stream_mean``), sliding-window prefill capture skip + interior logit drop
    + ``spec.py`` implicit ``use_sliding_window=True`` inference + ``model.py``
-   KV prefix skip, and batched GPU/CPU stochastic accept statistical & exact
-   parity against ``accept_chain``.
+   KV prefix skip. The accept itself is tested in ``test_sampler_law.py``.
 6. Clean-room shared-cost causal verify depth controller (``M = 4..12``):
    free +1 unverified-row labeling on full accept, 4 exponential context buckets
    with nearest-bucket seeding, steady-state ``clean`` vs ``after_reject`` EMA
@@ -51,14 +50,6 @@ if os.environ.get("MLX_DEFAULT_DEVICE", "").strip().lower() == "cpu":
 
 from mtplx import nax_detect
 from mtplx.backends import family_settings as fs
-from mtplx.block_draft.chain import (
-    Sampler,
-    accept_chain,
-    batched_stochastic_accept,
-    batched_stochastic_accept_from_step_read,
-    batched_target_distributions,
-    target_rows,
-)
 from mtplx.block_draft.depth import (
     CausalDepthController,
     ConditionedAcceptanceRates,
@@ -94,7 +85,6 @@ from mtplx.kernels import nax_verify_qmm as nvq
 from mtplx.kernels import prefill_moe_tiles as pmt
 from mtplx.kernels import skinny_nax_qmm as snq
 from mtplx.kernels import v3_qsa_index as qsa_v3
-from mtplx.sampling import SparseDistribution
 
 
 class _SpecArr:
@@ -290,7 +280,6 @@ def test_smode_env_stamp_preserves_lossless_w1a_and_enables_qwen4_moe_levers() -
         assert st["MTPLX_BLOCK_DRAFTER_CAUSAL_DEPTH"] == "1"
         assert st["MTPLX_BLOCK_DRAFTER_COMPACT_HEAD"] == "1"
         assert st["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] == "0"
-        assert st["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] == "1"
         assert "MTPLX_SMODE_KV_QUANT" not in st
         if fam == "qwen4_moe":
             assert st["MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"] == "4,8"
@@ -736,127 +725,6 @@ def test_model_propose_kv_prefix_skip_matches_untrimmed() -> None:
     np.testing.assert_array_equal(np.asarray(m_full)[:, 7:], np.asarray(m_skip))
 
 
-def test_batched_stochastic_accept_matches_exact_target_distribution() -> None:
-    sampler = Sampler(temperature=1.0, top_p=0.95, top_k=8)
-    rng = np.random.default_rng(123)
-    vocab = 16
-    drafts_n = 4
-    logits = mx.array(rng.standard_normal((drafts_n + 1, vocab)).astype(np.float32))
-
-    # Compare batched_target_distributions with target_rows row by row.
-    p_ids, p_probs = batched_target_distributions(logits, sampler)
-    ref_rows = target_rows(logits, sampler)
-    mx.eval(p_ids, p_probs)
-    for r in range(drafts_n + 1):
-        nz = np.asarray(p_probs[r]) > 0.0
-        got_ids = np.asarray(p_ids[r])[nz]
-        got_p = np.asarray(p_probs[r])[nz]
-        np.testing.assert_array_equal(got_ids, ref_rows[r].token_ids)
-        np.testing.assert_allclose(got_p, ref_rows[r].probs, rtol=1e-5, atol=1e-6)
-
-    # Exact acceptance probability and deterministic draw agreement with accept_chain.
-    q_ids_np = np.tile(np.arange(8, dtype=np.int32)[None, :], (drafts_n, 1))
-    q_raw = rng.uniform(0.05, 1.0, size=(drafts_n, 8)).astype(np.float32)
-    q_probs_np = q_raw / q_raw.sum(axis=-1, keepdims=True)
-    draft_ids_np = np.array([0, 2, 5, 7], dtype=np.int32)
-    q_sparse = [SparseDistribution(q_ids_np[r], q_probs_np[r], vocab) for r in range(drafts_n)]
-
-    # 1) Guaranteed full accept (u_accept = 0, wait only where p_t > 0): construct full-overlap p.
-    p_ids_full = mx.array(np.tile(np.arange(8, dtype=np.int32)[None, :], (drafts_n + 1, 1)))
-    p_probs_full = mx.array(np.full((drafts_n + 1, 8), 0.125, dtype=np.float32))
-    dec_full, alpha_full = batched_stochastic_accept(
-        mx.array(draft_ids_np),
-        mx.array(q_ids_np),
-        mx.array(q_probs_np),
-        p_ids_full,
-        p_probs_full,
-        mx.zeros((drafts_n,), dtype=mx.float32),
-        mx.array([0.6], dtype=mx.float32),
-        use_metal=False,
-    )
-    mx.eval(dec_full, alpha_full)
-    assert int(dec_full[0].item()) == drafts_n
-    assert int(dec_full[1].item()) == 4  # 4*0.125=0.5 <= 0.6 < 0.625
-
-    # 2) Chi-square / L1 distribution exactness check at row 0 (Class B proof!).
-    p0 = np.array([0.40, 0.25, 0.15, 0.10, 0.06, 0.04], dtype=np.float32)
-    q0 = np.array([0.10, 0.50, 0.15, 0.05, 0.15, 0.05], dtype=np.float32)
-    ids6 = np.arange(6, dtype=np.int32)
-    counts = np.zeros(6, dtype=np.int64)
-    trials = 4000
-    p_ids_1 = mx.array(np.stack([ids6, ids6], axis=0))
-    p_pr_1 = mx.array(np.stack([p0, p0], axis=0))
-    q_ids_1 = mx.array(ids6[None, :])
-    q_pr_1 = mx.array(q0[None, :])
-    d_draws = rng.choice(6, size=trials, p=q0).astype(np.int32)
-    ua_draws = rng.random(trials).astype(np.float32)
-    us_draws = rng.random(trials).astype(np.float32)
-    d_mx = mx.array(d_draws)
-    ua_mx = mx.array(ua_draws)
-    us_mx = mx.array(us_draws)
-    chunk = 256
-    for start in range(0, trials, chunk):
-        end = min(trials, start + chunk)
-        decs = [
-            batched_stochastic_accept(
-                d_mx[t : t + 1],
-                q_ids_1,
-                q_pr_1,
-                p_ids_1,
-                p_pr_1,
-                ua_mx[t : t + 1],
-                us_mx[t : t + 1],
-                use_metal=False,
-            )[0]
-            for t in range(start, end)
-        ]
-        stacked = mx.stack(decs, axis=0)
-        mx.eval(stacked)
-        dec_np = np.asarray(stacked)
-        acc_mask = dec_np[:, 0] == 1
-        emitted = np.where(acc_mask, d_draws[start:end], dec_np[:, 1])
-        counts += np.bincount(emitted, minlength=6)
-    emp = counts / float(trials)
-    assert float(np.max(np.abs(emp - p0))) < 0.025, (emp, p0)
-
-    # 3) step_read wrapper flags non-finite values and cutoff ties safely.
-    k = 8
-    top_vals = mx.zeros((drafts_n + 1, k), dtype=mx.float32)
-    reach_ok = mx.zeros((drafts_n + 1,), dtype=mx.int32)
-    res_ok = batched_stochastic_accept_from_step_read(
-        mx.array(draft_ids_np),
-        mx.array(q_ids_np),
-        mx.array(q_probs_np),
-        (p_ids_full, top_vals, p_probs_full, reach_ok),
-        (k, 1.0, True),
-        sampler,
-        mx.zeros((drafts_n,), dtype=mx.float32),
-        mx.array([0.2], dtype=mx.float32),
-        vocab_size=vocab,
-        use_metal=False,
-    )
-    assert res_ok is not None
-    mx.eval(res_ok[0], res_ok[2])
-    assert bool(res_ok[2].item()) is True
-
-    bad_vals = mx.array(np.full((drafts_n + 1, k), np.nan, dtype=np.float32))
-    res_bad = batched_stochastic_accept_from_step_read(
-        mx.array(draft_ids_np),
-        mx.array(q_ids_np),
-        mx.array(q_probs_np),
-        (p_ids_full, bad_vals, p_probs_full, reach_ok),
-        (k, 1.0, True),
-        sampler,
-        mx.zeros((drafts_n,), dtype=mx.float32),
-        mx.array([0.2], dtype=mx.float32),
-        vocab_size=vocab,
-        use_metal=False,
-    )
-    assert res_bad is not None
-    mx.eval(res_bad[2])
-    assert bool(res_bad[2].item()) is False
-
-
 # ---------------------------------------------------------------------------
 # Lever 6: Shared-cost causal DFlash2 verify depth controller (M = 4..12)
 # ---------------------------------------------------------------------------
@@ -1136,26 +1004,6 @@ def run_gpu_verify() -> dict[str, object]:
                 moe_errs[f"b{bits}_{dt}"] = err
         results["moe_a8_max_err_vs_oracle"] = moe_errs
 
-    # Metal batched_sparse_accept parity vs pure-MLX path.
-    rng = np.random.default_rng(7)
-    d_n, w_n = 7, 20
-    ids = np.tile(np.arange(w_n, dtype=np.int32)[None, :], (d_n + 1, 1))
-    pr = rng.uniform(0.01, 1.0, size=(d_n + 1, w_n)).astype(np.float32)
-    pr /= pr.sum(axis=-1, keepdims=True)
-    qr = rng.uniform(0.01, 1.0, size=(d_n, w_n)).astype(np.float32)
-    qr /= qr.sum(axis=-1, keepdims=True)
-    d_ids = mx.array(rng.integers(0, w_n, size=(d_n,), dtype=np.int32))
-    ua = mx.array(rng.random(d_n).astype(np.float32))
-    us = mx.array(rng.random(1).astype(np.float32))
-    dm, am = batched_stochastic_accept(
-        d_ids, mx.array(ids[:d_n]), mx.array(qr), mx.array(ids), mx.array(pr), ua, us, use_metal=True
-    )
-    dc, ac = batched_stochastic_accept(
-        d_ids, mx.array(ids[:d_n]), mx.array(qr), mx.array(ids), mx.array(pr), ua, us, use_metal=False
-    )
-    mx.eval(dm, am, dc, ac)
-    assert dm.tolist() == dc.tolist(), (dm.tolist(), dc.tolist())
-    results["batched_sparse_accept_match"] = True
     return results
 
 

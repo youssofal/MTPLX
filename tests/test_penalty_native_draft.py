@@ -22,10 +22,10 @@ mx = pytest.importorskip("mlx.core")
 from mtplx import generation as gen  # noqa: E402
 from mtplx import qwen4_draft_device_chain as chain  # noqa: E402
 from mtplx.block_draft import serve_loop as bd_serve  # noqa: E402
-from mtplx.block_draft.chain import Sampler  # noqa: E402
 from mtplx.block_draft.model import BlockProposal  # noqa: E402
 from mtplx.block_draft.spec import ProposalHead  # noqa: E402
 from mtplx.fast_sampling import apply_penalties_mlx  # noqa: E402
+from mtplx.kernels import sampler_law  # noqa: E402
 from mtplx.sampling import SamplerConfig, apply_penalties, distribution_from_logits  # noqa: E402
 from tests.tiny_mtpk import tiny_mtpk_runtime  # noqa: E402
 
@@ -428,9 +428,6 @@ def _make_stub_block_drafter(draft_logits_row: tuple[float, ...], *, block_size:
         def __init__(self, target_row: tuple[float, ...]):
             self._row = mx.array(target_row, dtype=mx.float32)
 
-        def _resolve_read_plan(self, _sampler):
-            return None
-
         def prefill(self, prompt_ids, **_kw):
             self.length = len(prompt_ids)
             return self._row, mx.zeros((len(prompt_ids), 2), dtype=mx.float32)
@@ -557,38 +554,27 @@ def test_dflash2_sampled_penalties_output_law_matches_penalized_target(monkeypat
     assert stat_unpen > 10 * dof_unpen, (stat_unpen, dof_unpen)
 
 
+def _accept(block, q_ids, q_probs, logits, rng, *, sampler, committed):
+    # One round's check outside its compiled step, as the loop calls it.
+    return bd_serve._accept_rows(
+        block, q_ids, q_probs, logits, sampler_law.laws([sampler]),
+        sampler_law.Shape(sampler, [], int(logits.shape[-1])).told(committed), rng)
+
+
 def test_dflash2_fused_round_3d_logits_penalized_accept() -> None:
     # Exercises the 3D (1, width, vocab) logits shape returned by fused_round_sampled
     # for both top_k=0 and top_k>0 paths.
-    from mtplx.sampling import SparseDistribution
-
     row = mx.array(_E2E_ROW, dtype=mx.float32)
     logits_3d = mx.broadcast_to(row[None, None, :], (1, 4, 4))
-    q_row = SparseDistribution(np.arange(4, dtype=np.int64), np.array([0.1, 0.5, 0.3, 0.1]), 4)
-    q_rows = [q_row, q_row, q_row]
+    q_ids = mx.broadcast_to(mx.arange(4)[None], (3, 4))
+    q_probs = mx.broadcast_to(mx.array([0.1, 0.5, 0.3, 0.1])[None], (3, 4))
     # Greedy with token 1 already emitted: presence=0.5 moves argmax from 1 (1.0-0.5=0.5) to 2 (0.75).
-    out_g = bd_serve._accept_verify_step_penalized(
-        [1, 1, 1],
-        q_rows,
-        logits_3d,
-        Sampler(temperature=0.0, top_p=1.0, top_k=20),
-        np.random.default_rng(0),
-        committed_tokens=[1],
-        presence_penalty=0.5,
-        frequency_penalty=0.0,
-    )
+    out_g = _accept([1, 1, 1, 1], q_ids, q_probs, logits_3d, np.random.default_rng(0), committed=[1],
+                    sampler=SamplerConfig(temperature=0.0, top_p=1.0, top_k=20, presence_penalty=0.5))
     assert out_g.accepted == 0 and out_g.next_token == 2
     # Sampled top_k=0 path runs cleanly without error.
-    out_s = bd_serve._accept_verify_step_penalized(
-        [2, 3, 0],
-        q_rows,
-        logits_3d,
-        Sampler(temperature=0.8, top_p=1.0, top_k=0),
-        np.random.default_rng(7),
-        committed_tokens=[1],
-        presence_penalty=1.5,
-        frequency_penalty=0.25,
-    )
+    out_s = _accept([1, 2, 3, 0], q_ids, q_probs, logits_3d, np.random.default_rng(7), committed=[1],
+                    sampler=SamplerConfig(temperature=0.8, top_p=1.0, top_k=0, presence_penalty=1.5, frequency_penalty=0.25))
     assert 0 <= out_s.accepted <= 3 and 0 <= out_s.next_token < 4
 
 
@@ -597,11 +583,12 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
     must widen raw BF16/FP16 logits to FP32/FP64 before subtracting penalties
     and any steering overlay, matching serial AR and MTP support bit-for-bit."""
     from mtplx import block_draft
-    from mtplx.sampling import SparseDistribution, distribution_from_logits
+    from mtplx.sampling import distribution_from_logits
     from mtplx.server.openai import _generation_params
     from tests.test_penalty_request_wiring import _params_state
     from tests.tiny_mtpk import tiny_mtpk_runtime
 
+    one_word, certain = mx.array([[0]]), mx.array([[1.0]])  # a draft nothing was drawn for
     cases = [
         (mx.bfloat16, 14.9375, 0.1, 1.0),
         (mx.float16, 14.7578125, 0.3, 0.9498929463217098),
@@ -625,36 +612,24 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
             serial_dist = gen._distribution_from_mlx_logits(row, cfg, token_counts={0: 1}).to_dense()
             assert abs(float(serial_dist[0]) - expected_p0) <= 1e-8
 
-            # Verify both 2D and 3D logits in _accept_verify_step_penalized match serial P(0) and support.
+            # The check's own row is the serial distribution, in 32 bits, and keeps the same words. Both
+            # shapes of a round's scores are read.
+            law = sampler_law.laws([cfg])
+            shape = sampler_law.Shape(cfg, [], 4).told([0])
+            check = np.asarray(sampler_law.probabilities(mx.stack([row, row]), mx.array([[0, 0]]), law, shape))
+            assert np.abs(check[0] - serial_dist).max() <= 1e-6
+            assert ((check[0] > 0) == (serial_dist > 0)).all()
             for logits in (mx.stack([row, row]), mx.stack([row, row])[None]):
-                result = bd_serve._accept_verify_step_penalized(
-                    [0],
-                    [SparseDistribution.one_hot(0, 4)],
-                    logits,
-                    bd_serve._to_sampler(cfg),
-                    np.random.default_rng(0),
-                    committed_tokens=[0],
-                    presence_penalty=pp,
-                    frequency_penalty=fp,
-                )
-                assert abs(result.accept_probabilities[0] - float(serial_dist[0])) <= 1e-12
-                if expected_p0 == 1.0:
-                    assert result.accept_probabilities[0] == 1.0
+                stood = [_accept([0, 0], one_word, certain, logits, np.random.default_rng(seed),
+                                 sampler=cfg, committed=[0]).accepted for seed in range(120)]
+                assert set(stood) == ({1} if expected_p0 == 1.0 else {0, 1})
 
             # Bonus row (position after accepted draft 0) must also apply penalties after widening.
             lead_row = mx.array((20.0, -5.0, -5.0, -5.0), dtype=dt)
             bonus_logits = mx.stack([lead_row, row])
             bonus_seen = {
-                bd_serve._accept_verify_step_penalized(
-                    [0],
-                    [SparseDistribution.one_hot(0, 4)],
-                    bonus_logits,
-                    bd_serve._to_sampler(cfg),
-                    np.random.default_rng(seed),
-                    committed_tokens=[],
-                    presence_penalty=pp,
-                    frequency_penalty=fp,
-                ).next_token
+                _accept([1, 0], one_word, certain, bonus_logits, np.random.default_rng(seed),
+                        sampler=cfg, committed=[]).next_token
                 for seed in range(120)
             }
             if expected_p0 == 1.0:
@@ -675,16 +650,7 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
                 )
                 assert np.allclose(serial_steered.to_dense(), want_steered, atol=1e-12, rtol=0.0)
                 steered_seen = {
-                    bd_serve._sample_single_row(
-                        row,
-                        bd_serve._to_sampler(cfg),
-                        np.random.default_rng(seed),
-                        penalty_overlay=overlay,
-                        token_counts={0: 1},
-                        presence_penalty=pp,
-                        frequency_penalty=fp,
-                    )
-                    for seed in range(120)
+                    bd_serve._draw_word(row, law, shape, np.random.default_rng(seed), overlay) for seed in range(120)
                 }
                 if expected_p0 == 1.0:
                     assert steered_seen == {0}
@@ -728,10 +694,18 @@ def test_a_penalized_check_reads_no_full_row_on_the_cpu(monkeypatch, top_k: int)
     # check and its bonus word used to copy three full rows into NumPy, and no
     # fallback counter showed it.
     from mtplx import sampling
-    from mtplx.sampling import SparseDistribution
 
     def no_full_rows(logits, *args, **kwargs):
         raise AssertionError(f"a row of {len(logits)} scores was sampled on the CPU")
+
+    class NoRows:  # NumPy sees nothing larger than a decision
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        @staticmethod
+        def asarray(value, *args, **kwargs):
+            assert np.size(value) < 100, f"{np.size(value)} numbers were copied to the CPU"
+            return np.asarray(value, *args, **kwargs)
 
     monkeypatch.setattr(sampling, "softmax", no_full_rows)
     monkeypatch.setattr(gen, "dense_distribution_from_logits", no_full_rows)
@@ -739,16 +713,13 @@ def test_a_penalized_check_reads_no_full_row_on_the_cpu(monkeypatch, top_k: int)
     row = mx.full((vocab,), -12.0, dtype=mx.bfloat16)
     row[0], row[1] = 0.0, -3.0
     before = gen.host_dense_distribution_fallback_count()
-    out = bd_serve._accept_verify_step_penalized(
-        [0, 0],
-        [SparseDistribution.one_hot(0, vocab)] * 2,
-        mx.stack([row] * 3),
-        Sampler(temperature=1.0, top_p=1.0, top_k=top_k, min_p=0.005),
-        np.random.default_rng(7),
-        committed_tokens=[0],
-        presence_penalty=0.1,
-        frequency_penalty=0.0,
-    )
-    want = 1.0 / (1.0 + np.exp(-3.0 + 0.1))
-    np.testing.assert_allclose(out.accept_probabilities, [want] * len(out.accept_probabilities), rtol=1e-6)
+    sampler = SamplerConfig(temperature=1.0, top_p=1.0, top_k=top_k, min_p=0.005, presence_penalty=0.1)
+    law, shape = sampler_law.laws([sampler]), sampler_law.Shape(sampler, [], vocab).told([0])
+    rows, rng = mx.stack([row] * 3), np.random.default_rng(7)
+    monkeypatch.setattr(bd_serve, "np", NoRows())
+    seen = [bd_serve._accept_rows([0, 0, 0], mx.array([[0], [0]]), mx.ones((2, 1)), rows, law, shape, rng) for _ in range(300)]
     assert gen.host_dense_distribution_fallback_count() == before
+    want = 1.0 / (1.0 + np.exp(-3.0 + 0.1))  # each draft stands with this chance
+    both = sum(out.accepted == 2 for out in seen) / len(seen)
+    assert abs(both - want**2) < 4 * (want**2 * (1 - want**2) / len(seen)) ** 0.5
+    assert {out.next_token for out in seen} <= {0, 1}

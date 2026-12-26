@@ -1585,8 +1585,6 @@ def smode_env_stamp(
     else:
         # Skipping prefill capture starved the block-drafter context ring (-17.8% decode at 11.4K).
         stamp["MTPLX_BLOCK_DRAFTER_PREFILL_CAPTURE_SKIP"] = "0"
-    if not _env_explicit_off(source, "MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"):
-        stamp["MTPLX_BLOCK_DRAFTER_BATCHED_ACCEPT"] = "1"
     if (
         fam in {"qwen4_moe", "qwen4_moe_text", "qwen3_8"}
         and not str(source.get("MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES") or "").strip()

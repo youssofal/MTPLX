@@ -2281,14 +2281,13 @@ class FastBlockDrafterRuntime:
         width: int,
         ring_dtype: mx.Dtype,
         block_size_override: int | None = None,
-        sampler_params_len: int = 3,
         output_drafts: int | None = None,
     ):
         p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
         out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         layer_caps = self._normalize_ring_caps(ring_cap)
         cap_key = self._ring_cap_key(layer_caps)
-        mode_tag = "g" if greedy else ("s4" if int(sampler_params_len) >= 4 else "s")
+        mode_tag = "g" if greedy else "s"
         key = (mode_tag, int(observe_rows), cap_key, int(width), str(ring_dtype), p_block, out_d)
         fn = self._obs_propose_chain_fns.get(key)
         if fn is None:
@@ -2415,14 +2414,13 @@ class FastBlockDrafterRuntime:
         ring_dtype: mx.Dtype,
         compiled: bool,
         block_size_override: int | None = None,
-        sampler_params_len: int = 3,
         output_drafts: int | None = None,
     ):
         p_block = int(self.spec.block_size if block_size_override is None else block_size_override)
         out_d = p_block - 1 if output_drafts is None else int(output_drafts)
         layer_caps = self._normalize_ring_caps(ring_cap)
         cap_key = self._ring_cap_key(layer_caps)
-        mode_tag = "g" if greedy else ("s4" if int(sampler_params_len) >= 4 else "s")
+        mode_tag = "g" if greedy else "s"
         key = (mode_tag, cap_key, int(width), str(ring_dtype), bool(compiled), p_block, out_d)
         fn = self._propose_chain_fns.get(key)
         if fn is None:
@@ -2481,7 +2479,6 @@ class FastBlockDrafterRuntime:
         if greedy:
             inputs = [anchor_id_arr, pos_arr, ring_start_arr, ring_end_arr, *flat_kv]
             prefix_count = 4
-            sp_len = 0
         else:
             assert uniforms is not None and sampler_params is not None
             dirty.append(uniforms)
@@ -2495,7 +2492,6 @@ class FastBlockDrafterRuntime:
                 *flat_kv,
             ]
             prefix_count = 6
-            sp_len = int(sampler_params.shape[0])
 
         can_native = (
             self._native_enabled
@@ -2505,7 +2501,7 @@ class FastBlockDrafterRuntime:
             and not self._site.declined()
         )
         cap_key = self._ring_cap_key(ring.layer_capacities)
-        mode_tag = "prop_g" if greedy else ("prop_s4" if sp_len >= 4 else "prop_s")
+        mode_tag = "prop_g" if greedy else "prop_s"
         geometry = (
             mode_tag,
             cap_key,
@@ -2562,7 +2558,6 @@ class FastBlockDrafterRuntime:
                 ring_dtype=ring.dtype,
                 compiled=True,
                 block_size_override=p_block,
-                sampler_params_len=sp_len,
                 output_drafts=out_d,
             )
             try:
@@ -2582,7 +2577,6 @@ class FastBlockDrafterRuntime:
                 ring_dtype=ring.dtype,
                 compiled=False,
                 block_size_override=p_block,
-                sampler_params_len=sp_len,
                 output_drafts=out_d,
             )
             outputs = fn(*inputs)
@@ -2726,8 +2720,7 @@ class FastBlockDrafterRuntime:
             and not self._site.declined()
         )
         cap_key = self._ring_cap_key(ring.layer_capacities)
-        sp_len = 0 if (greedy or sampler_params is None) else int(sampler_params.shape[0])
-        mode_tag = "obs_prop_g" if greedy else ("obs_prop_s4" if sp_len >= 4 else "obs_prop_s")
+        mode_tag = "obs_prop_g" if greedy else "obs_prop_s"
         geometry = (
             mode_tag,
             cap_key,
@@ -2792,7 +2785,6 @@ class FastBlockDrafterRuntime:
                     width=width,
                     ring_dtype=ring.dtype,
                     block_size_override=p_block,
-                    sampler_params_len=sp_len,
                     output_drafts=out_d,
                 )
                 try:

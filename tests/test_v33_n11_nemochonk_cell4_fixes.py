@@ -10,9 +10,9 @@ Covers all four Cell 4 P0 fixes without touching the GPU:
    multi-step rollout, rollback, bucket growth, mock `ReplaySite` settle, and
    Class-B lossless draft shortlist opt-in/opt-out.
 3. DFlash2 exact post-RMSNorm `block_readout`/`readout_norm` tap extraction
-   matching both on-disk DFlash2 `config.json` files, refactored low-DRAM
-   `_nemochonk_on_device_accept` exactness across `drafts=0..15`, and
-   `ReplaySite` recording buffer retention for GDP `ssm_state` + `conv_state`.
+   matching both on-disk DFlash2 `config.json` files, exactness of the round's
+   draw (`sampler_law.accept`) across `drafts=0..15`, and `ReplaySite` recording
+   buffer retention for GDP `ssm_state` + `conv_state`.
 4. Zero-copy 6-in-1 / 4+2 GDP packing, 3-in-1 DSA QKV packing, fused
    `wide_residual_write_read_norm` parity, MXFP8/clamped_relu2/router-f32 hook
    dispatch, and Metal kernel routing thresholds (`T<=32, P<=320` paired MoE,
@@ -36,12 +36,9 @@ from mlx.utils import tree_flatten, tree_unflatten
 from mtplx import nemochonk_draft_program as ncd
 from mtplx import profiles
 from mtplx.block_draft.chain import Sampler
-from mtplx.block_draft.serve_loop import (
-    BlockDraftTargetAdapter,
-    _nemochonk_on_device_accept,
-)
+from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
 from mtplx.block_draft.spec import SUPPORTED_TAP_MODES, spec_from_config
-from mtplx.kernels import nemochonk_dsa, nemochonk_lm_head, nemochonk_moe
+from mtplx.kernels import nemochonk_dsa, nemochonk_lm_head, nemochonk_moe, sampler_law
 from mtplx.kernels.nemochonk_lm_head import exact_speculative_verify_probs
 from mtplx.models.nemochonk import (
     DraftShortlistLMHead,
@@ -533,7 +530,7 @@ def test_dflash2_real_configs_and_post_rmsnorm_block_readout_taps() -> None:
             assert diff_vs_unnormed > 0.1, f"block {bi} tap suspiciously close to un-normed read"
 
 
-def test_nemochonk_on_device_accept_exact_parity_across_draft_widths() -> None:
+def test_the_round_s_draw_matches_the_verify_reference_across_draft_widths() -> None:
     rng = np.random.default_rng(202612)
     V = 64
     W = 8
@@ -546,12 +543,8 @@ def test_nemochonk_on_device_accept_exact_parity_across_draft_widths() -> None:
             Sampler(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005),
             Sampler(temperature=0.8, top_p=0.9, top_k=0, min_p=0.01),
         ):
-            if drafts == 0:
-                draft_ids = mx.zeros((0,), dtype=mx.int32)
-                q_ids = mx.zeros((0, W), dtype=mx.int32)
-                q_probs = mx.zeros((0, W), dtype=mx.float32)
-                u_acc = mx.zeros((0,), dtype=mx.float32)
-            else:
+            draft_ids, q_ids, q_probs, u_acc = mx.zeros((0,), dtype=mx.int32), None, None, None
+            if drafts > 0:
                 q_ids_np = np.zeros((drafts, W), dtype=np.int32)
                 q_probs_np = np.zeros((drafts, W), dtype=np.float32)
                 d_ids_np = np.zeros((drafts,), dtype=np.int32)
@@ -568,13 +561,17 @@ def test_nemochonk_on_device_accept_exact_parity_across_draft_widths() -> None:
                 u_acc = mx.array(rng.uniform(0.0, 1.0, size=(drafts,)), dtype=mx.float32)
             u_res = mx.array([float(rng.uniform(0.0, 1.0))], dtype=mx.float32)
 
-            dec_mx, alpha_mx, ok_mx = _nemochonk_on_device_accept(
-                logits_mx, draft_ids, q_ids, q_probs, sampler, u_acc, u_res
+            dec_mx, sound = sampler_law.accept(
+                logits_mx,
+                mx.concatenate([mx.zeros((1,), dtype=mx.int32), draft_ids])[None],
+                *((q_ids[None], q_probs[None]) if drafts else (None, None)),
+                sampler_law.laws([sampler]),
+                mx.zeros((1, 2, V)),
+                u_acc[None] if drafts else None,
+                u_res[None],
             )
-            mx.eval(dec_mx, alpha_mx, ok_mx)
-            assert bool(ok_mx.item()) is True
-            accepted = int(dec_mx[0].item())
-            next_tok = int(dec_mx[1].item())
+            assert sound.tolist() == [1]
+            accepted, next_tok = dec_mx[0].tolist()
             assert 0 <= accepted <= drafts
             assert 0 <= next_tok < V
 
@@ -596,17 +593,14 @@ def test_nemochonk_on_device_accept_exact_parity_across_draft_widths() -> None:
                 q_np = np.array(q_full)
                 d_np = np.array(draft_ids)
                 u_np = np.array(u_acc)
-                exp_alphas = []
                 exp_acc = drafts
                 for r in range(drafts):
                     t = int(d_np[r])
                     qv = float(q_np[r, t])
                     pv = float(p_np[r, t])
                     al = min(1.0, pv / qv) if qv > 0.0 else 0.0
-                    exp_alphas.append(al)
                     if exp_acc == drafts and float(u_np[r]) >= al:
                         exp_acc = r
-                np.testing.assert_allclose(np.array(alpha_mx), np.array(exp_alphas), atol=1e-5, rtol=1e-5)
                 assert accepted == exp_acc
                 if accepted < drafts:
                     cdf = np.cumsum(np.array(res_full[accepted]))

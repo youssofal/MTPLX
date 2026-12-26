@@ -925,9 +925,6 @@ def test_generate_block_draft_warm_turn_seeds_w4_and_cancels_ple_on_error(
             logits[2] = 20.0
             return mx.array(logits), mx.zeros((64, spec.hidden_size), dtype=mx.float32)
 
-        def _resolve_read_plan(self, sampler: Any):
-            return (20, 0.95, True)
-
         def prefetch_ple_anchor(self, anchor: int) -> int:
             events.append(f"anchor:{anchor}")
             return 4

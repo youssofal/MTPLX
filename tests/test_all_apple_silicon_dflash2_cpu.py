@@ -107,9 +107,6 @@ def _make_fake_widened_causal_harness(
             self.fused_round_compiled_rounds = 0
             self.commit_s = 0.0
 
-        def _resolve_read_plan(self, _sampler: Any) -> None:
-            return None
-
         def prefill(self, prompt_ids: list[int], **_kw: Any) -> tuple[mx.array, mx.array]:
             self.length = len(prompt_ids)
             logits = mx.zeros((vocab,), dtype=mx.float32)

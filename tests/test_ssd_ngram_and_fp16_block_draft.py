@@ -1736,16 +1736,14 @@ def test_fast_gather_strict_revision_check_rejects_invalidated_file_on_all_hot_h
     assert np.array_equal(first["weight"], hot_non_strict["weight"])
 
 
-def test_compiled_programs_and_pins_bounded_across_eight_distinct_temperatures(
+def test_eight_temperatures_run_the_same_two_programs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Sweeping 8 distinct sampling temperatures must bound compiled-program caches
-    (<=4 entries each) and keep drafter_rt._extra_pins constant (zero pin leak)."""
-    from mtplx.block_draft.serve_loop import (
-        _MAX_COMPILED_PROGRAMS,
-        _MAX_ROUND_PROGRAMS,
-    )
+    """The temperature is an input of the check and of the one-step round: another one builds no
+    program and keeps drafter_rt._extra_pins constant (zero pin leak)."""
+    from mtplx.block_draft.chain import Sampler
+    from mtplx.kernels import sampler_law
 
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
     rt = _build_widened_qwen4_runtime(tmp_path, seed=9301, dtype=mx.bfloat16)
@@ -1771,35 +1769,36 @@ def test_compiled_programs_and_pins_bounded_across_eight_distinct_temperatures(
         tap_layers=drafter_rt.spec.tap_layers,
         block_size=drafter_rt.spec.block_size,
     )
-    adapter.prefill([2, 5, 9, 14, 21, 27], tail=4, reserve_tokens=32)
 
     pin_counts: list[int] = []
     temps = [0.1, 0.2, 0.35, 0.5, 0.6, 0.7, 0.85, 1.0]
+    vocab = int(adapter.prefill([2, 5, 9, 14, 21, 27], tail=4, reserve_tokens=32)[0].shape[-1])
     for temp in temps:
-        read_plan = (16, float(temp), True)
+        sampler = Sampler(temperature=temp, top_p=0.95, top_k=16)
         adapter._get_compiled_fused_round_sampled_program(
             drafter_rt=drafter_rt,
             verify_width=4,
             ring_cap=16,
             cand_width=16,
             ring_dtype=mx.bfloat16,
-            read_plan=read_plan,
             smode_tag="lossless",
         )
-        adapter._get_compiled_verify_program(
-            width=4,
-            use_aux=False,
-            use_rope_delta=False,
-            use_deferred_gdn=adapter._deferred_gdn_enabled,
-            read_plan=read_plan,
-            exact_flag=False,
-            row_stable_flag=False,
-            smode_tag="lossless",
+        step = adapter.verify(
+            [3, 7, 11, 15],
+            sampler=sampler,
+            committed_tokens=6,
+            q_ids=mx.array([[7] * 16, [11] * 16, [15] * 16]),
+            q_probs=mx.full((3, 16), 1 / 16),
+            u_accept=mx.zeros((3,)),
+            u_sample=mx.array([0.5]),
+            law=sampler_law.laws([sampler]),
+            shape=sampler_law.Shape(sampler, [], vocab).told([3]),
         )
+        assert step.route == "compiled" and step.fused_accept_ok.tolist() == [1]
+        adapter.commit(1, committed_tokens=6)
         pin_counts.append(len(drafter_rt._extra_pins))
 
-    assert len(adapter._round_programs) <= _MAX_ROUND_PROGRAMS
-    assert len(adapter._compiled_programs) <= _MAX_COMPILED_PROGRAMS
+    assert (len(adapter._round_programs), len(adapter._compiled_programs)) == (1, 1)
     # Geometry-dependent pins are shared across all 8 temperatures: zero growth after temp #1!
     assert pin_counts[0] > 0
     assert all(c == pin_counts[0] for c in pin_counts), f"pin count grew across temps: {pin_counts}"

@@ -512,8 +512,10 @@ _SAMPLED_CHAIN_WALK_SRC = r"""
         block_ids[0] = anchor_id[0];
     }
     const float inv_temp = sampler_params[0];
-    const float top_p = sampler_params[1];
-    const bool do_nucleus = (sampler_params[2] > 0.5f) && (top_p > 0.0f) && (top_p < 1.0f);
+    const bool do_nucleus = (sampler_params[2] > 0.5f) && (sampler_params[1] > 0.0f) && (sampler_params[1] < 1.0f);
+    const float top_p = do_nucleus ? sampler_params[1] : INFINITY;
+    const float min_p = sampler_params[3];
+    const float top_k = sampler_params[4] > 0.0f ? sampler_params[4] : INFINITY;
 
     int sender = 0;
     for (int r = 0; r < DRAFTS; ++r) {
@@ -548,7 +550,7 @@ _SAMPLED_CHAIN_WALK_SRC = r"""
 
         int pick = 0;
         if (lane == 0u) {
-            if (do_nucleus) {
+            if (do_nucleus || top_k < float(WIDTH)) {
                 for (int i = 0; i < WIDTH; ++i) {
                     s_ord[i] = i;
                 }
@@ -567,7 +569,7 @@ _SAMPLED_CHAIN_WALK_SRC = r"""
                 for (int i = 0; i < WIDTH; ++i) {
                     const int idx = s_ord[i];
                     const float pw = s_p[idx];
-                    if (i == 0 || cum_before < top_p) {
+                    if (i == 0 || (cum_before < top_p && float(i) < top_k)) {
                         kept_sum += pw;
                     } else {
                         s_p[idx] = 0.0f;
@@ -581,29 +583,26 @@ _SAMPLED_CHAIN_WALK_SRC = r"""
                     }
                 }
             }
-            if (HAS_MIN_P != 0) {
-                const float min_p = sampler_params[3];
-                if (min_p > 0.0f) {
-                    float max_p = 0.0f;
-                    for (int i = 0; i < WIDTH; ++i) {
-                        if (s_p[i] > max_p) {
-                            max_p = s_p[i];
-                        }
+            if (min_p > 0.0f) {
+                float max_p = 0.0f;
+                for (int i = 0; i < WIDTH; ++i) {
+                    if (s_p[i] > max_p) {
+                        max_p = s_p[i];
                     }
-                    const float thresh = min_p * max_p;
-                    float kept_sum = 0.0f;
-                    for (int i = 0; i < WIDTH; ++i) {
-                        if (s_p[i] >= thresh) {
-                            kept_sum += s_p[i];
-                        } else {
-                            s_p[i] = 0.0f;
-                        }
+                }
+                const float thresh = min_p * max_p;
+                float kept_sum = 0.0f;
+                for (int i = 0; i < WIDTH; ++i) {
+                    if (s_p[i] >= thresh) {
+                        kept_sum += s_p[i];
+                    } else {
+                        s_p[i] = 0.0f;
                     }
-                    if (kept_sum > 0.0f && metal::isfinite(kept_sum)) {
-                        const float inv_k = 1.0f / kept_sum;
-                        for (int i = 0; i < WIDTH; ++i) {
-                            s_p[i] *= inv_k;
-                        }
+                }
+                if (kept_sum > 0.0f && metal::isfinite(kept_sum)) {
+                    const float inv_k = 1.0f / kept_sum;
+                    for (int i = 0; i < WIDTH; ++i) {
+                        s_p[i] *= inv_k;
                     }
                 }
             }
@@ -2562,10 +2561,11 @@ def _sampled_chain_walk_mlx(
     drafts = int(candidate_ids.shape[0])
     width = int(candidate_ids.shape[1])
     inv_temp = sampler_params[0]
-    top_p = sampler_params[1]
-    do_nucleus = (sampler_params[2] > 0.5) & (top_p > 0.0) & (top_p < 1.0)
-    has_min_p = int(sampler_params.shape[0]) >= 4
-    min_p = sampler_params[3] if has_min_p else mx.array(0.0, dtype=mx.float32)
+    do_nucleus = (sampler_params[2] > 0.5) & (sampler_params[1] > 0.0) & (sampler_params[1] < 1.0)
+    top_p = mx.where(do_nucleus, sampler_params[1], mx.array(mx.inf))
+    min_p = sampler_params[3]
+    top_k = mx.where(sampler_params[4] > 0.0, sampler_params[4], mx.array(mx.inf))
+    cut = do_nucleus | (top_k < width)
 
     idx_arange = mx.arange(width, dtype=mx.int32)
     zero_f32 = mx.array(0.0, dtype=mx.float32)
@@ -2596,7 +2596,7 @@ def _sampled_chain_walk_mlx(
         order = mx.argsort(-probs)
         sorted_p = probs[order]
         cum_before = mx.cumsum(sorted_p) - sorted_p
-        keep_sorted = (idx_arange == 0) | (cum_before < top_p)
+        keep_sorted = (idx_arange == 0) | ((cum_before < top_p) & (idx_arange < top_k))
         kept_sorted = mx.where(keep_sorted, sorted_p, zero_f32)
         kept_sum = mx.sum(kept_sorted)
         norm_sorted = mx.where(
@@ -2606,19 +2606,17 @@ def _sampled_chain_walk_mlx(
         )
         inv_order = mx.argsort(order)
         nuc_probs = norm_sorted[inv_order]
-        probs = mx.where(do_nucleus, nuc_probs, probs)
+        probs = mx.where(cut, nuc_probs, probs)
 
-        if has_min_p:
-            do_min_p = min_p > 0.0
-            thresh = min_p * mx.max(probs)
-            mp_kept = mx.where(probs >= thresh, probs, zero_f32)
-            mp_sum = mx.sum(mp_kept)
-            mp_probs = mx.where(
-                (mp_sum > 0.0) & mx.isfinite(mp_sum),
-                mp_kept / mx.maximum(mp_sum, eps_f32),
-                probs,
-            )
-            probs = mx.where(do_min_p, mp_probs, probs)
+        thresh = min_p * mx.max(probs)
+        mp_kept = mx.where(probs >= thresh, probs, zero_f32)
+        mp_sum = mx.sum(mp_kept)
+        mp_probs = mx.where(
+            (mp_sum > 0.0) & mx.isfinite(mp_sum),
+            mp_kept / mx.maximum(mp_sum, eps_f32),
+            probs,
+        )
+        probs = mx.where(min_p > 0.0, mp_probs, probs)
 
         u = uniforms[r]
         nz = probs > 0.0
@@ -2676,8 +2674,9 @@ def sampled_chain_walk(
     """Single-launch 32-thread sampled transition chain walk for on-device rounds.
 
     Returns ``(block_ids [1, D+1] int32, q_probs [D, W] float32)`` matching Python
-    ``draft_chain`` semantics for ``WIDTH <= 64`` (including optional 4th-element
-    ``min_p`` filtering). Falls back to trace-safe pure MLX on CPU.
+    ``draft_chain`` semantics for ``WIDTH <= 64``. ``sampler_params`` are the five numbers of
+    ``chain.draft_params``; no setting needs another program. Falls back to trace-safe pure
+    MLX on CPU.
     """
 
     drafts = int(candidate_ids.shape[0])
@@ -2693,14 +2692,12 @@ def sampled_chain_walk(
         return _sampled_chain_walk_mlx(
             a_in, c_in, t_in, u_in, p_in, independent=independent
         )
-    has_min_p = 1 if int(p_in.shape[0]) >= 4 else 0
     block_ids, q_probs = _sampled_chain_walk_kernel()(
         inputs=[a_in, c_in, t_in, u_in, p_in],
         template=[
             ("DRAFTS", drafts),
             ("WIDTH", width),
             ("INDEPENDENT", 1 if independent else 0),
-            ("HAS_MIN_P", has_min_p),
         ],
         grid=(32, 1, 1),
         threadgroup=(32, 1, 1),
@@ -2708,179 +2705,6 @@ def sampled_chain_walk(
         output_dtypes=[mx.int32, mx.float32],
     )
     return block_ids, q_probs
-
-
-_BATCHED_SPARSE_ACCEPT_SRC = r"""
-    // Single-simdgroup (32 threads <= 704 M1 ceiling) batched speculative
-    // rejection sampler over sparse filtered top-k distributions.
-    // Inputs:
-    //   draft_ids [D]          int32
-    //   q_ids     [D, W_Q]     int32
-    //   q_probs   [D, W_Q]     float32
-    //   p_ids     [D + 1, W_P] int32
-    //   p_probs   [D + 1, W_P] float32 (already temperature/top-p/top-k filtered)
-    //   u_accept  [D]          float32
-    //   u_sample  [1]          float32
-    // Outputs:
-    //   decision     [2] int32   (accepted, next_token)
-    //   accept_probs [D] float32 (min(1, p/q) per draft row)
-    const uint lane = thread_index_in_simdgroup;
-    int accepted = int(DRAFTS);
-    bool rejected_yet = false;
-
-    for (uint r = 0u; r < uint(DRAFTS); ++r) {
-        const int tok = draft_ids[r];
-        float p_local = 0.0f;
-        for (uint j = lane; j < uint(W_P); j += 32u) {
-            const uint off = r * uint(W_P) + j;
-            if (p_ids[off] == tok) {
-                p_local += p_probs[off];
-            }
-        }
-        float q_local = 0.0f;
-        for (uint j = lane; j < uint(W_Q); j += 32u) {
-            const uint off = r * uint(W_Q) + j;
-            if (q_ids[off] == tok) {
-                q_local += q_probs[off];
-            }
-        }
-        const float pt = simd_sum(p_local);
-        const float qt = simd_sum(q_local);
-        float alpha = 0.0f;
-        if (qt > 0.0f) {
-            alpha = min(1.0f, pt / qt);
-        } else if (pt > 0.0f) {
-            alpha = 1.0f;
-        }
-        if (lane == 0u) {
-            accept_probs[r] = alpha;
-        }
-        if (!rejected_yet && u_accept[r] >= alpha) {
-            accepted = int(r);
-            rejected_yet = true;
-        }
-    }
-
-    // Build replacement residual max(p - q, 0) (or bonus row p[D]) on lane 0..31.
-    threadgroup float tg_w[W_P];
-    threadgroup int tg_id[W_P];
-    const uint row = uint(accepted);
-    float w_sum_local = 0.0f;
-    for (uint j = lane; j < uint(W_P); j += 32u) {
-        const uint poff = row * uint(W_P) + j;
-        const int tid_v = p_ids[poff];
-        const float pv = p_probs[poff];
-        tg_id[j] = tid_v;
-        float wv = pv;
-        if (accepted < int(DRAFTS) && pv > 0.0f) {
-            float qv = 0.0f;
-            const uint qbase = row * uint(W_Q);
-            for (uint qi = 0u; qi < uint(W_Q); ++qi) {
-                if (q_ids[qbase + qi] == tid_v) {
-                    qv += q_probs[qbase + qi];
-                }
-            }
-            wv = max(pv - qv, 0.0f);
-        }
-        tg_w[j] = wv;
-        w_sum_local += wv;
-    }
-    const float w_sum = simd_sum(w_sum_local);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (lane == 0u) {
-        const float u = u_sample[0];
-        float total = w_sum;
-        const bool use_raw_p = (accepted < int(DRAFTS)) && !(total > 0.0f);
-        if (use_raw_p) {
-            total = 0.0f;
-            for (uint j = 0u; j < uint(W_P); ++j) {
-                const float pv = p_probs[row * uint(W_P) + j];
-                tg_w[j] = pv;
-                total += pv;
-            }
-        }
-        const float inv = (total > 0.0f) ? (1.0f / total) : 0.0f;
-        float cdf = 0.0f;
-        int chosen = tg_id[0];
-        int last_nz = tg_id[0];
-        bool picked = false;
-        for (uint j = 0u; j < uint(W_P); ++j) {
-            const float pr = tg_w[j] * inv;
-            if (pr > 0.0f) {
-                last_nz = tg_id[j];
-                cdf += pr;
-                if (!picked && cdf > u) {
-                    chosen = tg_id[j];
-                    picked = true;
-                }
-            }
-        }
-        decision[0] = accepted;
-        decision[1] = picked ? chosen : last_nz;
-    }
-"""
-
-
-@lru_cache(maxsize=1)
-def _batched_sparse_accept_kernel():
-    return mx.fast.metal_kernel(
-        name="mtplx_block_draft_batched_sparse_accept",
-        input_names=[
-            "draft_ids",
-            "q_ids",
-            "q_probs",
-            "p_ids",
-            "p_probs",
-            "u_accept",
-            "u_sample",
-        ],
-        output_names=["decision", "accept_probs"],
-        header=_METAL_HEADER,
-        source=_BATCHED_SPARSE_ACCEPT_SRC,
-        ensure_row_contiguous=True,
-    )
-
-
-def batched_sparse_accept(
-    draft_ids: mx.array,
-    q_ids: mx.array,
-    q_probs: mx.array,
-    p_ids: mx.array,
-    p_probs: mx.array,
-    u_accept: mx.array,
-    u_sample: mx.array,
-) -> tuple[mx.array, mx.array]:
-    """Single-launch 32-thread GPU stochastic rejection sampling for a block chain.
-
-    Returns ``(decision [2] int32 = (accepted, next_token), accept_probs [D] float32)``
-    with zero per-position host synchronizations (Class B distribution-exact).
-    """
-    drafts = int(draft_ids.shape[0])
-    w_q = int(q_ids.shape[1])
-    w_p = int(p_ids.shape[1])
-    if drafts <= 0 or w_q <= 0 or w_p <= 0 or w_q > 128 or w_p > 128:
-        raise ValueError(
-            f"batched_sparse_accept unsupported shapes: D={drafts}, W_Q={w_q}, W_P={w_p}"
-        )
-    u_s = u_sample.reshape(1).astype(mx.float32)
-    decision, accept_probs = _batched_sparse_accept_kernel()(
-        inputs=[
-            draft_ids.reshape(drafts).astype(mx.int32),
-            q_ids.reshape(drafts, w_q).astype(mx.int32),
-            q_probs.reshape(drafts, w_q).astype(mx.float32),
-            p_ids.reshape(drafts + 1, w_p).astype(mx.int32),
-            p_probs.reshape(drafts + 1, w_p).astype(mx.float32),
-            u_accept.reshape(drafts).astype(mx.float32),
-            u_s,
-        ],
-        template=[("DRAFTS", drafts), ("W_Q", w_q), ("W_P", w_p)],
-        grid=(32, 1, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(2,), (drafts,)],
-        output_dtypes=[mx.int32, mx.float32],
-    )
-    return decision, accept_probs
 
 
 def metal_propose_kernels_available(
@@ -2909,7 +2733,6 @@ __all__ = [
     "RING_GQA_MAX_TG_BYTES",
     "RING_GQA_SG_M",
     "RingGqaKernelSpec",
-    "batched_sparse_accept",
     "choose_ring_gqa_splits",
     "gated_conv_causal",
     "greedy_chain_walk",

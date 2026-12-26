@@ -475,31 +475,21 @@ def test_block_draft_target_adapter_nemochonk_verify_partial_rollback_and_next_t
 
 def test_native_min_p_0005_preserved_across_sampling_and_block_draft() -> None:
     """Verify min_p=0.005 filters logits [0, -6] -> [1.0, 0.0] end-to-end."""
-    from mtplx.block_draft.chain import (
-        Sampler,
-        batched_target_distributions,
-        target_rows,
-    )
-    from mtplx.block_draft.serve_loop import (
-        VerifyStepResult,
-        _accept_verify_step,
-        _sample_single_row,
-        _to_sampler,
-        _to_sampler_config,
-    )
-    from mtplx.sampling import SamplerConfig, SparseDistribution, distribution_from_logits
+    from mtplx.block_draft.chain import Sampler, target_rows
+    from mtplx.block_draft.serve_loop import _accept_rows, _draw_word, _to_sampler
+    from mtplx.kernels import sampler_law
+    from mtplx.sampling import SamplerConfig, distribution_from_logits
 
     cfg = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
     s = _to_sampler(cfg)
     assert s.min_p == pytest.approx(0.005)
-    assert _to_sampler_config(s).min_p == pytest.approx(0.005)
 
     # 1. sampling.distribution_from_logits([0, -6], T=1, top_p=1, top_k=0, min_p=0.005) == [1.0, 0.0].
     logits_np = np.array([0.0, -6.0], dtype=np.float32)
     probs = distribution_from_logits(logits_np, cfg)
     np.testing.assert_allclose(probs, np.array([1.0, 0.0], dtype=np.float64), atol=0.0)
 
-    # 2. block_draft.chain.target_rows & batched_target_distributions with top_k=2, min_p=0.005.
+    # 2. block_draft.chain.target_rows with top_k=2, min_p=0.005.
     logits_mx = mx.array([[0.0, -6.0]], dtype=mx.float32)
     s_k2 = Sampler(temperature=1.0, top_p=1.0, top_k=2, min_p=0.005)
     rows = target_rows(logits_mx, s_k2)
@@ -507,28 +497,15 @@ def test_native_min_p_0005_preserved_across_sampling_and_block_draft() -> None:
     assert rows[0].probability(0) == pytest.approx(1.0)
     assert rows[0].probability(1) == pytest.approx(0.0)
 
-    b_ids, b_probs = batched_target_distributions(logits_mx, s_k2)
-    mx.eval(b_ids, b_probs)
-    b_map = {int(i): float(p) for i, p in zip(b_ids[0].tolist(), b_probs[0].tolist())}
-    assert b_map[0] == pytest.approx(1.0)
-    assert b_map[1] == pytest.approx(0.0)
-
-    # 3. _sample_single_row & _accept_verify_step never pick filtered token 1 across 200 draws.
+    # 3. The loop's own draws never pick filtered token 1 across 200 draws. Token 1 has p(1)=0.0 under
+    # min_p=0.005, so a draft of it is always rejected and replaced by 0.
+    law, shape = sampler_law.laws([cfg]), sampler_law.Shape(cfg, [], 2).told([])
     rng = np.random.default_rng(2026)
     for _ in range(200):
-        assert _sample_single_row(logits_mx[0], s, rng) == 0
-
-    step = VerifyStepResult(
-        logits=mx.array([[0.0, -6.0], [0.0, -6.0]], dtype=mx.float32),
-        taps=mx.zeros((2, 4), dtype=mx.float32),
-        route="eager",
-    )
-    q_rows = [SparseDistribution(np.array([0, 1]), np.array([0.5, 0.5]), 2)]
-    outcome = _accept_verify_step([1], q_rows, step, s, rng)
-    # Token 1 has p(1)=0.0 under min_p=0.005, so draft [1] MUST be rejected with accept_prob=0.0 and replaced by 0!
-    assert outcome.accepted == 0
-    assert outcome.next_token == 0
-    assert outcome.accept_probabilities == (0.0,)
+        assert _draw_word(logits_mx[0], law, shape, rng) == 0
+        outcome = _accept_rows([0, 1], mx.array([[0, 1]]), mx.array([[0.5, 0.5]]),
+                               mx.array([[0.0, -6.0], [0.0, -6.0]]), law, shape, rng)
+        assert (outcome.accepted, outcome.next_token) == (0, 0)
 
 
 def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_device(
@@ -538,15 +515,8 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
     from types import SimpleNamespace
     from mtplx.block_draft.chain import Sampler
     from mtplx.block_draft import serve_loop as sl
-    from mtplx.block_draft.serve_loop import (
-        BlockDraftTargetAdapter,
-        VerifyStepResult,
-        _accept_verify_step,
-        _nemochonk_on_device_accept,
-        _sample_single_row,
-        generate_block_draft,
-    )
-    from mtplx.sampling import SparseDistribution
+    from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter, generate_block_draft
+    from mtplx.kernels import sampler_law
 
     # Guard against any fallback to the CPU's sampler on the Nano hot path.
     def _forbid_host_distribution(*_args, **_kwargs):
@@ -557,33 +527,11 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
     # 1. On-device min_p=0.005 filtering for [0.0, -6.0] -> [1.0, 0.0] with zero host fallback.
     nano_sampler = Sampler(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
     logits_mx = mx.array([[0.0, -6.0], [0.0, -6.0]], dtype=mx.float32)
-    rng = np.random.default_rng(2026)
-    for _ in range(32):
-        assert _sample_single_row(logits_mx[0], nano_sampler, rng) == 0
-    step_probe = VerifyStepResult(
-        logits=logits_mx,
-        taps=mx.zeros((2, 4), dtype=mx.float32),
-        route="compiled",
+    decision, sound = sampler_law.accept(
+        logits_mx, mx.array([[0, 1]]), mx.array([[[0, 1]]]), mx.array([[[0.5, 0.5]]]),
+        sampler_law.laws([nano_sampler]), mx.zeros((1, 2, 2)), mx.array([[0.0]]), mx.array([[0.5]]),
     )
-    q_rows_probe = [SparseDistribution(np.array([0, 1]), np.array([0.5, 0.5]), 2)]
-    outcome_probe = _accept_verify_step([1], q_rows_probe, step_probe, nano_sampler, rng)
-    assert outcome_probe.accepted == 0
-    assert outcome_probe.next_token == 0
-    assert outcome_probe.accept_probabilities == (0.0,)
-
-    dec_mx, alpha_mx, ok_mx = _nemochonk_on_device_accept(
-        logits_mx,
-        mx.array([1], dtype=mx.int32),
-        mx.array([[0, 1]], dtype=mx.int32),
-        mx.array([[0.5, 0.5]], dtype=mx.float32),
-        nano_sampler,
-        mx.array([0.5], dtype=mx.float32),
-        mx.array([0.5], dtype=mx.float32),
-    )
-    mx.eval(dec_mx, alpha_mx, ok_mx)
-    assert bool(ok_mx.item()) is True
-    assert [int(x) for x in dec_mx.tolist()] == [0, 0]
-    assert float(alpha_mx[0].item()) == pytest.approx(0.0)
+    assert sound.tolist() == [1] and decision.tolist() == [[0, 0]]
 
     # 2. Build tiny Nano model (M-*E: layer 0 GDP, layer 1 DSA+MoE) for keep=0..4 parity.
     args = ModelArgs(
@@ -626,6 +574,7 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
     q_probs_mx = mx.full((3, 4), 0.25, dtype=mx.float32)
     u_acc_mx = mx.array([0.3, 0.4, 0.5], dtype=mx.float32)
     u_smp_mx = mx.array([0.2], dtype=mx.float32)
+    law, shape = sampler_law.laws([nano_sampler]), sampler_law.Shape(nano_sampler, prompt, args.vocab_size).told([3])
 
     # 2a. Unmocked CPU compiled verify + fused on-device min_p=0.005 accept across keep=0..4.
     for keep in range(5):
@@ -644,7 +593,8 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
             q_probs=q_probs_mx,
             u_accept=u_acc_mx,
             u_sample=u_smp_mx,
-            accept_vocab_size=args.vocab_size,
+            law=law,
+            shape=shape,
         )
         assert step.route == "compiled"
         assert step.read_plan is None
@@ -763,7 +713,8 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
             q_probs=q_probs_mx,
             u_accept=u_acc_mx,
             u_sample=u_smp_mx,
-            accept_vocab_size=args.vocab_size,
+            law=law,
+            shape=shape,
         )
         assert s_warm.route == "compiled"
         adp.commit(0, committed_tokens=4)
@@ -777,7 +728,8 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
             q_probs=q_probs_mx,
             u_accept=u_acc_mx,
             u_sample=u_smp_mx,
-            accept_vocab_size=args.vocab_size,
+            law=law,
+            shape=shape,
         )
         assert s_nat.route == "native"
         assert adp.native_verify_rounds == 1
@@ -853,7 +805,6 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
     assert res.compiled_verify_rounds == res.rounds
     assert res.eager_verify_rounds == 0
     assert res.extra["fused_sampled_accept_rounds"] == res.rounds
-    assert res.extra["batched_accept_rounds"] == res.rounds
     demoted = final_state.get("trunk_cache")
     assert demoted is not None and len(demoted) == 2
     kept = len(prompt) + len(res.tokens) - 1  # the last token stays unread

@@ -317,9 +317,6 @@ def test_fused_submit_overlap_preserves_bit_exact_tokens_and_rng(
                 logits[3] = 20.0
                 return mx.array(logits), mx.zeros((len(prompt_ids), spec.hidden_size), dtype=mx.float32)
 
-            def _resolve_read_plan(self, sampler: Any) -> tuple[int, float, bool]:
-                return (20, 0.95, True)
-
             def should_seal_full_width_first(self, **kwargs: Any) -> bool:
                 return False
 
@@ -379,7 +376,6 @@ def test_fused_submit_overlap_preserves_bit_exact_tokens_and_rng(
                     mx.zeros((verify_width - 1, 2), dtype=mx.int32),
                     mx.full((verify_width - 1, 2), 0.5, dtype=mx.float32),
                     mx.zeros((1, verify_width, spec.vocab_size), dtype=mx.float32),
-                    (),
                     mx.zeros((1, verify_width, spec.hidden_size), dtype=mx.float32),
                     "native",
                     (mx.array([acc, nxt], dtype=mx.int32), mx.array(True)),
@@ -481,9 +477,6 @@ def test_overlap_callback_exception_collects_gpu_before_raising(
             logits = np.full((spec.vocab_size,), -20.0, dtype=np.float32)
             logits[3] = 20.0
             return mx.array(logits), mx.zeros((len(prompt_ids), spec.hidden_size), dtype=mx.float32)
-
-        def _resolve_read_plan(self, sampler: Any) -> tuple[int, float, bool]:
-            return (20, 0.95, True)
 
         def should_seal_full_width_first(self, **kwargs: Any) -> bool:
             return False
@@ -620,9 +613,6 @@ def test_unfused_ssd_verify_overlaps_token_callback_in_order(
             logits = np.full((spec.vocab_size,), -20.0, dtype=np.float32)
             logits[2] = 20.0
             return mx.array(logits), mx.zeros((len(prompt_ids), spec.hidden_size), dtype=mx.float32)
-
-        def _resolve_read_plan(self, sampler: Any) -> tuple[int, float, bool]:
-            return (20, 0.95, True)
 
         def verify(
             self, block: list[int], *, sampler: Any, committed_tokens: int, on_submitted: Any = None, **kwargs: Any
@@ -988,9 +978,6 @@ def test_long_context_seals_both_w8_and_w4_candidates(monkeypatch: pytest.Monkey
             logits[3] = 20.0
             return mx.array(logits), mx.zeros((64, spec.hidden_size), dtype=mx.float32)
 
-        def _resolve_read_plan(self, sampler: Any) -> tuple[int, float, bool]:
-            return (20, 0.95, True)
-
         def should_seal_full_width_first(self, *, target_width: int | None = None, **kwargs: Any) -> bool:
             w = 8 if target_width is None else int(target_width)
             return w not in sealed
@@ -1011,7 +998,6 @@ def test_long_context_seals_both_w8_and_w4_candidates(monkeypatch: pytest.Monkey
                 mx.zeros((verify_width - 1, 2), dtype=mx.int32),
                 mx.full((verify_width - 1, 2), 0.5, dtype=mx.float32),
                 mx.zeros((1, verify_width, spec.vocab_size), dtype=mx.float32),
-                (),
                 mx.zeros((1, verify_width, spec.hidden_size), dtype=mx.float32),
                 "native",
                 (mx.array([1, 5], dtype=mx.int32), mx.array(True)),

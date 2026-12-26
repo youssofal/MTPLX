@@ -284,9 +284,6 @@ class _DeterministicThinkingAdapter:
         self.fused_rounds = 0
         self._closed_seen = False
 
-    def _resolve_read_plan(self, sampler: Sampler) -> tuple[int, float, bool] | None:
-        return None
-
     def _logits_row(self, token_id: int) -> np.ndarray:
         row = np.full((VOCAB,), -20.0, dtype=np.float32)
         row[int(token_id)] = 20.0

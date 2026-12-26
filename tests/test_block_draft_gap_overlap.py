@@ -1416,9 +1416,6 @@ def test_reordered_propose_submit_ordering_and_lease_demotion(
             )
             return last_logits_mx, mx.zeros((4, spec.hidden_size), dtype=mx.float16)
 
-        def _resolve_read_plan(self, sampler):
-            return (20, 0.95, True)
-
         def prefetch_ple_anchor(self, anchor: int) -> int:
             events.append(f"prefetch_anchor:{anchor}@len={self.length}")
             self.ple_anchor_prefetches += 1

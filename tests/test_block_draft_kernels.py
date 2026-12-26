@@ -282,26 +282,32 @@ def test_ring_gqa_shared4_kernel_parity(causal: bool, block_size: int) -> None:
 
 
 @pytest.mark.parametrize("width", [20, 64])
-@pytest.mark.parametrize("nucleus", [False, True])
+@pytest.mark.parametrize(
+    "top_p, top_k, min_p",
+    [(1.0, 0, 0.0), (0.92, 0, 0.0), (1.0, 5, 0.0), (1.0, 0, 0.04), (0.92, 12, 0.02), (1.0, 1, 0.0)],
+    ids=["nothing", "top-p", "top-k", "min-p", "all three", "greedy"],
+)
 @pytest.mark.parametrize("independent", [False, True])
-def test_sampled_chain_walk_matches_python_draft_chain(width: int, nucleus: bool, independent: bool):
+def test_sampled_chain_walk_matches_python_draft_chain(
+    width: int, top_p: float, top_k: int, min_p: float, independent: bool
+):
     from mtplx.block_draft.kernels import sampled_chain_walk
-    from mtplx.sampling import apply_top_p_top_k, softmax
+    from mtplx.sampling import apply_top_p_top_k, min_p_filter, softmax
 
-    rng = np.random.default_rng(100 + width + (10 if nucleus else 0) + (1 if independent else 0))
+    rng = np.random.default_rng(100 + width + (10 if top_p < 1.0 else 0) + (1 if independent else 0))
     drafts = 7
     anchor = 42
     cands = rng.integers(0, 248320, size=(drafts, width), dtype=np.int32)
     table = rng.normal(0.0, 2.5, size=(drafts, width, width)).astype(np.float32)
     us = rng.random(drafts).astype(np.float32)
-    temp, top_p = 0.6, 0.92
+    temp = 0.6
 
     b_ids, q_p = sampled_chain_walk(
         mx.array([[anchor]], dtype=mx.int32),
         mx.array(cands, dtype=mx.int32),
         mx.array(table, dtype=mx.float32),
         mx.array(us, dtype=mx.float32),
-        mx.array([1.0 / temp, top_p, 1.0 if nucleus else 0.0], dtype=mx.float32),
+        mx.array([1.0 / temp, top_p, float(top_p < 1.0), min_p, top_k], dtype=mx.float32),
         independent=independent,
     )
     mx.eval(b_ids, q_p)
@@ -314,8 +320,7 @@ def test_sampled_chain_walk_matches_python_draft_chain(width: int, nucleus: bool
     for r in range(drafts):
         lg = table[r, 0 if independent else sender]
         pr = softmax(lg, temperature=temp)
-        if nucleus:
-            pr = apply_top_p_top_k(pr, top_p=top_p, top_k=0)
+        pr = min_p_filter(apply_top_p_top_k(pr, top_p=top_p, top_k=top_k), min_p)
         cdf = np.cumsum(pr, dtype=np.float64)
         hits = np.flatnonzero((pr > 0.0) & (cdf > float(us[r])))
         pick = int(hits[0]) if hits.size else int(np.flatnonzero(pr > 0.0)[-1])
