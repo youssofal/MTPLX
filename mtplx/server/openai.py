@@ -51739,7 +51739,8 @@ def _generation_final_postcommit_compatibility(
     effective_prompt_ids = (
         generated.get(_CANONICAL_PROMPT_IDS_KEY) or prompt_ids
     )
-    final_token_ids = [int(token) for token in effective_prompt_ids] + final_generated_tokens
+    final_token_ids = as_token_list(effective_prompt_ids)
+    final_token_ids.extend(final_generated_tokens)
     if not final_token_ids:
         return {"safe": False, "mode": "unsafe", "reason": "empty_generation_boundary"}
     trunk_offset = _cache_offset_if_available(
@@ -52081,15 +52082,17 @@ def _generation_final_bank_values(
         }
     # What the kept rows cover. Tokens at the end that no round has read are the next turn's to read.
     covered = len(final_token_ids) - int(getattr(final_state, "unread_tail_tokens", 0) or 0)
+    token_ids = as_token_list(final_token_ids)
+    del token_ids[covered:]
     values = {
-        "token_ids": [int(token) for token in final_token_ids[:covered]],
+        "token_ids": token_ids,
         "cache": final_state.final_trunk_cache,
         "logits": final_state.final_logits,
         "hidden": final_state.final_hidden,
         "extra_state": getattr(final_state, "extra_state", None),
     }
     shared_prefix = (
-        _shared_prefix_len(prompt_ids, values["token_ids"])
+        common_prefix_len(prompt_ids, token_ids)
         if getattr(final_state, "prompt_gdn_boundaries", None)
         or getattr(final_state, "prompt_boundary_logits", None) is not None
         else None
@@ -52195,13 +52198,6 @@ def _generation_final_bank_values(
     return values
 
 
-def _shared_prefix_len(prompt_ids: Sequence[int], final_token_ids: Sequence[int]) -> int:
-    for idx, (prompt_token, final_token) in enumerate(zip(prompt_ids, final_token_ids)):
-        if int(prompt_token) != int(final_token):
-            return idx
-    return min(len(prompt_ids), len(final_token_ids))
-
-
 def _generation_final_prompt_boundary_logits(
     final_state: Any,
     *,
@@ -52225,7 +52221,7 @@ def _generation_final_prompt_boundary_logits(
     shared = (
         int(shared_prefix_len)
         if shared_prefix_len is not None
-        else _shared_prefix_len(prompt_ids, final_token_ids)
+        else common_prefix_len(prompt_ids, final_token_ids)
     )
     if shared < prompt_len:
         return None
@@ -52256,7 +52252,7 @@ def _generation_final_prompt_boundaries(
     shared = (
         int(shared_prefix_len)
         if shared_prefix_len is not None
-        else _shared_prefix_len(prompt_ids, final_token_ids)
+        else common_prefix_len(prompt_ids, final_token_ids)
     )
     return [record for record in records if 0 < int(record[0]) <= shared]
 
@@ -52423,11 +52419,13 @@ def _live_state_without_guess(
     frontier = _session_frontier_ids(prompt_ids, prompt_vision_splice)
     if frontier is None or len(frontier) != len(prompt_ids):
         return None
+    token_ids = as_token_list(frontier)
+    token_ids.extend(int(token) for token in written)
     return {
         "safe": True,
         "mode": "generation_final_live",
         "reason": "live_state_without_guess",
-        "token_ids": frontier + [int(token) for token in written],
+        "token_ids": token_ids,
         "history_suffix_tokens": 0,
     }
 
