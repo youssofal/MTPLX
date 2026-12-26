@@ -269,7 +269,7 @@ public struct AgentCLIIntegration: Sendable {
         return overrides
     }
 
-    /// `json.dumps({"env": env}, indent=2, sort_keys=True) + "\n"`, byte for byte.
+    /// `json.dumps({**CLAUDE_CODE_SETTINGS, "env": env}, indent=2, sort_keys=True) + "\n"`, byte for byte.
     static func settingsJSON(env: [String: String]) -> String {
         let rows = env.keys.sorted().map { key in
             "    \(jsonString(key)): \(jsonString(env[key] ?? ""))"

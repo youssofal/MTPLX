@@ -15,12 +15,12 @@ talks to the local server:
 
 * Claude Code reads a per-launch environment plus ``--settings <file>``. The
   file is MTPLX's own (``~/.mtplx/clients/claude-code/settings.json``) and
-  only its ``env`` block is set. ``--settings`` sits above the user's and the
-  project's settings files, so a gateway the user configured there cannot
-  silently take this session elsewhere. A gateway credential is always set
-  (``mtplx-local`` when the server has no key), because a base URL without
-  one keeps the claude.ai login active and would send that login to the
-  local server.
+  sets only its ``env`` block and ``CLAUDE_CODE_SETTINGS``. ``--settings`` sits
+  above the user's and the project's settings files, so a gateway the user
+  configured there cannot silently take this session elsewhere. A gateway
+  credential is always set (``mtplx-local`` when the server has no key),
+  because a base URL without one keeps the claude.ai login active and would
+  send that login to the local server.
 * Codex gets the ``mtplx`` provider through ``-c`` overrides on its command
   line (TOML values, one run only) and the key through an environment
   variable the provider names. No file is written.
