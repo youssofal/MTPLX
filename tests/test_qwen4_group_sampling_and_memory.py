@@ -15,6 +15,7 @@ from mtplx.batching import qwen4_mtp
 from mtplx.batching.admission import Qwen4BatchCapacity
 from mtplx.batching.v3_scheduler import RequestPhase, V3ContinuousScheduler, V3RequestSpec, V3SchedulerConfig
 from mtplx.engine.contracts import StopReason
+from mtplx.kernels import sampler_law
 from mtplx.models import qwen4_exp as q4
 from mtplx.sampling import SamplerConfig
 
@@ -62,21 +63,24 @@ def test_a_cancel_during_a_round_leaves_later_requests_their_sampling(monkeypatc
         return pages
 
     monkeypatch.setattr(q4.PagedBatchedQSACache, "ensure_tail_pages_writable", stopped_meanwhile)
-    built = []
+    bound = []
 
-    class Watched(qwen4_mtp.RoundGraph):
+    class Watched(qwen4_mtp._Cohort):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            built.append(self)
+            bound.append(self)
 
-    monkeypatch.setattr(qwen4_mtp, "RoundGraph", Watched)
+    monkeypatch.setattr(qwen4_mtp, "_Cohort", Watched)
     assert runner.run(driver, states, slots, depth) is not None
     assert slots[0].cancel_event.is_set()
 
-    # The program is kept for every later pair that samples alike, so it has to sample alike.
+    # A program is named by its streams and holds no setting, so the kept one serves every later pair. The settings
+    # were read before the stop, and both streams drew by them.
     [program_key] = runner.programs
-    assert not any(greedy for greedy, *_ in program_key[0])
-    assert [graph.keys for graph in built] == [program_key[0]]
+    assert program_key[0] == len(slots)
+    [group] = bound
+    assert not group.greedy
+    assert mx.array_equal(mx.array(group.laws[0]), sampler_law.laws([sampler, sampler])).item()
 
 
 # The 35B's shape: ten attention layers in the trunk, one in the draft head.
