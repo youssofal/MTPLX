@@ -26,6 +26,7 @@ import pytest
 
 from mtplx import generation
 from mtplx.cache_state import snapshot_cache
+from mtplx.copied_rounds import experts
 from mtplx.engine.site import load_early
 from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime
@@ -281,8 +282,10 @@ class Reading:
         before = logits[len(chat) - 1 : len(whole) - 1]
         #: How much better than each word the best one was, the worst place first.
         self.gap = np.sort(before.max(1) - before[np.arange(len(words)), words])[::-1]
-        self.rows = self.state = math.inf
+        #: The chat's memory. None: the answer left none behind. Infinite: it has another length than the words.
+        self.rows = self.state = None
         if out.final_state is not None:
+            self.rows = self.state = math.inf
             (rows, states), (fresh_rows, fresh_states) = _state(out.final_state.final_trunk_cache), _state(fresh)
             if [part.shape for part in rows + states] == [part.shape for part in fresh_rows + fresh_states]:
                 self.rows = max(float(_far(a, b, (0, 1, 3)).max()) for a, b in zip(rows, fresh_rows))
@@ -290,11 +293,14 @@ class Reading:
 
     def as_near_as(self, other: "Reading") -> bool:
         """Three times the distance of an answer without copies is still rounding; one word too many or too few is not."""
-        near = (self.gap[0] <= 0.03 + 3 * other.gap[0], self.rows <= 0.03 + 3 * other.rows, self.state <= 0.03 + 3 * other.state)
-        return all(near)
+        assert other.rows != math.inf, "the answer without copies is no measure: its memory has another length than its words"
+        pairs = [(self.gap[0], other.gap[0])]
+        if other.rows is not None:
+            pairs += [(self.rows, other.rows), (self.state, other.state)]
+        return all(ours is not None and ours <= 0.03 + 3 * theirs for ours, theirs in pairs)
 
     def __repr__(self) -> str:
-        return f"<best word better by {self.gap[0]:.3f}, rows {self.rows:.3f}, recurrent state {self.state:.3f} apart>"
+        return f"<best word better by {self.gap[0]:.3f}, rows {self.rows}, recurrent state {self.state} apart>"
 
 
 @TWO
@@ -303,6 +309,8 @@ def test_the_measure_sees_one_word_too_many(pack, commanded):
     out = _known(pack, commanded, tokens=60)
     right = Reading(pack, out)
     assert right.as_near_as(right), right
+    if not experts(pack.model)[0]:  # with experts a random model is nearly undecided more often
+        assert max(right.gap[0], right.rows, right.state) < 0.1, f"an answer without copies is far from a fresh read: {right}"
     behind = SimpleNamespace(tokens=list(out.tokens), final_state=write(pack, ONE_WORD, 59).final_state)
     assert not Reading(pack, behind).as_near_as(right)
     (_, now), (_, then) = _state(out.final_state.final_trunk_cache), _state(behind.final_state.final_trunk_cache)
