@@ -12,7 +12,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from mtplx.chat_encode_cache import GLOBAL_CHAT_SEGMENT_MEMO, PieceMemo, clear_piece_memos, remembering
+from mtplx.chat_encode_cache import (
+    GLOBAL_CHAT_SEGMENT_MEMO, PieceMemo, clear_piece_memos, line_runs, remembering,
+)
 from mtplx.server import openai as oa
 from mtplx.tokenizers import qwen4_encoder as q4
 from mtplx.tokenizers import tekken_v15
@@ -38,12 +40,12 @@ def encoder(request, monkeypatch):
     """(encode one conversation to ids, the characters tokenized so far)."""
     tokenized = [0]
 
-    def counting(encode):
+    def counting(encode, **how):
         def counted(text):
             tokenized[0] += len(text)
             return encode(text)
 
-        return remembering(counted)
+        return remembering(counted, **how)
 
     module = q4 if request.param == "qwen4" else tekken_v15
     monkeypatch.setattr(module, "remembering", counting)
@@ -170,6 +172,60 @@ def test_control_words_in_a_file_stay_text_the_second_time_too():
         return sum(i in control for i in ids)
 
     assert [controls(TRAP), controls(TRAP)] == [controls("plain")] * 2
+
+
+def _qwen_words_tokenizer():
+    """The Qwen split over a BPE whose merges would join a line's end to the
+    next line, if the split ever let them."""
+
+    from tokenizers import Regex, Tokenizer
+    from tokenizers.models import BPE
+    from tokenizers.pre_tokenizers import ByteLevel, Sequence, Split
+
+    letters = sorted(ByteLevel.alphabet())
+    merges = [("Ċ", "a"), ("}", "Ċ"), ("Ċ", "Ċ"), ("Ċ", "}"), ("a", "b"), ("Ġ", "a"), ("Ċ", "Ġ")]
+    vocab = {word: index for index, word in enumerate([*letters, *("".join(pair) for pair in merges)])}
+    tokenizer = Tokenizer(BPE(vocab=vocab, merges=merges))
+    tokenizer.pre_tokenizer = Sequence(
+        [Split(Regex(q4._QWEN_WORDS), "isolated"), ByteLevel(add_prefix_space=False, use_regex=False)]
+    )
+    return tokenizer
+
+
+def test_a_long_text_in_line_runs_has_the_ids_of_the_whole():
+    import json
+
+    tokenizer = _qwen_words_tokenizer()
+    state = json.loads(tokenizer.to_str())
+    assert q4._splits_at_line_ends(state)
+    # Any other split, or a normalizer before it, is encoded whole.
+    assert not q4._splits_at_line_ends(json.loads(_build_qwen4_rust_tokenizer().to_str()))
+    assert not q4._splits_at_line_ends({**state, "normalizer": {"type": "NFC"}})
+    rng = random.Random(26)
+    signs = ["\n", "\n\n", "\r\n", " ", "\t", "a", "ab", "}", "\u00a0", "\u2028", "\x1c", "e\u0301", "\u0301", "漢", "7"]
+    for _ in range(500):
+        text = "".join(rng.choice(signs) for _ in range(rng.randrange(1, 90)))
+        runs = line_runs(text, rng.randrange(1, 12))
+        assert "".join(runs) == text
+        assert [i for run in runs for i in tokenizer.encode(run).ids] == tokenizer.encode(text).ids, repr(text)
+
+
+def test_a_transcript_that_grew_tokenizes_its_last_lines_only():
+    tokenized = [0]
+
+    def counted(text):
+        tokenized[0] += len(text)
+        return [ord(sign) for sign in text]
+
+    encode = remembering(counted, in_line_runs=True)
+    transcript = "".join(f'{{"Bash": "step {step} of the work"}}\n' for step in range(4000))
+    closing = "</transcript>\nJudge the last action."
+    assert encode(transcript + closing) == [ord(sign) for sign in transcript + closing]
+    for step in range(5):
+        transcript += f'{{"Bash": "one more, {step}"}}\n'
+        tokenized[0] = 0
+        assert encode(transcript + closing) == [ord(sign) for sign in transcript + closing]
+        assert tokenized[0] < 10_000 < len(transcript) / 10
 
 
 def test_two_tokenizers_never_share_a_piece():

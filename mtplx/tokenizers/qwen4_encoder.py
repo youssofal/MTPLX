@@ -725,6 +725,25 @@ def _control_token_id_set(tokenizer: Any) -> set[int]:
     return ids
 
 
+# The words Qwen's tokenizers cut a text into before BPE. Whatever matches a
+# newline ends with the last one of its run, and nothing looks back, so a text
+# may be cut after a newline that a visible character follows: both parts have
+# the ids they have in the whole.
+_QWEN_WORDS = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|"
+    r" ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+
+def _splits_at_line_ends(tokenizer_json: Mapping[str, Any]) -> bool:
+    """Whether this tokenizer cuts a text by ``_QWEN_WORDS`` first."""
+
+    steps = (tokenizer_json.get("pre_tokenizer") or {}).get("pretokenizers") or ()
+    return tokenizer_json.get("normalizer") is None and [
+        (step.get("pattern") or {}).get("Regex") for step in steps
+    ] == [_QWEN_WORDS, None]
+
+
 def _plain_fast_backend(backend: Any) -> Callable[[str], list[int]] | None:
     """The encode of a cached clone of ``tokenizers.Tokenizer`` with zero added tokens.
 
@@ -747,7 +766,10 @@ def _plain_fast_backend(backend: Any) -> Callable[[str], list[int]] | None:
         state["added_tokens"] = []
         state["post_processor"] = None
         clone = Tokenizer.from_str(json.dumps(state))
-        plain = remembering(lambda text: clone.encode(text, add_special_tokens=False).ids)
+        plain = remembering(
+            lambda text: clone.encode(text, add_special_tokens=False).ids,
+            in_line_runs=_splits_at_line_ends(state),
+        )
         _PLAIN_BACKEND_CACHE[key] = (backend, plain, {})
         _PLAIN_BACKEND_CACHE.move_to_end(key)
         while len(_PLAIN_BACKEND_CACHE) > _PLAIN_BACKEND_CACHE_MAX:

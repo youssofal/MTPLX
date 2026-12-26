@@ -231,11 +231,39 @@ GLOBAL_CHAT_SEGMENT_MEMO = ChatSegmentEncodeMemo()
 
 # A shorter piece is tokenized about as fast as it is looked up.
 _REMEMBERED_MIN_CHARS = 64
+# A longer one that grows at its end is remembered in runs of about this size.
+_REMEMBERED_RUN_CHARS = 8192
 _remembering_serial = itertools.count()
 
 
-def remembering(encode: Callable[[str], list[int]]) -> Callable[[str], list[int]]:
+def line_runs(text: str, chars: int = _REMEMBERED_RUN_CHARS) -> list[str]:
+    """``text`` in runs of ``chars`` and a line's rest, cut only after a newline
+    that a visible ASCII character follows. Where the runs end depends on the
+    text before them alone, so a text that grew keeps all but its last run."""
+
+    runs: list[str] = []
+    start = 0
+    while len(text) - start > chars:
+        cut = text.find("\n", start + chars) + 1
+        while cut and not "!" <= text[cut : cut + 1] <= "~":
+            cut = text.find("\n", cut) + 1
+        if not cut:
+            break
+        runs.append(text[start:cut])
+        start = cut
+    runs.append(text[start:])
+    return runs
+
+
+def remembering(
+    encode: Callable[[str], list[int]], *, in_line_runs: bool = False
+) -> Callable[[str], list[int]]:
     """``encode``, remembering the ids of the pieces it has encoded.
+
+    ``in_line_runs``: the tokenizer gives a text the ids of its ``line_runs``
+    one after another, so a long piece is remembered run by run. A safety
+    check of an agent's client is one message with the whole transcript in
+    it, one action longer each time.
 
     For a tokenizer that never changes once built: its ids depend on the text
     alone. Agent clients send the whole conversation every turn, and with this
@@ -256,7 +284,15 @@ def remembering(encode: Callable[[str], list[int]]) -> Callable[[str], list[int]
             memo.put(key, ids)
         return ids
 
-    return encode_piece
+    def encode_runs(text: str) -> list[int]:
+        if len(text) <= _REMEMBERED_RUN_CHARS:
+            return encode_piece(text)
+        ids: list[int] = []
+        for run in line_runs(text):
+            ids += encode_piece(run)
+        return ids
+
+    return encode_runs if in_line_runs else encode_piece
 
 
 class PieceMemo:
