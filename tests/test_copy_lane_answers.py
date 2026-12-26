@@ -536,16 +536,23 @@ SETTINGS = {
 
 @pytest.mark.parametrize("setting", SETTINGS)
 def test_a_setting_holds_inside_a_copied_round(pack, commanded, setting):
-    """The words are those of plain decoding, one a round, under the same setting: also the words that were copied."""
+    """The words are those the same setting gives without copies. On the processor, where a check of any size rounds like a
+    single row, those are the words of plain decoding, one a round."""
     sampler = SETTINGS[setting]
-    plain = generation.generate_ar(pack, CHAT, max_tokens=120, sampler=sampler, seed=11, stop_token_ids=set())
-    commanded.answer, commanded.plan = [int(word) for word in plain.tokens], _some(random.Random(8))
+
+    def same(one, other) -> bool:
+        """Word for word at temperature 0. Above it two words with one score are both allowed: then as good a reading."""
+        if list(one.tokens) == list(other.tokens) or not sampler.temperature:
+            return list(one.tokens) == list(other.tokens)
+        return Reading(pack, one).as_near_as(Reading(pack, SimpleNamespace(tokens=other.tokens, final_state=None)))
+
+    plain = _known(pack, commanded, sampler, tokens=120)
+    if mx.default_device() == mx.cpu:
+        assert same(plain, generation.generate_ar(pack, CHAT, max_tokens=120, sampler=sampler, seed=11, stop_token_ids=set())), setting
+    commanded.go_on, commanded.plan = None, _some(random.Random(8))
     out = write(pack, sampler, 120)
     assert commanded.opened and commanded.opened[-1].told, "nothing was copied under this setting"
-    if sampler.temperature and list(out.tokens) != list(plain.tokens):  # wide rounds: another of two nearly equal words
-        assert Reading(pack, out).as_near_as(Reading(pack, SimpleNamespace(tokens=plain.tokens, final_state=None))), setting
-    else:
-        assert list(out.tokens) == list(plain.tokens), setting
+    assert same(out, plain), setting
 
 
 def test_the_same_seed_gives_the_same_answer_however_busy_the_mac_is(pack, monkeypatch):
@@ -662,7 +669,7 @@ def test_mistral_nanos_own_check_has_the_same_odds(native):
     how many copied words stand, what replaces the first that does not, and what follows when all of them stand."""
     from mtplx import nemochonk_draft_program as program
 
-    temperature, top_p, min_p, top_k = program.NATIVE_SAMPLER if native else (0.7, 0.9, 0.0, 12)
+    temperature, top_p, min_p, top_k = (1.0, 1.0, 0.005, 0) if native else (0.7, 0.9, 0.0, 12)
     sampler = SamplerConfig(temperature=temperature, top_p=top_p, min_p=min_p, top_k=top_k)
     vocab, rng = 96, np.random.default_rng(12)
     rows = (rng.normal(size=(4, vocab)) * 1.6).astype(np.float32)
