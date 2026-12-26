@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from mtplx.engine import runtime, site, switches
-from mtplx.kernels import launch_cuts, one_read_rows
+from mtplx.kernels import launch_cuts, one_read_rows, prompt_attention, prompt_rows, prompt_seen
 
 TREE = Path(__file__).resolve().parents[2]
 PACKAGE = TREE / "mtplx"
@@ -54,8 +54,9 @@ def test_the_table_states_the_defaults_the_code_has(monkeypatch):
     assert switches.set_now() == {}
     launch_cuts.load_all()
     served = {name for name in launch_cuts.CUTS if launch_cuts.requested(name)}
-    # The one-read products join the cuts when a model loads, on M1 and M2 alone.
-    assert served | {one_read_rows.CUT} == set(launch_cuts.DEFAULT_ON)
+    # The one-read products join the cuts when a model loads, on M1 and M2 alone, the others with the first prompt that takes them.
+    later = {one_read_rows.CUT, prompt_rows.CUT, prompt_attention.CUT, prompt_seen.CUT}
+    assert served | later == set(launch_cuts.DEFAULT_ON)
 
 
 def test_a_set_switch_is_reported(monkeypatch):
