@@ -41,8 +41,9 @@ typedef simdgroup_float8x8 Block;
 inline uint2 seat(uint lane) { return uint2(((lane >> 2) & 4) + ((lane >> 1) & 3), ((lane >> 2) & 2) * 2 + (lane & 1) * 2); }
 inline thread float2& held(thread Block& block) { return reinterpret_cast<thread float2&>(block.thread_elements()); }
 
-// Eight rows of `x` from `row` - at.x on (zero past the last) by eight outputs of `w` (the last of `outs` again where there are
-// fewer), both `ld` apart, over the inner columns [from, to): the lane's sums of its row and of the outputs at.y and at.y + 1.
+// Eight rows of `x` from `row` - at.x on by eight outputs of `w` (past the end the last one again, a sum nobody reads), both `ld`
+// apart, over the inner columns [from, to): the lane's sums of its row and of the outputs at.y and at.y + 1.  Nothing in the loop
+// asks a question: a compiler that sees one cannot load ahead, and an M1 then waits for memory twice a step instead of 3 times in 8.
 template <typename T>
 inline float2 hc_block(const device T* x, uint row, const device T* w, uint outs, size_t ld, uint from, uint to, uint2 at) {
     Block sum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -51,7 +52,7 @@ inline float2 hc_block(const device T* x, uint row, const device T* w, uint outs
     const device T* out_b = w + size_t(min(at.y + 1, outs - 1)) * ld + at.x;
     for (uint k = from; k < to; k += 8) {
         Block left, right;
-        held(left) = row < ROWS ? float2(float(input[k]), float(input[k + 1])) : float2(0.0f);
+        held(left) = float2(float(input[k]), float(input[k + 1]));
         held(right) = float2(float(out_a[k]), float(out_b[k]));
         simdgroup_multiply_accumulate(sum, left, right, sum);
     }

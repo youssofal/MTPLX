@@ -17,7 +17,7 @@ from pathlib import Path
 import mlx.core as mx
 import pytest
 
-from mtplx.kernels import one_read_rows, prompt_rows, rotated_rows
+from mtplx.kernels import hc_read_older_gpus, one_read_rows, prompt_rows, rotated_rows
 
 ROOT = Path(__file__).resolve().parents[1]
 metal = pytest.mark.skipif(not mx.metal.is_available(), reason="runs Metal kernels")
@@ -231,6 +231,13 @@ def test_m1_checks_read_the_weights_once_with_the_library_bits():
     assert len(out["sharp_read"]) == 4
     assert len(out["plain_experts"]) == 4 and not any(refused for refused, _why in out["plain_experts"].values()), out["plain_experts"]
     assert len(out["experts"]) == 8 and all(all(v) for v in out["experts"].values()), out["experts"]
+
+
+def test_the_read_between_two_layers_can_load_ahead():
+    """A question inside this loop makes a real M1 wait for memory 16 times in 8 steps, not 3, and it runs 160 times a check."""
+
+    loop = hc_read_older_gpus._BLOCK.split("for (uint k = from;", 1)[1]
+    assert "?" not in loop and "if" not in loop
 
 
 M3_CHILD = r"""
