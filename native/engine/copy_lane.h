@@ -122,7 +122,7 @@ class Odds {
   static constexpr int kSteps = 10;
   Odds();
   double holds(Kind kind, int agreed) const;
-  void saw(Kind kind, int agreed, bool held);
+  void saw(Kind kind, int agreed, bool held, double weight = 1);
 
  private:
   static int step(int agreed);
@@ -265,7 +265,8 @@ class Lane {
   bool render(const Writing& writing, size_t most, std::string& out) const;
   void forecast(size_t most);
   std::pair<Odds::Kind, int> standing(size_t ahead) const;
-  size_t turn(size_t ahead) const;
+  size_t turn(size_t ahead, size_t words) const;
+  bool turns(size_t ahead, int agreed) const;
 
   std::shared_ptr<const Speller> speller_;
   Word control_;
@@ -300,7 +301,7 @@ class Lane {
   bool forecast_again_long_ = false, rewritten_ = false;
   std::vector<double> stands_;
   // A row of a table goes on like the row above it as far as the value and no further. How often a passage went another
-  // way behind the same three words, less the times it went on.
+  // way behind the same word, and behind the same three, less the times it went on.
   std::array<int8_t, 1024> turns_{};
   // A copied round may write nothing at all, when a grammar throws the model's own word away as well. The same draft
   // would come again for ever: not again at that place.

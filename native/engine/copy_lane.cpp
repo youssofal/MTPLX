@@ -396,7 +396,9 @@ constexpr double kTrustStep = 0.20;  // how far one word moves it
 constexpr double kOwnStep = 0.08;    // and the part of its own kind and length
 
 constexpr int kTurns = 2;            // breaks behind the same words after which one more is expected there
-constexpr double kTurned = 0.2;      // and what is left of the chance
+constexpr double kTurned = 0.2;      // what is left of the chance then
+constexpr double kTaught = 0.15;     // and how much such a break still says about the rest
+constexpr int kRow = 20;             // a passage that has held for longer is no row of a table: nothing is expected there
 
 Odds::Odds() : trust_(kTrustStart) {}
 
@@ -413,8 +415,8 @@ double Odds::holds(Kind kind, int agreed) const {
   return 1 / (1 + (1 - prior) / prior * std::exp(-trust_ - own_[kind][at]));
 }
 
-void Odds::saw(Kind kind, int agreed, bool held) {
-  const double surprise = double(held) - holds(kind, agreed);
+void Odds::saw(Kind kind, int agreed, bool held, double weight) {
+  const double surprise = weight * (double(held) - holds(kind, agreed));
   if (kind != kSeam) trust_ = std::clamp(trust_ + kTrustStep * surprise, -3.0, 3.0);
   double& own = own_[kind][step(agreed)];
   own = std::clamp(own + kOwnStep * surprise, -2.0, 2.0);
@@ -1016,12 +1018,16 @@ std::pair<Odds::Kind, int> Lane::standing(size_t ahead) const {
   return {Odds::kSame, forecast_agreed_ + int(ahead)};
 }
 
-// The slot in turns_ of the three words in front of the expected word `ahead` places on.
-size_t Lane::turn(size_t ahead) const {
-  uint64_t key = 0;
-  for (size_t back = std::min<size_t>(3, size() + ahead); back > 0; --back)
+// The slot in turns_ of the words in front of the expected word `ahead` places on.
+size_t Lane::turn(size_t ahead, size_t words) const {
+  uint64_t key = words;
+  for (size_t back = std::min(words, size() + ahead); back > 0; --back)
     key = (key + uint32_t(back <= ahead ? forecast_[ahead - back] : word(size() + ahead - back))) * 0x9E3779B97F4A7C15ull;
   return key >> 54;
+}
+
+bool Lane::turns(size_t ahead, int agreed) const {
+  return agreed < kRow && (turns_[turn(ahead, 1)] >= kTurns || turns_[turn(ahead, 3)] >= kTurns);
 }
 
 // ---- Lane: the calls of a round
@@ -1045,7 +1051,7 @@ std::optional<Draft> Lane::propose(int most_rows) {
   double chance = 1;
   for (size_t i = 0; i < forecast_.size(); ++i) {
     const auto [kind, agreed] = standing(i);
-    stands_.push_back(chance *= odds_.holds(kind, agreed) * (turns_[turn(i)] < kTurns ? 1 : kTurned));
+    stands_.push_back(chance *= odds_.holds(kind, agreed) * (turns(i, agreed) ? kTurned : 1));
   }
   const int rows = price_.choose(stands_, most_rows);
   if (!rows) return std::nullopt;
@@ -1064,9 +1070,11 @@ void Lane::wrote(std::span<const Word> words) {
     if (forecast_next_ < forecast_.size()) {
       const bool held = forecast_[forecast_next_] == next;
       const auto [kind, agreed] = standing(forecast_next_);
-      int8_t& turns = turns_[turn(0)];
-      if (held || turns < kTurns) odds_.saw(kind, agreed, held);  // a break that was expected says nothing of the rest
-      turns = held ? std::max(turns - 1, 0) : std::min(turns + 1, kTurns + 1);
+      odds_.saw(kind, agreed, held, !held && turns(0, agreed) ? kTaught : 1);
+      for (const size_t before : {1, 3}) {
+        int8_t& breaks = turns_[turn(0, before)];
+        breaks = held ? std::max(breaks - 1, 0) : std::min(breaks + 1, kTurns + 1);
+      }
       held ? void(++forecast_next_) : forecast_.clear();
     }
     if (speller_) quotes(speller_->text(next));
