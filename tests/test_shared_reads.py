@@ -139,14 +139,14 @@ class Machine:
             session_id=name, hidden_variant="post_norm", mtp_history_policy="cycle",
         )
 
-    def ask(self, name, ids, out=4, on_token=None, shared=None, sampler=None, grammar=None, keep=False):
+    def ask(self, name, ids, out=4, on_token=None, shared=None, sampler=None, grammar=None, keep=False, leaves=None):
         self.sent[name] = []
         return self.sched.submit(
             V3RequestSpec(
                 request_id=name, prompt_ids=tuple(ids), max_tokens=out, verify_width=1, shared_prefix_tokens=shared,
                 has_grammar=grammar is not None,
                 metadata={
-                    "session_id": name, "sampler": sampler,
+                    "session_id": name, "sampler": sampler, "request_observability": {"stable_prefix_len": leaves},
                     "token_callback": on_token or (lambda tokens: self.sent[name].append(self.now)),
                     "generation_kwargs": {
                         "session_bank": self.bank, "session_id": name, "generation_mode": "ar", "constraint_spec": grammar,
@@ -241,6 +241,31 @@ def test_agents_with_the_same_saved_start_read_their_own_parts_together(machine)
     m.finish(*slots)
     assert m.forwards[1:] == [4 * 200]
     assert max(gaps(m.sent["writer"])) <= 0.110
+
+
+@pytest.mark.parametrize("agents", [1, 3])
+def test_a_question_beside_a_chat_reads_only_itself(machine, model, agents):
+    """It leaves the chat where the answer to the last prompt begins, a few tokens before that prompt's end. The group had
+    no checkpoint there, so the whole last message was read again: up to 2,555 tokens for each summary OpenCode writes
+    beside its agent (26 December 2026). Now the read records one on its way, also when several prompts share it."""
+    m = machine(width=2048)
+    m.bank.checkpoint_budget_bytes = None
+    rules = prompt(2, 300)
+    m.save("rules", rules)
+    chats = [rules + prompt(10 + i, 400) for i in range(agents)]
+    m.finish(*[m.ask(f"a{i}", chat, shared=300, keep=True, leaves=690) for i, chat in enumerate(chats)])
+    assert m.forwards == [agents * 400]  # no forward of its own
+    for i, chat in enumerate(chats):
+        entry = next(e for e in m.bank._entries.values() if e.token_ids == tuple(chat))
+        kept = {int(record[0]): record[1].states for record in entry.gdn_boundaries}
+        assert sorted(kept) == [690, 700]
+        cold = model.make_cache()
+        mx.eval(model(mx.array([chat[:690]]), cache=cold))
+        for layer, state in zip(cold, kept[690]):
+            if state is not None:
+                assert all(mx.allclose(a, b, atol=1e-4).item() for a, b in zip(layer.state, state))
+        m.finish(m.ask(f"question{i}", chat[:690] + prompt(30, 60)))
+        assert m.forwards[-1] == 60
 
 
 def test_nobodys_first_word_waits_for_the_others_prompts_to_be_saved(machine):

@@ -39894,8 +39894,11 @@ class _Qwen4BatchedExecutionDriver:
         vision: Any | None = None,
         extra_leaves: list[Any] | None = None,
         is_prompt_end: bool = False,
+        snapshot: Any | None = None,
     ) -> bool:
         """Budgeted V3 GDN checkpoint capture (incremental mid-prefill or prompt-end).
+
+        ``snapshot``: the state at ``position`` when a forward recorded it and went on; else it is ``cache``'s.
 
         Accounts for both checkpoint record bytes and first-write shared-view copy
         bytes under ``self._pending_retries``, prunes via ``retain_checkpoints``
@@ -39924,11 +39927,11 @@ class _Qwen4BatchedExecutionDriver:
         )
         from mtplx.engine.site import private_copy
 
-        anchor = snapshot_untrimmable_cache_lazy(cache)
+        anchor = snapshot_untrimmable_cache_lazy(cache) if snapshot is None else snapshot
         if anchor is None or not any(s is not None for s in (getattr(anchor, "states", None) or ())):
             return False
         shared_bytes = 0
-        for row in getattr(anchor, "states", None) or ():
+        for row in (getattr(anchor, "states", None) or ()) if snapshot is None else ():
             for leaf in row or ():
                 if leaf is None:
                     continue
@@ -39978,6 +39981,7 @@ class _Qwen4BatchedExecutionDriver:
             budget_bytes=getattr(bank, "checkpoint_budget_bytes", None),
             prompt_end=int(slot.prompt_len),
             restore_point=int(getattr(slot, "prefix_restored_tokens", 0) or 0) or None,
+            stable_prefix=self._next_prompt_leaves_at(slot_state, slot) or None,
             system_end=system_segment_end(slot.prompt_ids),
         )
         kept = retain_checkpoints(records, plan)
@@ -44633,6 +44637,7 @@ class _Qwen4BatchedExecutionDriver:
                         "start": start,
                         "end": end,
                         "sys_end": sys_end,
+                        "inside": self._record_inside(slot_state, slot, start, end, None),
                         "chunk": [int(t) for t in slot.prompt_ids[start:end]],
                         "is_final": end >= int(slot.prompt_len),
                         "restore_s": restore_s,
@@ -44684,6 +44689,7 @@ class _Qwen4BatchedExecutionDriver:
                     end=cursor + len(chunk),
                     is_final_chunk=bool(item["is_final"]),
                     rows_target=item_rows_target,
+                    capture_at=item["inside"],
                 )
             )
             cursor += len(chunk)
@@ -44773,6 +44779,10 @@ class _Qwen4BatchedExecutionDriver:
         for idx_i, item in enumerate(compute_items):
             logits_i = logits_by_span[idx_i]
             widened_i = widened_by_span[idx_i]
+            self._keep_recorded(
+                item["slot_state"], item["slot"], item["inside"], start=item["start"], cache=item["cache"],
+                widened=widened_i if item["mtp_cache"] is not None else None, leaves=packed_eval_leaves,
+            )
             if logits_i is not None:
                 packed_eval_leaves.append(logits_i)
             if widened_i is not None and (item["is_final"] or item["mtp_cache"] is not None):
@@ -44846,7 +44856,7 @@ class _Qwen4BatchedExecutionDriver:
                 if mid_bank is not None and end > 0:
                     existing_b = slot_state.extra.get("prompt_gdn_boundaries") or ()
                     last_ckpt_pos = max((int(r[0]) for r in existing_b if r), default=0)
-                    if (sys_end > 0 and end == sys_end) or (end - last_ckpt_pos >= 4096):
+                    if end in (sys_end, self._next_prompt_leaves_at(slot_state, slot)) or end - last_ckpt_pos >= 4096:
                         mid_hidden = (
                             mx.contiguous(widened_i[:, -1:, :])
                             if (widened_i is not None and mtp_cache is not None)
@@ -44898,6 +44908,54 @@ class _Qwen4BatchedExecutionDriver:
                 sys_end = 0
             slot_state.extra["_system_segment_end"] = sys_end
         return sys_end
+
+    def _next_prompt_leaves_at(self, slot_state: Any, slot: Any) -> int:
+        """Token where the chat's next prompt, or a question beside it, leaves this one. 0 when unknown."""
+        leaves = slot_state.extra.get("_next_prompt_leaves_at")
+        if leaves is None:
+            from mtplx.generation import _next_prompt_leaves_at
+
+            seen = slot.metadata.get("request_observability") or {}
+            leaves = _next_prompt_leaves_at(self.state.runtime, slot.prompt_ids, seen.get("stable_prefix_len") or None)
+            leaves = slot_state.extra["_next_prompt_leaves_at"] = int(leaves or 0)
+        return leaves
+
+    def _record_inside(self, slot_state: Any, slot: Any, start: int, end: int, vision: Any | None) -> tuple[int, ...]:
+        """The row of the chunk ``[start, end)`` whose recurrent state is worth a checkpoint, if there is one."""
+        leaves = self._next_prompt_leaves_at(slot_state, slot)
+        bank = slot_state.extra.get("session_bank")
+        if (
+            not start < leaves < end
+            or slot.prompt_len < 256 and not slot_state.extra.get("prompt_gdn_boundaries")
+            or vision is not None
+            or bank is None
+            or getattr(bank, "checkpoint_budget_bytes", None) == 0
+            or not callable(getattr(self.lm.model, "take_boundary_captures", None))
+        ):
+            return ()
+        return (leaves - start,)
+
+    def _keep_recorded(
+        self, slot_state: Any, slot: Any, rows: tuple[int, ...], *, start: int, cache: Any, widened: Any | None, leaves: list[Any]
+    ) -> None:
+        """Make checkpoints of what the last forward recorded at ``rows``. ``leaves``: arrays to evaluate with it."""
+        import mlx.core as mx
+        from mtplx.generation import _boundary_snapshot_from_capture
+
+        recorded = self.lm.model.take_boundary_captures(cache) if rows else {}
+        for row, states in recorded.items():
+            snapshot = _boundary_snapshot_from_capture(cache, states, start + row)
+            if snapshot is not None:
+                self._capture_v3_gdn_checkpoint(
+                    slot,
+                    slot_state,
+                    position=start + row,
+                    cache=cache,
+                    hidden=mx.contiguous(widened[:, row - 1 : row, :]) if widened is not None else None,
+                    bank=slot_state.extra["session_bank"],
+                    extra_leaves=leaves,
+                    snapshot=snapshot,
+                )
 
     def _table_rows_ahead(self, slot: Any) -> Any:
         """The rows of the model's table on disk for this prompt, ahead of the GPU. None without such a table."""
@@ -45017,6 +45075,8 @@ class _Qwen4BatchedExecutionDriver:
             )
 
         x = mx.array([chunk], dtype=mx.int32)
+        inside = self._record_inside(slot_state, slot, start, end, vision)
+        recorded: list[Any] = []
         # The planner has already reserved this prompt. Size the single-row
         # cache once instead of doubling its indexer past the reservation.
         rows_scope = nullcontext()
@@ -45045,6 +45105,7 @@ class _Qwen4BatchedExecutionDriver:
             with (
                 rows_scope,
                 (vision.scope() if vision is not None else nullcontext()),
+                (self.lm.model.boundary_capture_scope(inside) if inside else nullcontext()),
                 sliced_by(self._layer_slices(context)),
                 coverage.forward(),
                 (table_rows.reading(start, end) if table_rows is not None else nullcontext()),
@@ -45066,6 +45127,9 @@ class _Qwen4BatchedExecutionDriver:
             pf["prefill_native_steps"] = coverage.native_steps
             _record_process_prefill_steps(int(coverage.last_native), 1, qwen4=True, warmup=warmup)
             widened = getattr(self.lm.model, "_last_widened", None)
+            self._keep_recorded(
+                slot_state, slot, inside, start=start, cache=cache, widened=widened if mtp_cache is not None else None, leaves=recorded
+            )
             self._update_slot_mtp_history_after_prefill(
                 sid=sid,
                 slot_state=slot_state,
@@ -45093,6 +45157,8 @@ class _Qwen4BatchedExecutionDriver:
                 non_compute_elapsed_s=restore_non_compute_s,
             )
         if done_prefill:
+            if recorded:
+                mx.async_eval(logits, *recorded)  # They are cut from arrays that this forward frees.
             if mtp_cache is not None:
                 final_mtp_off = self._cache_offset(mtp_cache)
                 if final_mtp_off is not None:
@@ -45120,14 +45186,14 @@ class _Qwen4BatchedExecutionDriver:
         # on their first step. Empty page payloads keep placeholders out of the shared store.
         bank_entry = None
         mid_bank = slot_state.extra.get("session_bank")
-        mid_extra_eval: list[Any] = []
+        mid_extra_eval: list[Any] = recorded
         if mid_bank is not None and end > 0:
             existing_b = slot_state.extra.get("prompt_gdn_boundaries") or ()
             last_ckpt_pos = max((int(r[0]) for r in existing_b if r), default=0)
             mid_step = 4096
             should_mid_ckpt = (
                 leader_hit_boundary
-                or (sys_end > 0 and end == sys_end)
+                or end in (sys_end, self._next_prompt_leaves_at(slot_state, slot))
                 or (end - last_ckpt_pos >= mid_step)
             )
             if should_mid_ckpt:

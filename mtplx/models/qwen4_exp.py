@@ -1689,14 +1689,16 @@ class GatedDeltaNet(_Qwen3_5GatedDeltaNet):
             a_all = self.in_proj_a(inputs)
 
         out_parts: list[mx.array] = []
-        for (s_r, e_r), c_r in zip(spans, caches):
-            out_r = self._run_recurrence_from_projs(
-                qkv_all[:, s_r:e_r, :],
-                b_all[:, s_r:e_r, :],
-                a_all[:, s_r:e_r, :],
-                None,
-                c_r,
-            )
+        capture = _PACKED_CAPTURE.get() or ((),) * len(spans)
+        for (s_r, e_r), c_r, offsets in zip(spans, caches, capture):
+            with boundary_capture_scope(offsets):
+                out_r = self._run_recurrence_from_projs(
+                    qkv_all[:, s_r:e_r, :],
+                    b_all[:, s_r:e_r, :],
+                    a_all[:, s_r:e_r, :],
+                    None,
+                    c_r,
+                )
             out_parts.append(out_r)
         out_all = out_parts[0] if len(out_parts) == 1 else mx.concatenate(out_parts, axis=1)
         out_all = self.norm(out_all, z_all)
@@ -6200,6 +6202,12 @@ _BOUNDARY_CAPTURE: contextvars.ContextVar[Optional[tuple]] = contextvars.Context
     "qwen4_exp_boundary_capture", default=None
 )
 _BOUNDARY_CAPTURE_ATTR = "_mtplx_boundary_captures"
+
+
+#: The offsets each prompt of a packed read asks for, one tuple a span.
+_PACKED_CAPTURE: contextvars.ContextVar = contextvars.ContextVar(
+    "qwen4_exp_packed_capture", default=None
+)
 
 
 @contextlib.contextmanager
@@ -16623,6 +16631,8 @@ class PackedPrefillSpan:
     end: int
     is_final_chunk: bool = True
     rows_target: int = 0
+    #: Row offsets in this slice where the recurrent state is recorded (``boundary_capture_scope``).
+    capture_at: tuple[int, ...] = ()
 
 
 _DEFERRED_COMBINE_CLS_CACHE: "weakref.WeakKeyDictionary[type, bool]" = (
@@ -17338,10 +17348,12 @@ class Qwen4ExpTextModel(nn.Module):
 
         A generator, like ``forward_steps``.
         """
-        if qwen4_opdiet_enabled("rope"):
-            with _rope_table_scope():
+        token = _PACKED_CAPTURE.set(tuple(getattr(span, "capture_at", ()) for span in spans))
+        try:
+            with _rope_table_scope() if qwen4_opdiet_enabled("rope") else contextlib.nullcontext():
                 return (yield from self._forward_packed_prefill(token_ids_1d, spans, caches))
-        return (yield from self._forward_packed_prefill(token_ids_1d, spans, caches))
+        finally:
+            _PACKED_CAPTURE.reset(token)
 
     def _forward_packed_prefill(
         self,
