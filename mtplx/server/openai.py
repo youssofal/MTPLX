@@ -33786,6 +33786,13 @@ async def _retrieval_idle_loop(
             LOGGER.warning("retrieval idle watcher: %s", exc)
 
 
+def _let_finished_agents_go(state: "ServerState") -> None:
+    """What finished agents held goes to those who still write; when nobody does, back to the Mac."""
+
+    if state.sessions.bank.let_finished_agents_go():
+        _maybe_trim_mlx_cache_at_settled_transition(state, reason="agents_finished")
+
+
 async def _memory_pressure_loop(
     state: "ServerState", *, interval_s: float = 10.0
 ) -> None:
@@ -33945,9 +33952,10 @@ async def _memory_pressure_loop(
                     touch = getattr(bank, "touch_sessions", None)
                     if in_flight is not None and callable(touch):
                         touch(in_flight.session_ids())
-                    # What finished agents held goes to those who still write; when nobody does, back to the Mac.
-                    if callable(finished := getattr(bank, "let_finished_agents_go", None)) and finished():
-                        _maybe_trim_mlx_cache_at_settled_transition(state, reason="agents_finished")
+                    if callable(finished := getattr(bank, "finished_agents", None)) and finished():
+                        state.model_scheduler.submit_foreground(
+                            _let_finished_agents_go, state, batch_key="finished_agents"
+                        )
                     ceiling = int(bank.effective_max_bytes())
                     if int(bank.total_nbytes) > ceiling + 256 * 1024**2:
                         # protect_active: the ceiling reads the working set

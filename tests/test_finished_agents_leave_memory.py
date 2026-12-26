@@ -7,6 +7,8 @@ December (``test_a_main_chat_waits_for_its_agents``); only the model is a stand-
 from __future__ import annotations
 
 import asyncio
+import inspect
+import re
 
 import mlx.core as mx
 import pytest
@@ -45,6 +47,10 @@ def silent(evening, session, seconds):
             entry.last_access_s = bank_file.time.time() - seconds
 
 
+def let_go(evening):
+    return evening.on_the_models_thread(evening.bank.let_finished_agents_go)
+
+
 def in_memory(evening):
     return {entry.session_id for entry in evening.bank._entries.values()}
 
@@ -59,9 +65,9 @@ def test_they_go_when_the_ssd_has_them_and_come_back_whole(evening):
     evening.scheduler.submit_foreground(evening.write)  # the main chat's answer
     saved(evening)
     before = evening.bank.total_nbytes
-    assert evening.bank.let_finished_agents_go() == len(AGENTS)
+    assert let_go(evening) == len(AGENTS)
     assert in_memory(evening) == {"main"} and evening.bank.total_nbytes < before
-    assert evening.bank.let_finished_agents_go() == 0
+    assert let_go(evening) == 0
     for session, tokens in WORK.items():
         got = evening.on_the_models_thread(
             evening.bank.restore,
@@ -87,13 +93,13 @@ def test_an_agent_that_the_ssd_does_not_have_stays(evening, monkeypatch):
     monkeypatch.setattr(evening.bank, "entry_is_durable", lambda e: e.session_id != unsaved and saved_by_tier(e))
     evening.scheduler.submit_foreground(evening.write)
     saved(evening, {*AGENTS} - {unsaved})
-    evening.bank.let_finished_agents_go()
+    let_go(evening)
     assert in_memory(evening) == {"main", unsaved}
 
 
 def test_without_an_ssd_cache_nobody_goes(evening):
     evening.bank.cold_tier = None
-    assert evening.bank.let_finished_agents_go() == 0
+    assert let_go(evening) == 0
     assert in_memory(evening) == {"main", *AGENTS}
 
 
@@ -111,7 +117,7 @@ def test_an_agent_that_may_go_on_stays(evening, still):
         evening.bank.touch_sessions({one})  # the guard does this at every look, for each chat a request runs for
     else:
         evening.bank._donor_holds[tuple(WORK[one])] = 1
-    evening.bank.let_finished_agents_go()
+    let_go(evening)
     assert in_memory(evening) == {"main", *AGENTS} - rest
 
 
@@ -123,8 +129,17 @@ def test_what_every_new_agent_begins_with_stays_in_memory(evening):
         if entry.session_id != "main":  # the same first 32 tokens in every agent's chat
             entry.pinned_boundary_positions = (len(begins),)
             entry._pinned_prefix_digests = {len(begins): bank_file.token_prefix_hash(begins)}
-    assert evening.bank.let_finished_agents_go() == len(AGENTS) - 1
+    assert let_go(evening) == len(AGENTS) - 1
     assert len(in_memory(evening)) == 2
+
+
+def test_no_walk_through_the_store_ends_because_a_chat_leaves():
+    """The memory guard, "Clear" and the app's delete do not wait for the model's thread. Python ends a walk through a
+    dict that changes, and the save or the restore that walked there was lost without a word."""
+
+    walks = re.findall(r"^.*\bfor .* in .*self\._entries\b.*$", inspect.getsource(bank_file), re.MULTILINE)
+    assert len(walks) > 40
+    assert [walk for walk in walks if "list(self._entries" not in walk] == []
 
 
 @pytest.mark.parametrize("somebody_writes", [True, False])

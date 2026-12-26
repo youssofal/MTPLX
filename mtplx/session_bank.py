@@ -4006,7 +4006,7 @@ class SessionBank:
             sid = str(entry.session_id)
             prior_session_hits = int(self._session_hits.get(sid, 0) or 0)
             if prior_session_hits > int(getattr(entry, "hits", 0) or 0) and not any(
-                existing.session_id == sid for existing in self._entries.values()
+                existing.session_id == sid for existing in list(self._entries.values())
             ):
                 entry.hits = prior_session_hits
                 entry._bank_counted_hits = prior_session_hits
@@ -5542,7 +5542,7 @@ class SessionBank:
         if len(token_ids) < n:
             return False
         head = tuple(int(token) for token in token_ids[:n])
-        for prefix in self._entries:
+        for prefix in list(self._entries):
             if len(prefix) >= n and prefix[:n] == head:
                 return True
         return False
@@ -5566,7 +5566,7 @@ class SessionBank:
         """
         tokens = as_token_tuple(token_ids)
         best = 0
-        for prefix, entry in self._entries.items():
+        for prefix, entry in list(self._entries.items()):
             if session_id is not None and entry.session_id != session_id:
                 continue
             matched = shared_prefix_len(tokens, prefix)
@@ -5586,7 +5586,7 @@ class SessionBank:
         token_len = len(tokens)
         matches = [
             entry
-            for prefix, entry in self._entries.items()
+            for prefix, entry in list(self._entries.items())
             if len(prefix) <= token_len and tokens[: len(prefix)] == prefix
         ]
         if len(matches) > 1:
@@ -5610,7 +5610,7 @@ class SessionBank:
     ) -> SessionBankEntry | None:
         tokens = as_token_tuple(token_ids)
         best: SessionBankEntry | None = None
-        for prefix, entry in self._entries.items():
+        for prefix, entry in list(self._entries.items()):
             if len(prefix) > len(tokens):
                 continue
             if tokens[: len(prefix)] != prefix:
@@ -6413,7 +6413,7 @@ class SessionBank:
         matches: list[tuple[SessionBankEntry, int]] = []
         best_diag: dict[str, Any] | None = None
         self._purge_expired()
-        for entry in self._entries.values():
+        for entry in list(self._entries.values()):
             prefix = entry.token_ids
             if not prefix:
                 continue
@@ -8184,7 +8184,7 @@ class SessionBank:
             return count
         victims = [
             tokens
-            for tokens, entry in self._entries.items()
+            for tokens, entry in list(self._entries.items())
             if entry.session_id == session_id
         ]
         removed_ring_keys: list[tuple[int, int]] = []
@@ -9616,7 +9616,7 @@ class SessionBank:
     def _purge_expired(self) -> None:
         now = time.time()
         expired = [
-            entry for entry in self._entries.values() if self._expired(entry, now)
+            entry for entry in list(self._entries.values()) if self._expired(entry, now)
         ]
         for entry in expired:
             self._evict_entry(entry, reason=CacheMissReason.EVICTED.value)
@@ -9624,7 +9624,7 @@ class SessionBank:
     def _session_nbytes(self, session_id: str | None) -> int:
         return sum(
             int(entry.held_nbytes)
-            for entry in self._entries.values()
+            for entry in list(self._entries.values())
             if entry.session_id == session_id
         )
 
@@ -9640,7 +9640,7 @@ class SessionBank:
         """
         entries = [
             entry
-            for entry in self._entries.values()
+            for entry in list(self._entries.values())
             if entry.session_id == session_id and not entry.leaves
         ]
         if len(entries) == 1 and entries[0].live_ref_only:
@@ -10257,7 +10257,7 @@ class SessionBank:
             return
         victims = [
             entry
-            for key, entry in self._entries.items()
+            for key, entry in list(self._entries.items())
             if key != tokens
             and entry.prefix_len < len(tokens)
             and _begins_with(container, entry)
@@ -10596,7 +10596,7 @@ class SessionBank:
         for is_live_ref in (False, True):
             entries = [
                 entry
-                for entry in self._entries.values()
+                for entry in list(self._entries.values())
                 if entry.session_id == session_id
                 and bool(entry.live_ref_only) is is_live_ref
             ]
@@ -10726,7 +10726,7 @@ class SessionBank:
         if not self.protect_newest_extending or not tokens:
             return None
         width = len(tokens)
-        for key, entry in reversed(self._entries.items()):
+        for key, entry in reversed(list(self._entries.items())):
             if len(key) > width and key[:width] == tokens:
                 return entry
         return None
@@ -10769,30 +10769,41 @@ class SessionBank:
                 used[sid] = max(used.get(sid, 0.0), entry.last_access_s)
         return used
 
-    def let_finished_agents_go(self) -> int:
-        """The chats of agents that are done leave memory once the SSD has them. Each takes 1 to 4 GB on the 35B, and a
-        client starts agent after agent: until 3.2 they stayed until the store was full or the Mac short of memory. An
-        agent that is called again after all comes back from the SSD, in about a second at 60,000 tokens. The last chat
-        that holds what every new agent begins with stays. Returns how many states went."""
+    def finished_agents(self) -> list[str]:
+        """The chats of agents that are done and that the SSD has. Any thread may ask.
 
-        now, gone = time.time(), 0
-        used = self._last_used(list(self._entries.values()))
-        for sid in [sid for sid, at in used.items() if now - at >= FINISHED_AGENT_S and _is_finished_agent(sid, used)]:
-            entries, held = list(self._entries.values()), self.protected_donor_keys()
-            refcounts = _pinned_boundary_refcounts(entries)
-            chat = [entry for entry in entries if entry.session_id == sid]
+        Each takes 1 to 4 GB on the 35B, and a client starts agent after agent: until 3.2 they stayed until the store
+        was full or the Mac short of memory. An agent that is called again after all comes back from the SSD, in about a
+        second at 60,000 tokens. The last chat that holds what every new agent begins with stays."""
+
+        staying, now, held = list(self._entries.values()), time.time(), self.protected_donor_keys()
+        used, done = self._last_used(staying), []
+        for sid in {entry.session_id for entry in staying if entry.session_id}:
+            if now - used[sid] < FINISHED_AGENT_S or not _is_finished_agent(sid, used):
+                continue
+            refcounts = _pinned_boundary_refcounts(staying)
+            chat = [entry for entry in staying if entry.session_id == sid]
             if any(
                 entry.token_ids in held
                 or self._persistence_active_for(entry)
                 or any(_entry_pinned_priority(entry, refcounts))
-                or not (self._has_a_newer_state(entry) or self.entry_is_durable(entry))
                 for entry in chat
             ):
                 continue
-            for entry in chat:
-                self._evict_entry(entry, reason="agent_finished", cancel_queued_persistence=True)
-            gone += len(chat)
-        return gone
+            if all(self._has_a_newer_state(entry) or self.entry_is_durable(entry) for entry in chat):
+                done.append(sid)
+                staying = [entry for entry in staying if entry.session_id != sid]
+        return done
+
+    def let_finished_agents_go(self) -> int:
+        """Take them out of memory, on the model's thread like everything else that is not urgent. Returns how many
+        states went."""
+
+        done = set(self.finished_agents())
+        chats = [entry for entry in list(self._entries.values()) if entry.session_id in done]
+        for entry in chats:
+            self._evict_entry(entry, reason="agent_finished", cancel_queued_persistence=True)
+        return len(chats)
 
     def _has_a_newer_state(self, entry: SessionBankEntry) -> bool:
         """Whether the chat went on from ``entry``: a later state of it holds nine tenths of these tokens."""
@@ -10857,7 +10868,7 @@ class SessionBank:
 
         try:
             while True:
-                candidates = [entry for entry in self._entries.values() if not entry.leaves]
+                candidates = [entry for entry in list(self._entries.values()) if not entry.leaves]
                 if len(candidates) > self.max_entries:
                     pass
                 elif sum(entry.held_nbytes for entry in candidates) > (limit := self.effective_max_bytes()):
@@ -11130,7 +11141,7 @@ class SessionBank:
         now = time.time()
         live = [
             entry
-            for entry in self._entries.values()
+            for entry in list(self._entries.values())
             if not self._expired(entry, now)
         ]
         exact_candidates = sorted(
@@ -12676,7 +12687,7 @@ class SessionBank:
             for group in released_groups:
                 survivors = [
                     entry
-                    for entry in self._entries.values()
+                    for entry in list(self._entries.values())
                     if group_of(entry) == group
                     and cold_persistence_key(entry) in cancelled_keys
                     and not entry.live_ref_only
@@ -12869,13 +12880,13 @@ class SessionBank:
 
         def _non_terminal_candidates():
             terminal: dict[str, int] = {}
-            for entry in self._entries.values():
+            for entry in list(self._entries.values()):
                 lineage = entry.session_id or ""
                 if entry.prefix_len > terminal.get(lineage, -1):
                     terminal[lineage] = entry.prefix_len
             return [
                 entry
-                for key, entry in self._entries.items()
+                for key, entry in list(self._entries.items())
                 if key not in protected_keys
                 and _evictable(entry)
                 and entry.prefix_len < terminal.get(entry.session_id or "", -1)
@@ -12898,7 +12909,7 @@ class SessionBank:
         terminal_evicted = _walk(
             lambda: [
                 entry
-                for key, entry in self._entries.items()
+                for key, entry in list(self._entries.items())
                 if key not in protected_keys and _evictable_under_deficit(entry)
             ],
             lambda entry, refcounts, is_durable: (
