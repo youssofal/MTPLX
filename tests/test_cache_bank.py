@@ -772,6 +772,9 @@ def test_session_bank_cold_tier_eviction_deletes_entry_and_unreferenced_blob(tmp
         )
         assert cold.flush(timeout_s=5.0) is True
 
+        # stats() reads the last census of the folder, and one taken in the
+        # background between a file and its entry counts that file as stray.
+        cold._managed_disk_usage(force=True)
         stats = cold.stats()
         assert stats["entries"] == 1
         assert stats["entries_evicted"] == 1
