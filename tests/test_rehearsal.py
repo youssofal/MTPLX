@@ -529,6 +529,52 @@ def test_rounds_of_many_copied_words_are_proven_after_what_every_chat_needs(many
     assert set(ran) == {"at temperature 0"}
 
 
+def test_a_chat_that_writes_files_back_gets_its_wide_rounds_before_the_rest_of_the_plan(monkeypatch):
+    """Behind a start stands more than a minute of rehearsals, the wide rounds last. An agent that works without a break makes
+    no such pause: on the 35B in the app a file of 300 lines came at 226 words a second before one and at 541 after it."""
+
+    from mtplx.block_draft import serve_loop
+
+    ran = []
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: (tokens // 4096 + 1) * 4096, (4096, 8192, 12288, 16384)))
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: True)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [512])
+    monkeypatch.setattr(serve_loop, "wide_round_widths", lambda rt: serve_loop.WIDE_ROUNDS)
+
+    def generate(state, prompt_ids, **kwargs):
+        idle = rehearsal.active()
+        if idle is not None:
+            ran.append((idle.context // 4096 * 4096 + 4096, idle.wide, bool(kwargs["temperature"])))
+            idle.walk, idle.held = SimpleNamespace(proved=True), idle.context
+        return {"tok_s": 1.0, "stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+
+    def plan(*answers) -> list:
+        """What the idle server does, in order, when these answers were given before it had a pause."""
+        ran.clear()
+        scheduler = FakeScheduler()
+        warming = server._BackgroundWarmup(make_state(scheduler), {}, [1])
+        for tokens, more in answers:
+            warming.follow(tokens, **more)
+        warming.submit(0)
+        scheduler.drain()
+        assert all(step["state"] == "ok" for step in warming.steps if step["kind"] == "rehearsal")
+        return list(ran)
+
+    usual = plan()
+    assert plan((5000, dict(copied=60))) == usual  # a name here and there
+    assert plan((5000, dict(copied=400, sampler=(0, 1.0, 0)))) == usual  # no wide rounds at temperature 0
+    # The size it is in and the next one: the ordinary rounds first, as ever, then the wide ones. Nothing runs twice.
+    first = [(8192, False, True), (12288, False, True), (8192, True, True), (12288, True, True)]
+    assert plan((5000, dict(copied=400))) == [*first, *(step for step in usual if step not in first)]
+    assert plan(*[(5000, dict(copied=400))] * 3) == plan((5000, dict(copied=400)))
+    # Sizes the start had not planned:
+    far = [(20480, False, True), (24576, False, True), (20480, True, True), (24576, True, True)]
+    assert plan((19000, dict(copied=400))) == [*far, *usual]
+
+
 def test_a_clients_own_sampler_finds_its_rounds_ready_after_the_first_answer(monkeypatch):
     """It is part of a step's key on most packs. A new one waits 96 words before anything is recorded, so the short answers of
     a client with a temperature of its own never ran compiled. One that sends another with every request costs four trials."""

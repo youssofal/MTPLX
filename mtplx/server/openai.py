@@ -23482,7 +23482,8 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     if warming is not None and not record.get("warmup"):
         # (Only a request with a picture in it has this time.)
         warming.follow(int(record.get("context_len") or 0), record.get("vision_materialize_s") is not None,
-                       tuple(record.get(f"effective_{name}") for name in ("temperature", "top_p", "top_k")))
+                       tuple(record.get(f"effective_{name}") for name in ("temperature", "top_p", "top_k")),
+                       int(record.get("context_copy_accepted_tokens") or 0))
     record["mtplx_version"] = _mtplx_version
     if _RUNTIME_WHEEL_ID:
         record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
@@ -60682,6 +60683,8 @@ class _BackgroundWarmup:
     SIZES_AHEAD = 12
     #: Samplers of their own that clients may bring. Somebody who tries out temperatures shall not keep the Mac busy.
     SAMPLERS = 4
+    #: Copied words in one answer that tell a chat which writes files back.
+    MANY_COPIED = 100
     NO_ROOM = "the Mac has no room for a chat of this size now"
 
     def __init__(
@@ -61025,8 +61028,11 @@ class _BackgroundWarmup:
 
         return tuple(getattr(self.state.args, name, None) for name in ("temperature", "top_p", "top_k", "depth"))
 
-    def follow(self, tokens: int, picture: bool = False, sampler: tuple[Any, ...] | None = None) -> None:
-        """A chat has reached ``tokens``: prove the sizes it is in and grows into next, for what it asks for."""
+    def follow(self, tokens: int, picture: bool = False, sampler: tuple[Any, ...] | None = None, copied: int = 0) -> None:
+        """A chat has reached ``tokens``: prove the sizes it is in and grows into next, for what it asks for.
+
+        ``copied``: words its last answer copied. The wide rounds of a chat that writes files back do not wait for the
+        rest of the plan. That takes more than a minute of pauses, and an agent at work seldom makes any."""
 
         if self._rows_of is None:
             return
@@ -61055,14 +61061,16 @@ class _BackgroundWarmup:
         if own is None and _copies_wide(self.state):
             steps += [{**step, **more, "wide": True} for rows in dict.fromkeys(sizes[:2]) if (rows,) not in wide
                       for step in _rehearsal_steps(self.state, [rows])]
-        if not steps:
-            return
         at, ladder = self._next(), self._next("ladder")
         resting = self.state_label in ("done", "abandoned_busy") or (
             at == ladder < len(self.steps) and self.steps[at]["state"] != "pending")
         self.steps[ladder:ladder] = steps[near:]  # the prompt ladder waits for a much longer pause
         self.steps[at:at] = steps[:near]  # this chat is here: before a group that may never come
-        if resting:
+        if own is None and copied >= self.MANY_COPIED:
+            here = lambda s: s["kind"] == kind and "sampler" not in s and s["rows"] in sizes[:2]  # noqa: E731
+            rest = slice(at + near, self._next("ladder"))  # nothing in it has run yet
+            self.steps[rest] = sorted(self.steps[rest], key=lambda s: s.get("wide", False) if here(s) else 2)
+        if resting and steps:
             self.state_label = "running"
             self.submit(at)
 
