@@ -31,7 +31,7 @@ class Walk(NamedTuple):
 
 
 @lru_cache(maxsize=2)
-def _kernel(name: str, inputs: tuple[str, ...], outputs: tuple[str, ...]):
+def _kernel(name: str, source: str, inputs: tuple[str, ...], outputs: tuple[str, ...]):
     from mtplx.kernels import hc_prefill_nax
 
     return mx.fast.metal_kernel(
@@ -39,7 +39,7 @@ def _kernel(name: str, inputs: tuple[str, ...], outputs: tuple[str, ...]):
         input_names=inputs,
         output_names=outputs,
         header="\n".join((hc_prefill_nax._MPP_QUANT_HEADER, _METAL["lanes.header"], _METAL["turn.header"])),
-        source=_METAL[f"{name}.source"],
+        source=source,
         ensure_row_contiguous=True,
     )
 
@@ -48,7 +48,7 @@ def down(normed: mx.array, w: mx.array, scales: mx.array, biases: mx.array, *, h
     """``silu(normed @ w.T / hc)`` of ``[rows, hc * hidden]`` normed streams: ``[rows, R]``."""
 
     rows, rank, tall = int(normed.shape[0]), int(w.shape[0]), 16 * walk.pieces
-    (small,) = _kernel("down", ("normed", "down_w", "down_scales", "down_biases"), ("small_out",))(
+    (small,) = _kernel("down", _METAL["down.source"], ("normed", "down_w", "down_scales", "down_biases"), ("small_out",))(
         inputs=[normed, w, scales, biases],
         template=[("T", normed.dtype), ("HC", hc), ("H", hidden), ("R", rank), ("BITS", bits), ("GS", group_size), ("TM", walk.pieces), ("TURN", walk.turn)],
         grid=(rank, -(-rows // tall), 1),
@@ -63,7 +63,7 @@ def up(small: mx.array, w: mx.array, scales: mx.array, biases: mx.array, normed:
     """The gated mean over the streams, ``[rows, hidden]``, and with ``inject`` the write weights ``[rows, hc]`` from their partial sums."""
 
     rows, rank = int(small.shape[0]), int(small.shape[1])
-    return _kernel("up", ("small", "up_w", "up_scales", "up_biases", "normed", "inj_partials"), ("mixed_out", "inject_out"))(
+    return _kernel("up", _METAL["up.source"], ("small", "up_w", "up_scales", "up_biases", "normed", "inj_partials"), ("mixed_out", "inject_out"))(
         inputs=[small, w, scales, biases, normed, partials],
         template=[("T", small.dtype), ("HC", hc), ("H", hidden), ("R", rank), ("BITS", bits), ("GS", group_size), ("HAS_INJECT", inject)],
         grid=(2 * hidden, -(-rows // 16), 1),
