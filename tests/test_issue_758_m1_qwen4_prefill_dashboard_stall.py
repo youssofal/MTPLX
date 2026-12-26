@@ -483,6 +483,7 @@ def _make_fake_block_draft_env(
             clone=lambda: None,
         ),
         observe=lambda *a, **kw: None,
+        _resolve_width=lambda width: width,
     )
 
     chunks_seen = {"n": 0}
