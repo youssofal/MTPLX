@@ -137,7 +137,7 @@ class Machine:
             session_id=name, hidden_variant="post_norm", mtp_history_policy="cycle",
         )
 
-    def ask(self, name, ids, out=4, on_token=None, shared=None, sampler=None, grammar=None):
+    def ask(self, name, ids, out=4, on_token=None, shared=None, sampler=None, grammar=None, keep=False):
         self.sent[name] = []
         return self.sched.submit(
             V3RequestSpec(
@@ -148,7 +148,7 @@ class Machine:
                     "token_callback": on_token or (lambda tokens: self.sent[name].append(self.now)),
                     "generation_kwargs": {
                         "session_bank": self.bank, "session_id": name, "generation_mode": "ar", "constraint_spec": grammar,
-                        "commit_prompt_prefix_to_bank": False, "commit_final_state_to_bank": False,
+                        "commit_prompt_prefix_to_bank": keep, "commit_final_state_to_bank": False,
                     },
                 },
             )
@@ -272,6 +272,35 @@ def test_writers_get_a_round_between_a_prompts_first_word_and_its_save(machine):
     said = m.sent["reader"][0]
     assert any(0 < at - said <= 0.021 for at in m.sent["writer"])
     assert max(gaps(m.sent["writer"])) <= 0.110
+
+
+def test_writers_get_a_round_between_the_steps_that_save_a_shared_start(machine):
+    """On the GPU the save took 81 ms, the copy of 12,000 tokens 182, both right after the last layers."""
+    m = machine(width=2048)
+    m.writer()
+    save, copy, parts = m.driver._commit_slot_cache_to_bank, m.driver._build_qwen4_cow_checkpoint, []
+
+    def saved(**kw):
+        m.now += 0.060
+        return save(**kw)
+
+    def copied(**kw):
+        steps = copy(**kw)
+        while True:
+            m.now += 0.060
+            parts.append(m.now)
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+            yield
+
+    m.driver._commit_slot_cache_to_bank, m.driver._build_qwen4_cow_checkpoint = saved, copied
+    rules = prompt(2, 5996)
+    slots = [m.ask(f"a{i}", rules + prompt(10 + i, 300), shared=5996, keep=True) for i in range(2)]
+    m.finish(*slots)
+    assert len(parts) == 3 and slots[1].prefix_restored_tokens == 5996
+    assert max(gaps(m.sent["writer"])) <= 0.140  # a pause of reading, one of these steps and a round
 
 
 def test_three_agents_with_longer_rests_do_not_all_wait_for_the_last_one(machine):

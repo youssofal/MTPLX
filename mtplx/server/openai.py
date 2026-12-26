@@ -42195,8 +42195,12 @@ class _Qwen4BatchedExecutionDriver:
         vision: Any | None,
         matched_tokens: int,
         page_size: int = 256,
-    ) -> tuple[tuple[dict[str, Any], ...], dict[str, Any]] | None:
-        """Build real immutable paged QSA + recurrent COW checkpoint at exact ``prefix_tokens``."""
+    ) -> Any:
+        """Build real immutable paged QSA + recurrent COW checkpoint at exact ``prefix_tokens``.
+
+        A generator: it yields every 2,048 tokens, because 12,000 of them take 180 ms to copy.
+        Returns the pages and the rest of the state, or None.
+        """
         import mlx.core as mx
         from mlx_lm.models.cache import ArraysCache
         from mtplx.batching.v3_scheduler import _slot_cache_bypassed
@@ -42342,6 +42346,10 @@ class _Qwen4BatchedExecutionDriver:
                     "mtp_layers": tuple(mtp_rows),
                 }
             )
+            if t1 % 2048 == 0:
+                mx.eval(*eval_leaves)
+                eval_leaves.clear()
+                yield
 
         model_recurrent: list[tuple[int, tuple[Any, ...]]] = []
         for layer_idx, ac in rec_layers:
@@ -43226,7 +43234,8 @@ class _Qwen4BatchedExecutionDriver:
             )
             cow_pub = None
             if can_publish_cow:
-                cow_pub = self._build_qwen4_cow_checkpoint(
+                yield
+                cow_pub = yield from self._build_qwen4_cow_checkpoint(
                     slot=slot,
                     cache=cache,
                     mtp_cache=mtp_cache,
@@ -44337,7 +44346,7 @@ class _Qwen4BatchedExecutionDriver:
         """One forward for the next tokens of these prompts. A single one is read like a lone prompt."""
         import mlx.core as mx
         from mtplx.attention_context import attention_phase
-        from mtplx.batching.layer_slices import run_to_end, sliced_by
+        from mtplx.batching.layer_slices import sliced_by
         from mtplx.batching.v3_scheduler import V3PrefillStepResult
         from mtplx.models.qwen4_exp import PackedPrefillSpan
 
@@ -44564,9 +44573,11 @@ class _Qwen4BatchedExecutionDriver:
             except Exception as exc:
                 # The shared part is over. This prompt's sampler, checkpoint, client or save is its own.
                 results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
-        for sid, end_of_prompt in ends.items():  # Everybody has a first word. Now the saves.
+        for nth, (sid, end_of_prompt) in enumerate(ends.items()):  # Everybody has a first word. Now the saves.
+            if nth:
+                yield
             try:
-                results[sid] = run_to_end(end_of_prompt)
+                results[sid] = yield from end_of_prompt
             except Exception as exc:
                 results[sid] = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, error=exc)
         return results
@@ -44839,6 +44850,7 @@ class _Qwen4BatchedExecutionDriver:
             if leader_hidden is not None:
                 extra_eval.append(leader_hidden)
             self._materialize_cache_leaves(cache, mtp_cache, extra_eval)
+            yield
             commit_started = time.perf_counter()
             bank_entry = self._commit_slot_cache_to_bank(
                 bank=mid_bank,
@@ -44874,7 +44886,8 @@ class _Qwen4BatchedExecutionDriver:
             )
             cow_pub = None
             if can_publish_cow:
-                cow_pub = self._build_qwen4_cow_checkpoint(
+                yield
+                cow_pub = yield from self._build_qwen4_cow_checkpoint(
                     slot=slot,
                     cache=cache,
                     mtp_cache=mtp_cache,

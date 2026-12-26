@@ -36,6 +36,7 @@ import pytest
 from tests.prompt_doubles import read_in_one_go
 from mtplx.batching.admission import Qwen4BatchCapacity, Qwen4PagedCapacity
 from mtplx.batching.cow_prefix import CowPrefixStore, CowSlotView, PrefixIdentityKey
+from mtplx.batching.layer_slices import run_to_end
 from mtplx.batching.mtp_group_planner import PLAIN_FROM_STREAMS, cohort_size_bucket
 from mtplx.batching.state import RequestPriority
 from mtplx.batching.v3_scheduler import (
@@ -1390,7 +1391,7 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
 
     lead = s2.submit(_driver_spec("w-lead", (1,) * plen))
     lead.slot_id = 1
-    built = dr2._build_qwen4_cow_checkpoint(
+    built = run_to_end(dr2._build_qwen4_cow_checkpoint(
         slot=lead,
         cache=target,
         mtp_cache=head,
@@ -1399,7 +1400,7 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
         hidden=mx.ones((1, 1, 8)),
         vision=None,
         matched_tokens=plen,
-    )
+    ))
     assert built is not None
     pages_p, aux = built
     assert aux["mtp_tokens"] == win
@@ -1436,7 +1437,7 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
     dr3.model = _DummyMtpModel()
     dr3.lm = SimpleNamespace(mtp=SimpleNamespace())
     dr3.state.runtime = SimpleNamespace(indexer_budget=2048)
-    built_no_draft = dr3._build_qwen4_cow_checkpoint(
+    built_no_draft = run_to_end(dr3._build_qwen4_cow_checkpoint(
         slot=lead,
         cache=target,
         mtp_cache=None,
@@ -1445,7 +1446,7 @@ def test_r1_p0_3_native_mtp_zero_paged_decline_and_128k_draft_window() -> None:
         hidden=mx.ones((1, 1, 8)),
         vision=None,
         matched_tokens=plen,
-    )
+    ))
     assert built_no_draft is not None
     fol3 = s3.submit(_driver_spec("w-nodraft", (1,) * plen))
     fol3.slot_id = 3
