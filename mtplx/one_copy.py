@@ -797,9 +797,10 @@ class LeaseReturn:
     """What a warm prefill needs to give its lease back if it stops early.
 
     Taken right after the restore handed the prefill a one-copy lease, before
-    anything is written: the recurrent state at the restore point (a real
-    copy, 115.6 MB on Flash-Next, so the prefill's in-place writes cannot
-    touch it) and the attention and draft-history offsets there. ``give_back``
+    anything is written: the recurrent state at the restore point (the
+    entry's checkpoint there or a real copy, 115.6 MB on Flash-Next, so the
+    prefill's in-place writes cannot touch it) and the attention and
+    draft-history offsets there. ``give_back``
     banks the lease again at that point (``SessionBank.return_lease``); a
     later restore rewinds whatever the prefill wrote past it.
     """
@@ -822,7 +823,13 @@ class LeaseReturn:
         self.mtp_offset = (
             _cache_kv_offset(mtp_history_cache) if mtp_history_cache is not None else None
         )
-        snapshot = snapshot_untrimmable_cache(cache)
+        # An answer is kept with a copy of the recurrent state at its end, the entry's checkpoint
+        # at its own length: this very state, made while the client was at work. Another copy, and
+        # the wait for it, cost every turn 78 ms beside a busy processor (17 turns, 26 December 2026).
+        end = len(self.token_ids)
+        snapshot = next((record[1] for record in self.boundaries if int(record[0]) == end), None)
+        if snapshot is None:
+            snapshot = snapshot_untrimmable_cache(cache)
         leaves = [
             leaf
             for state in snapshot.states
@@ -832,7 +839,7 @@ class LeaseReturn:
         ]
         if leaves:
             mx.eval(*leaves)
-        self.anchor = (len(self.token_ids), snapshot, hidden)
+        self.anchor = (end, snapshot, hidden)
 
     def give_back(self) -> Any:
         if self.kv_offset is None:

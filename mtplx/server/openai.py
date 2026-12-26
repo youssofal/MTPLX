@@ -52104,13 +52104,19 @@ def _generation_final_bank_values(
     if permanent_pins:
         values["pinned_boundaries"] = permanent_pins
     if rf_snap is not None and len(values["token_ids"]) == int(rf_snap.token_count):
+        import mlx.core as mx
+
         from mtplx.cache_state import snapshot_untrimmable_cache
         from mtplx.checkpoint_anchors import register_reply_end_boundary
 
+        # The GPU makes this copy now, beside the client's own work. The chat's next turn takes
+        # it (``LeaseReturn``) and used to wait for it.
+        reply_end = snapshot_untrimmable_cache(values["cache"])
+        mx.async_eval(reply_end.states)
         register_reply_end_boundary(
             boundaries,
             int(rf_snap.token_count),
-            snapshot_untrimmable_cache(values["cache"]),
+            reply_end,
             values["hidden"],
             reply_fold=rf_snap,
             boundary_aux_state=aux_map,
