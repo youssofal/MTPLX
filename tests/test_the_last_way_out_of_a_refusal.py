@@ -128,6 +128,19 @@ def test_a_helper_is_served_when_the_ssd_cannot_take_the_chat(
     assert drv.state.dashboard.memory_guard_events[-1]["action"] == "last_way_out"
 
 
+def test_a_newcomer_waits_when_the_answers_under_way_could_not_be_finished(desk: Any, line: Any) -> None:  # noqa: F811
+    """What they may need later is asked for, and nobody leaves for it now."""
+    desk.save("idle", 100, at=NOW - 30)
+    could_leave, helper = int(desk.bank.total_nbytes), _slot("helper", 0)
+    drv = line(-50_000, helper)
+    assert drv.growth_fits(GROWTH, helper, later_bytes=49_000) is True  # there is plenty, and hardly a chat that could leave
+    drv = line(-2_000, helper)  # 2,000 bytes more than it needs
+    assert drv.growth_fits(GROWTH, helper, later_bytes=1_900) is True
+    assert drv.growth_fits(GROWTH, helper, later_bytes=could_leave + 1_900) is True
+    assert drv.growth_fits(GROWTH, helper, later_bytes=could_leave + 2_100) is False
+    assert desk.resident() == {"idle"}
+
+
 # ---------------------------------------------------------------- when the scheduler takes it
 
 
@@ -226,6 +239,37 @@ def test_no_answer_is_cut_while_a_chat_could_still_leave() -> None:
     limit = 2 * 32_768 + 4_096
     sched.run_until_idle()
     assert asked and all("memory_stop" not in slot.metadata and slot.tokens_generated == 12 for slot in slots)
+
+
+@pytest.mark.parametrize("prompt, newcomer_waits", [(7_000, True), (8_180, False)])
+def test_no_answer_under_way_is_cut_for_a_newcomer(prompt: int, newcomer_waits: bool) -> None:
+    """There was no room for the two together, and the one that had written 129 words was stopped for the other's sake.
+    It goes on, and the newcomer waits with the rows it has. When it needs more rows itself, the newcomer is stopped."""
+    slots: dict[str, Any] = {}
+    together = lambda: slots.get("newcomer") is not None and slots["newcomer"].phase == RequestPhase.DECODE_READY and len(sched._active) == 2  # noqa: E731
+    sched, _hooks = _unit_qwen4_scheduler(budget=1_000_000, guard=lambda _peak, _slot: not together())
+    slots["writer"] = sched.submit(V3RequestSpec(request_id="writer", prompt_ids=[1] * prompt, max_tokens=200, verify_width=4))
+    while slots["writer"].tokens_generated < 5:
+        sched.step()
+    slots["newcomer"] = sched.submit(V3RequestSpec(request_id="newcomer", prompt_ids=[2] * 4_000, max_tokens=40, verify_width=4))
+    joins = sched._qwen4_pre_merge_join_peak_locked
+    sched._qwen4_pre_merge_join_peak_locked = lambda cohort: (  # the page pool's price for the two, which this capacity does not have
+        ([slots["newcomer"]], True, 900_000) if len(cohort) == 2 and not slots["newcomer"].decode_rounds_run else joins(cohort)
+    )
+    sched.run_until_idle()
+    assert "memory_stop" not in slots["writer"].metadata and slots["writer"].tokens_generated == 200
+    assert ("memory_stop" not in slots["newcomer"].metadata) is newcomer_waits
+
+
+def test_a_newcomer_leaves_room_for_the_answers_under_way() -> None:
+    """The longest of them can be written to its end, the others and its own for 4,096 tokens more."""
+    asked: list[int] = []
+    sched, hooks = _unit_qwen4_scheduler(max_lanes=3, budget=1_000_000, max_context=1_048_576, guard=lambda _peak, _slot: True)
+    hooks.growth_fits = lambda _peak, _slot, later_bytes=0, **_: (asked.append(later_bytes), True)[1]
+    for name, tokens in (("a", 10_000), ("b", 40_000), ("c", 500)):
+        sched.submit(V3RequestSpec(request_id=name, prompt_ids=[1] * 100, max_tokens=tokens, verify_width=4))
+    sched.step()
+    assert [later for later in asked if later] == [16_384 + 4_096, 16_384 + 4_096 + 500]
 
 
 # ---------------------------------------------------------------- the whole server; ``play`` fails when anybody is refused

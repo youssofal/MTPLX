@@ -2046,7 +2046,9 @@ def test_r3_r4_pre_merge_rectangular_floor_and_decode_join_guard() -> None:
         allow_live["ok"] = False
         deferred = s4._reserve_decode_locked(list(s4._decode_ready))
         assert [x.request_id for x in deferred] == ["0"]
-        # Once no live prefiller remains, refusing the rectangular join enters drain rather than deadlocking.
+        # Once no live prefiller remains, refusing the rectangular join leaves the writer its rounds. The newcomer waits with
+        # its rows: nobody is cut for it, and nothing deadlocks.
         f4.cancel_event.set()
-        drained = s4._reserve_decode_locked(list(s4._decode_ready))
-        assert len(drained) <= 1 and s4._draining is not None
+        goes_on = s4._reserve_decode_locked(list(s4._decode_ready))
+        assert [x.request_id for x in goes_on] == ["0"]
+        assert not any("memory_stop" in x.metadata for x in s4._active.values())

@@ -85,6 +85,7 @@ from ..memory_plan import (
 from ..token_ids import as_token_tuple
 from ..token_prefix import common_prefix_len
 from .admission import (
+    QWEN4_GROWTH_ROWS,
     QWEN4_SHORT_ANSWER_ROWS,
     QWEN4_SOLO_GROWTH_ROWS,
     Qwen4BatchCapacity,
@@ -2264,6 +2265,7 @@ class V3ContinuousScheduler:
         self._drain_owner_rounds = 0
         self._drain_recheck_interval = _QWEN4_DRAIN_TURN_ROUNDS
         self._drain_check_epoch: int | None = None
+        self._join_waits = -1, 0  # a newcomer that found no room beside the writers: asked at this release epoch, for so many rounds
         self._drain_turn_seq = 0
         self._drain_last_turn: dict[int, int] = {}
         self._pressure_wait_deadline_s: float | None = None
@@ -3050,7 +3052,7 @@ class V3ContinuousScheduler:
 
     def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot, *, apart: bool = False, **how: Any) -> bool:
         """``apart``: the group splits up, so none of its pools grows. ``how``, for the driver's ``growth_fits``:
-        ``last_way_out``, the other way is to refuse ``slot`` or to cut an answer."""
+        ``last_way_out``, the other way is to refuse ``slot`` or to cut an answer; ``later_bytes`` have to be there later."""
         capacity = self.qwen4_capacity
         if peak > capacity.budget_bytes:
             return False
@@ -3912,7 +3914,13 @@ class V3ContinuousScheduler:
                                 self.stats.transient_soft_retries += 1
                             elif not busy_machine and deadline_expired:
                                 self._step_soft_probes_used += 1
-                            pressure = not self._qwen4_growth_fits(slots, guard_peak, slot, last_way_out=last_way_out)
+                            # Beside answers under way a newcomer waits until the longest of them could still be written to its
+                            # end, and the others go on for a while. Four helpers that all came in were cut after 1,000 to 3,000 words.
+                            rest = sorted((s.max_tokens - s.tokens_generated for s in slots), reverse=True) if active_before else [0]
+                            later = min(rest[0], QWEN4_SOLO_GROWTH_ROWS) + sum(min(n, QWEN4_GROWTH_ROWS) for n in rest[1:])
+                            pressure = not self._qwen4_growth_fits(
+                                slots, guard_peak, slot, last_way_out=last_way_out, later_bytes=later * capacity.bytes_per_row,
+                            )
                     else:
                         pressure = False
                     if impossible or over_budget or pressure:
@@ -5381,11 +5389,16 @@ class V3ContinuousScheduler:
         join_peak = 0
         if self._draining is None and len(cohort) >= 2:
             joining, cohort_uses_paged, join_peak = self._qwen4_pre_merge_join_peak_locked(cohort)
+        newcomers = {id(s) for s in joining}
+        writing = [s for s in cohort if id(s) not in newcomers]
         if not growing:
             if not joining or (
                 join_peak <= self._reserved_bytes and join_peak <= capacity.budget_bytes
             ):
                 return ready
+            if self._join_waits[0] == self._release_epoch and self._join_waits[1] > 0 and writing:
+                self._join_waits = self._release_epoch, self._join_waits[1] - 1
+                return writing
             active = list(self._active.values())
             if self._qwen4_growth_fits(active, join_peak, joining[0]):
                 self._reserved_bytes = max(self._reserved_bytes, join_peak)
@@ -5395,8 +5408,6 @@ class V3ContinuousScheduler:
                     )
                 return ready
             # No room for the join yet: the streams that already write go on without it.
-            joining_ids = {id(s) for s in joining}
-            existing_ready = [s for s in cohort if id(s) not in joining_ids]
             cohort_ids = {id(s) for s in cohort}
             has_live_prefill = any(
                 id(s) not in cohort_ids
@@ -5404,15 +5415,15 @@ class V3ContinuousScheduler:
                 and not s.cancel_event.is_set()
                 for s in active
             )
-            if existing_ready and has_live_prefill:
-                if len(existing_ready) == 1:
-                    return existing_ready
-                existing_ids = {id(s) for s in existing_ready}
-                existing_peak = capacity.peak(
-                    existing_ready, serial=self._serial_peer, serial_rows=self._serial_rows
-                ) + sum(capacity.slot_reserved_bytes(s) for s in active if id(s) not in existing_ids)
-                if existing_peak <= capacity.budget_bytes:
-                    return existing_ready
+            if writing and has_live_prefill:
+                if len(writing) == 1:
+                    return writing
+                writing_ids = {id(s) for s in writing}
+                writing_peak = capacity.peak(
+                    writing, serial=self._serial_peer, serial_rows=self._serial_rows
+                ) + sum(capacity.slot_reserved_bytes(s) for s in active if id(s) not in writing_ids)
+                if writing_peak <= capacity.budget_bytes:
+                    return writing
             growing = joining
         elif self._try_grow_locked(growing, join_cohort=cohort if joining else None):
             self._drain_resume = False
@@ -5444,14 +5455,21 @@ class V3ContinuousScheduler:
             if not retry or not self._try_grow_locked(
                 [owner] if owner.needs_growth else [], owner=owner, detach=detach,
             ):
+                if joining and writing and not any(s.needs_growth for s in writing):
+                    # They have their rows, and the newcomer waits with its own. It is asked for again when somebody has left or
+                    # after some rounds: every question empties the allocator's cache.
+                    self._join_waits = self._release_epoch, _QWEN4_DRAIN_TURN_ROUNDS
+                    return writing
                 if self._try_grow_locked(growing, join_cohort=cohort if joining else None, last_way_out=True):
                     self._drain_resume = False
                     return ready
-                # Recover the most space first; on ties stop growing rows before funded peers.
+                # Whoever has written nothing yet goes first. Then recover the most space; on ties stop growing rows before funded peers.
                 victims = [s for s in (merged if len(merged) > 1 else self._decode_ready) if not s.is_terminal and not s.cancel_event.is_set()]
                 for victim in sorted(
                     victims,
-                    key=lambda s: (s.reserved_tokens, s.needs_growth, s.total_context_tokens + s.verify_width, s is not owner),
+                    key=lambda s: (
+                        id(s) in newcomers, s.reserved_tokens, s.needs_growth, s.total_context_tokens + s.verify_width, s is not owner,
+                    ),
                     reverse=True,
                 ):
                     self._stop_for_memory_locked(victim)

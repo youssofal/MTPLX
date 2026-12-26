@@ -39975,6 +39975,16 @@ class _Qwen4BatchedExecutionDriver:
         saved = int((plan or {}).get("reuse_tokens") or 0)
         return 0 if self._v3_boundary_inside_image(keys, saved) else saved
 
+    def _could_leave_bytes(self, slot: Any) -> int:
+        """What the saved chats would give back if all went that nobody writes in or reads this moment."""
+        bank, state = self._resolve_session_bank(slot), self.state
+        price = getattr(bank, "reclaimable_nbytes", None)
+        if not callable(price):
+            return int(getattr(bank, "total_nbytes", 0) or 0)
+        scheduler = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
+        waiting = self._other_waiting_only_session_ids(scheduler, self._v3_slot_session_id(slot)) if scheduler is not None else set()
+        return int(price(keep_session_ids=_in_flight_session_ids(state) - waiting) or 0)
+
     def its_chat_is_in_memory(self, slot: Any) -> bool:
         """Whether ``slot`` is the next turn of a chat the store still holds in memory."""
         sid, entries = self._v3_slot_session_id(slot), getattr(self._resolve_session_bank(slot), "_entries", None) or {}
@@ -40489,7 +40499,7 @@ class _Qwen4BatchedExecutionDriver:
 
     def growth_fits(
         self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0, saved_room: Callable[[], int] = lambda: 0,
-        last_way_out: bool = False,
+        last_way_out: bool = False, later_bytes: int = 0,
     ) -> bool:
         """Owner only, at admission and page boundaries. Never charge held KV twice.
 
@@ -40500,6 +40510,9 @@ class _Qwen4BatchedExecutionDriver:
         like leave too then, after everything else and saved first: three helpers of the only chat in memory were told
         "insufficient memory" because that chat was kept for them. Those of the others go before the one ``slot`` begins
         like. None goes that is writing, and for a newcomer none that has a turn of its own in the line.
+
+        ``later_bytes``: what answers under way may still need. It has to be free or in chats that could leave. Nobody
+        leaves for it now.
         """
         state = self.state
         if getattr(state, "allow_swap", False):
@@ -40536,7 +40549,7 @@ class _Qwen4BatchedExecutionDriver:
             )
             return line - (live - cache)
 
-        def shortfall() -> int:
+        def shortfall(later: int = 0) -> int:
             stats = _mlx_memory_stats_live()
             if failure := _allocator_reading_failure(stats):
                 raise _AllocatorReadingError(failure)
@@ -40544,7 +40557,7 @@ class _Qwen4BatchedExecutionDriver:
             live, _ = _footprint_floor(
                 state, limit=limit, allocator_bytes=int(stats["active_memory_bytes"]) + cache
             )
-            growth = need + saved_room()
+            growth = need + saved_room() + later
             return max(
                 live - cache + growth - line,
                 _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=growth, floor="abort"),
@@ -40579,6 +40592,8 @@ class _Qwen4BatchedExecutionDriver:
 
             if deficit > 0:
                 _pool_gave_room()
+            if later_bytes and (short := shortfall(later_bytes)) > 0 and short > self._could_leave_bytes(slot):
+                return False
             if deficit > 0:
                 bank = self._resolve_session_bank(slot)
                 if callable(getattr(bank, "shrink_for_admission", None)) and bank.total_nbytes >= deficit:
