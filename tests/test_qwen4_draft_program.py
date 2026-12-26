@@ -26,6 +26,10 @@ from mtplx.sampling import SamplerConfig
 # Load the native engine hook before any MLX Metal kernel compiles in this process.
 load_early()
 
+#: A step goes native after two recordings that agree. While another program uses the GPU, MLX adds copies of its own
+#: to some, and the engine records once more: the tests that wait for native rounds give it this many.
+MOST_ROUNDS = 40
+
 
 @pytest.fixture(autouse=True)
 def keep_recordings(monkeypatch, tmp_path):
@@ -967,7 +971,7 @@ def test_qwen4_35b_a3b_geometry_3step_parity_and_native_sealing():
 
         tok = tok_ref = 42
         native_hits = 0
-        for rd in range(7):
+        for rd in range(MOST_ROUNDS):
             u = [0.2, 0.5, 0.8] if mode == "sampled" else None
             res = prog.run_chain(widened, tok, caches, uniforms=u)
             assert res is not None
@@ -990,6 +994,8 @@ def test_qwen4_35b_a3b_geometry_3step_parity_and_native_sealing():
             widened_ref = ref_h[-1]
             tok = res.tokens[-1]
             tok_ref = ref_toks[-1]
+            if rd >= 6 and (native_hits >= 2 or not _engine_runtime.available()):
+                break
 
         if _engine_runtime.available():
             assert native_hits >= 2
@@ -1122,7 +1128,7 @@ def test_multilayer_mtp_2_layers_parity_and_native_sealing():
 
     tok = tok_ref = 17
     native_hits = 0
-    for _ in range(8):
+    for rd in range(MOST_ROUNDS):
         res = prog.run_chain(widened, tok, caches)
         assert res is not None
         if res.native_used:
@@ -1136,6 +1142,8 @@ def test_multilayer_mtp_2_layers_parity_and_native_sealing():
         widened_ref = ref_h[-1]
         tok = res.tokens[-1]
         tok_ref = ref_toks[-1]
+        if rd >= 7 and (native_hits >= 3 or not _engine_runtime.available()):
+            break
 
     if _engine_runtime.available():
         assert native_hits >= 3
