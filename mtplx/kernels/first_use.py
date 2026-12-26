@@ -12,11 +12,13 @@ import re
 import tempfile
 import time
 from contextlib import contextmanager
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from functools import wraps
+from functools import lru_cache, wraps
 from importlib.metadata import version
 from pathlib import Path
+from statistics import median
 from threading import RLock
 
 from mtplx import __version__
@@ -26,22 +28,67 @@ from mtplx.backends.geometry import Geometry
 log = logging.getLogger(__name__)
 
 
-# A busy GPU may vary both arms while still pricing every replay of one below the other.
-_RACE_MARGIN_PERCENT = 5
-_OVERLAP_RETRY_SECONDS = 24 * 60 * 60
-_OVERLAP_VISITS = 3
+#: A new kernel serves where it is this much faster than the one it would replace.
+_RACE_MARGIN = 0.05
+#: Pairs that disagree are run again at once, so often in all.
+_RACE_TRIES = 3
+#: "Not faster" holds a week. Timing never refuses a kernel for good.
+_NOT_FASTER_HOLDS_S = 7 * 24 * 60 * 60
+_WHY_OLDER = {"loss": "slower on this Mac", "tie": "not faster on this Mac",
+              "inconclusive": "not settled on a busy Mac, raced again when it is quiet",
+              "win": "found faster since, from the next start on"}
+#: Their sizes end with the name of one form of the kernel. A form that serves is enough for its place.
+_RACED_IN_FORMS = ("recurrent_rows", "dense_recurrent_rows")
+#: A race that cannot wait for an idle minute costs a start or an answer time: once a day is enough.
+_NOT_IDLE_HOLDS_S = 24 * 60 * 60
 _RACE_ROUNDS, _BUFFER_NS, _MIN_BUFFER_NS, _MAX_REPEATS = 9, 1_500_000, 1_000_000, 4096
 _KERNEL_SWITCHES = tuple(f"MTPLX_{kind}_" for kind in ("QWEN4", "QSA", "MOE", "GDN", "HC", "FUSED", "NAX", "GQA"))
 
 
+def _apart(stock, candidate):
+    """What each run of the new kernel cost more than the run of the old one beside it, as a share of the old one's
+    usual price, sorted. The two runs of a pair meet the same load, so a busy Mac moves them together."""
+    usual = median(stock)
+    return sorted((new - old) / usual for old, new in zip(stock, candidate, strict=True))
+
+
+def _stray(pairs):
+    """How many pairs at either end may say otherwise while the middle one still holds, 19 times in 20 (the sign
+    test): 1 of 9, 4 of 18, 7 of 27."""
+    stray = said_otherwise = 0
+    while (said_otherwise := said_otherwise + math.comb(pairs, stray)) * 40 <= 2**pairs:
+        stray += 1
+    return max(0, stray - 1)
+
+
 def _race_decision(stock, candidate):
-    """A separated sub-margin price is a tie. Touching or crossing ranges need another visit."""
-    stock_min, candidate_min = min(stock), min(candidate)
-    if max(candidate) < stock_min:
-        return "win" if candidate_min * 100 <= stock_min * (100 - _RACE_MARGIN_PERCENT) else "tie"
-    if max(stock) < candidate_min:
-        return "loss" if candidate_min * 100 >= stock_min * (100 + _RACE_MARGIN_PERCENT) else "tie"
+    """The middle pair decides. ``win``: the new kernel is 5% faster or more. ``loss``: 5% slower or more. ``tie``: in
+    between. ``inconclusive``: too many pairs say otherwise."""
+    apart = _apart(stock, candidate)
+    stray = _stray(len(apart))
+    low, high = apart[stray], apart[-1 - stray]
+    if median(apart) <= -_RACE_MARGIN and high < 0:
+        return "win"
+    if low > -_RACE_MARGIN:
+        return "loss" if median(apart) >= _RACE_MARGIN else "tie"
     return "inconclusive"
+
+
+@lru_cache(maxsize=1)
+def _quiet_races():
+    """Races run on a quiet M5 Max under each GPU generation's kernels (``scripts/record_kernel_races.py``): what the new
+    kernel cost more, by kernel, size and generation."""
+    return json.loads((Path(__file__).resolve().parents[1] / "data/quiet_races.json").read_text())["apart"]
+
+
+def apart_when_quiet(name, shape):
+    """What the new kernel cost more on a quiet Mac at this size, in the measured GPU generation nearest to this Mac's.
+    None: never measured."""
+    import mlx.core as mx
+
+    raced = _quiet_races().get(name, {}).get(json.dumps(shape, separators=(",", ":")))
+    own = re.search(r"g(\d+)", os.getenv("MLX_METAL_GPU_ARCH") or mx.device_info(mx.gpu).get("architecture") or "")
+    return raced[min(raced, key=lambda g: abs(int(g) - int(own[1])))] if raced and own else None
 
 
 @dataclass(frozen=True)
@@ -61,6 +108,16 @@ class GpuRace:
 
     def __iter__(self):
         return iter((min(self.stock), min(self.candidate)))
+
+    def __add__(self, more):
+        """The same race, run longer."""
+        return replace(self, **{arm: getattr(self, arm) + getattr(more, arm)
+                                for arm in ("stock", "candidate", "stock_encode", "candidate_encode")})
+
+    @property
+    def apart(self):
+        """What the new kernel costs more than the old one, as a share of its price: the middle pair."""
+        return median(_apart(*self.priced_arms()))
 
     def receipt(self):
         fields = {"rounds": len(self.stock), "dispatch_repeats": self.repeats, "price_metric": "gpu",
@@ -92,6 +149,45 @@ def moe_geometry(config):
                      "compact_draft_vocabulary", "sampled_draft_chain", "packed_verify_attention"):
             launch_cuts.declined(name, reason)
         return None
+
+
+def _as_read_back(plan, reason):
+    """The pair as a later load reads it from JSON: the same lists, string keys, key order and plain strings, so a
+    cut's consumer sees one plan whether its proof ran now or came from the cache."""
+    # Keys become strings first, then sort as the saved file sorts them.
+    return json.loads(json.dumps(json.loads(json.dumps([plan, reason])), sort_keys=True))
+
+
+def places(races):
+    """Counts of raced places: all, those the older kernel serves with the reason, and those that change at the next start."""
+    sizes = {}
+    for race in list(races):
+        size = race["shape"][:-1] if race["cut"] in _RACED_IN_FORMS else race["shape"]
+        sizes.setdefault((race["cut"], json.dumps(size)), []).append(race)
+    older = [min(forms, key=lambda r: r.get("apart", 0)) for forms in sizes.values() if not any(r["serves"] for r in forms)]
+    return {"raced": len(sizes), "older_kernel": len(older), "because": dict(Counter(_WHY_OLDER[r["decision"]] for r in older)),
+            "new_from_next_start": sum(r.get("from_next_start", False) for r in older)}
+
+
+def saved_places():
+    """The same counts for each pack this version of MTPLX has started on this Mac, from the proofs of its last start."""
+    root, last = Path(os.getenv("MTPLX_KERNEL_PROOF_DIR") or Path.home() / ".mtplx/cache/kernel-proofs"), {}
+    for marker in sorted(root.glob("*/identity.json"), key=lambda m: m.stat().st_mtime):
+        try:
+            saved = json.loads(marker.read_bytes())
+            if saved["identity"]["mtplx"] == __version__ and not saved["identity"]["architecture_override"]:
+                last[Path(saved["pack_path"] or "?").name] = marker.parent
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    counts = {}
+    for pack, folder in sorted(last.items()):
+        try:
+            races = [race for f in folder.glob("*-*.json") if (race := json.loads(f.read_bytes()).get("race")) and "serves" in race]
+        except (OSError, ValueError):
+            continue
+        if races:
+            counts[pack] = places(races)
+    return counts
 
 
 def _digest(value):
@@ -186,6 +282,7 @@ class ProofCache:
         self.identity_error = identity_error
         self._memo = {}
         self._races = {}
+        self._open = {}  # races to run again while nobody waits
         self._published = set()
         self._lock = RLock()
         self._prepared = False
@@ -267,33 +364,39 @@ class ProofCache:
     def timing_for(self, name, shape):
         return self._races.get(name, {}).get(_digest([name, shape, True]))
 
-    def decide(self, name, shape, prove, *, race=None):
-        """Return (plan, reason). prove() returns that pair. Optional race(plan) returns two GPU minima in ns.
+    def decide(self, name, shape, prove, *, race=None, idle=True):
+        """Return (plan, reason). prove() returns that pair, race(plan) times the proven kernel beside the one it replaces
+        (:class:`GpuRace`, or two GPU times in ns).
 
-        Completed prices survive a reload. Overlapping samples are retried once a day, on at
-        most _OVERLAP_VISITS visits in a row. A first probe or timer that fails without a
-        measurement is retried on the next install. A saved result comes back exactly as
-        it was served when proved.
+        Which of the two is faster is settled by pairs of runs (:func:`_race_decision`). Pairs that disagree, on a busy
+        Mac, are run again at once. If they still do, the kernel serves where it was the faster one on a quiet Mac of
+        this generation (:func:`apart_when_quiet`); elsewhere the older one serves until the idle server has raced them
+        again (:meth:`race_again`). ``idle=False``: the race holds a chat's memory or changes what serves, so it runs
+        again where it is asked for.
+
+        A saved result comes back exactly as it was served when proved. A first probe that fails without a result is
+        made again on the next install.
         """
         with self._lock:
-            return self._decide(name, shape, prove, race)
+            return self._decide(name, shape, prove, race, idle)
 
-    def _decide(self, name, shape, prove, race):
+    def _decide(self, name, shape, prove, race, idle=True):
         key = _digest([name, shape, bool(race)])
         if key in self._memo:
             return self._memo[key]
-        path, expired_race = self._path(name, key), None
+        path = self._path(name, key)
         found = self._read(name, key, path)
         if found is not None:
             result, timing = found
-            retry_after = timing.get("retry_after") if timing else None
-            if retry_after is None or time.time() < retry_after:
+            due = race is not None and timing is not None and time.time() >= timing.get("again_after", math.inf)
+            if idle or not due:
                 if timing is not None:
                     self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
+                if due:
+                    self._open[key] = name, shape, prove, race
                 self.hits += 1
                 self._memo[key] = tuple(result)
                 return self._memo[key]
-            expired_race = timing
 
         self.checks += 1
         timing = None
@@ -303,50 +406,21 @@ class ProofCache:
                 raise ValueError("a proof must return either a plan or a decline reason")
             persist = plan is not None or isinstance(reason, Mismatch)
             if plan is not None and race is not None:
-                started = time.perf_counter()
-                samples = race(plan)
-                elapsed = time.perf_counter() - started
-                stock, candidate = samples
-                if any(type(t) is not int or t <= 0 for t in (stock, candidate)):
-                    raise ValueError("missing Metal command-buffer timestamps")
-                arms = ((stock,), (candidate,))
-                details = {}
-                if isinstance(samples, GpuRace):
-                    arms = samples.priced_arms()
-                    details = samples.receipt()
-                decision = _race_decision(*arms)
-                timing = {"shape": shape, "stock_gpu_ns": stock, "candidate_gpu_ns": candidate,
-                          "decision": decision, "confirmed": decision != "inconclusive", "measured_s": elapsed, **details}
-                if decision == "inconclusive":
-                    # Overlapping visits are counted in a row. A Mac that is always busy
-                    # stops paying for the daily retry; the next install races afresh.
-                    previous = expired_race if (expired_race or {}).get("decision") == "inconclusive" else None
-                    timing["overlaps"] = int(previous.get("overlaps", 1)) + 1 if previous else 1
-                    if timing["overlaps"] < _OVERLAP_VISITS:
-                        timing["retry_after"] = time.time() + _OVERLAP_RETRY_SECONDS
+                timing = self._race(name, shape, plan, race)
                 self._races.setdefault(name, {})[key] = {**timing, "from_cache": False}
-                if decision != "win":
-                    stock_price, candidate_price = map(min, arms)
-                    metric = "encode plus GPU" if details.get("price_metric") == "encode_plus_gpu" else "GPU"
-                    plan, reason = None, f"{metric} minimum {candidate_price} ns vs stock {stock_price} ns ({decision})"
-                    if decision == "inconclusive" and "retry_after" not in timing:
-                        reason += f"; ranges overlapped on {timing['overlaps']} visits in a row, not retried on this install"
+                if not timing["serves"]:
+                    plan, reason = None, timing["why"]
+                    if timing["decision"] == "inconclusive":
+                        if idle:
+                            self._open[key] = name, shape, prove, race
+                        else:
+                            timing["again_after"] += _NOT_IDLE_HOLDS_S
         except Exception as exc:  # GPU or compiler failure is a verdict for this load only
             plan, reason = None, f"{name} first-use check raised {type(exc).__name__}: {exc}"
             persist = False
-
-        if expired_race is not None and not persist:
-            # A failed refresh must not charge the next launch for today's retry again.
-            timing = {**expired_race, "retry_after": time.time() + _OVERLAP_RETRY_SECONDS, "retry_error": str(reason)}
-            self._races.setdefault(name, {})[key] = {**timing, "from_cache": True}
-            persist = True
         if persist:
-            # Later loads read this result back as JSON. This load gets the same lists,
-            # string keys, key order and plain strings, so a cut's consumer sees one
-            # plan whether its proof ran now or came from the cache.
             try:
-                # Keys become strings first, then sort as the saved file sorts them.
-                plan, reason = json.loads(json.dumps(json.loads(json.dumps([plan, reason])), sort_keys=True))
+                plan, reason = _as_read_back(plan, reason)
             except (TypeError, ValueError) as exc:
                 log.warning("Serving %s's proof for this load only: its result is not JSON: %s", name, exc)
                 persist = False
@@ -354,6 +428,72 @@ class ProofCache:
         if persist:
             self._write(name, shape, key, path, [plan, reason], timing)
         return self._memo[key]
+
+    def _race(self, name, shape, plan, race):
+        """Time a kernel whose bits are right beside the one it would replace, and say which of the two serves."""
+        started, samples, decision, failed = time.perf_counter(), None, "inconclusive", None
+        for _ in range(_RACE_TRIES):
+            try:
+                more = race(plan)
+                if not isinstance(more, GpuRace):
+                    if any(type(t) is not int or t <= 0 for t in more):
+                        raise ValueError("missing Metal command-buffer timestamps")
+                    more = GpuRace(*((t,) for t in more), 1)
+                samples = more if samples is None else samples + more
+                decision = _race_decision(*samples.priced_arms())
+            except Exception as exc:  # the bits are right: a timer that fails is not the kernel's fault
+                failed = f"{type(exc).__name__}: {exc}"
+                break
+            if decision != "inconclusive":
+                break
+        timing = {"cut": name, "shape": shape, "decision": decision, "confirmed": decision != "inconclusive", "serves": decision == "win",
+                  "measured_s": time.perf_counter() - started}
+        if samples is not None:
+            timing |= {"stock_gpu_ns": min(samples.stock), "candidate_gpu_ns": min(samples.candidate),
+                       "apart": round(samples.apart, 4), **samples.receipt()}
+        if failed:
+            timing["race_error"] = failed
+        if decision == "inconclusive" and (quiet := apart_when_quiet(name, shape)) is not None:
+            timing |= {"apart_when_quiet": quiet, "serves": quiet <= -_RACE_MARGIN}
+        if not timing["serves"]:
+            cost = f"{samples.apart:+.0%} against the older kernel" if samples is not None else failed
+            timing["why"] = f"{decision}: {cost}; {_WHY_OLDER[decision]}"
+            timing["again_after"] = time.time() + (_NOT_FASTER_HOLDS_S if timing["confirmed"] else 0)
+        return timing
+
+    def race_again(self, stop=lambda: False):
+        """Run once more, while nobody waits, the races a busy Mac left open and those whose week is over. Returns how
+        many stay open. What they say is saved for the next start: this one keeps the kernels its steps were recorded with."""
+        for key, (name, shape, prove, race) in list(self._open.items()):
+            if stop():
+                break
+            with self._lock:
+                before = self._races[name][key]
+                try:
+                    plan, reason = prove()
+                    if plan is None:
+                        raise ValueError(reason)
+                    timing = self._race(name, shape, plan, race)
+                    result = list(_as_read_back(*((plan, None) if timing["serves"] else (None, timing["why"]))))
+                except Exception as exc:  # noqa: BLE001 - an idle minute changes nothing it cannot finish
+                    log.warning("%s was not raced again: %s", name, exc)
+                    del self._open[key]
+                    continue
+                if timing["confirmed"] or timing["serves"]:
+                    del self._open[key]
+                self._races[name][key] = {**timing, "from_cache": False, "serves": before["serves"],
+                                          "from_next_start": timing["serves"] != before["serves"]}
+                self._write(name, shape, key, self._path(name, key), result, timing)
+        return len(self._open)
+
+    @property
+    def unsettled(self):
+        """Races that wait for an idle minute."""
+        return len(self._open)
+
+    def places(self):
+        """How many places a raced kernel has on this model, in how many the older one serves, and why."""
+        return places([record for records in list(self._races.values()) for record in list(records.values())])
 
     def _path(self, name, key):
         self._prepare()

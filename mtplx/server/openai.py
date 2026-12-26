@@ -26608,6 +26608,8 @@ def _moe_route_receipt(state, *, forward_counts=None):
         **ranked,
         "kernel_proofs": {"checked": getattr(proofs, "checks", 0), "cached": getattr(proofs, "hits", 0),
                           "disk_cache_declines": int(identity_error is not None), "identity_error": identity_error},
+        # In how many places a kernel chosen by a race serves, in how many the older one does, and why.
+        "kernel_races": proofs.places() if proofs is not None else None,
         "compact_draft_weight_products": len(getattr(text, "_mtplx_compact_draft_weights", ()) or ()),
         "prepacked_draft_weight_products": len(getattr(text, "_mtplx_prepacked_draft_weights", ()) or ()),
         "draft_vocabulary_in_use": in_use,
@@ -60304,6 +60306,12 @@ def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]]
     return None
 
 
+def _race_kernels_again(state: Any, stop: Callable[[], bool]) -> bool:
+    """The idle plan's step for kernels whose race a busy Mac left open (``kernels/first_use.py``)."""
+
+    return state.runtime.kernel_proofs.race_again(stop) == 0
+
+
 def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
     """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
 
@@ -60470,6 +60478,8 @@ class _BackgroundWarmup:
             if self.steps and _server_vision_spec(state) is not None and not (_proves_itself(state) or self._shifted()):
                 # Its rounds run the same programs. What is new to it is the picture tower.
                 self.steps.append({**self.steps[0], "kind": "picture"})
+        if getattr(getattr(state.runtime, "kernel_proofs", None), "unsettled", 0):
+            _rehearsal.add("kernel races", 90, _race_kernels_again)
         lanes = [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS

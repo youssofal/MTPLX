@@ -587,7 +587,7 @@ def prepare(bank, entries, rows):
         live = (shape, cache.keys, cache.values, cache.size() + rows, bound)
         proofs = getattr(runtime, "kernel_proofs", None) or ProofCache(None, None)
         plan, why = proofs.decide(CUT, [*shape, str(cache.keys.dtype), key[2]], lambda: _proof(*live),
-                                  race=lambda _plan: gpu_minima(*_arms(*live)))
+                                  race=lambda _plan: gpu_minima(*_arms(*live)), idle=False)
         decisions[key] = None if plan is None else (*shape, str(cache.keys.dtype))
         if why:
             launch_cuts.declined(CUT, why)

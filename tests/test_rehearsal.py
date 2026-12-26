@@ -654,6 +654,24 @@ def test_a_chat_on_an_older_qwen_pack_meets_only_the_sizes_the_plan_counts_throu
         assert len(set(met)) == (2 if dense or start > 1024 else 1) and {rows for _, rows in met} <= planned
 
 
+def test_kernels_whose_race_a_busy_mac_left_open_are_raced_in_the_idle_plan(monkeypatch):
+    monkeypatch.setattr(rehearsal, "STEPS", [])
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: None)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    left = iter((1, 0))
+    for unsettled, proved in ((2, False), (2, True)):
+        state = make_state(FakeScheduler())
+        state.runtime.kernel_proofs = SimpleNamespace(unsettled=unsettled, race_again=lambda stop: next(left))
+        warming = server._BackgroundWarmup(state, {}, [1])
+        assert [s["name"] for s in warming.steps] == ["kernel races"]
+        warming.submit(0)
+        state.model_scheduler.drain()
+        assert warming.steps[0]["proved"] is proved
+    rehearsal.STEPS.clear()
+    state.runtime.kernel_proofs.unsettled = 0
+    assert server._BackgroundWarmup(state, {}, [1]).steps == []
+
+
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):
     monkeypatch.setattr(rehearsal, "STEPS", [])
     rehearsal.add("later", 20, lambda state, stop: True)

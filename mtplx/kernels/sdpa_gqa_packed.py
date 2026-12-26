@@ -362,15 +362,14 @@ def portable_thresholds(geometry, proofs, threshold, max_context, *, dtype, wide
                     break
             shape = [*heads, rows, str(dtype), lane, capacity, _reduction_plan(kernel, heads, rows, capacity)]
             _, why = proofs.decide(cut, shape, lambda: (True, None),
-                                   race=lambda _: _price_capacity(kernel, heads, dtype, rows, capacity))
+                                   race=lambda _, now=(kernel, heads, dtype, rows, capacity): _price_capacity(*now))
             if launch_cuts.model_verdict(cut, f"{rows} rows at {capacity}: {why}" if why else None):
                 thresholds[rows] = capacity
                 break
             receipt = proofs.timing_for(cut, shape)
             if receipt is None or "race_error" in receipt:  # a timer that fails here fails at larger sizes too
                 break
-            ratio = receipt["candidate_gpu_ns"] / receipt["stock_gpu_ns"]
-            loss = ratio if receipt["decision"] == "loss" else None
+            loss = receipt["apart"] if receipt["decision"] == "loss" else None
             if loss is not None and previous_loss is not None and loss >= previous_loss:
                 break
             previous_loss = loss

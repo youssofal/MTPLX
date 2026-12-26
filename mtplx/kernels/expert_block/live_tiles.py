@@ -245,8 +245,8 @@ def _choice(g, bindings, rows, context, plan, proofs):
                 current, candidate = functions(first, tile, indirect)
                 result, reason = proofs.decide(
                     CUT, [*key, "live" if indirect else "per_pair", "spread" if pattern == 0 else "shared"],
-                    lambda: (tile, None),
-                    race=lambda _: gpu_minima(current, candidate, [x, logits[pattern]], pinned=pinned),
+                    lambda tile=tile: (tile, None),
+                    race=lambda _, now=(current, candidate, [x, logits[pattern]]): gpu_minima(*now, pinned=pinned),
                 )
                 if result is None:
                     break

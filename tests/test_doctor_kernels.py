@@ -14,6 +14,7 @@ import pytest
 from mtplx import kernel_selfcheck
 from mtplx.commands import public
 from mtplx.engine import runtime, selftest
+from mtplx.kernels import first_use
 
 metal = pytest.mark.skipif(not mx.metal.is_available(), reason="runs Metal kernels")
 #: Asked before the first kernel is built: the engine learns a kernel's arguments while MLX compiles it.
@@ -223,9 +224,13 @@ def test_the_command_saves_one_file_or_prints_it(monkeypatch, tmp_path, capsys, 
     report = _report()
     report["summary"] = selftest.summary(report)
     monkeypatch.setattr(selftest, "check_mac", lambda progress: progress("under way") or report)
+    slower = {"raced": 32, "older_kernel": 2, "because": {"slower on this Mac": 2}, "new_from_next_start": 0}
+    monkeypatch.setattr(first_use, "saved_places", lambda: {"Youssofal--Qwen3.5-4B": slower, "annas-letters": {**slower, "older_kernel": 0, "because": {}}})
     code = public.cmd_doctor(argparse.Namespace(topic="kernels", json=as_json, output_dir=str(tmp_path)))
     out = capsys.readouterr()
     assert code == 0 and "under way" in out.err and "under way" not in out.out
+    assert "Youssofal--Qwen3.5-4B: in 30 of 32 places the new kernel serves (2 slower on this Mac)" in report["summary"]
+    assert "another model 2: in 32 of 32 places the new kernel serves" in report["summary"] and "annas" not in json.dumps(report)
     saved = list(tmp_path.iterdir())
     if as_json:
         assert json.loads(out.out) == report and not saved

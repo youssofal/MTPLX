@@ -37,6 +37,7 @@ import mlx.core as mx
 
 from mtplx import nax_detect
 from mtplx.kernels import launch_cuts, one_read_rows
+from mtplx.kernels.first_use import GpuRace
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ _ROW_POINTER = re.compile(r"const device (?:half|bfloat)\* (x[0-3]|x_p) = (?:val
 
 
 #: Layers a race runs in a row: enough different experts that no cache holds them.
-_LAYERS, _TRIES = 8, 8
+_LAYERS, _TRIES = 8, 9
 #: The narrowest width of each kernel family (one row, folded routing, grouped experts) -> is the new form faster here?
 _FASTER: dict[int, bool] = {}
 
@@ -219,16 +220,17 @@ def race(blocks: list[Any], widths: tuple[int, ...], proofs: Any) -> None:
             old, new = (run(*inputs) for run in forms)
             return (True, None) if launch_cuts.bits_equal(old, new) else (None, "the two forms differ")
 
-        def clock(_plan: Any, inputs: list[mx.array] = inputs, forms: tuple = forms) -> tuple[int, int]:
-            best = [1 << 62, 1 << 62]
-            for _ in range(_TRIES):
-                for at, run in enumerate(forms):
-                    started = time.perf_counter_ns()
-                    mx.eval(run(*inputs))
-                    best[at] = min(best[at], time.perf_counter_ns() - started)
-            return best[0], best[1]
+        def clock(_plan: Any, inputs: list[mx.array] = inputs, forms: tuple = forms) -> GpuRace:
+            times: tuple = [], []
+            for turn in range(2 * _TRIES):
+                which = (0, 1, 1, 0)[turn % 4]  # the two runs of a pair, one right after the other
+                started = time.perf_counter_ns()
+                mx.eval(forms[which](*inputs))
+                times[which].append(time.perf_counter_ns() - started)
+            return GpuRace(*map(tuple, times), 1)
 
-        won, _why = proofs.decide("rotated_rows", [1, family, hidden, str(dtype), len(blocks)], same_bits, race=clock)
+        # Not in an idle minute: a form that is traced again changes what the server runs.
+        won, _why = proofs.decide("rotated_rows", [1, family, hidden, str(dtype), len(blocks)], same_bits, race=clock, idle=False)
         choose(family, won is not None)
     print(f"[mtplx] expert rows rotated once, timed on this Mac: {', '.join(f'{f}+ rows {_FASTER[f]}' for f in _FASTER)}", flush=True)
 

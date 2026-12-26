@@ -574,7 +574,7 @@ class DensePrefillPair:
         def race(_):
             return gpu_minima(stock, candidate, [x], pinned=(*pack(gate), *pack(up)))
 
-        return self.proofs.decide("nax_prefill_gate_up", key, prove, race=race)
+        return self.proofs.decide("nax_prefill_gate_up", key, prove, race=race, idle=False)
 
 
 def skinny_nax_qmm(

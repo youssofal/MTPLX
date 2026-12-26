@@ -61,8 +61,8 @@ def install(text, attentions, proofs):
     except Unfit as exc:
         launch_cuts.declined(CUT, str(exc))
         return
-    plans = {}
-    for rows in launch_cuts.DECODE_WIDTHS:
+
+    def settle(rows):
         def operands():
             x = mx.random.normal((1, rows, shape.inputs), key=mx.random.key(8571 + rows)).astype(head.scales.dtype)
             return [x, *(mx.array(19 * at + 817, mx.int32) for at in range(count))]
@@ -87,7 +87,11 @@ def install(text, attentions, proofs):
         def race(form):
             return gpu_minima(mx.compile(stock), candidate(form), operands(), pinned=pack(head))
 
-        form, why = proofs.decide(CUT, [str(head.scales.dtype), astuple(shape), rows, count], prove, race=race)
+        return proofs.decide(CUT, [str(head.scales.dtype), astuple(shape), rows, count], prove, race=race)
+
+    plans = {}
+    for rows in launch_cuts.DECODE_WIDTHS:
+        form, why = settle(rows)
         if form is None:
             launch_cuts.declined(CUT, f"install, {rows} rows: {why}")
         else:

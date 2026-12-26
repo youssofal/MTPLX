@@ -1,7 +1,7 @@
 """Affine products and their epilogues for a dense gated MLP at decode widths."""
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import mlx.core as mx
 
@@ -165,7 +165,7 @@ def prove(layers, shapes, rows, context):
     if pair:
         pinned.append(tables.activation(dtype))
     try:
-        current, direct = gpu_minima(
+        race = gpu_minima(
             lambda *args: _launch(layers, shapes, settled, *args)[0],
             lambda *args: dense_mlp_wide.launch(layers, shapes, *args)[0],
             operands, pinned=pinned,
@@ -173,7 +173,7 @@ def prove(layers, shapes, rows, context):
     except (native.BuildRefused, RuntimeError, ValueError) as exc:
         launch_cuts.declined(GATE_UP if pair else DOWN, f"{rows} rows in {context}: epilogue timing {exc}")
         return settled, None
-    return ((_REGISTER_WIDE,) * len(shapes) if 0 < direct < current else settled), None
+    return ((_REGISTER_WIDE,) * len(shapes) if race.apart < 0 else settled), None
 
 
 def _product_probe(pair):
@@ -354,14 +354,10 @@ def _stage(cut, matrices, cache, enabled, widths, proof_cache=None):
                         forms, why = prove(matrices, shapes, rows, context)
                     else:
                         formats = [[p.inputs, p.outputs, p.packing.bits, p.packing.group] for p in shapes]
-                        race = None
-                        if dtype == mx.float16:
-                            def race(forms):
-                                return _price_fp16(matrices, shapes, rows, context, forms)
                         forms, why = proof_cache.decide(
                             cut, [formats, str(dtype), rows, context],
-                            lambda: prove(matrices, shapes, rows, context),
-                            race=race,
+                            partial(prove, matrices, shapes, rows, context),
+                            race=partial(_price_fp16, matrices, shapes, rows, context) if dtype == mx.float16 else None,
                         )
                 except (ValueError, RuntimeError) as exc:
                     forms, why = None, f"{type(exc).__name__}: {exc}"

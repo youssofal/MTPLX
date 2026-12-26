@@ -3009,6 +3009,16 @@ def _cmd_doctor_kernels(args: Any) -> int:
     from mtplx.engine import selftest
 
     report = selftest.check_mac(lambda line: print(line, file=sys.stderr, flush=True))
+    from mtplx.kernels.first_use import saved_places
+
+    # The report may be passed on, so it names our own packs only.
+    report["raced_kernels"] = {}
+    for at, (pack, places) in enumerate(saved_places().items(), 1):
+        name = pack if pack.startswith("Youssofal--") else f"another model {at}"
+        report["raced_kernels"][name] = places
+        why = ", ".join(f"{n} {reason}" for reason, n in places["because"].items())
+        report["summary"].append(
+            f"{name}: in {places['raced'] - places['older_kernel']} of {places['raced']} places the new kernel serves" + (f" ({why})" if why else ""))
     if args.json:
         _print(report)
     else:

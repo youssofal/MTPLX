@@ -129,17 +129,11 @@ def _bits_equal(a, b):
 
 @dataclass(frozen=True)
 class _WallRace(GpuRace):
-    arm_ms: tuple = ((), ())
     first_use_ms: float = 0.
-
-    def priced_arms(self):
-        # Preserve the verified margin against the slowest candidate and the fastest stock sample.
-        return (min(self.arm_ms[0]) * 1e6,), (max(self.arm_ms[1]) * 1e6,)
 
     def receipt(self):
         return {**super().receipt(), "price_metric": "synchronized_wall", "first_use_ms": self.first_use_ms,
-                "comparison": "slowest_candidate_vs_fastest_stock",
-                "arm_ms": self.arm_ms}
+                "arm_ms": [[ns / 1e6 for ns in arm] for arm in (self.stock, self.candidate)]}
 
 
 def measured_route(name, shape, stock, candidate, *, work_bytes, extra_bytes=0, proof=_bits_equal, trial=False, pack=None):
@@ -175,19 +169,18 @@ def measured_route(name, shape, stock, candidate, *, work_bytes, extra_bytes=0, 
                     value = (candidate if arm else stock)()
                     mx.eval(value)
                     mx.synchronize()
-                    times[arm].append(1000 * (perf_counter() - start))
+                    times[arm].append(max(1, round(1e9 * (perf_counter() - start))))
                     del value
-                ticks = [tuple(max(1, round(ms * 1e6)) for ms in arm) for arm in times]
-                return _WallRace(*ticks, 1, arm_ms=tuple(map(tuple, times)), first_use_ms=1000 * (perf_counter() - started))
+                return _WallRace(*map(tuple, times), 1, first_use_ms=1000 * (perf_counter() - started))
 
             key = [recipe, device, *shape]
             prior_hits = cache.hits
-            plan, refusal = cache.decide(name, key, prove, race=price)
+            plan, refusal = cache.decide(name, key, prove, race=price, idle=False)
             if refusal == "probe_no_fit":
                 note_route(name, refusal)
                 return False
             timing = cache.timing_for(name, key) or {}
-            if timing and not timing.get("retry_error"):
+            if timing and not timing.get("race_error"):
                 reason = "selected" if plan is not None else "no_gain"
             else:
                 reason = "unequal" if refusal == "unequal" else "probe_error"

@@ -1186,7 +1186,7 @@ def _select_layout(first, last, sizes, width, context, seed, proofs, *, cut=CUT)
     reasons = []
     winners = {}
     for layout in layouts(width, dense=cut == DENSE_CUT):
-        def check():
+        def check(layout=layout):
             plan, why = prove(first, sizes, width, context, seed, candidates=(layout,))
             if plan is not None and last is not first:
                 other, why = prove(last, sizes, width, context, seed + 50, candidates=(layout,))
@@ -1214,8 +1214,8 @@ def _select_layout(first, last, sizes, width, context, seed, proofs, *, cut=CUT)
         elif proofs is None:
             return tuple(plan), None
         else:
-            timing = proofs.timing_for(cut, [1, *shape, layout])
-            winners[tuple(plan)] = timing.get("candidate_encode_gpu_ns", timing["candidate_gpu_ns"])
+            timing = proofs.timing_for(cut, [1, *shape, layout])  # each against the same older kernel, in pairs
+            winners[tuple(plan)] = timing.get("apart", timing.get("apart_when_quiet"))
     if winners:
         return min(winners, key=winners.get), None
     return None, "; ".join(reasons)

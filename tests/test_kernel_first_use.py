@@ -1,8 +1,11 @@
 import csv
 import json
 import os
+import random
+import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,8 +46,10 @@ def test_a_speed_race_requires_a_measured_margin_and_a_bit_proof(tmp_path):
         next_load = ProofCache("a", tmp_path)
         assert next_load.decide("tile", shape, lambda: pytest.fail("cached proof repeated"), race=failed) == (plan, why)
         assert next_load.race_report("tile") == [{**receipt, "from_cache": True}]
-    assert cache.decide("tile", 4, lambda: (True, None), race=lambda _: (100, 0))[0] is None
-    assert ProofCache("a", tmp_path).decide("tile", 4, lambda: (True, None), race=lambda _: (100, 80)) == (True, None)
+    assert cache.decide("tile", 4, lambda: (True, None), race=lambda _: (100, 0))[0] is None  # no timestamps: left open
+    later = ProofCache("a", tmp_path)
+    assert later.decide("tile", 4, lambda: (True, None), race=lambda _: (100, 80))[0] is None and later.race_again() == 0
+    assert ProofCache("a", tmp_path).decide("tile", 4, pytest.fail, race=pytest.fail) == (True, None)
 
 def test_editing_metal_source_invalidates_a_cached_pass_in_the_same_package_version(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
@@ -189,11 +194,10 @@ def test_expired_owned_identities_are_pruned_while_unknown_files_survive(tmp_pat
     assert legacy.read_text() == "old format"
 
 
-def test_measured_recurrent_row_ranges_admit_every_separated_win(tmp_path):
+def test_a_busy_macs_record_is_read_back_and_keeps_every_clear_win(tmp_path):
     from mtplx.kernels.first_use import GpuRace
 
-    # Nine interleaved buffers per arm on a busy Mac. Its original health record
-    # kept both GPU endpoints and the encode-plus-GPU minima for all 80 shapes.
+    # The cheapest and the dearest of nine runs of each kernel, 80 shapes, on a busy Mac. Both ends count as a pair here.
     fixture = Path(__file__).parent / "fixtures/recurrent_rows_gpu_ranges.csv"
     decisions = Counter()
     cold = ProofCache("busy GPU", tmp_path)
@@ -202,16 +206,16 @@ def test_measured_recurrent_row_ranges_admit_every_separated_win(tmp_path):
         for shape, row in enumerate(csv.DictReader(data)):
             stock = int(row["stock_gpu_ns"]), int(row["stock_gpu_max_ns"])
             candidate = int(row["candidate_gpu_ns"]), int(row["candidate_gpu_max_ns"])
-            sample = GpuRace(stock, candidate, 1)
-            result = cold.decide("recurrent_rows", shape, lambda: (True, None), race=lambda _: sample)
+            result = cold.decide("recurrent_rows", shape, lambda: (True, None), race=lambda _: GpuRace(stock, candidate, 1))
             results.append(result)
             decision = cold.timing_for("recurrent_rows", shape)["decision"]
             decisions[decision] += 1
-            if decision == "win":
-                assert result == (True, None)
-                assert max(candidate) < min(stock)
-                assert 100 * int(row["candidate_encode_gpu_ns"]) <= 95 * int(row["stock_encode_gpu_ns"])
-    assert decisions == {"win": 52, "loss": 10, "inconclusive": 18}
+            assert (result == (True, None)) == (decision == "win")
+            if max(candidate) < min(stock):
+                assert decision == "win"
+            if max(stock) < min(candidate):
+                assert decision in ("loss", "tie")
+    assert decisions["win"] >= 52 and decisions["inconclusive"] <= 4  # 18 were left open when the ranges had to be apart
 
     def unexpected(*_):
         pytest.fail("a warm load repeated a recorded decision")
@@ -222,76 +226,212 @@ def test_measured_recurrent_row_ranges_admit_every_separated_win(tmp_path):
     assert (cold.checks, warm.hits, warm.checks) == (80, 80, 0)
 
 
-def test_overlapping_prices_remain_cached_until_the_next_daily_retry(tmp_path, monkeypatch):
+def _loaded_mac(price, seed):
+    """Races on a Mac that builds something: whatever runs makes both runs of a pair 1 to 6 times dearer, and one run in ten
+    meets something of its own. ``price``: what the new kernel costs, as a share of the old one."""
+    from mtplx.kernels.first_use import GpuRace
+
+    chance = random.Random(seed)
+
+    def run(cost, load):
+        return round(cost * load * chance.uniform(0.97, 1.03) * (chance.uniform(2, 5) if chance.random() < 0.1 else 1))
+
+    def race(_plan):
+        loads = [chance.choice((1, 1, 1.5, 2, 3, 6)) for _ in range(9)]
+        return GpuRace(*zip(*((run(45_700, load), run(45_700 * price, load)) for load in loads)), 1)
+
+    return race
+
+
+def test_a_busy_mac_keeps_the_faster_kernel_and_no_slower_one(tmp_path):
+    """Three starts of a 4B under load gave 10, 11 and 13 of 16 places to the older kernel, one of them 45.7 us a layer for 14.5."""
+    served = {}
+    for price in (0.32, 0.8, 0.9, 1.1, 1.5):
+        cache = ProofCache(f"busy {price}", tmp_path)
+        for place in range(100):
+            cache.decide("rows", place, lambda: (True, None), race=_loaded_mac(price, place))
+        served[price] = cache.places()["raced"] - cache.places()["older_kernel"]
+    assert served[0.32] == 100 and served[0.8] >= 98 and served[0.9] >= 98
+    assert served[1.1] == served[1.5] == 0
+
+
+DISAGREE = (100, 100, 100, 100, 100, 100, 100, 100, 100), (50, 150, 60, 140, 70, 130, 80, 120, 90)
+
+
+def _race(stock, candidate, seen=None):
+    from mtplx.kernels.first_use import GpuRace
+
+    def race(_plan):
+        if seen is not None:
+            seen.append(1)
+        return GpuRace(tuple(stock), tuple(candidate), 1)
+    return race
+
+
+def test_an_open_race_keeps_the_kernel_that_was_faster_on_a_quiet_mac(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
 
-    # The GPU arms separate, but including submission makes their ranges touch.
-    overlap = first_use.GpuRace((100, 120), (50, 60), 20, (0, 0), (0, 40))
-    now = 1000
-    monkeypatch.setattr(first_use.time, "time", lambda: now)
+    quiet = {"faster": -0.4, "slower": 0.3}
+    monkeypatch.setattr(first_use, "apart_when_quiet", lambda name, shape: quiet.get(shape))
+    seen = []
+    cache = ProofCache("device", tmp_path)
+    assert cache.decide("tile", "faster", lambda: ("new", None), race=_race(*DISAGREE, seen)) == ("new", None)
+    assert len(seen) == first_use._RACE_TRIES  # run longer first
+    for shape in ("slower", "never measured"):
+        plan, why = cache.decide("tile", shape, lambda: ("new", None), race=_race(*DISAGREE))
+        assert plan is None and "raced again when it is quiet" in why
+    assert cache.unsettled == 2
+    assert cache.places() == {"raced": 3, "older_kernel": 2, "new_from_next_start": 0,
+                              "because": {"not settled on a busy Mac, raced again when it is quiet": 2}}
+    # The bits come first: no table lets a kernel serve that differs.
+    assert cache.decide("tile", "faster too", lambda: (None, Mismatch("bits")), race=_race(*DISAGREE)) == (None, "bits")
+
+
+def test_an_open_race_is_run_again_in_an_idle_minute_and_counts_from_the_next_start(tmp_path, monkeypatch):
+    from mtplx.kernels import first_use
+
+    monkeypatch.setattr(first_use, "apart_when_quiet", lambda name, shape: None)
+    busy, races = [True], {1: 50, 2: 130}
+
+    def race_of(shape):
+        return lambda plan: _race(*(DISAGREE if busy[0] else ([100] * 9, [races[shape]] * 9)))(plan)
+
     first = ProofCache("device", tmp_path)
-    plan, why = first.decide("tile", 1, lambda: (True, None), race=lambda _: overlap)
-    receipt, = first.race_report("tile")
-    assert plan is None and "inconclusive" in why and not receipt["confirmed"]
-    assert receipt["stock_encode_gpu_max_ns"] == 120 and receipt["candidate_encode_gpu_max_ns"] == 100
-    assert receipt["retry_after"] == now + 86400
-    now += 86399
-    warm = ProofCache("device", tmp_path)
-    assert warm.decide("tile", 1, lambda: pytest.fail("early retry"), race=lambda _: overlap) == (plan, why)
-    assert warm.race_report("tile") == [{**receipt, "from_cache": True}]
-    now += 1
-    def interrupted(_):
-        raise RuntimeError("timestamp unavailable")
-    failed = ProofCache("device", tmp_path)
-    assert "timestamp unavailable" in failed.decide("tile", 1, lambda: (True, None), race=interrupted)[1]
-    assert failed.race_report("tile")[0]["retry_after"] == now + 86400
-    warm = ProofCache("device", tmp_path)
-    assert "timestamp unavailable" in warm.decide("tile", 1, lambda: pytest.fail("repeated failed refresh"), race=interrupted)[1]
-    now += 86400
-    retry = ProofCache("device", tmp_path)
-    assert retry.decide("tile", 1, lambda: (True, None), race=lambda _: (100, 80)) == (True, None)
-    now += 7 * 86400
-    settled = ProofCache("device", tmp_path)
-    assert settled.decide("tile", 1, lambda: pytest.fail("settled win retried"), race=lambda _: overlap) == (True, None)
+    before = {shape: first.decide("tile", shape, lambda: ("new", None), race=race_of(shape)) for shape in races}
+    assert [plan for plan, _ in before.values()] == [None, None] and first.unsettled == 2
+    assert first.race_again() == 2  # still busy
+    busy[0] = False
+    assert first.race_again(stop=lambda: True) == 2  # somebody waits
+    assert first.race_again() == 0
+    assert {shape: first.decide("tile", shape, pytest.fail, race=pytest.fail) for shape in races} == before
+    assert first.places()["new_from_next_start"] == 1 and first.places()["older_kernel"] == 2
+    second = ProofCache("device", tmp_path)
+    assert second.decide("tile", 1, pytest.fail, race=pytest.fail) == ("new", None)
+    assert "loss: +30%" in second.decide("tile", 2, pytest.fail, race=pytest.fail)[1]
+    assert second.unsettled == 0 and second.places()["because"] == {"slower on this Mac": 1}
 
 
-def test_overlapping_races_stop_after_three_daily_visits_in_a_row(tmp_path, monkeypatch):
+def test_one_form_that_serves_is_enough_for_its_place_and_the_doctor_reads_the_last_start(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
 
-    overlap = first_use.GpuRace((100, 120), (50, 60), 20, (0, 0), (0, 40))
-    now = 1000
-    monkeypatch.setattr(first_use.time, "time", lambda: now)
-    raced = []
+    monkeypatch.setattr(first_use, "apart_when_quiet", lambda name, shape: None)
+    monkeypatch.setenv("MTPLX_KERNEL_PROOF_DIR", str(tmp_path))
+    faster, slower = _race([100] * 9, [60] * 9), _race([100] * 9, [130] * 9)
+    here = {"mtplx": first_use.__version__, "architecture_override": None}
+    for when, (identity, pack) in enumerate([(here | {"build": 1}, "/m/a"), (here | {"build": 2}, "/m/a"), (here | {"mtplx": "2.0"}, "/m/b"),
+                                             (here | {"architecture_override": "applegpu_g13s"}, "/m/c")]):
+        cache = ProofCache(identity, tmp_path, pack_path=pack)
+        for rows in (2, 3):
+            cache.decide("dense_recurrent_rows", [1, rows, "rows32"], lambda: ("new", None), race=slower)
+            cache.decide("dense_recurrent_rows", [1, rows, "head256"], lambda: ("new", None), race=faster if rows == 3 and when else slower)
+        cache.decide("input", [1], lambda: (True, None))  # bits only, no race
+        os.utime(cache.directory / "identity.json", (time.time() - 100 + when,) * 2)
+        if when == 1:
+            assert cache.places() == {"raced": 2, "older_kernel": 1, "because": {"slower on this Mac": 1}, "new_from_next_start": 0}
+            last = cache.places()
+    assert first_use.saved_places() == {"a": last}
 
-    def race(_):
-        raced.append(now)
-        return overlap
 
-    def interrupted(_):
+def test_timing_never_refuses_a_kernel_for_good(tmp_path, monkeypatch):
+    from mtplx.kernels import first_use
+
+    now = [1000.0]
+    monkeypatch.setattr(first_use.time, "time", lambda: now[0])
+    monkeypatch.setattr(first_use, "apart_when_quiet", lambda name, shape: None)
+    slower, faster = _race([100] * 9, [120] * 9), _race([100] * 9, [70] * 9)
+    _, why = ProofCache("device", tmp_path).decide("tile", 1, lambda: ("new", None), race=slower)
+    now[0] += first_use._NOT_FASTER_HOLDS_S - 1
+    held = ProofCache("device", tmp_path)
+    assert held.decide("tile", 1, pytest.fail, race=pytest.fail) == (None, why) and held.unsettled == 0
+    now[0] += 1
+    due = ProofCache("device", tmp_path)  # the start itself does not wait for the race
+    assert due.decide("tile", 1, lambda: ("new", None), race=faster) == (None, why) and due.unsettled == 1
+    assert due.race_again() == 0
+    assert ProofCache("device", tmp_path).decide("tile", 1, pytest.fail, race=pytest.fail) == ("new", None)
+    # A new version has a new identity: whatever an older one refused is raced afresh at its first start.
+    assert ProofCache("next version", tmp_path).decide("tile", 1, lambda: ("new", None), race=faster) == ("new", None)
+
+
+def test_a_race_inside_an_answer_keeps_nothing_of_it_and_runs_again_a_day_later(tmp_path, monkeypatch):
+    from mtplx.kernels import first_use
+
+    now, seen = [1000.0], []
+    monkeypatch.setattr(first_use.time, "time", lambda: now[0])
+    monkeypatch.setattr(first_use, "apart_when_quiet", lambda name, shape: None)
+
+    def ask():
+        cache = ProofCache("device", tmp_path)
+        plan, _ = cache.decide("tile", 1, lambda: ("new", None), race=_race(*DISAGREE, seen), idle=False)
+        assert plan is None and cache.unsettled == 0
+        return len(seen)
+
+    assert ask() == ask() == first_use._RACE_TRIES
+    now[0] += first_use._NOT_IDLE_HOLDS_S
+    assert ask() == 2 * first_use._RACE_TRIES
+
+
+def test_a_timer_that_fails_leaves_the_race_open(tmp_path, monkeypatch):
+    from mtplx.kernels import first_use
+
+    def broken(_plan):
         raise RuntimeError("timestamp unavailable")
 
-    for visit in (1, 2, 3):
-        cache = ProofCache("device", tmp_path)
-        plan, why = cache.decide("tile", 1, lambda: (True, None), race=race)
-        receipt, = cache.race_report("tile")
-        assert plan is None and receipt["overlaps"] == visit and receipt["decision"] == "inconclusive"
-        now += 86400
-        if visit == 1:
-            # A refresh that fails without a measurement neither counts nor resets.
-            failed = ProofCache("device", tmp_path)
-            assert "timestamp unavailable" in failed.decide("tile", 1, lambda: (True, None), race=interrupted)[1]
-            assert failed.race_report("tile")[0]["overlaps"] == 1
-            now += 86400
-    assert "retry_after" not in receipt
-    assert "overlapped on 3 visits in a row, not retried on this install" in why
-    for _ in range(3):
-        cache = ProofCache("device", tmp_path)
-        assert cache.decide("tile", 1, lambda: pytest.fail("a stopped race ran again"), race=race) == (plan, why)
-        assert cache.race_report("tile") == [{**receipt, "from_cache": True}]
-        now += 7 * 86400
-    assert len(raced) == 3
-    # A new install has a new identity and races again.
-    assert ProofCache("next install", tmp_path).decide("tile", 1, lambda: (True, None), race=lambda _: (100, 80)) == (True, None)
+    monkeypatch.setattr(first_use, "apart_when_quiet", lambda name, shape: {"known": -0.2}.get(shape))
+    cache = ProofCache("device", tmp_path)
+    assert cache.decide("tile", "known", lambda: ("new", None), race=broken) == ("new", None)
+    plan, why = cache.decide("tile", 1, lambda: ("new", None), race=broken)
+    assert plan is None and "timestamp unavailable" in why and cache.unsettled == 1
+    assert "timestamp unavailable" in cache.timing_for("tile", 1)["race_error"]
+
+
+def test_the_quiet_table_is_read_for_this_macs_gpu_generation(monkeypatch):
+    from mtplx.kernels import first_use
+
+    monkeypatch.setattr(first_use, "_quiet_races", lambda: {"tile": {'[[4096,12288],"mlx.core.float16",3]': {"13": -0.31, "17": 0.02}}})
+    shape = [(4096, 12288), "mlx.core.float16", 3]
+    for arch, apart in (("applegpu_g13s", -0.31), ("applegpu_g14g", -0.31), ("applegpu_g16s", 0.02), ("applegpu_g17s", 0.02)):
+        monkeypatch.setenv("MLX_METAL_GPU_ARCH", arch)
+        assert first_use.apart_when_quiet("tile", shape) == apart  # the nearest generation that was measured
+    assert first_use.apart_when_quiet("tile", [*shape[:2], 4]) is None and first_use.apart_when_quiet("other", shape) is None
+
+
+def test_the_table_that_ships_knows_the_dense_packs_recurrent_kernels(monkeypatch):
+    """The places that a busy start of the 4B gave to a kernel that costs twice as much."""
+    from mtplx.kernels import first_use
+
+    for arch, dtype in (("applegpu_g13s", "float16"), ("applegpu_g16s", "bfloat16"), ("applegpu_g17s", "bfloat16")):
+        monkeypatch.setenv("MLX_METAL_GPU_ARCH", arch)
+        for rows in (2, 3, 4):
+            best = [first_use.apart_when_quiet("dense_recurrent_rows", [1, 8192, 2048, 32, 16, 3, f"mlx.core.{dtype}", "mlx.core.float32",
+                                                                        1e-06, rows, "compiled", layout]) for layout in ("rows32", "head256")]
+            assert min(apart for apart in best if apart is not None) < -0.2, (arch, rows, best)
+
+
+def test_a_race_that_waits_times_its_own_size(monkeypatch):
+    """The callers build their races in loops. One that is run later must not time the loop's last size."""
+    import mlx.core as mx
+
+    from mtplx.kernels import sdpa_gqa_packed
+
+    kept, timed = [], []
+
+    class Proofs:
+        def decide(self, name, shape, prove, *, race=None, idle=True):
+            if race is not None:
+                kept.append((shape, race))
+                return None, "tie: +0% against the older kernel"
+            return True, None
+
+        def timing_for(self, name, shape):
+            return {"decision": "tie", "apart": 0.0}
+
+    monkeypatch.setattr(sdpa_gqa_packed, "_price_capacity", lambda kernel, heads, dtype, rows, capacity: timed.append((rows, capacity)))
+    monkeypatch.setattr(sdpa_gqa_packed, "check_attention", lambda *a: (True, None))
+    geometry = SimpleNamespace(heads=16, kv_heads=4, head_dim=256)
+    sdpa_gqa_packed.portable_thresholds(geometry, Proofs(), 8192, 32768, dtype=mx.float16)
+    for _shape, race in kept:
+        race(True)
+    assert len(timed) > 3 and timed == [(shape[3], shape[6]) for shape, _race in kept]
 
 
 def _types(value):

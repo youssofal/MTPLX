@@ -963,7 +963,7 @@ def _measure(case: Case) -> dict:
         row["library_us"], row["ours_us"] = (round(min(arm) / 1000, 1) for arm in (race.stock, race.candidate))
         row["launches"] = list(race.launches)
         if case.served is None:
-            row["served"] = row["ours_us"] < row["library_us"]
+            row["served"] = race.apart < 0
     except Exception as exc:  # noqa: BLE001
         row["untimed"] = _plain(exc)
     return row

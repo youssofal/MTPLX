@@ -448,7 +448,7 @@ class CohortProgram:
         with row_stable_verify(row_stable):
             for mode in modes:
                 joint = self._compiled(layouts, mode, counts, row_stable=row_stable)
-                _, reason = prove() if proofs is None else proofs.decide(CUT, [*identity, mode], prove, race=race)
+                _, reason = prove() if proofs is None else proofs.decide(CUT, [*identity, mode], prove, race=race, idle=False)
                 if reason is None:
                     return mode, None
                 reasons.append(f"{mode}: {reason}")
