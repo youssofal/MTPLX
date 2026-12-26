@@ -60731,14 +60731,15 @@ class _BackgroundWarmup:
         ]
         early = sum(s.order < 10 for s in _rehearsal.STEPS)
         self.steps[opening:opening] = lanes[:early]
-        self.steps += lanes[early:]
         if rehearsed is not None and state.args.temperature and not _proves_itself(state) and _settings_are_inputs(state):
-            usual = [step for step in self.steps if step["kind"] == "rehearsal"]
-            if _copies_wide(state):  # what every chat needs is ready by then
-                self.steps += [{**step, "wide": True} for step in self.steps if step["kind"] in ("rehearsal", "picture")]
+            chats = [step for step in self.steps if step["kind"] in ("rehearsal", "picture")]
             # At temperature 0, which coding tools like to send, a check has kernels of its own.
             greedy = 0.0, *self._asked()[1:3]
-            self.steps += [{**step, "sampler": greedy} for step in usual]
+            self.steps += [{**step, "sampler": greedy} for step in chats if step["kind"] == "rehearsal"]
+            if _copies_wide(state):
+                self.steps += [{**step, "wide": True} for step in chats]
+        # The other groups take most of a minute, and somebody who reads an answer pauses for seconds.
+        self.steps += lanes[early:]
         # Few chats open this long, and each size takes gigabytes for a moment: after all the rest.
         self.steps += _rehearsal_steps(state, [rows for rows in longer if rows not in sizes])
         for ctx in _warmup_ladder_contexts(state):

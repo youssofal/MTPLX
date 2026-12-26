@@ -491,8 +491,9 @@ def test_temperature_0_finds_its_sizes_ready(model, monkeypatch):
 
 @pytest.mark.parametrize("many_rows", [True, False], ids=["with matrix units", "without"])
 def test_rounds_of_many_copied_words_are_proven_after_what_every_chat_needs(many_rows, monkeypatch):
-    """Each size in a step of its own, before those of temperature 0, which has no such rounds. A chat that grows finds
-    them in the size it is in and the next one."""
+    """Each size in a step of its own, after those of temperature 0, which take no second each and have no such rounds,
+    and before the groups of several agents: they took 51 of the first 67 seconds of rest, and no file of his was copied
+    in wide rounds. A chat that grows finds them in the size it is in and the next one."""
 
     from mtplx.block_draft import serve_loop
 
@@ -516,7 +517,7 @@ def test_rounds_of_many_copied_words_are_proven_after_what_every_chat_needs(many
     warming.submit(0)
     scheduler.drain()
     wide = [(rows, True) for rows, _ in usual] if many_rows else []
-    assert ran == [*usual, "agents", *wide, *["at temperature 0"] * 3]
+    assert ran == [*usual, *["at temperature 0"] * 3, *wide, "agents"]
     ran.clear()
     for _ in range(2):
         warming.follow(13000)

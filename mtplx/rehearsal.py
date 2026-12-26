@@ -159,7 +159,8 @@ def rehearsing(
 @dataclass(frozen=True)
 class Step:
     """A lane's own rehearsal. ``run(state, should_stop)`` returns True once all it wants is live. The idle plan
-    takes the ones with an ``order`` under 10 before the sizes a chat creeps up through, the others after them.
+    takes the ones with an ``order`` under 10 before the sizes a chat creeps up through, the others after all that a
+    lone chat needs.
     ``before_ready(state)`` runs once on the model's thread before the server takes its first request."""
 
     name: str
