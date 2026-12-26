@@ -86,6 +86,30 @@ def test_no_piece_waits_for_its_rows_and_the_answer_is_the_same(read, writer):
     assert len(waited) >= 3 and all(waited) and words == today
 
 
+def test_the_writers_go_on_while_a_piece_waits_for_the_disk(model, monkeypatch):
+    """The first piece of a prompt that was just let in has no rows yet. A chat beside it stood still for 76 ms more."""
+    monkeypatch.setattr(lookahead, "enabled", lambda: True)
+    monkeypatch.setattr(NGramEmbedding, "start_stage_overlap", lambda *a, **k: None)
+    machine = Machine(model, monkeypatch, width=1024)
+    machine.coordinator.will_read_from = machine.driver.will_read_from
+    writer, disk, stood_still = machine.writer(), threading.Event(), []
+    fetch = lookahead.prepare_sidecar_span_rows
+
+    def slow(*a, **k):
+        if not disk.wait(5):
+            stood_still.append(a[2:4])
+        return fetch(*a, **k)
+
+    monkeypatch.setattr(lookahead, "prepare_sidecar_span_rows", slow)
+    wrote, reader = writer.tokens_generated, machine.ask("reader", prompt(3, 2000), out=2)
+    for _ in range(12):
+        machine.sched.step()
+    assert not stood_still and writer.tokens_generated >= wrote + 4 and not reader.prompt_tokens_done
+    disk.set()
+    machine.finish(reader)
+    assert reader.error is None and len(reader.emitted_tokens) == 2
+
+
 def test_text_that_repeats_itself_is_fetched_ahead_too(read, model, monkeypatch):
     """Half as many different rows as a part asks for, and the reader refuses it, because so few may be in a cache
     that only the model's own thread may use. Every other piece of his agents' prompts then waited 50 to 160 ms."""
@@ -130,8 +154,8 @@ def test_a_piece_does_not_wait_for_the_rows_of_other_prompts():
 @pytest.mark.parametrize("tokens", [513, 1024, 1300, 9_999])
 def test_pieces_of_any_width_get_exactly_their_rows(tokens):
     rows, start, widths = RowsAhead(fetch, tokens), 0, [512, 64, 2048, 700, 1, 4096]
-    with rows.reading(0, 1):
-        assert lookahead.active_lookahead() is None  # not asked for yet
+    with rows.reading(0, 1):  # not asked for before
+        assert rows.take(0)[0].tolist() == list(range(HEADS))
     rows.want_from(0)
     while start < tokens:
         end = min(tokens, start + widths[start % len(widths)])

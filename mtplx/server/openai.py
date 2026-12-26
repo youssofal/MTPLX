@@ -44740,12 +44740,14 @@ class _Qwen4BatchedExecutionDriver:
             and shared_boundary > 0
             and end >= shared_boundary
         )
+        table_rows = self._table_rows_ahead(slot)
+        while table_rows is not None and self._writers_wait(context) and not table_rows.ready(start, end):
+            yield  # The writers go on while its rows come from the disk.
         compute_start_s = time.perf_counter()
         with attention_phase("prefill"):
             embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
             from mtplx.generation import _record_process_prefill_steps
 
-            table_rows = self._table_rows_ahead(slot)
             # Only the trunk uses image coordinates. Draft history and decode
             # share the draft head's cache-relative positions.
             with (

@@ -27,6 +27,8 @@ PART_TOKENS = 512
 AHEAD_TOKENS = 4096
 
 _FETCHER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rows-ahead")
+#: For the piece whose turn it is.
+_AT_ONCE = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rows-now")
 
 
 class RowsAhead:
@@ -38,6 +40,7 @@ class RowsAhead:
         self._tokens = tokens
         self._parts: dict[int, Future[Any]] = {}
         self._piece = (0, 0)
+        self._sources: list[tuple[int, int, Future[Any]]] = []  # of the piece: first token, last token, their rows
 
     def _bounds(self, part: int) -> tuple[int, int]:
         """The tokens of a part. The last one takes the rest of the prompt too, so none is short."""
@@ -64,14 +67,29 @@ class RowsAhead:
     def close(self) -> None:
         """The prompt is read, or nobody wants it any more: the others' rows do not wait for its own."""
         self._forget(tuple(self._parts))
+        for *_, rows in self._sources:
+            rows.cancel()
+
+    def ready(self, start: int, end: int) -> bool:
+        """Whether the rows of the next piece are there. Nobody has to stand still until they are."""
+        if self._piece != (start, end):
+            parts, self._piece, self._sources = self._parts_of(start, end), (start, end), []
+            for part in parts:
+                first, last = self._bounds(part)
+                if part in self._parts and not self._parts[part].cancel():
+                    self._sources.append((first, last, self._parts[part]))
+                    continue
+                # Nobody has begun with it: rows of other prompts are before it. The rest of the piece at once.
+                self._forget(rest for rest in range(part, parts.stop) if rest in self._parts)
+                first = max(start, first)
+                self._sources.append((first, end, _AT_ONCE.submit(self._fetch, first, end)))
+                break
+        return all(rows.done() for *_, rows in self._sources)
 
     @contextlib.contextmanager
     def reading(self, start: int, end: int) -> Iterator[None]:
-        """Hand the rows of these tokens to the forward in this scope. Not asked for yet: it fetches them itself."""
-        if not all(part in self._parts for part in self._parts_of(start, end)):
-            yield
-            return
-        self._piece = start, end
+        """Hand the rows of these tokens to the forward in this scope."""
+        self.ready(start, end)
         token = _ROWS_FOR_THIS_FORWARD.set(self)
         try:
             yield
@@ -96,17 +114,7 @@ class RowsAhead:
 
     def take(self, index: int) -> Any:
         """The row numbers and rows of the tokens this forward reads, or None when a part was refused."""
-        start, end = self._piece
-        parts, fetched = self._parts_of(start, end), []
-        for part in parts:
-            first, last = self._bounds(part)
-            if self._parts[part].cancel():
-                # Nobody has begun with it: rows of other prompts are before it. The rest of the piece at once, right here.
-                self._forget(range(part, parts.stop))
-                first, last = max(start, first), end
-                fetched.append((first, last, self._fetch(first, last)))
-                break
-            fetched.append((first, last, self._parts[part].result()))
+        (start, end), fetched = self._piece, [(first, last, rows.result()) for first, last, rows in self._sources]
         if any(rows is None for *_, rows in fetched):
             count("miss_ineligible")
             return None
