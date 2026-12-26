@@ -147,6 +147,17 @@ def pytest_report_header(config):
     return None
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _freed_memory_goes_back_after_each_file():
+    """MLX keeps freed buffers for the next one of their size, by default up to most of the Mac's memory. The release
+    gate runs every file in one process: a third of them alone would pile up 70 GB there."""
+
+    yield
+    mlx_core = sys.modules.get("mlx.core")
+    if mlx_core is not None:
+        mlx_core.clear_cache()
+
+
 @pytest.fixture(autouse=True)
 def _process_state_does_not_outlive_its_test():
     """Every test starts from the process state a fresh worker gives it.

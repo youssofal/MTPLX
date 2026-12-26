@@ -9,6 +9,8 @@ developer's real ~/.mtplx/session-bank.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import mlx.core as mx
@@ -68,3 +70,22 @@ def test_a_test_cannot_leave_the_next_one_on_another_device(turn, monkeypatch, r
     if turn == "fakes the way back":
         request.getfixturevalue("_moves_to_the_cpu")
         monkeypatch.setattr(mx, "set_default_device", lambda device: None)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="MLX keeps no freed buffers without Metal")
+def test_what_a_file_had_used_goes_back_before_the_next_one(tmp_path):
+    (tmp_path / "test_first.py").write_text(
+        "import mlx.core as mx\n"
+        "def test_leaves_a_freed_buffer():\n"
+        "    mx.eval(mx.zeros((64 << 20,), dtype=mx.uint8))\n"
+        "def test_a_buffer_stays_for_the_same_file():\n"
+        "    assert mx.get_cache_memory() >= 64 << 20\n"
+    )
+    (tmp_path / "test_second.py").write_text(
+        "import mlx.core as mx\ndef test_starts_without_it():\n    assert mx.get_cache_memory() < 1 << 20\n"
+    )
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "-p", "no:cacheprovider", str(tmp_path)],
+        cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=120,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-2000:]
