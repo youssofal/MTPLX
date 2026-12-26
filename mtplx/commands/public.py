@@ -18734,6 +18734,14 @@ def _with_server_policy_args(
     # raw sampler VALUES (a config temperature equal to the 0.6 parser
     # default is indistinguishable from unset without the parsed file).
     setattr(target, "mtplx_config", getattr(source, "mtplx_config", None))
+    # And for the family's draft sampler: without the mark that it is a
+    # default, a pack that stamps none (Inkling, Nano) started without one,
+    # from `mtplx start` only.
+    setattr(
+        target,
+        "_injected_default_flags",
+        set(getattr(source, "_injected_default_flags", set()) or set()),
+    )
     _with_batching_args(target, source)
     for attr, default in (
         ("generation_mode", None),

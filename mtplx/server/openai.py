@@ -58331,13 +58331,14 @@ def _resolve_draft_sampler_for_request(
     else:
         base = getattr(state, "draft_sampler", None)
         # Nano's launcher carries only temperature, top-p and top-k. Restore
-        # the native min-p so small tails cannot force host normalization.
+        # the native min-p so small tails cannot force host normalization, and
+        # follow a request that brings a sampler of its own.
         if base is None or (
             backend_id == "nemochonk"
             and not pinned
             and not getattr(state, "draft_temperature_curve", None)
-            and target_sampler == SamplerConfig(**NEMOCHONK_SAMPLER_DEFAULTS.to_dict())
-            and base == replace(target_sampler, min_p=0.0)
+            and replace(base, min_p=NEMOCHONK_SAMPLER_DEFAULTS.min_p)
+            == SamplerConfig(**NEMOCHONK_SAMPLER_DEFAULTS.to_dict())
         ):
             resolved = target_sampler
             source = "target_mirror"

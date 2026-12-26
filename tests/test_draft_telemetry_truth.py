@@ -256,6 +256,10 @@ def test_nano_default_draft_inherits_native_min_p_unless_pinned(monkeypatch):
         )
 
     assert resolve() == target
+    # A request with a sampler of its own is drafted with that one, as it is
+    # when the launch names no draft sampler.
+    target = SamplerConfig(temperature=0.6, top_p=0.95, top_k=20)
+    assert resolve() == target
     state.draft_sampler_pinned = True
     assert resolve() == launch
 
