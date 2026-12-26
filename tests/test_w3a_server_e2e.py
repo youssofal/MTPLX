@@ -270,6 +270,8 @@ def _build_synthetic_state(
     model_path: Path | None = None,
     v3_planner_kwargs: dict[str, Any] | None = None,
 ) -> SimpleNamespace:
+    # A script that borrows this server outside pytest: on port 8000 the request log is the one of the user's own app.
+    os.environ.setdefault("MTPLX_REQUEST_LOG_JSONL", "off")
     is_qwen4 = model_type in QWEN4_ALL_MODEL_TYPES
     tokenizer = SyntheticQwen4Tokenizer() if is_qwen4 else SyntheticQwen3Tokenizer()
     args = openai.parse_args(
