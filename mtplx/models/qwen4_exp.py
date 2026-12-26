@@ -13580,7 +13580,7 @@ class Attention(nn.Module):
 
         seen = None
         if (
-            sel_mask is not None and mask is not None and self.indexer is not None and self.indexer.ratio == 4
+            sel_mask is not None and mask is not None and getattr(self.indexer, "ratio", None) == 4
             and current_attention_phase() == "prefill" and not in_compiled_step_body()
         ):
             # A short piece in a long chat: its rows see 512 blocks and their own open one, and only those are multiplied.
