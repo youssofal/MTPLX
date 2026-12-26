@@ -33,6 +33,7 @@ import traceback
 import builtins
 import contextvars
 import errno
+import _thread
 import gc
 import hashlib
 import html
@@ -22927,59 +22928,22 @@ def _rotate_request_log_if_needed(path: str) -> None:
         pass
 
 
-_POWER_BATT_PCT_RE = re.compile(r"\b(\d{1,3})%")
 _POWER_TELEMETRY_TTL_S = 30.0
-
-
-def _parse_pmset_batt(stdout: str) -> tuple[str | None, int | None]:
-    """Parse ``pmset -g batt`` output into ``(power_source, battery_pct)``."""
-    text = str(stdout or "")
-    if not text.strip():
-        return None, None
-    lower = text.lower()
-    power_source: str | None = None
-    if "'ac power'" in lower:
-        power_source = "ac"
-    elif "'battery power'" in lower or "'ups power'" in lower:
-        power_source = "battery"
-    battery_pct: int | None = None
-    lines = text.splitlines()
-    for line in lines:
-        if "internalbattery" in line.lower():
-            match = _POWER_BATT_PCT_RE.search(line)
-            if match is not None:
-                val = int(match.group(1))
-                if 0 <= val <= 100:
-                    battery_pct = val
-                    break
-    return power_source, battery_pct
 
 
 def _read_macos_power_telemetry() -> tuple[str | None, int | None]:
     if sys.platform != "darwin" or _env_flag_truthy("MTPLX_DISABLE_POWER_PROBE"):
         return None, None
-    try:
-        proc = subprocess.run(
-            ["/usr/bin/pmset", "-g", "batt"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=0.5,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return None, None
-        return _parse_pmset_batt(proc.stdout)
-    except Exception:
-        return None, None
+    from mtplx.overdrive import read_power_source_and_charge
+
+    return read_power_source_and_charge()
 
 
 class _PowerTelemetryCache:
     """Non-blocking TTL cache for host ``power_source`` and ``battery_pct``.
 
-    Refreshes asynchronously on a single daemon thread at most once per
-    ``ttl_s`` so neither the decode loop nor request-log writes ever block
-    on a subprocess.
+    Refreshes on a thread of its own at most once per ``ttl_s``, so neither
+    the decode loop nor request-log writes ever wait for macOS' answer.
     """
 
     def __init__(
@@ -23022,12 +22986,9 @@ class _PowerTelemetryCache:
             self._refreshing = True
             self._last_attempt_s = now
         try:
-            worker = threading.Thread(
-                target=self._refresh_worker,
-                name="mtplx-power-probe",
-                daemon=True,
-            )
-            worker.start()
+            # ``Thread.start`` waits until the thread runs, on a busy Mac 130 ms before the
+            # client had its last words (26 December 2026).
+            _thread.start_new_thread(self._refresh_worker, ())
             return True
         except Exception:
             with self._lock:

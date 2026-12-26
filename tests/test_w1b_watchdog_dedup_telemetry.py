@@ -11,6 +11,8 @@ import asyncio
 import inspect
 import json
 import sys
+import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -836,21 +838,20 @@ def test_b2_composed_block_drafter_metrics_preserve_lossless_and_flag_smode(
     _run_case(ComputeMode.SMODE_STANDARD, expect_lossless=False)
 
 
-def test_parse_pmset_batt_and_non_blocking_cache():
-    ac_laptop = (
-        "Now drawing from 'AC Power'\n"
-        " -InternalBattery-0 (id=1234)\t100%; charged; 0:00 remaining present: true\n"
-    )
-    assert srv._parse_pmset_batt(ac_laptop) == ("ac", 100)
-    batt_laptop = (
-        "Now drawing from 'Battery Power'\n"
-        " -InternalBattery-0 (id=1234)\t63%; discharging; 3:10 remaining present: true\n"
-    )
-    assert srv._parse_pmset_batt(batt_laptop) == ("battery", 63)
-    desktop = "Now drawing from 'AC Power'\n"
-    assert srv._parse_pmset_batt(desktop) == ("ac", None)
-    assert srv._parse_pmset_batt("") == (None, None)
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS answers here")
+def test_power_source_and_charge_are_what_pmset_says_without_a_child_process(monkeypatch):
+    said = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, text=True, timeout=30).stdout
+    monkeypatch.delenv("MTPLX_DISABLE_POWER_PROBE", raising=False)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: pytest.fail("a child process"))
+    source, charge = srv._read_macos_power_telemetry()
+    assert source == ("battery" if "'Battery Power'" in said else "ac")
+    percent = re.search(r"InternalBattery.*?(\d{1,3})%", said, re.S)
+    assert (charge is None) == (percent is None)
+    if percent:
+        assert abs(charge - int(percent.group(1))) <= 2
 
+
+def test_non_blocking_power_cache():
     calls = [0]
     now = [100.0]
 

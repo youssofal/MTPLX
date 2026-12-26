@@ -2215,8 +2215,15 @@ def _read_powermodes_iokit() -> tuple[int | None, int | None]:
 
 def _read_active_power_source_iokit() -> str | None:
     """Read active macOS power source (``'ac'`` or ``'battery'``) passively via IOKit."""
+    return read_power_source_and_charge()[0]
+
+
+def read_power_source_and_charge() -> tuple[str | None, int | None]:
+    """``'ac'`` or ``'battery'``, and the battery's charge in percent (None without one), asked
+    inside this process. ``pmset`` would be a child process: a copy of this one first, with the
+    model mapped into it, and all of Python stands still while the copy is made."""
     if sys.platform != "darwin":
-        return None
+        return None, None
     try:
         iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
         cf = ctypes.CDLL(
@@ -2225,7 +2232,7 @@ def _read_active_power_source_iokit() -> str | None:
         copy_info = getattr(iokit, "IOPSCopyPowerSourcesInfo", None)
         get_type = getattr(iokit, "IOPSGetProvidingPowerSourceType", None)
         if copy_info is None or get_type is None:
-            return None
+            return None, None
         copy_info.argtypes = []
         copy_info.restype = ctypes.c_void_p
         get_type.argtypes = [ctypes.c_void_p]
@@ -2240,27 +2247,57 @@ def _read_active_power_source_iokit() -> str | None:
         cf.CFRelease.argtypes = [ctypes.c_void_p]
         cf.CFRelease.restype = None
 
+        get_list, get_one = iokit.IOPSCopyPowerSourcesList, iokit.IOPSGetPowerSourceDescription
+        get_list.argtypes, get_list.restype = [ctypes.c_void_p], ctypes.c_void_p
+        get_one.argtypes, get_one.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p
+        cf.CFArrayGetCount.argtypes, cf.CFArrayGetCount.restype = [ctypes.c_void_p], ctypes.c_long
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        k_utf8 = 0x08000100
+
+        def text(ref: Any) -> str:
+            buf = ctypes.create_string_buffer(128)
+            if not ref or not cf.CFStringGetCString(ref, buf, len(buf), k_utf8):
+                return ""
+            return buf.value.decode("utf-8", errors="ignore").strip().lower()
+
+        def value(of: Any, name: bytes) -> Any:
+            key = cf.CFStringCreateWithCString(None, name, k_utf8)
+            try:
+                return cf.CFDictionaryGetValue(of, key)
+            finally:
+                cf.CFRelease(key)
+
+        def number(ref: Any) -> int | None:
+            out = ctypes.c_int64(0)
+            return int(out.value) if ref and cf.CFNumberGetValue(ref, 4, ctypes.byref(out)) else None
+
         blob = copy_info()
         if not blob:
-            return None
+            return None, None
+        sources = get_list(blob)
         try:
-            src_ref = get_type(blob)
-            if not src_ref:
-                return None
-            buf = ctypes.create_string_buffer(128)
-            k_utf8 = 0x08000100
-            if not cf.CFStringGetCString(src_ref, buf, len(buf), k_utf8):
-                return None
-            raw = buf.value.decode("utf-8", errors="ignore").strip().lower()
-            if "battery" in raw:
-                return "battery"
-            if "ac" in raw or "ups" in raw:
-                return "ac"
-            return None
+            raw = text(get_type(blob))
+            power = "battery" if "battery" in raw else "ac" if "ac" in raw or "ups" in raw else None
+            for i in range(cf.CFArrayGetCount(sources) if sources else 0):
+                one = get_one(blob, cf.CFArrayGetValueAtIndex(sources, i))
+                if one and text(value(one, b"Type")) == "internalbattery":
+                    now, full = number(value(one, b"Current Capacity")), number(value(one, b"Max Capacity"))
+                    if now is not None and full:
+                        return power, max(0, min(100, round(100 * now / full)))
+            return power, None
         finally:
+            if sources:
+                cf.CFRelease(sources)
             cf.CFRelease(blob)
     except Exception:
-        return None
+        return None, None
 
 
 OVERDRIVE_POWER_BACKUP_PATH = Path.home() / ".mtplx" / "overdrive-power-backup.json"
