@@ -46057,21 +46057,38 @@ class _ServerV3SchedulerHooks:
                     s0, token_budget=int(batch.total_token_budget), context=c0
                 )
             }
-        started_s = batch.in_flight.setdefault("started_s", time.perf_counter())
-        results = self.qwen4_coordinator.prefill_packed_batch(batch)
+        chunk = batch.in_flight
+        results = self._timed_read(chunk, lambda: self.qwen4_coordinator.prefill_packed_batch(batch))
+        chunk["read_s"] -= sum(float(res.non_compute_elapsed_s or 0.0) for res in results.values())
+        tokens = sum(max(0, int(res.tokens_consumed)) for res in results.values())
         for slot in batch.slots:
             res = results.get(int(slot.slot_id))
             # A prompt that was only restored reports with its first chunk. Its cached tokens over
             # a few milliseconds would look like a reading speed.
             if res is not None and (res.advanced or res.ssd_prefetch_yield):
-                self._report_read(slot, res, started_s)
+                # One forward read them all, so each prompt answers for its share of the time.
+                share = max(0, int(res.tokens_consumed)) / tokens if tokens else 0.0
+                self._report_read(slot, res, chunk["started_s"], chunk["read_s"] * share)
         return results
 
     @staticmethod
-    def _report_read(slot: Any, res: Any, chunk_start_s: float) -> None:
-        """Tell the request's progress callback about a finished chunk."""
+    def _timed_read(chunk: dict[str, Any], read: Callable[[], Any]) -> Any:
+        """Run one stretch of ``chunk`` and add it to the time the chunk was being read. Between two
+        stretches the others write and read, and that is not this prompt's reading time."""
+        began_s = time.perf_counter()
+        chunk.setdefault("started_s", began_s)
+        result = read()
+        chunk["read_s"] = chunk.get("read_s", 0.0) + time.perf_counter() - began_s
+        return result
+
+    @staticmethod
+    def _report_read(slot: Any, res: Any, chunk_start_s: float, chunk_read_s: float) -> None:
+        """Book a finished chunk's reading time and tell the request's progress callback about it."""
         from mtplx.engine.contracts import StopReason
 
+        chunk_read_s = max(0.0, chunk_read_s)
+        read_s = float(slot.metadata.get("v3_read_s") or 0.0) + chunk_read_s
+        slot.metadata["v3_read_s"] = read_s
         cancel_ev = getattr(slot, "cancel_event", None)
         if (
             getattr(res, "stop_reason", None) == StopReason.CANCELLED
@@ -46093,7 +46110,6 @@ class _ServerV3SchedulerHooks:
             max(0, int(getattr(slot, "prefix_restored_tokens", 0) or 0)),
         )
         computed_tokens = max(0, processed - cached_tokens)
-        chunk_elapsed_s = max(0.0, now_s - chunk_start_s)
         elapsed_s = max(0.0, now_s - started_s)
         done_prefill = bool(getattr(res, "done_prefill", False)) or (
             prompt_tokens > 0 and processed >= prompt_tokens
@@ -46113,19 +46129,20 @@ class _ServerV3SchedulerHooks:
             "chunk_tokens": consumed,
         }
         if not done_prefill:
-            payload["chunk_elapsed_s"] = chunk_elapsed_s
-            if consumed > 0 and chunk_elapsed_s > 0.0:
-                payload["chunk_prefill_tok_s"] = consumed / chunk_elapsed_s
+            payload["chunk_elapsed_s"] = chunk_read_s
+            if consumed > 0 and chunk_read_s > 0.0:
+                payload["chunk_prefill_tok_s"] = consumed / chunk_read_s
         else:
             cache_hit = bool(slot.metadata.get("session_cache_hit", False)) or cached_tokens > 0
             payload["cache_hit"] = cache_hit
             payload["cache_source"] = str(
                 slot.metadata.get("session_cache_source") or ("ram" if cache_hit else "none")
             )
+            payload["prompt_eval_time_s"] = read_s
+            if computed_tokens > 0 and read_s > 0.0:
+                payload["prefill_tok_s"] = payload["prefill_compute_tok_s"] = computed_tokens / read_s
             if computed_tokens > 0 and elapsed_s > 0.0:
-                rate = computed_tokens / elapsed_s
-                payload["prefill_tok_s"] = rate
-                payload["prefill_wall_tok_s"] = rate
+                payload["prefill_wall_tok_s"] = computed_tokens / elapsed_s
         try:
             cb(payload)
         except _StreamCancelled:
@@ -46150,11 +46167,12 @@ class _ServerV3SchedulerHooks:
         if not callable(step_fn) and self.qwen4_coordinator is not None:
             step_fn = self.qwen4_coordinator.prefill_chunk
         if callable(step_fn):
-            started_s = slot.metadata.setdefault("_v3_chunk_started_s", time.perf_counter())
-            res = step_fn(slot, token_budget=token_budget, context=context)
+            chunk = slot.metadata.setdefault("_v3_chunk", {})
+            res = self._timed_read(chunk, lambda: step_fn(slot, token_budget=token_budget, context=context))
             if not res.paused:
-                slot.metadata.pop("_v3_chunk_started_s", None)
-                self._report_read(slot, res, started_s)
+                del slot.metadata["_v3_chunk"]
+                read_s = chunk["read_s"] - float(res.non_compute_elapsed_s or 0.0)
+                self._report_read(slot, res, chunk["started_s"], read_s)
             return res
 
         gen_kwargs = dict(slot.metadata.get("generation_kwargs") or {})
@@ -56963,7 +56981,10 @@ def _run_v3_scheduler_generation_dispatched(
     admitted_s = getattr(slot, "admitted_s", None)
     first_token_s = getattr(slot, "first_token_s", None)
     finished_s = getattr(slot, "finished_s", None)
-    prompt_eval_time_s = (
+    # The model's own time on this prompt. The others wrote and read between its chunks: with five
+    # agents 28 reads showed 570 tok/s where the same engine reads 3,000 (25 Dec).
+    prompt_eval_time_s = float(slot.metadata.get("v3_read_s") or 0.0)
+    prefill_wall_s = (
         max(0.0, float(first_token_s) - float(admitted_s))
         if (first_token_s is not None and admitted_s is not None)
         else 0.0
@@ -56990,13 +57011,14 @@ def _run_v3_scheduler_generation_dispatched(
         if cache_hit
         else (slot.metadata.get("cache_miss_reason") or kwargs.get("cache_miss_reason"))
     )
+    new_prefill_tokens = max(0, len(prompt_ids) - restored)
     raw_stats: dict[str, Any] = {
         "generation_mode": effective_mode,
         "generated_tokens": completion_tokens,
         "prompt_tokens": len(prompt_ids),
         "completion_tokens": completion_tokens,
         "cached_tokens": restored,
-        "new_prefill_tokens": max(0, len(prompt_ids) - restored),
+        "new_prefill_tokens": new_prefill_tokens,
         "cache_source": cache_source,
         "session_cache_hit": cache_hit,
         "ssd_cache_hit": bool(slot.metadata.get("ssd_cache_hit", False)),
@@ -57007,6 +57029,9 @@ def _run_v3_scheduler_generation_dispatched(
             slot.metadata.get("session_final_state_banked_tokens") or 0
         ),
         "prompt_eval_time_s": prompt_eval_time_s,
+        "prefill_wall_tok_s": (
+            new_prefill_tokens / prefill_wall_s if new_prefill_tokens and prefill_wall_s else None
+        ),
         "decode_elapsed_s": decode_elapsed_s,
         "elapsed_s": elapsed_s,
         "request_elapsed_s": elapsed_s,
@@ -58245,6 +58270,7 @@ def _run_generation_steps(
                 non_compute_elapsed_s: float = 0.0,
                 is_compile_or_io_outlier: bool = False,
             ) -> None:
+                nonlocal _gave_turns
                 if float(elapsed_s or 0.0) > 0.0:
                     _record_v3_external_prefill_feedback(
                         state,
@@ -58254,14 +58280,15 @@ def _run_generation_steps(
                         non_compute_elapsed_s=non_compute_elapsed_s,
                         is_compile_or_io_outlier=is_compile_or_io_outlier,
                     )
-                _maybe_yield_serial_to_v3_step(
+                if _maybe_yield_serial_to_v3_step(
                     state,
                     live_decode_sink=_active_yield_sinks["live"],
                     route_tape_sink=_active_yield_sinks["tape"],
                     prefill_elapsed_s=elapsed_s,
                     prefill_remaining=_unread(),
                     solo_session_id=session_id,
-                )
+                ):
+                    _gave_turns = True
 
             # A solo prompt pauses between layers while the group writes, or while a shorter prompt
             # waits there. The pause is a full turn for the group, inside this prompt's own forward.
@@ -58277,13 +58304,30 @@ def _run_generation_steps(
             )
 
             _settled_prefill_trimmed = False
+            # The group's turns inside this prompt's read are not its reading time. Its own chunks are.
+            _gave_turns = False
+            _chunks_s = _read_beside_group_s = 0.0
 
             def _guarded_prefill_callback(payload: dict[str, Any]) -> None:
-                nonlocal _settled_prefill_trimmed
+                nonlocal _settled_prefill_trimmed, _chunks_s, _read_beside_group_s
+                chunk_elapsed = float(payload.get("chunk_elapsed_s") or 0.0)
+                if _layer_slices is not None and (given_s := _layer_slices.take_given_s()) > 0.0:
+                    chunk_elapsed = max(0.0, chunk_elapsed - given_s)
+                    rate = int(payload.get("chunk_size") or 0) / chunk_elapsed if chunk_elapsed else None
+                    payload = {
+                        **payload,
+                        "chunk_elapsed_s": chunk_elapsed,
+                        "chunk_prefill_tok_s": rate,
+                        "live_prefill_tok_s": rate,
+                    }
                 prefill_system_guard.note_prefill_progress(payload)
                 if _outer_prefill_callback is not None:
                     _outer_prefill_callback(payload)
                 phase_name = str(payload.get("phase") or "")
+                if phase_name == "chunk":
+                    _chunks_s += chunk_elapsed
+                elif phase_name == "completed" and _gave_turns:
+                    _read_beside_group_s = _chunks_s
                 if (
                     not stream_mode
                     and not _settled_prefill_trimmed
@@ -58294,9 +58338,6 @@ def _run_generation_steps(
                         state, reason="prefill_settled", lock_already_held=True
                     )
                 if not stream_mode:
-                    chunk_elapsed = float(payload.get("chunk_elapsed_s") or 0.0)
-                    if _layer_slices is not None:
-                        chunk_elapsed = max(0.0, chunk_elapsed - _layer_slices.take_given_s())
                     chunk_tokens = (
                         max(
                             0,
@@ -58715,6 +58756,8 @@ def _run_generation_steps(
             completion_tokens=completion_tokens,
             elapsed_s=elapsed_s,
         )
+        if _read_beside_group_s:
+            stats["prompt_eval_time_s"] = _read_beside_group_s
         stats.setdefault("generation_mode", str(effective_mode))
         for _spec_attr in (
             "executed_speculation_mode",

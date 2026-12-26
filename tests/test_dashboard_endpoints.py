@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from concurrent.futures import Future
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -1485,6 +1486,113 @@ def test_v3_prefill_cached_prefix_completion_reports_cache_hit_and_new_tokens():
     assert events[0]["cache_hit"] is True
     assert events[0]["cache_source"] == "ram"
     assert state.dashboard.in_flight.get(req_id).prefill_state is None
+
+
+def test_a_prompt_read_beside_writers_shows_the_speed_of_the_reading(monkeypatch):
+    """25 Dec: with five agents the app showed AVG PREFILL 997 while the engine read at about 3,000. The rows counted
+    the rounds of the others as reading time."""
+    from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(openai.time, "perf_counter", lambda: clock.now)
+    state = _fake_state()
+    state.context_window = 8192
+    hooks = openai._ServerV3SchedulerHooks(state)
+    stretches = iter(
+        [
+            V3PrefillStepResult(tokens_consumed=0, done_prefill=False, paused=True),
+            # Of this chunk's 0.75 s, 0.25 s went into bringing back a saved chat.
+            V3PrefillStepResult(tokens_consumed=2048, done_prefill=False, non_compute_elapsed_s=0.25),
+            V3PrefillStepResult(tokens_consumed=0, done_prefill=False, paused=True),
+            V3PrefillStepResult(tokens_consumed=2048, done_prefill=True),
+        ]
+    )
+    seconds = iter([0.5, 0.25, 0.25, 0.25])
+
+    def read(slot, *, token_budget, context):
+        clock.now += next(seconds)
+        return next(stretches)
+
+    hooks.qwen4_coordinator = SimpleNamespace(prefill_chunk=read)
+    frames = []
+
+    def submit(spec):
+        slot = SimpleNamespace(
+            slot_id=1, prompt_len=4096, prompt_tokens_done=0, prefix_restored_tokens=0, cancel_event=Event(),
+            admitted_s=clock.now, submitted_s=clock.now, emitted_tokens=[65, 66], prefill_chunks_run=2,
+            metadata={"prefill_callback": lambda payload: frames.append(dict(payload)), "token_times": []},
+        )
+        for _ in range(4):
+            res = hooks.prefill_chunk(slot, token_budget=2048, context=None)
+            slot.prompt_tokens_done += res.tokens_consumed
+            slot.first_token_s = clock.now
+            clock.now += 1.0  # four writers take their round
+        slot.finished_s = clock.now
+        slot.metadata["token_times"] = [slot.first_token_s, slot.finished_s]
+        done = Future()
+        done.set_result(slot)
+        return done
+
+    state.v3_scheduler = SimpleNamespace(
+        model_scheduler=SimpleNamespace(submit_foreground=lambda: None), submit_request=submit
+    )
+    row = openai._run_v3_scheduler_generation_dispatched(
+        state, list(range(4096)), response_id="chatcmpl-beside", kwargs={"generation_mode": "mtp"}
+    )["stats"]
+
+    chunk, completed = frames
+    assert chunk["chunk_elapsed_s"] == pytest.approx(0.5)
+    assert chunk["chunk_prefill_tok_s"] == pytest.approx(4096.0)
+    # 1.0 s of reading in 4.25 s: both are told, each under its own name.
+    for told in (completed, row):
+        assert told["prompt_eval_time_s"] == pytest.approx(1.0)
+        assert told["prefill_tok_s"] == told["prefill_compute_tok_s"] == pytest.approx(4096.0)
+        assert told["prefill_wall_tok_s"] == pytest.approx(4096 / 4.25)
+    # The app's Avg Prefill tile.
+    lifetime = state.dashboard.lifetime.snapshot()
+    assert lifetime["prefill_reads_total"] == 1
+    assert lifetime["prefill_read_tokens_total"] / lifetime["prefill_read_seconds_total"] == pytest.approx(4096.0)
+
+
+def test_prompts_read_in_one_forward_share_its_time(monkeypatch):
+    from mtplx.batching.v3_scheduler import V3PrefillStepResult
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(openai.time, "perf_counter", lambda: clock.now)
+    hooks = openai._ServerV3SchedulerHooks(_fake_state())
+    waiting = V3PrefillStepResult(tokens_consumed=0, done_prefill=False, paused=True)
+    outcomes = iter(
+        [
+            {1: waiting, 2: waiting},
+            {
+                1: V3PrefillStepResult(tokens_consumed=3000, done_prefill=True),
+                2: V3PrefillStepResult(tokens_consumed=1000, done_prefill=True),
+            },
+        ]
+    )
+
+    def read(batch):
+        clock.now += 0.5
+        return next(outcomes)
+
+    hooks.qwen4_coordinator = SimpleNamespace(prefill_packed_batch=read)
+    frames = {}
+    slots = tuple(
+        SimpleNamespace(
+            slot_id=sid, prompt_len=tokens, prompt_tokens_done=0, prefix_restored_tokens=0, cancel_event=Event(),
+            metadata={"prefill_callback": lambda payload, sid=sid: frames.setdefault(sid, dict(payload))},
+        )
+        for sid, tokens in ((1, 3000), (2, 1000))
+    )
+    batch = SimpleNamespace(slots=slots, in_flight={})
+    hooks.prefill_packed_batch(batch)
+    assert frames == {}
+    clock.now += 1.0
+    hooks.prefill_packed_batch(batch)
+
+    assert [frames[sid]["prompt_eval_time_s"] for sid in (1, 2)] == [pytest.approx(0.75), pytest.approx(0.25)]
+    assert [frames[sid]["prefill_tok_s"] for sid in (1, 2)] == [pytest.approx(4000.0)] * 2
+    assert frames[1]["prefill_wall_tok_s"] == pytest.approx(3000 / 2.0)
 
 
 def test_dashboard_publish_prefill_normalizes_missing_required_keys():

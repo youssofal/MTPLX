@@ -2962,6 +2962,77 @@ def test_solo_decode_elapsed_repayment_excludes_prefill_and_peer_work_and_preser
     assert abs(decode_yields[2] - 0.045) < 1e-6
 
 
+@pytest.mark.parametrize("group_writes", [True, False])
+def test_a_solo_prompt_read_beside_a_group_shows_the_speed_of_the_reading(monkeypatch, group_writes):
+    """The group has its turns inside the first agent's read, between layers and between chunks."""
+    from mtplx.batching.layer_slices import LayerCosts, current_slices
+
+    clock = [10.0]
+    monkeypatch.setattr(srv.time, "perf_counter", lambda: clock[0])
+
+    def turn(_state: Any, **_kw: Any) -> int:
+        clock[0] += 0.250 if group_writes else 0.0
+        return int(group_writes)
+
+    monkeypatch.setattr(srv, "_maybe_yield_serial_to_v3_step", turn)
+    monkeypatch.setattr(srv, "_v3_adapter_is_stepwise", lambda _s, _a: True)
+    monkeypatch.setattr(srv, "_prefill_admission_shed", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv, "_answer_room", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv, "make_prefill_width_steps", lambda *_a, **_kw: None)
+    monkeypatch.setattr(srv, "make_prefill_system_guard", lambda *_a, **_kw: SimpleNamespace(
+        __call__=lambda: False, note_prefill_progress=lambda _p: None, tokens_done=4096, tripped=None, shed=None,
+        trajectory=lambda: None,
+    ))
+
+    def read(_rt: Any, prompt_ids: Any, *, prefill_callback: Any, token_callback: Any, **_kw: Any) -> Any:
+        began = clock[0]
+        for done in (2048, 4096):
+            started = clock[0]
+            clock[0] += 0.25
+            current_slices().give_turn()
+            clock[0] += 0.25
+            took = clock[0] - started
+            prefill_callback({
+                "phase": "chunk", "tokens_done": done, "tokens_total": 4096, "chunk_size": 2048,
+                "chunk_elapsed_s": took, "chunk_prefill_tok_s": 2048 / took, "live_prefill_tok_s": 2048 / took,
+            })
+        # The block drafter's lane times the whole read, and sampling after it.
+        whole = clock[0] - began + 0.010
+        prefill_callback({"phase": "completed", "tokens_done": 4096, "tokens_total": 4096})
+        token_callback([65])
+        clock[0] += 0.1
+        token_callback([66])
+        stats = {"prompt_eval_time_s": whole, "cache_restore_time_s": 0.0, "generated_tokens": 2, "decode_elapsed_s": 0.1}
+        return SimpleNamespace(text="AB", tokens=[65, 66], finish_reason="stop", final_state=None,
+                               stats=SimpleNamespace(to_dict=lambda: stats))
+
+    monkeypatch.setattr(srv, "generate_ar", read)
+    state = _make_chat_endpoint_state()
+    state.context_window = 8192
+    state.v3_scheduler = SimpleNamespace(
+        scheduler=SimpleNamespace(
+            read_budget_s=lambda _unread: 0.05, read_costs=LayerCosts(1e-6), qwen4_capacity=None,
+            record_external_prefill=lambda *_a, **_kw: None,
+        )
+    )
+    frames: list[dict[str, Any]] = []
+    row = srv._drive_generation_steps(
+        state,
+        srv._run_generation_steps(
+            state, [1] * 4096, max_tokens=8, temperature=0.0, top_p=1.0, top_k=0, seed=1, generation_mode="ar",
+            stream_mode=False, prefill_callback=lambda payload: frames.append(dict(payload)),
+        ),
+    )["stats"]
+
+    chunks = [frame for frame in frames if frame["phase"] == "chunk"]
+    assert [frame["chunk_elapsed_s"] for frame in chunks] == [pytest.approx(0.5)] * 2
+    assert [frame["live_prefill_tok_s"] for frame in chunks] == [pytest.approx(4096.0)] * 2
+    # Four turns of 0.25 s are not in it. Without a group the lane's own figure stands.
+    read_s = 1.0 if group_writes else 1.010
+    assert row["prompt_eval_time_s"] == pytest.approx(read_s)
+    assert state.last_metrics[-1]["prefill_tok_s"] == pytest.approx(4096 / read_s)
+
+
 def test_v3_growth_fits_narrows_busy_set_and_protects_union_donor_keys_identically(
     monkeypatch,
 ):
