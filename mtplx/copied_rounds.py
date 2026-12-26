@@ -36,6 +36,7 @@ def ladder(
     *,
     hidden: int = 0,
     tensor_units: bool = False,
+    experts: tuple[int, int] = (0, 0),
     widest: int | None = None,
     greedy: bool = False,
 ) -> dict[int, float]:
@@ -48,9 +49,10 @@ def ladder(
     ``tensor_units`` (M5) the steps are 16 and 64 rows for a wide model (27B) and 8, 32 and 128 for others.
 
     ``greedy``: at temperature 0 a copy must change no word, so a copied round only has a size whose rows
-    round as the model's ordinary rounds do. The dense Qwen models' check gives up to eight rows the bits of a
-    one-row step then (``row_stable_verify``). The others keep to the sizes their own drafts take: with experts
-    ("routed") the products are sorted from 64 picks on, eight rows of the 35B-A3B, and round differently.
+    round as the model's ordinary rounds do. The Qwen models' check gives up to eight rows the bits of a
+    one-row step then (``row_stable_verify``); the others keep to the sizes their own drafts take.
+    ``experts``: how many a layer has and how many a word picks. From four picks an expert on, the library
+    multiplies them together and rounds differently; eight rows of the 35B-A3B are 64 picks of 256 experts.
     ``widest``: the most rows this runtime's check takes.
     """
 
@@ -71,8 +73,18 @@ def ladder(
     else:
         rungs = {own: 0.85, 8: 1.2, 32: 1.9, 128: 3.8}
     if greedy:
-        widest = {"nano": own, "gemma": own, "routed": own, "flash": 4, "inkling": 16 if tensor_units else 8}.get(family, 8)
+        there, picked = experts
+        alone = family != "routed" or 8 * picked < 4 * there
+        exact = {"nano": own, "gemma": own, "flash": 4, "inkling": 16 if tensor_units else 8}
+        widest = exact.get(family, 8) if alone else own
     return {rows: cost for rows, cost in rungs.items() if widest is None or rows <= widest}
+
+
+def experts(model: Any) -> tuple[int, int]:
+    """How many experts a layer of the model has and how many a word picks; none for a dense model."""
+
+    args = getattr(getattr(model, "language_model", model), "args", None)
+    return int(getattr(args, "num_experts", 0) or 0), int(getattr(args, "num_experts_per_tok", 0) or 0)
 
 
 def _first_control(tokenizer: Any) -> int:

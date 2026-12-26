@@ -24148,6 +24148,7 @@ def generate_mtpk(
             speculative_depth + 1,
             hidden=int(hidden.shape[-1]),
             tensor_units=nax_detect.nax_available(),
+            experts=copied_rounds.experts(rt.model),
             # With its experts on the SSD every layer needs a place for each expert of a round.
             widest=compiled_verify_bank.max_verify_len
             if _nemochonk_verify and compiled_verify_bank is not None

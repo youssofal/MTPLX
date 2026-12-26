@@ -376,10 +376,13 @@ def test_compile_keys_separate_row_stable_verify_routes() -> None:
     src_mtpk = inspect.getsource(generation.generate_mtpk)
     assert "row_stable_verify(sampler.temperature <= 0)" in src_mtpk
     assert "greedy=sampler.temperature <= 0" in src_mtpk
-    # With eight experts a word, eight rows are 64 picks: the library sorts those and rounds them differently.
-    for family, most in (("dense", 8), ("routed", 4), ("flash", 4)):
-        for tensor_units in (False, True):
-            assert max(copied_rounds.ladder(family, 4, tensor_units=tensor_units, greedy=True)) <= most
+    # Eight rows of eight picks are less than four for each of 256 experts, so the library multiplies every row alone.
+    # With 16 experts it does not.
+    for tensor_units in (False, True):
+        widest = lambda family, *of: max(copied_rounds.ladder(family, 4, tensor_units=tensor_units, greedy=True, experts=of or (0, 0)))
+        assert widest("dense") <= 8 and widest("flash") == 4
+        assert widest("routed", 256, 8) == widest("routed", 17, 8) == 8
+        assert widest("routed", 16, 8) == widest("routed") == 4
     # Above temperature 0: 128 rows of one word's experts each took 570 ms and more on the 35B-A3B, an ordinary check 24.
     assert max(copied_rounds.ladder("routed", 4, tensor_units=True)) == 32
 
