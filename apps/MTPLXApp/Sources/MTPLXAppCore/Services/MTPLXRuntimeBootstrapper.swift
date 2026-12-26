@@ -660,12 +660,15 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         guard process.terminationStatus == 0 else {
             throw MTPLXRuntimeBootstrapperError.commandFailed(
                 command: displayCommand,
-                exitCode: process.terminationStatus,
+                exitCode: AppQuitChildren.shared.didStop(process) ? Self.stoppedByQuit : process.terminationStatus,
                 output: tail
             )
         }
         return tail
     }
+
+    /// The exit code reported for a command the app's quit ended.
+    private static let stoppedByQuit: Int32 = -3
 
     private func brewCommand(_ arguments: [String]) -> String {
         ("brew " + arguments.joined(separator: " "))
@@ -762,35 +765,46 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         // PyPI got this morning: one such day broke every new install (#136).
         let testedVersions = fallback.deletingLastPathComponent().appendingPathComponent(Self.testedVersionsName)
         let pins = FileManager.default.fileExists(atPath: testedVersions.path) ? ["-c", testedVersions.path] : []
-        let install = ["-m", "pip", "install", "-U", "\(wheel.path)[server]"]
-        do {
-            _ = try run(
-                executable: venvPython,
-                arguments: install + pins,
-                displayCommand: "runtime python -m pip install -U bundled MTPLX"
-            )
-        } catch let MTPLXRuntimeBootstrapperError.commandFailed(_, _, output)
-            where !pins.isEmpty && output.contains("No matching distribution found") {
-            // Offline, or a mirror that lacks one of them. pip then takes what
-            // is there; any other failure, a quit among them, stays one.
-            Self.logger.error("Tested versions not available, pip chooses: \(output, privacy: .private)")
-            _ = try run(
-                executable: venvPython,
-                arguments: install,
-                displayCommand: "runtime python -m pip install -U bundled MTPLX"
-            )
+        var failure: Error?
+        for versions in pins.isEmpty ? [[]] : [pins, []] {
+            do {
+                _ = try run(
+                    executable: venvPython,
+                    arguments: ["-m", "pip", "install", "-U", "\(wheel.path)[server]"] + versions,
+                    displayCommand: "runtime python -m pip install -U bundled MTPLX"
+                )
+                failure = nil
+                break
+            } catch {
+                if case MTPLXRuntimeBootstrapperError.commandFailed(_, Self.stoppedByQuit, _) = error { throw error }
+                Self.logger.error("Dependencies not installed: \(error.localizedDescription, privacy: .private)")
+                failure = error
+            }
         }
         // pip skips a wheel whose version matches the installed one,
         // so -U alone is a no-op for same-version rebuilds - exactly
         // the case the fingerprint marker exists to catch. Force the
-        // package itself back to this bundle's bytes; dependencies are
-        // already satisfied by the install above, so this step needs
+        // package itself back to this bundle's bytes; this step needs
         // no network and unpacks one wheel.
         _ = try run(
             executable: venvPython,
             arguments: ["-m", "pip", "install", "--force-reinstall", "--no-deps", wheel.path],
             displayCommand: "runtime python -m pip install --force-reinstall bundled MTPLX"
         )
+        if let failure {
+            // An app updated at home may start for the first time on a train.
+            // The packages an owner has stay in use when engine and server
+            // load with them; the next update renews them.
+            guard runtimeImportProbe(runtimeDir: runtimeDir, wheel: wheel) == .healthy,
+                  (try? run(
+                      executable: venvPython,
+                      arguments: Self.isolatedPythonOptions(environment: environment)
+                          + ["-c", "import uvicorn, mtplx.server.openai"],
+                      displayCommand: "runtime python server check",
+                      timeout: 300
+                  )) != nil
+            else { throw failure }
+        }
 
         let executable = runtimeDir.appendingPathComponent("bin").appendingPathComponent("mtplx")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {

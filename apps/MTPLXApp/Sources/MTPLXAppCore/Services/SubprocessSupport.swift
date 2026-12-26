@@ -180,6 +180,7 @@ public final class AppQuitChildren: @unchecked Sendable {
 
     private let lock = NSLock()
     private var processes: [Process] = []
+    private var stopped: [Process] = []
 
     public init() {}
 
@@ -192,6 +193,11 @@ public final class AppQuitChildren: @unchecked Sendable {
         }
     }
 
+    /// Whether a quit ended `process`, as against a failure of its own.
+    func didStop(_ process: Process) -> Bool {
+        lock.withLock { stopped.contains { $0 === process } }
+    }
+
     /// Stops every tracked child and returns once they have exited: SIGINT
     /// first, so a transfer closes its files and keeps what it has staged,
     /// then SIGTERM, then SIGKILL for one that ignores both. The graces are
@@ -200,7 +206,10 @@ public final class AppQuitChildren: @unchecked Sendable {
         interruptGrace: TimeInterval = 3,
         terminateGrace: TimeInterval = 2
     ) async {
-        let running = lock.withLock { processes.filter(\.isRunning) }
+        let running = lock.withLock {
+            stopped = processes.filter(\.isRunning)
+            return stopped
+        }
         guard !running.isEmpty else { return }
         running.forEach { $0.interrupt() }
         if await Self.allExited(running, within: interruptGrace) { return }

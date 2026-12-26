@@ -81,8 +81,8 @@ final class AppUpgradeHardeningTests: XCTestCase {
         /// scratch clears it: a foreign pip that moved a dependency.
         var engineBroken: URL { runtimeDir.appendingPathComponent("engine-broken") }
 
-        /// While this file exists, `pip` fails with the text it holds when it is given exact versions.
-        var pinnedInstallFails: URL { home.appendingPathComponent("pinned-install-fails") }
+        /// Shell lines `pip` runs first, for a network that is slow, broken or not there.
+        var pipRule: URL { home.appendingPathComponent("pip-rule") }
     }
 
     private static let engineRefusal = "module_unusable: built for mlx 0.32.2, running mlx 0.33.0"
@@ -150,14 +150,7 @@ final class AppUpgradeHardeningTests: XCTestCase {
           fi
           sleep 0.2
           rmdir '\(pipBusy.path)' 2>/dev/null
-          case "$*" in
-            *" -c "*)
-              if [ -f '\(home.path)/pinned-install-fails' ]; then
-                cat '\(home.path)/pinned-install-fails' >&2
-                exit 1
-              fi
-              ;;
-          esac
+          if [ -f '\(home.path)/pip-rule' ]; then . '\(home.path)/pip-rule'; fi
           case "$*" in
             *\(wheelName)*)
               cat > "$here/mtplx" <<'MTPLX'
@@ -272,10 +265,21 @@ final class AppUpgradeHardeningTests: XCTestCase {
 
     // MARK: - The dependency versions a release was tested with
 
-    func testTheAppInstallsTheVersionsTheReleaseWasTestedWith() throws {
+    /// A Mac whose app brings a list of tested versions and whose `pip` obeys `rule`.
+    private func makeFixtureWithTestedVersions(pipRule rule: String = ":") throws -> (RuntimeFixture, tested: URL) {
         let fixture = try makeRuntimeFixture()
         let tested = fixture.home.appendingPathComponent(MTPLXRuntimeBootstrapper.testedVersionsName)
         try Data("fastapi==0.168.5\n".utf8).write(to: tested)
+        try Data("\(rule)\n".utf8).write(to: fixture.pipRule)
+        return (fixture, tested)
+    }
+
+    private static let noNetwork = """
+        case "$*" in *"[server]"*) echo "ERROR: No matching distribution found for truststore" >&2; exit 1;; esac
+        """
+
+    func testTheAppInstallsTheVersionsTheReleaseWasTestedWith() throws {
+        let (fixture, tested) = try makeFixtureWithTestedVersions()
 
         _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
 
@@ -284,12 +288,10 @@ final class AppUpgradeHardeningTests: XCTestCase {
         XCTAssertTrue(calls[1].hasSuffix("[server] -c \(tested.path)"), calls[1])
     }
 
-    func testAMirrorWithoutATestedVersionStillInstalls() throws {
-        let fixture = try makeRuntimeFixture()
-        let tested = fixture.home.appendingPathComponent(MTPLXRuntimeBootstrapper.testedVersionsName)
-        try Data("fastapi==0.168.5\n".utf8).write(to: tested)
-        try Data("ERROR: No matching distribution found for fastapi==0.168.5\n".utf8)
-            .write(to: fixture.pinnedInstallFails)
+    func testAMissingTestedVersionLeavesTheChoiceToPip() throws {
+        let (fixture, _) = try makeFixtureWithTestedVersions(
+            pipRule: #"case "$*" in *" -c "*) echo "Read timed out." >&2; exit 2;; esac"#
+        )
 
         _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
 
@@ -299,13 +301,41 @@ final class AppUpgradeHardeningTests: XCTestCase {
         XCTAssertTrue(calls[2].hasSuffix("[server]"), calls[2])
     }
 
-    func testAnInstallStoppedByQuitIsNotStartedAgain() throws {
-        let fixture = try makeRuntimeFixture()
-        let tested = fixture.home.appendingPathComponent(MTPLXRuntimeBootstrapper.testedVersionsName)
-        try Data("fastapi==0.168.5\n".utf8).write(to: tested)
-        try Data("ERROR: Operation cancelled by user\n".utf8).write(to: fixture.pinnedInstallFails)
+    func testAnUpdateWithoutANetworkKeepsThePackagesThatAreThere() throws {
+        let (fixture, _) = try makeFixtureWithTestedVersions(pipRule: Self.noNetwork)
 
-        XCTAssertThrowsError(try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate())
+        _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
+        _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
+
+        let calls = pipInvocations(fixture)
+        XCTAssertEqual(calls.count, 4, "the second start installs nothing: \(calls)")
+        XCTAssertTrue(calls[3].contains("--no-deps"), calls[3])
+    }
+
+    func testAnInstallWithoutANetworkSaysWhatPipSaid() throws {
+        let (fixture, _) = try makeFixtureWithTestedVersions(pipRule: Self.noNetwork)
+        try Data("module_unusable: built for mlx 0.32.2, running mlx 0.31.1\n".utf8).write(to: fixture.engineRefused)
+
+        XCTAssertThrowsError(try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()) {
+            XCTAssertTrue($0.localizedDescription.contains("No matching distribution found"), $0.localizedDescription)
+        }
+    }
+
+    func testAnInstallStoppedByQuitIsNotStartedAgain() async throws {
+        let (fixture, _) = try makeFixtureWithTestedVersions()
+        let loading = fixture.home.appendingPathComponent("loading")
+        try Data(#"case "$*" in *" -c "*) : > '\#(loading.path)'; exec sleep 60;; esac"#.utf8).write(to: fixture.pipRule)
+        let install = Task.detached {
+            try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
+        }
+        while !FileManager.default.fileExists(atPath: loading.path) {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        await AppQuitChildren.shared.stopAll()
+
+        let result = await install.result
+        XCTAssertThrowsError(try result.get())
         XCTAssertEqual(pipInvocations(fixture).count, 2, "\(pipInvocations(fixture))")
     }
 
