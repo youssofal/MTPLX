@@ -10955,6 +10955,14 @@ def _register_turn_markers(rt: Any) -> bool:
     return True
 
 
+def register_chat_markers(rt: Any) -> None:
+    """Read this runtime's chat markers now, for the group, its scheduler and the bank, which have no tokenizer. Until a
+    single chat had registered them, a prompt that opens with two system turns (Qwen 4) ended for them after the first."""
+
+    _chatml_system_markers(rt)
+    _register_turn_markers(rt)
+
+
 def _mandatory_prefill_edges(
     stable_prefix_len: int | None,
     sink: Any,

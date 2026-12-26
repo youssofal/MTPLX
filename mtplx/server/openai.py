@@ -38245,7 +38245,9 @@ class _Qwen4BatchedExecutionDriver:
 
     def __init__(self, state: Any, model: Any, lm: Any) -> None:
         from mtplx.batching.mtp_group_planner import MtpGroupPlanner, PLAIN_FROM_STREAMS
+        from mtplx.generation import register_chat_markers
 
+        register_chat_markers(getattr(state, "runtime", None))
         self.state = state
         self.model = model
         self.lm = lm

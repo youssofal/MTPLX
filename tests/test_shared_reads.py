@@ -287,6 +287,20 @@ def test_agents_in_other_folders_read_only_their_own_part(machine, monkeypatch):
     assert m.forwards == [size, size, own, 3 * own]
 
 
+def test_the_group_knows_the_end_of_two_system_turns_before_any_single_chat(model, monkeypatch):
+    """Qwen 4 writes a system turn of its own (effort, tools) before the client's. When a server's first requests came
+    together, the group kept a checkpoint after the first of the two, and the real end was thinned out of growing chats."""
+    from tests.test_next_prompt_edge import _ChatTokenizer, _message, _words, SYSTEM, USER
+
+    monkeypatch.setattr(checkpoint_anchors, "_SYSTEM_MARKERS", None)
+    monkeypatch.setattr(checkpoint_anchors, "_TURN_MARKERS", None)
+    ours, theirs = _message(SYSTEM, _words(2100, 1)), _message(SYSTEM, _words(900, 2))
+    chat = ours + theirs + _message(USER, _words(50, 3))
+    server._Qwen4BatchedExecutionDriver(SimpleNamespace(runtime=SimpleNamespace(tokenizer=_ChatTokenizer())), model, model)
+    assert checkpoint_anchors.system_segment_end(chat) == len(ours) + len(theirs)
+    assert checkpoint_anchors.turn_markers() is not None
+
+
 def test_nobodys_first_word_waits_for_the_others_prompts_to_be_saved(machine):
     m = machine(width=2048, restore_s=0.005)
     rules, save = prompt(2, 300), m.driver._materialize_cache_leaves
