@@ -36,17 +36,16 @@ def _room_for(nbytes):
 def _draft_extent(last: int, cap: int) -> int:
     """Rows a draft attends over whose last word is written as row ``last``: one number for all its words.
 
-    A program is recorded for one number, so there is one for each size of the history and one for
-    a chat under 1,024 tokens. Inside an attention class (``graphbank.dense_attention_class``) it
-    gives the library's bits. In the round that crosses into the next class the words before the
-    crossing are rounded as the later ones are. That moves a proposal's last bits, never what an
-    answer may say: the check accepts or redraws each word by the target's own distribution.
+    A program is recorded for one number. It is the check's (``graphbank._dense_lane_rows``), so a chat that was
+    cut and kept its longer history reads as many rows as any chat of its length. Inside an attention class it
+    gives the library's bits. In the round that crosses into the next class the words before the crossing are
+    rounded as the later ones are. That moves a proposal's last bits, never what an answer may say: the check
+    accepts or redraws each word by the target's own distribution.
     """
-    from mtplx.graphbank import dense_attention_class
+    from mtplx.graphbank import _DENSE_CLASS_FROM, _DENSE_CLASS_UP_TO, _dense_lane_rows
 
-    if last < 1024 <= cap:
-        return 1023
-    return max(last, cap - (dense_attention_class(cap)[0] == cap))
+    alone = last in _DENSE_CLASS_FROM and last in _DENSE_CLASS_UP_TO and last < cap  # 1,024 and 65,536
+    return _dense_lane_rows(last + alone, 1, cap)
 
 
 def reserve_draft_history(cache, live: int) -> bool:

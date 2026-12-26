@@ -321,6 +321,7 @@ def test_draft_extent_and_reserve_draft_history(monkeypatch):
         (1025, 4096, 4095), (4095, 4096, 4095), (4097, 8192, 8192), (8192, 8192, 8192), (8193, 12288, 12288),
         (12289, 16384, 16383), (16383, 16384, 16383), (16385, 20480, 20480), (32768, 32768, 32768), (32769, 36864, 36864),
         (1025, 1280, 1280), (1024, 1024, 1024), (4096, 4096, 4096),  # no room to grow: what the library gave
+        (3000, 12288, 4095), (6000, 20480, 8192), (12000, 32768, 16383), (700, 8192, 1023),  # cut, and kept its longer history
     ):
         ext = draft_step._draft_extent(live, cap)
         assert ext == expected and dense_attention_class(ext) == dense_attention_class(live)
