@@ -18,7 +18,7 @@ MTPLX is the project that brought native multi-token prediction (MTP) to the Mac
 
 - **Mistral 5 Nano**, with pictures and speculative decoding, in Bare Speed, Optimized Speed and Optimized Quality. Macs that cannot hold it read part of it from the SSD as they go. See [Mistral 5 Nano on a Mac](#mistral-5-nano-on-a-mac).
 - **The first answer is as fast as the next** with Qwen4-35B, Flash-Next, the 4B to 35B packs of Qwen 3.5, 3.6 and 3.8, Inkling 2 Mini and Mistral 5 Nano. Their compiled rounds are tried out while the model loads, and the first start after an update builds its Metal kernels on all cores.
-- **New text is written faster** with Qwen4-35B on M5: about 10% with Optimized Quality on an M5 Max, because each round checks as many words as the drafter is sure of. A file is written back more than twice as fast, and every model that drafts copies the text it repeats.
+- **New text is written faster** with Qwen4-35B on M5: 6 to 10% with Optimized Quality on an M5 Max, because each round checks as many words as the drafter is sure of. A file is written back about twice as fast, and every model that drafts copies the text it repeats.
 - **Builds beside the model slow it down less.** A task of Claude Code that took 30 seconds on a busy M5 Max takes 24.
 - **Coding agents read a tenth as much twice,** in recorded sessions of Claude Code, OpenCode, Codex, Hermes and Pi.
 - **Several agents on Qwen4-35B share one Mac better.** They join and leave without copying anybody's text, keep writing while another one reads, and more of their chats stay in memory.
