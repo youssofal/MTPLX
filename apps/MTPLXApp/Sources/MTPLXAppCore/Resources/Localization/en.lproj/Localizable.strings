@@ -436,7 +436,7 @@
 "Couldn't send the message." = "Couldn't send the message.";
 "Couldn't start MTPLX for the benchmark: %@" = "Couldn't start MTPLX for the benchmark: %@";
 "Couldn't switch models. Try again." = "Couldn't switch models. Try again.";
-"Counters appear after your first MTP response." = "Counters appear after your first MTP response.";
+"Counters appear after your first response." = "Counters appear after your first response.";
 "CPU Cores" = "CPU Cores";
 "Crashed" = "Crashed";
 "Crashed (exit code %@)." = "Crashed (exit code %@).";

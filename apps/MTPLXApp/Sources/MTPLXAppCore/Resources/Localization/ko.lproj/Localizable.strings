@@ -436,7 +436,7 @@
 "Couldn't send the message." = "메시지를 보낼 수 없습니다.";
 "Couldn't start MTPLX for the benchmark: %@" = "벤치마크를 위한 MTPLX를 시작할 수 없습니다: %@";
 "Couldn't switch models. Try again." = "모델을 전환할 수 없습니다. 다시 시도하십시오.";
-"Counters appear after your first MTP response." = "첫 번째 MTP 응답 후에 카운터가 표시됩니다.";
+"Counters appear after your first response." = "첫 번째 응답 후에 카운터가 표시됩니다.";
 "CPU Cores" = "CPU 코어";
 "Crashed" = "충돌함";
 "Crashed (exit code %@)." = "충돌함 (종료 코드 %@).";

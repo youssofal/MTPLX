@@ -436,7 +436,7 @@
 "Couldn't send the message." = "无法发送消息。";
 "Couldn't start MTPLX for the benchmark: %@" = "无法启动 MTPLX 进行基准测试：%@";
 "Couldn't switch models. Try again." = "无法切换模型。请重试。";
-"Counters appear after your first MTP response." = "首个 MTP 响应后将显示计数器。";
+"Counters appear after your first response." = "首个响应后将显示计数器。";
 "CPU Cores" = "CPU 核心";
 "Crashed" = "已崩溃";
 "Crashed (exit code %@)." = "已崩溃（退出码 %@）。";

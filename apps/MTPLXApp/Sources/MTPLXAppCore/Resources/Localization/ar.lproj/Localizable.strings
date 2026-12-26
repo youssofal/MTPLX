@@ -436,7 +436,7 @@
 "Couldn't send the message." = "تعذر إرسال الرسالة.";
 "Couldn't start MTPLX for the benchmark: %@" = "تعذر تشغيل MTPLX لاختبار الأداء: %@";
 "Couldn't switch models. Try again." = "تعذر تبديل النماذج. حاول مرة أخرى.";
-"Counters appear after your first MTP response." = "تظهر العدادات بعد أول استجابة MTP.";
+"Counters appear after your first response." = "تظهر العدادات بعد أول استجابة.";
 "CPU Cores" = "أنوية CPU";
 "Crashed" = "تعطل";
 "Crashed (exit code %@)." = "تعطل (رمز الخروج %@).";

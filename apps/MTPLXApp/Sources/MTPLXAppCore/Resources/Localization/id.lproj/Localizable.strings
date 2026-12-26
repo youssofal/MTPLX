@@ -436,7 +436,7 @@
 "Couldn't send the message." = "Tidak dapat mengirim pesan.";
 "Couldn't start MTPLX for the benchmark: %@" = "Tidak dapat memulai MTPLX untuk benchmark: %@";
 "Couldn't switch models. Try again." = "Tidak dapat mengganti model. Coba lagi.";
-"Counters appear after your first MTP response." = "Penghitung muncul setelah respons MTP pertama Anda.";
+"Counters appear after your first response." = "Penghitung muncul setelah respons pertama Anda.";
 "CPU Cores" = "Inti CPU";
 "Crashed" = "Crash";
 "Crashed (exit code %@)." = "Crash (kode keluar %@).";

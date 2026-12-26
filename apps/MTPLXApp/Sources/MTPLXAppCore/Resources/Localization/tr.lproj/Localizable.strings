@@ -436,7 +436,7 @@
 "Couldn't send the message." = "Mesaj gönderilemedi.";
 "Couldn't start MTPLX for the benchmark: %@" = "Kıyaslama için MTPLX başlatılamadı: %@";
 "Couldn't switch models. Try again." = "Model değiştirilemedi. Yeniden deneyin.";
-"Counters appear after your first MTP response." = "Sayaçlar ilk MTP yanıtınızdan sonra görünür.";
+"Counters appear after your first response." = "Sayaçlar ilk yanıtınızdan sonra görünür.";
 "CPU Cores" = "CPU çekirdekleri";
 "Crashed" = "Çöktü";
 "Crashed (exit code %@)." = "Çöktü (çıkış kodu %@).";

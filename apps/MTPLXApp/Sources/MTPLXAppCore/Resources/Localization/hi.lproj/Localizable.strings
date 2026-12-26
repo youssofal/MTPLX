@@ -436,7 +436,7 @@
 "Couldn't send the message." = "संदेश नहीं भेजा जा सका।";
 "Couldn't start MTPLX for the benchmark: %@" = "बेंचमार्क के लिए MTPLX शुरू नहीं किया जा सका: %@";
 "Couldn't switch models. Try again." = "मॉडल स्विच नहीं किया जा सका। पुनः प्रयास करें।";
-"Counters appear after your first MTP response." = "आपके पहले MTP उत्तर के बाद काउंटर दिखाई देंगे।";
+"Counters appear after your first response." = "आपके पहले उत्तर के बाद काउंटर दिखाई देंगे।";
 "CPU Cores" = "CPU कोर";
 "Crashed" = "क्रैश हुआ";
 "Crashed (exit code %@)." = "क्रैश हुआ (एग्ज़िट कोड %@)।";

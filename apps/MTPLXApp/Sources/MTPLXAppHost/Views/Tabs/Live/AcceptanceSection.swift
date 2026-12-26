@@ -282,7 +282,7 @@ struct AcceptanceSection: View {
             return tr("MTP acceptance appears when draft depth is on.")
         }
         return awaitingFirstResponse
-            ? tr("Counters appear after your first MTP response.")
+            ? tr("Counters appear after your first response.")
             : nil
     }
 

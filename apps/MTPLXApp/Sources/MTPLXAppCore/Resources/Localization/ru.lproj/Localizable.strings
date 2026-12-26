@@ -434,7 +434,7 @@
 "Couldn't send the message." = "Не удалось отправить сообщение.";
 "Couldn't start MTPLX for the benchmark: %@" = "Не удалось запустить MTPLX для бенчмарка: %@";
 "Couldn't switch models. Try again." = "Не удалось переключить модель. Попробуйте ещё раз.";
-"Counters appear after your first MTP response." = "Счётчики появятся после первого ответа с MTP.";
+"Counters appear after your first response." = "Счётчики появятся после первого ответа.";
 "CPU Cores" = "Ядра CPU";
 "Crashed" = "Аварийное завершение";
 "Crashed (exit code %@)." = "Аварийное завершение (код %@).";

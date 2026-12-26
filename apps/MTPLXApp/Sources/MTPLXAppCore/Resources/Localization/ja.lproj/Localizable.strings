@@ -436,7 +436,7 @@
 "Couldn't send the message." = "メッセージを送信できませんでした。";
 "Couldn't start MTPLX for the benchmark: %@" = "ベンチマーク用にMTPLXを起動できませんでした: %@";
 "Couldn't switch models. Try again." = "モデルを切り替えられませんでした。もう一度お試しください。";
-"Counters appear after your first MTP response." = "最初のMTP応答の後にカウンターが表示されます。";
+"Counters appear after your first response." = "最初の応答の後にカウンターが表示されます。";
 "CPU Cores" = "CPUコア";
 "Crashed" = "クラッシュしました";
 "Crashed (exit code %@)." = "クラッシュしました（終了コード%@）。";

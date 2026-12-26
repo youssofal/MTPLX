@@ -434,7 +434,7 @@
 "Couldn't send the message." = "No se pudo enviar el mensaje.";
 "Couldn't start MTPLX for the benchmark: %@" = "No se pudo iniciar MTPLX para la prueba de rendimiento: %@";
 "Couldn't switch models. Try again." = "No se pudo cambiar de modelo. Vuelve a intentarlo.";
-"Counters appear after your first MTP response." = "Los contadores aparecen tras tu primera respuesta MTP.";
+"Counters appear after your first response." = "Los contadores aparecen tras tu primera respuesta.";
 "CPU Cores" = "Núcleos de CPU";
 "Crashed" = "Falló";
 "Crashed (exit code %@)." = "Falló (código de salida %@).";

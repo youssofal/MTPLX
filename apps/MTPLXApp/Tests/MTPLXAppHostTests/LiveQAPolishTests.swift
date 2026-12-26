@@ -102,15 +102,17 @@ final class LiveQAPolishTests: XCTestCase {
 
     func testAcceptanceHintsEndWithTheFirstResponse() {
         let blockDrafter = tr("Block drafter acceptance appears after your first response.")
-        let mtp = tr("Counters appear after your first MTP response.")
-        // S-Mode, or a block drafter the engine reports, never reads as MTP.
+        let open = tr("Counters appear after your first response.")
+        // S-Mode, or a block drafter the engine reports, never reads as MTP, and before
+        // the engine has said which drafter runs the line names none.
+        XCTAssertFalse(open.contains("MTP"))
         XCTAssertEqual(
             AcceptanceSection.emptyStateText(blockDrafter: true, arMode: false, awaitingFirstResponse: true),
             blockDrafter
         )
         XCTAssertEqual(
             AcceptanceSection.emptyStateText(blockDrafter: false, arMode: false, awaitingFirstResponse: true),
-            mtp
+            open
         )
         // After a response the mean P is live, so neither line stays.
         XCTAssertNil(AcceptanceSection.emptyStateText(blockDrafter: true, arMode: false, awaitingFirstResponse: false))
