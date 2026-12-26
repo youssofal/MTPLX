@@ -283,6 +283,10 @@ def _build_synthetic_state(
     args.reasoning_parser = "qwen4" if is_qwen4 else "qwen3"
     args.preserve_thinking = "auto"
     args.model_type = model_type
+    if not os.environ.get("MTPLX_REQUEST_LOG_JSONL"):
+        # A script that serves this state outside pytest: the default file is the one of the
+        # installed app, which keeps four of 64 MB, so made-up requests pushed the real ones out.
+        args.request_log_jsonl = "off"
 
     cfg = {
         "model_type": model_type,
