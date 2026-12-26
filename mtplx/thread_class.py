@@ -26,10 +26,9 @@ CLASSES = {
     "utility": 0x11,
     "background": 0x09,
 }
-ROUND = "user_interactive"
 ORDINARY = 31  # what the kernel gives a program that asks for nothing
 _TASK_CATEGORY_POLICY = 1
-_TASK_DEFAULT_APPLICATION = 7
+_TASK_UNSPECIFIED, _TASK_DEFAULT_APPLICATION = 0, 7
 _PROC_PIDTHREADID64INFO = 15
 
 
@@ -55,11 +54,28 @@ def _system() -> ctypes.CDLL:
 
 
 @functools.cache
-def _become_application() -> bool:
+def _become_application() -> None:
+    """A process that has a role, like a window's own, keeps it."""
+
     system = _system()
-    role = ctypes.c_int(_TASK_DEFAULT_APPLICATION)
     this_process = ctypes.c_uint32.in_dll(system, "mach_task_self_")
-    return system.task_policy_set(this_process, _TASK_CATEGORY_POLICY, ctypes.byref(role), 1) == 0
+    role, words, default = ctypes.c_int(0), ctypes.c_uint32(1), ctypes.c_int(0)
+    system.task_policy_get(
+        this_process, _TASK_CATEGORY_POLICY, ctypes.byref(role), ctypes.byref(words), ctypes.byref(default)
+    )
+    if role.value == _TASK_UNSPECIFIED:
+        role = ctypes.c_int(_TASK_DEFAULT_APPLICATION)
+        system.task_policy_set(this_process, _TASK_CATEGORY_POLICY, ctypes.byref(role), 1)
+
+
+def chosen() -> str | None:
+    """The class for the thread that runs the model and for all that share the interpreter with it.
+
+    ``MTPLX_GENERATION_QOS`` names another one or says off, to compare. Nobody has to set it.
+    """
+
+    name = os.environ.get("MTPLX_GENERATION_QOS", "").strip().lower() or "user_interactive"
+    return name if name in CLASSES else None
 
 
 def priority(thread_id: int | None = None) -> int | None:
@@ -105,4 +121,4 @@ def give_every_new_thread(name: str) -> None:
     threading.Thread.start = start_in_class
 
 
-__all__ = ["CLASSES", "ORDINARY", "ROUND", "give_every_new_thread", "give_this_thread", "priority"]
+__all__ = ["CLASSES", "ORDINARY", "chosen", "give_every_new_thread", "give_this_thread", "priority"]

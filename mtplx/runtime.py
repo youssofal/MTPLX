@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import draft_replay
+from . import draft_replay, thread_class
 from .artifacts import (
     inspect_model,
     load_config,
@@ -1332,6 +1332,9 @@ def load(
     compact output head. Launchers that install their own spec can defer
     that step to their existing startup stage.
     """
+    # Whoever loads the model runs it from here on, in a one-shot command as in the server.
+    if name := thread_class.chosen():
+        thread_class.give_this_thread(name)
     path = Path(model_path)
     # Before anything can take a slower path because a kernel module does not import.
     if problem := broken_install():

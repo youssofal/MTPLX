@@ -7,16 +7,24 @@ import sys
 
 import pytest
 
+from mtplx import thread_class
+
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS scheduling")
 
 # Each in a process of its own, started as a server is: by another program, without a role.
 START = "import threading, time\nfrom mtplx import thread_class as tc\n"
 
 
-def _run(body: str) -> str:
-    done = subprocess.run([sys.executable, "-c", START + body], capture_output=True, text=True, timeout=60)
+def _start(body: str, *front: str) -> subprocess.CompletedProcess[str]:
+    done = subprocess.run([*front, sys.executable, "-c", START + body], capture_output=True, text=True, timeout=60)
+    if thread_class.priority() < thread_class.ORDINARY:
+        pytest.skip("whoever started these tests holds them back, and what they start too")
     assert done.returncode == 0, done.stderr[-2000:]
-    return done.stdout.strip()
+    return done
+
+
+def _run(body: str) -> str:
+    return _start(body).stdout.strip()
 
 
 def test_asking_for_a_class_alone_changes_nothing() -> None:
@@ -88,8 +96,49 @@ def test_a_finished_thread_is_not_kept_alive() -> None:
 def test_a_process_that_its_starter_holds_back_says_so() -> None:
     """Such a cap cannot be lifted from inside, so the server must not be slow in silence."""
 
-    code = START + "from mtplx.model_scheduler import ModelWorkScheduler\nModelWorkScheduler(name='check').shutdown()"
-    for capped, words in ((["taskpolicy", "-c", "utility"], "at priority 20, below every ordinary program"), ([], "")):
-        done = subprocess.run([*capped, sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
-        assert done.returncode == 0, done.stderr[-2000:]
-        assert (words in done.stderr) if words else ("priority" not in done.stderr)
+    server = "from mtplx.model_scheduler import ModelWorkScheduler\nModelWorkScheduler(name='check').shutdown()"
+    assert "at priority 20, below every ordinary program" in _start(server, "taskpolicy", "-c", "utility").stderr
+    assert "below every ordinary program" not in _start(server).stderr
+
+
+def test_a_process_with_a_role_keeps_it() -> None:
+    """Whoever uses MTPLX inside an app with a window must not lose the front rank to it."""
+
+    out = _run(
+        "import ctypes\n"
+        "me, role = ctypes.c_uint32.in_dll(tc._system(), 'mach_task_self_'), ctypes.c_int(1)\n"
+        "tc._system().task_policy_set(me, 1, ctypes.byref(role), 1)\n"
+        "print(tc.give_this_thread('user_interactive'))"
+    )
+    assert out == "47"
+
+
+@pytest.mark.parametrize("switch, expected", [("", "46"), ("user_initiated", "37"), ("off", "31"), ("nonsense", "31")])
+def test_the_switch_for_comparisons(switch: str, expected: str) -> None:
+    out = _run(
+        f"import os; os.environ['MTPLX_GENERATION_QOS'] = {switch!r}\n"
+        "from mtplx.model_scheduler import ModelWorkScheduler\n"
+        "owner = ModelWorkScheduler(name='check')\n"
+        "print(owner.submit_foreground(tc.priority).result(20))\n"
+        "owner.shutdown()"
+    )
+    assert out == expected
+
+
+def test_a_one_shot_command_ranks_its_own_thread() -> None:
+    """``mtplx run`` has no scheduler: the thread that loads the model writes the answer."""
+
+    out = _run(
+        "from mtplx import runtime\n"
+        "seen = []\n"
+        "def nothing_here():\n"
+        "    seen.append(tc.priority())\n"
+        "    raise RuntimeError('stop')\n"
+        "runtime.broken_install = nothing_here\n"
+        "def main():\n"
+        "    try: runtime.load('nowhere')\n"
+        "    except RuntimeError: pass\n"
+        "t = threading.Thread(target=main); t.start(); t.join()\n"
+        "print(seen)"
+    )
+    assert out.endswith("[46]")

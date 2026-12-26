@@ -259,20 +259,6 @@ def _release_mlx_thread_state() -> None:
         pass
 
 
-def _rank_above_ordinary_work() -> None:
-    """Rank the thread that drives the GPU, and all that share the interpreter with it, above a build.
-
-    A user's agents compile and test while the model writes. Between two rounds the GPU waits for
-    Python, so Python must not stand in line with the compilers.
-
-    MTPLX_GENERATION_QOS: another class (user_initiated, default, utility, background) or off, to
-    compare. Nobody has to set it.
-    """
-    name = os.environ.get("MTPLX_GENERATION_QOS", "").strip().lower() or thread_class.ROUND
-    if name in thread_class.CLASSES:
-        thread_class.give_every_new_thread(name)
-
-
 @dataclass
 class _WorkItem:
     kind: str
@@ -482,7 +468,10 @@ class ModelWorkScheduler:
         self._prefill_preemptions: int = 0
         self._prefill_preemption_wait_s: float = 0.0
         self.owner_priority: int | None = None
-        _rank_above_ordinary_work()
+        # The user's agents compile and test while the model writes, and between two rounds the GPU
+        # waits for Python: all of it ranks above that work.
+        if name := thread_class.chosen():
+            thread_class.give_every_new_thread(name)
         self._thread = Thread(
             target=self._run,
             name=f"{self.name}-owner",
