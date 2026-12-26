@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from types import SimpleNamespace
 
@@ -265,6 +266,100 @@ def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
     warming.follow(31_000)
     scheduler.drain()
     assert [bank_rows(c) for c in contexts[3:]] == [49152]
+
+
+@pytest.fixture
+def his_mac(monkeypatch):
+    """The 35B beside a day's other apps, with 37 GB free. Returns (the Mac, the sizes that ran, a new server's state)."""
+
+    from mtplx import system_memory
+    from mtplx.block_draft.serve_loop import bank_rows
+
+    mac, ran = SimpleNamespace(available_bytes=37 << 30), []
+    monkeypatch.setattr(system_memory, "read_system_memory", lambda: mac)
+    monkeypatch.setattr(server, "_release_allocator_pool", lambda: None)
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 16384, 32768)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        now = rehearsal.active()
+        if now is not None:
+            now.walk, now.held = SimpleNamespace(proved=True), now.context
+        ran.append("ladder" if now is None else bank_rows(now.context) if now.context else 2048)
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    state = make_state(FakeScheduler())
+    state.memory_plan = SimpleNamespace(kv_bytes_per_token=20480, aux_bytes_per_token=6976)
+    return mac, ran, state
+
+
+def test_a_token_is_counted_with_the_bytes_it_takes(his_mac):
+    """The 35B's loader hands over no config, so a token counted 65,536 bytes instead of 27,456: with 37 GB
+    free no chat over 49,152 tokens ever found its size ready."""
+
+    _, _, state = his_mac
+    rows = [s["rows"] for s in server._rehearsal_steps(state, (49152, 65536, 81920, 98304))]
+    assert rows == [49152, 65536, 81920, 98304]
+    assert [s["rows"] for s in server._rehearsal_steps(state, (131072,))] == []  # 10 GB of a quarter of 37
+
+
+def test_a_long_chat_finds_a_dozen_sizes_ahead_before_the_prompt_ladder_runs(his_mac, monkeypatch):
+    mac, ran, state = his_mac
+    mac.available_bytes = 1 << 40
+    waits = []
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [512])
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    monkeypatch.setattr(server._BackgroundWarmup, "_foreground_quiet_for_s", lambda self: 10.0)  # a pause between two turns
+    monkeypatch.setattr(threading, "Timer", lambda wait_s, go: waits.append(go) or SimpleNamespace(start=lambda: None))
+    warming = server._BackgroundWarmup(state, {}, [1])
+    warming.submit(0)
+    state.model_scheduler.drain()
+    assert ran == [2048, 16384, 32768] and len(waits) == 1  # the ladder waits for a minute and a half without a turn
+    warming.follow(70_000)
+    state.model_scheduler.drain()
+    ahead = list(range(81920, 262144 + 1, 16384))  # to the end of the window
+    assert ran[3:] == ahead
+    waits[0]()  # what waited for the ladder before has given way
+    state.model_scheduler.drain()
+    assert ran[3:] == ahead and len(waits) == 2
+    monkeypatch.setattr(server._BackgroundWarmup, "_foreground_quiet_for_s", lambda self: 100.0)
+    waits[1]()
+    state.model_scheduler.drain()
+    assert ran[3:-1] == ahead and ran[-1] == "ladder"
+
+
+def test_the_next_sizes_of_a_chat_come_before_a_group_that_may_never_come(his_mac, monkeypatch):
+    mac, _, state = his_mac
+    mac.available_bytes = 1 << 40
+    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step("a group", 1, lambda state, stop: False)])
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    warming = server._BackgroundWarmup(state, {}, [1])
+    for step in warming.steps:
+        step["state"] = "ok"
+    warming.steps[-1]["state"] = "yielded"  # the group's turn: a request stopped it
+    warming.follow(33_000)
+    rows = [s.get("rows") for s in warming.steps]
+    assert rows == [2048, 16384, 32768, 49152, 65536, None]
+    warming.follow(70_000)  # the two sizes it needs next, then what waited, then the other eleven
+    rows = [s.get("rows") for s in warming.steps]
+    assert rows[:8] == [2048, 16384, 32768, 81920, 98304, 49152, 65536, None] and rows[8:10] == [114688, 131072]
+
+
+def test_a_size_the_mac_had_no_room_for_is_asked_again(his_mac):
+    mac, ran, state = his_mac
+    warming = server._BackgroundWarmup(state, {}, [1])
+    mac.available_bytes = 1 << 30  # another program took the rest since the start
+    warming.submit(0)
+    state.model_scheduler.drain()
+    assert ran == [2048]
+    warming.follow(12_000)
+    state.model_scheduler.drain()
+    assert ran == [2048]
+    mac.available_bytes = 37 << 30
+    warming.follow(12_000)
+    state.model_scheduler.drain()
+    assert ran == [2048, 16384, 32768]
 
 
 def test_a_chat_kept_on_the_ssd_finds_its_size_ready(monkeypatch):

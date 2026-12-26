@@ -59756,11 +59756,10 @@ def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]]
 def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
     """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
 
-    from mtplx.memory_plan import dense_kv_bytes_per_token_from_config
     from mtplx.system_memory import read_system_memory
 
     window = int(getattr(state, "context_window", 0) or 0)
-    row = int(dense_kv_bytes_per_token_from_config(getattr(state.runtime, "config", None)) or 65536)
+    row = int(_admission_geometry(state).live_bytes_per_token) or 65536
     reading = read_system_memory()
     # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now.
     room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
@@ -59868,6 +59867,9 @@ class _BackgroundWarmup:
     MAX_RESUBMITS = 8
     #: Rows of the longest chat it proves unasked; follow() goes on from there with a chat that does.
     LONGEST_REHEARSAL = 131072
+    #: Sizes a chat past 65,536 tokens finds ready ahead of it. It may not pause again before it needs them.
+    SIZES_AHEAD = 12
+    NO_ROOM = "the Mac has no room for a chat of this size now"
 
     def __init__(
         self,
@@ -59914,6 +59916,7 @@ class _BackgroundWarmup:
             )
         self.state_label = "pending"
         self.resubmits = 0
+        self._turn: object = None
         self.started_at_s: float | None = None
         self.finished_at_s: float | None = None
         self._ready_at = time.time()
@@ -60003,11 +60006,15 @@ class _BackgroundWarmup:
         return max(0.0, time.time() - last)
 
     def submit(self, index: int = 0) -> None:
+        """Go on from ``index``. Whatever an earlier call still had waiting gives way."""
+
+        self._turn = turn = object()
         try:
             _submit_idle_postcommit_model_work(
                 self.state,
                 self._run_step,
                 index,
+                turn,
                 batch_key=f"warmup.background:{index}",
             )
         except BaseException:
@@ -60015,11 +60022,14 @@ class _BackgroundWarmup:
             self._publish()
 
     def _defer_step(self, index: int, wait_s: float) -> None:
-        timer = threading.Timer(max(1.0, wait_s), self.submit, args=(index,))
+        turn = self._turn
+        timer = threading.Timer(max(1.0, wait_s), lambda: self._turn is turn and self.submit(index))
         timer.daemon = True
         timer.start()
 
-    def _run_step(self, index: int) -> None:
+    def _run_step(self, index: int, turn: object) -> None:
+        if turn is not self._turn:
+            return
         try:
             self._run_step_inner(index)
         except BaseException:
@@ -60150,19 +60160,33 @@ class _BackgroundWarmup:
         else:
             self._finish()
 
+    def _next(self, kind: str | None = None) -> int:
+        """Where the first step (of this kind) stands that has not run yet: the plan's end when all have."""
+
+        return next((i for i, s in enumerate(self.steps) if s["state"] in ("pending", "waiting_idle", "yielded")
+                     and kind in (None, s["kind"])), len(self.steps))
+
     def follow(self, tokens: int) -> None:
         """A chat has reached ``tokens``: prove the sizes it is in and grows into next."""
 
         if self._rows_of is None:
             return
-        here = self._rows_of(int(tokens))
-        known = {step["rows"] for step in self.steps if step["kind"] == "rehearsal"}
-        sizes = [rows for rows in (here, self._rows_of(here)) if rows not in known]
-        ahead = _rehearsal_steps(self.state, sizes) if sizes else []
-        self.steps += ahead
-        if ahead and self.state_label in ("done", "abandoned_busy"):
+        sizes = [self._rows_of(int(tokens))]
+        for _ in range(self.SIZES_AHEAD if tokens > 65536 else 1):
+            sizes.append(self._rows_of(sizes[-1]))
+        known = {s["rows"] for s in self.steps if s["kind"] == "rehearsal" and s.get("error") != self.NO_ROOM}
+        steps = _rehearsal_steps(self.state, [rows for rows in sizes if rows not in known])
+        if not steps:
+            return
+        near = sum(step["rows"] in sizes[:2] for step in steps)
+        at, ladder = self._next(), self._next("ladder")
+        resting = self.state_label in ("done", "abandoned_busy") or (
+            at == ladder < len(self.steps) and self.steps[at]["state"] != "pending")
+        self.steps[ladder:ladder] = steps[near:]  # the prompt ladder waits for a much longer pause
+        self.steps[at:at] = steps[:near]  # this chat is here: before a group that may never come
+        if resting:
             self.state_label = "running"
-            self.submit(len(self.steps) - len(ahead))
+            self.submit(at)
 
     def _rehearse(self, step: dict[str, Any]) -> bool:
         """Run one rehearsal on the model's thread. True when all it wanted is proved."""
@@ -60173,7 +60197,7 @@ class _BackgroundWarmup:
             return bool(lane.run(self.state, stop.is_set))
         rows, splice = int(step["rows"]), None
         if not _rehearsal_steps(self.state, [rows]):  # the plan is as old as the start
-            step["error"] = "the Mac has no room for a chat of this size now"
+            step["error"] = self.NO_ROOM
             return False
         # Nano reads this prompt itself, in pieces of up to 256: a short and a long one, and
         # past 2,048 tokens in the other kind of attention. The 35B lays out its own.
@@ -60185,8 +60209,9 @@ class _BackgroundWarmup:
                 self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:16]]
             )
         # As long as a chat gets before it opens on the next size: the rehearsal's own
-        # prompt (280 tokens) and 1,024 of answer still have to fit.
-        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - max(rows // 8, 1400)) as rehearsal:
+        # prompt (280 tokens) and 1,024 of answer still have to fit. Long sizes lie close together.
+        spare = max(rows // 8, 1400) if rows <= 32768 else 1400
+        with _rehearsal.rehearsing(0 if rows <= 2048 else rows - spare) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice
             )
