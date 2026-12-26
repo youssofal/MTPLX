@@ -273,7 +273,7 @@ def test_release_script_keeps_bundled_python_clean_and_versions_aligned():
 
     # A refused login or a Keychain window must show up before the hour of gates.
     first_gate = release_script.index('echo "Release gate: pytest"')
-    for early in ("notarytool history", '"$GENERATE_KEYS" -p', 'FEED_PROBE="$(', "MTPLX_RELEASE_PILLAR_QA_URL:-"):
+    for early in ("notarytool history", 'sign_update_feed.sh" check', "MTPLX_RELEASE_PILLAR_QA_URL:-"):
         assert release_script.index(early) < first_gate, early
     # The suite skips engine tests without an engine. The gate builds this tree's own and names it.
     engine = release_script.index('MTPLX_REQUIRE_NATIVE=1 uv pip install --quiet --python "$ROOT/.venv/bin/python" -e')
