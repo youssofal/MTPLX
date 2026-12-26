@@ -25,6 +25,7 @@ Contract notes:
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -215,6 +216,30 @@ class RequestPolicy:
             long_context_depth_policy=long_context_depth_policy,
             observability=observability,
         )
+
+
+#: Codex threads whose tools are remembered (``_codex_turn``).
+CODEX_THREADS_KEPT = 64
+
+
+def _codex_turn(headers: dict[str, str]) -> tuple[str, str]:
+    """The thread and the kind (``turn``, ``compaction``, ...) of a Codex request, as Codex says them; empty for others."""
+    try:
+        told = json.loads(headers.get("x-codex-turn-metadata") or "{}")
+        return str(told.get("thread_id") or ""), str(told.get("request_kind") or "")
+    except (ValueError, AttributeError):
+        return "", ""
+
+
+def _never_a_tool_call(state: Any) -> dict[str, Any]:
+    """The sampling control that keeps an answer from opening a tool call; {} where nothing that drafts applies it."""
+    srv, tokenizer = _srv(), getattr(getattr(state, "runtime", None), "tokenizer", None)
+    find, name = getattr(tokenizer, "convert_tokens_to_ids", None), getattr(tokenizer, "convert_ids_to_tokens", None)
+    token = find("<tool_call>") if callable(find) and callable(name) else None
+    if not isinstance(token, int) or name(token) != "<tool_call>":
+        return {}
+    controls = {"logit_bias": ((token, -100.0),)}
+    return {} if srv._controls_need_plain_decoding(state, controls) else controls
 
 
 def _resolve_client_controls(
@@ -608,6 +633,22 @@ def resolve_request_policy(
         if tools_active or srv._tool_choice_disables_tools(request.tool_choice)
         else None
     )
+    # Codex sends a compaction with the whole conversation and no tools. The template writes the tools first, so the
+    # prompt left the chat in memory at its 11th token, and the chat was read from the start again when it was longest.
+    # The compaction shows the tools of the thread's last turn, as that turn did, and cannot call one.
+    never_a_tool_call: dict[str, Any] = {}
+    codex_thread, codex_kind = _codex_turn(headers) if chat else ("", "")
+    if codex_thread:
+        shown = vars(state).setdefault("codex_tools", {})
+        if tools_active:
+            shown.pop(codex_thread, None)
+            shown[codex_thread] = prompt_tool_specs
+            while len(shown) > CODEX_THREADS_KEPT:
+                del shown[next(iter(shown))]
+        elif codex_kind == "compaction" and not requested_tool_specs and shown.get(codex_thread):
+            never_a_tool_call = _never_a_tool_call(state)
+            if never_a_tool_call:
+                prompt_tool_specs, agent_transcript_tools_active = shown[codex_thread], True
     no_tools_contract_applies = bool(
         chat
         and not read_only_force_answer_contract_active
@@ -1021,6 +1062,7 @@ def resolve_request_policy(
             getattr(getattr(state, "args", None), "min_p", 0.0) or 0.0
         ),
     )
+    sampler_client_controls.update(never_a_tool_call)
     return RequestPolicy(
         endpoint=endpoint,
         opencode_client=opencode_client,

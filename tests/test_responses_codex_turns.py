@@ -175,3 +175,78 @@ def test_the_merged_turn_reaches_the_chat_template_through_the_server(monkeypatc
     assert [call["function"]["name"] for call in assistant_turns[0]["tool_calls"]] == [
         "exec_command"
     ]
+
+
+class TemplateTokenizer(CaptureTokenizer):
+    """Writes the tools first, as the Qwen templates do."""
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        text = json.dumps(kwargs.get("tools") or []) + "".join(f"<{m['role']}>{m.get('content') or ''}{json.dumps(m.get('tool_calls') or '')}" for m in messages)
+        text += "<assistant>" if kwargs.get("add_generation_prompt") else ""
+        return self.encode(text) if kwargs.get("tokenize", True) else text
+
+    def convert_tokens_to_ids(self, word):
+        return 7 if word == "<tool_call>" else None
+
+    def convert_ids_to_tokens(self, token):
+        return "<tool_call>" if token == 7 else ""
+
+
+class Codex:
+    """Codex as it speaks to the server: a turn sends its tools, a compaction ``tools: []``."""
+
+    def __init__(self, monkeypatch, *, drafter=True):
+        monkeypatch.setenv("MTPLX_CHAT_ENCODE_CACHE", "off")
+        state = _fake_state()
+        state.runtime.tokenizer, state.block_drafter_active = TemplateTokenizer(), drafter
+        self.sent, answer = [], _fake_streaming_generation("OK")
+
+        def generate(_state, prompt_ids, **kwargs):
+            self.sent.append(("".join(map(chr, prompt_ids)), kwargs.get("client_controls")))
+            return answer(_state, prompt_ids, **kwargs)
+
+        monkeypatch.setattr(openai, "_run_generation", generate)
+        self.client = TestClient(create_app(state))
+
+    def ask(self, items, *, kind="turn", thread="one", tools=(EXEC_COMMAND,)):
+        """The prompt the model got, and what the request forbids."""
+        reply = self.client.post(
+            "/v1/responses",
+            json={"model": "m", "input": items, "tools": list(tools), "tool_choice": "auto"},
+            headers={"x-mtplx-cache-mode": "bypass", "x-codex-turn-metadata": json.dumps({"thread_id": thread, "request_kind": kind})},
+        )
+        assert reply.status_code == 200, reply.text
+        return self.sent[-1]
+
+
+CHAT = [_user("Count the lines."), _call("c1", "wc -l a"), _output("c1", "12 a")]
+SUMMARY = [*CHAT, _assistant("Twelve."), _user("Write a summary for the one who goes on.")]
+
+
+def test_a_compaction_goes_on_from_the_chat_and_cannot_call_a_tool(monkeypatch):
+    codex = Codex(monkeypatch)
+    chat, forbidden = codex.ask(CHAT)
+    assert "exec_command" in chat and not forbidden
+    prompt, forbidden = codex.ask(SUMMARY, kind="compaction", tools=())
+    assert prompt.startswith(chat.removesuffix("<assistant>"))
+    assert forbidden == {"logit_bias": ((7, -100.0),)}
+    assert prompt.endswith("Write a summary for the one who goes on.\"\"<assistant>")  # nothing is added to what Codex asks
+
+
+def test_only_a_threads_own_compaction_shows_its_tools(monkeypatch):
+    codex = Codex(monkeypatch)
+    codex.ask(CHAT)
+    for request in ({"kind": "compaction", "thread": "two"}, {"kind": "turn"}, {"kind": "memory"}):
+        prompt, forbidden = codex.ask(SUMMARY, tools=(), **request)
+        assert prompt.startswith("[]") and not forbidden
+    for number in range(70):
+        codex.ask([_user("Hi.")], thread=f"t{number}")
+    assert codex.ask(SUMMARY, kind="compaction", tools=())[0].startswith("[]")  # sixty-four threads are remembered
+
+
+def test_a_server_that_cannot_forbid_a_word_while_it_drafts_leaves_the_compaction_as_it_is(monkeypatch):
+    codex = Codex(monkeypatch, drafter=False)
+    codex.ask(CHAT)
+    prompt, forbidden = codex.ask(SUMMARY, kind="compaction", tools=())
+    assert prompt.startswith("[]") and not forbidden
