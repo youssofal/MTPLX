@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import threading
 import time
@@ -801,18 +802,46 @@ def test_the_older_qwen_packs_rehearse_where_their_banks_grow_in_steps(dense, si
     for rows in sizes:  # what the rehearsal lays out for a size is a chat of that size
         assert warming._rows_of(24 if rows <= 2048 else rows - max(rows // 8, 1400)) == rows
     # A picture shifts what follows it, and there a round takes the shift as an input: another program at every size.
-    # Nobody who sends none pays for that. Its tower would stay in memory: 0.85 GB on the 16 GB Macs these packs are for.
+    # A short chat with a small picture or a screenshot finds its own ready; the first picture brings the others.
     monkeypatch.setattr(server, "_server_vision_spec", lambda state: object())
     warming = server._BackgroundWarmup(state, {}, [1])
     met = lambda kind: [s["rows"] for s in warming.steps if s["kind"] == kind]
-    assert met("rehearsal") == sizes and not met("picture")
+    short = [1023, 4095] if dense else [4096]
+    assert met("rehearsal") == sizes and met("picture") == short
     warming.follow(9000)
-    assert not met("picture")
+    assert met("picture") == short
     warming.follow(9000, picture=True)  # the size it is in and the next one, then the others
     here = warming._rows_of(9000), warming._rows_of(warming._rows_of(9000))
-    assert met("picture") == [*here, *(rows for rows in sizes if rows not in here)]
+    assert met("picture") == [*here, *short, *(rows for rows in sizes if rows not in (*short, *here))]
     warming.follow(9000, picture=True)
     assert len(met("picture")) == len(sizes)
+
+
+def test_the_rounds_of_a_picture_chat_are_proved_without_the_picture_part(tmp_path, monkeypatch):
+    """The tower stays in memory once loaded: 0.85 GB, on the 16 GB Macs the 9B is for. The trial's picture is blank rows,
+    and nobody who sends the same bytes later gets them."""
+
+    monkeypatch.setattr("mtplx.system_memory.read_system_memory", lambda: None)
+    monkeypatch.setattr("mtplx.vision.load_vision_tower", lambda path: pytest.fail("the picture part was loaded"))
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: False)
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(
+        dict(patch_size=16, merge_size=2, size=dict(shortest_edge=65536, longest_edge=16777216))))
+    spec = SimpleNamespace(
+        model_dir=str(tmp_path), model_type="qwen3_5", vision_start_token_id=5, image_token_id=7, vision_end_token_id=6,
+        video_token_id=8, spatial_merge_size=2, out_hidden_size=32, mrope_section=None)
+    monkeypatch.setattr(server, "_server_vision_spec", lambda state: spec)
+    state = make_state(FakeScheduler(), generation_mode="mtp")
+    state.runtime = SimpleNamespace(
+        model=None, config={}, mtp_enabled=True, backend_id=None, model_path="/no/such/pack", dense_verify_default=True)
+    asked = []
+    monkeypatch.setattr(server, "_idle_generation", lambda state, prompt, **kw: asked.append((prompt, kw["vision_splice"])) or {})
+    warming, kept = server._BackgroundWarmup(state, {}, [1]), dict(server._VISION_EMBED_CACHE)
+    for step in [s for s in warming.steps if s["kind"] == "picture"]:
+        warming._rehearse(step)
+    assert len(asked) == 2 and server._VISION_EMBED_CACHE == kept
+    for prompt, picture in asked:  # 64 x 64 pixels count as the model's least, 256 x 256: 64 tokens
+        assert prompt[8] == 5 and prompt[9:73] == [7] * 64 and prompt[73] == 6
+        assert picture.embeddings.shape == (64, 32) and not picture.embeddings.any()
 
 
 @pytest.mark.parametrize("ram, free, pack, alone, beside_saved", [

@@ -9909,6 +9909,7 @@ def _vision_rows_for_image(
     *,
     pinned: frozenset[tuple[str, int]] | None = None,
     timing: dict[str, Any] | None = None,
+    blank: bool = False,
 ) -> tuple[Any, int, tuple[int, int, int]]:
     """Embedding rows, pad count and (t, h, w) grid for one image (digest LRU).
 
@@ -9916,6 +9917,7 @@ def _vision_rows_for_image(
     materialized; they survive this call's eviction pass (see
     _vision_embed_cache_evict_locked). ``timing`` (caller-owned) receives
     hit/miss counts and the tower wall so a slow commit can be attributed.
+    ``blank``: rows of zeros, for a rehearsal on a Qwen model. The tower is not loaded and nothing is kept.
     """
 
     import mlx.core as _mx
@@ -9973,6 +9975,8 @@ def _vision_rows_for_image(
             pixel_values, grids = preprocess_images([image], preprocessor_config)
             pad_count = image_pad_token_count(grids[0], merge_size=int(preprocessor_config.get("merge_size", 2)))
             grid = tuple(int(x) for x in grids[0])
+            if blank:
+                return _mx.zeros((pad_count, int(spec.out_hidden_size)), _mx.float16), pad_count, grid
     # MLX builds the forward lazily. Keep one owner from first load through
     # eval and publication, including when different images both miss.
     queued = time.perf_counter()
@@ -10032,6 +10036,7 @@ def _materialize_vision_splice(
     prompt_ids: list[int],
     *,
     timing: dict[str, Any] | None = None,
+    blank: bool = False,
 ) -> tuple[list[int], Any]:
     """Run the tower (or its digest cache) and return (expanded ids, splice)."""
 
@@ -10071,6 +10076,7 @@ def _materialize_vision_splice(
             digest,
             pinned=pinned,
             timing=timing,
+            blank=blank,
         )
         row_blocks.append(rows)
         pad_counts.append(pad_count)
@@ -60651,9 +60657,11 @@ class _BackgroundWarmup:
                 self.steps[2:2] = other[:3]  # a short question's
                 self.steps += other[3:]
             opening = max((i + 1 for i, step in enumerate(self.steps) if step["rows"] in opened_on), default=0)
-            if self.steps and _server_vision_spec(state) is not None and not (_proves_itself(state) or self._shifted()):
-                # Its rounds run the same programs. What is new to it is the picture tower.
-                self.steps.append({**self.steps[0], "kind": "picture"})
+            if self.steps and _server_vision_spec(state) is not None and not (_proves_itself(state) or _qwen4_heads_draft(state)):
+                # Its rounds run the same programs, and what is new to it is the picture tower. On the older Qwen packs
+                # they are programs of their own: those of a short chat with a small picture and with a screenshot.
+                near = [self._rows_of(300), self._rows_of(2000)] if self._shifted() else [self.steps[0]["rows"]]
+                self.steps += [{**s, "kind": "picture"} for s in self.steps if s["rows"] in near]
         if getattr(getattr(state.runtime, "kernel_proofs", None), "unsettled", 0):
             _rehearsal.add("kernel races", 90, _race_kernels_again)
         lanes = [
@@ -60943,8 +60951,8 @@ class _BackgroundWarmup:
                      and kind in (None, s["kind"])), len(self.steps))
 
     def _shifted(self) -> bool:
-        """Whether a round of a chat with a picture is a program of its own: its shift is an input there. Such sizes wait
-        for the first picture. The tower stays in memory once loaded, 0.6 to 0.9 GB, and these packs run on 8 to 32 GB Macs."""
+        """Whether a round of a chat with a picture is a program of its own: its shift is an input there. It is proved on
+        blank rows, without the tower, which stays in memory once loaded: 0.6 to 0.9 GB, and these packs run on 8 to 32 GB Macs."""
 
         from mtplx.graphbank import _grows_in_steps
 
@@ -61021,7 +61029,7 @@ class _BackgroundWarmup:
             spec = _server_vision_spec(self.state)
             picture = [spec.vision_start_token_id, spec.image_token_id, spec.vision_end_token_id]
             prompt, splice = _materialize_vision_splice(
-                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:16]]
+                self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:16]], blank=self._shifted()
             )
         # As long as a chat gets before it opens on the next size: the rehearsal's own
         # prompt (280 tokens) and 1,024 of answer still have to fit. Long sizes lie close together.
