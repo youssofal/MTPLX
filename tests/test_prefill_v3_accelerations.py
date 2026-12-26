@@ -688,7 +688,7 @@ def test_v3_scheduler_m5_max_4096_prefill_chunk_keeps_smaller_tiers_safe() -> No
     assert device_work_profile_for_chip("Apple M4").max_prefill_chunk_tokens == 1024
     assert device_work_profile_for_chip("Apple M4 Pro").max_prefill_chunk_tokens == 1536
     assert device_work_profile_for_chip("Apple M4 Max").max_prefill_chunk_tokens == 2048
-    assert device_work_profile_for_chip("Apple M5").max_prefill_chunk_tokens == 1536
+    assert device_work_profile_for_chip("Apple M5").max_prefill_chunk_tokens == 2048  # its faster attention starts there
 
     # Smaller RAM tier (<64 GB) caps prefill_chunk_tokens at 2048 even with an M5 Max profile.
     from mtplx.memory_plan import ModelMemoryProfile
