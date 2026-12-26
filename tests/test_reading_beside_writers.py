@@ -514,6 +514,34 @@ def test_the_short_return_of_a_chat_goes_before_agents_that_have_waited_long(_vi
     assert all(agent.first_token_s is None for agent in agents)
 
 
+def test_a_chats_few_words_do_not_wait_for_a_whole_prompt_that_has_waited_long(_virtual_time):
+    """In a crowd every window is a chat, and Pi's agents too. A short question waited for all of a long prompt: 114 s instead of 9."""
+    gpu = Gpu(_virtual_time, tokens_per_s=2400.0)
+    sched = _scheduler(_virtual_time, gpu)
+    long = [_submit(sched, f"long{i}", 20_000, chat=f"long{i}") for i in range(4)]
+    _virtual_time.advance(120.0)
+    assert sched.step()
+    question = _submit(sched, "question", 300, chat="question")
+    while question.first_token_s is None:
+        assert sched.step()
+    assert question.first_token_s - question.submitted_s <= 1.5
+    assert all(slot.first_token_s is None for slot in long)
+
+
+@pytest.mark.parametrize("others", [{"agent": "another"}, {"chat": "other"}])
+@pytest.mark.parametrize("writers", [1, 2])
+def test_a_watched_chat_keeps_its_pace_however_many_wait(_virtual_time, writers, others):
+    """He writes in one window and starts six agents in another."""
+    gpu = Gpu(_virtual_time, tokens_per_s=2400.0)
+    gpu.round_s = lambda _writers: 0.025
+    sched = _scheduler(_virtual_time, gpu)
+    _chats_that_write(sched, writers)
+    arrived, new = _virtual_time(), [_submit(sched, f"new{i}", 6_000, **others) for i in range(6)]
+    while new[0].first_token_s is None:
+        assert sched.step()
+    _assert_smooth(_gaps(gpu.round_ends["writer0"], arrived, new[0].first_token_s))
+
+
 @pytest.mark.parametrize("writers", [1, 4])
 def test_a_few_newcomers_do_not_slow_the_chats_that_write(_virtual_time, writers):
     gpu = Gpu(_virtual_time)

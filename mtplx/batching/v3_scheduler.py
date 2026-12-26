@@ -2273,6 +2273,7 @@ class V3ContinuousScheduler:
         self._read_since_round_s = 0.0
         # Chunks paused between two layers. A short prompt may overtake a long one here.
         self._reads_in_flight: list[_ReadInFlight] = []
+        self._read_a_return = False  # The last to read was a chat with few words.
         self._prefill_bypass_streak = 0
         self._next_prefill_slot: V3Slot | None = None
         self._cow_deferred_slot_ids: set[int] = set()
@@ -4146,7 +4147,7 @@ class V3ContinuousScheduler:
         writing = sum(self._is_decode_slot_runnable_locked(s, now) for s in self._decode_ready) + ("solo" in writers)
         if chats and chats <= {s.agent for s in self._prefill}:
             pause = max(pause, min(_AGENTS_GAP_S - round_s, _READ_FOR_OWN_AGENTS * round_s))
-        elif waiting > writing > 0:  # More wait than write, and each of them has the same claim to the GPU.
+        elif waiting > writing > 2:  # More wait than write, and nobody watches all of them: everyone has the same claim.
             pause = max(pause, min(_AGENTS_GAP_S - round_s, round_s * waiting / writing))
         return pause, round_s
 
@@ -4496,7 +4497,7 @@ class V3ContinuousScheduler:
         The one being read has the least left of its equals, so prompts that start together are
         read one after the other. In turns all of them would start as late as the last one.
         A long wait makes a prompt shorter, so no stream of short ones goes past it for ever. A chat
-        somebody watches that comes back with a few words still goes before every agent.
+        that comes back with a few words still goes before every agent, and in turns with other chats.
         """
         if self._draining is not None and self._draining in candidates:
             return self._draining
@@ -4542,10 +4543,12 @@ class V3ContinuousScheduler:
                 )
             else:
                 rem_key = (eff_rem, 0)
-            behind = chat_returns and bool(slot.agent)
+            behind = chat_returns and (bool(slot.agent) or (_left(slot) > short and not self._read_a_return))
             return (ssd_pending, prio, behind, rem_key, 0 if waiters > 0 else 1, slot.submitted_s, slot.slot_id)
 
-        return min(candidates, key=_score)
+        chosen = min(candidates, key=_score)
+        self._read_a_return = not chosen.agent and _left(chosen) <= short
+        return chosen
 
     def _count_bypass_locked(self, chosen: V3Slot, *, chosen_prio: int, was_forced: bool) -> None:
         """Count the chunks in a row that went past an older or less urgent prompt. Its turn comes after a few."""
