@@ -191,6 +191,36 @@ def test_a_qwen4_chat_gets_its_thinking_back_after_a_restart():
     assert ask(talk, session=True)[2] == {}
 
 
+def test_a_chat_is_read_once_when_its_thinking_comes_back(monkeypatch):
+    """Every answer used to read the whole chat before it again: with ten pictures and a hundred answers the
+    first answer after a restart waited 9 s for that. The entries are the ones each answer writes by itself."""
+    talk = []
+    for turn in range(4):
+        picture = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,QUJ{turn}"}}
+        calls = [{"id": f"{turn}{n}", "type": "function", "function": {"name": "look", "arguments": "{}"}} for n in "ab"]
+        talk += [
+            {"role": "user", "content": [{"type": "text", "text": f"Question {turn}"}, picture]},
+            {"role": "assistant", "content": f"I look {turn}.", "tool_calls": calls},
+            *({"role": "tool", "content": f"seen {call['id']}", "tool_call_id": call["id"]} for call in reversed(calls)),
+            {"role": "assistant", "content": f"Answer {turn}"},
+        ]
+    messages = [oa.ChatMessage(**message) for message in talk]
+    thought = {at: f"thinking {at}" for at, message in enumerate(messages) if message.role == "assistant" and at != 6}
+    one_by_one, at_once = oa._Qwen4StoredReasoningStore(), oa._Qwen4StoredReasoningStore()
+    for at, text in thought.items():
+        one_by_one.record(session_id="s", content=messages[at].content, tool_calls=messages[at].tool_calls,
+                          reasoning=text, preceding_messages=messages[:at])
+
+    read, digest = [], oa._Qwen4StoredReasoningStore._bytes_digest
+    monkeypatch.setattr(oa._Qwen4StoredReasoningStore, "_bytes_digest", staticmethod(lambda raw: read.append(raw) or digest(raw)))
+    at_once.record_committed(
+        [oa._copy_chat_message(m, **{oa._COMMITTED_REASONING_FIELD: thought[at]}) if at in thought else m for at, m in enumerate(messages)],
+        session_id="s",
+    )
+    assert at_once._by_session == one_by_one._by_session and len(at_once._by_session["s"]) == 7
+    assert len(read) == 4
+
+
 def test_an_image_conversation_restored_after_a_restart_keeps_its_repair():
     """The image gate checks a repaired prompt against the stream the gate compared with: the
     bank's, when the conversation is not in the registry (otherwise every repair that crosses an

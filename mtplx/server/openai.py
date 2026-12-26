@@ -4245,16 +4245,20 @@ class _Qwen4StoredReasoningStore:
         reasoning: str | None,
         preceding_messages: Sequence[Any] | None = None,
         resolved_images: Sequence[bytes] | None = None,
+        ctx_hash: str | None = None,
+        digest_cache: dict[Any, str] | None = None,
     ) -> None:
         text = str(reasoning or "").strip()
         if not text:
             return
-        digest_cache: dict[Any, str] = {}
-        ctx_hash = self.preceding_context_hash(
-            preceding_messages,
-            resolved_images=resolved_images,
-            digest_cache=digest_cache,
-        )
+        if digest_cache is None:
+            digest_cache = {}
+        if ctx_hash is None:
+            ctx_hash = self.preceding_context_hash(
+                preceding_messages,
+                resolved_images=resolved_images,
+                digest_cache=digest_cache,
+            )
         sig = self.turn_signature(
             content,
             tool_calls,
@@ -4278,6 +4282,23 @@ class _Qwen4StoredReasoningStore:
                 while len(self._by_signature) > self._max_entries:
                     oldest = next(iter(self._by_signature))
                     del self._by_signature[oldest]
+
+    def record_committed(self, messages: Sequence[Any], *, session_id: str | None) -> None:
+        """``record`` for every answer whose thinking came back out of the saved chat. Text and pictures are read
+        once for the whole chat, not once for every answer: ten pictures and a hundred answers took 9 s."""
+        digest_cache: dict[Any, str] = {}
+        items = self._canonicalize_ordered_messages(
+            _reorder_qwen4_tool_messages(messages), digest_cache=digest_cache
+        )
+        for message, ctx_hash in zip(messages, self._prefix_hashes(items)):
+            self.record(
+                session_id=session_id,
+                content=message.content,
+                tool_calls=message.tool_calls,
+                reasoning=_message_extra(message, _COMMITTED_REASONING_FIELD),
+                ctx_hash=ctx_hash,
+                digest_cache=digest_cache,
+            )
 
     def lookup_for_messages(
         self,
@@ -20615,15 +20636,8 @@ def _maybe_canonicalize_committed_reasoning(
 
     def _keep_qwen4_reasoning() -> None:
         # The turns after this one find it in the store, as before the restart.
-        for index, message in enumerate(canon_messages if committed_source == "bank" else ()):
-            _record_qwen4_stored_reasoning(
-                state,
-                session_id=_qwen4_early_session_id(headers, metadata, request),
-                content=message.content,
-                tool_calls=message.tool_calls,
-                reasoning=_message_extra(message, _COMMITTED_REASONING_FIELD),
-                preceding_messages=messages[:index],
-            )
+        if committed_source == "bank" and _is_qwen4_state(state) and (store := _qwen4_reasoning_store(state)):
+            store.record_committed(canon_messages, session_id=_qwen4_early_session_id(headers, metadata, request))
 
     if substituted == 0:
         spliced = _splice_prompt_onto_committed(
