@@ -17975,7 +17975,8 @@ def _nemochonk_proposals(
     named = [*draft_probs, *[None] * (len(draft_tokens) - len(draft_probs))]
     rows = [SparseDistribution.one_hot(int(t), vocab) if q is None else q for t, q in zip(draft_tokens, named)]
     if all(isinstance(q, SparseDistribution) for q in rows):
-        support = max(int(q.token_ids.size) for q in rows)
+        widest = max(int(q.token_ids.size) for q in rows)
+        support = next((size for size in (1, 32, 256, 1024) if size >= widest), widest)  # each size is a kernel of its own
         ids, odds = np.full((len(rows), support), -1, np.int32), np.zeros((len(rows), support), np.float32)
         for i, q in enumerate(rows):
             ids[i, : q.token_ids.size], odds[i, : q.token_ids.size] = q.token_ids, q.probs
@@ -18019,12 +18020,17 @@ def _nemochonk_mtp_on_device_accept(
         q_ids, q_probs = _nemochonk_proposals(draft_tokens, draft_probs, vocab)
         if int(rows.shape[0]) <= drafts:
             rows = mx.concatenate([rows, rows[-1:]])  # nothing drawn from it is used
+        # Each number of rows is a kernel of its own as well. The spare rows hold drafts nobody made: a number of 1
+        # never lets one stand, and it takes nothing from the odds of the word behind the real ones.
+        spare = next((size for size in (4, 8, 16, 32, 64, 128) if size > drafts), drafts + 1) - drafts - 1
+        rows = mx.pad(rows[: drafts + 1], ((0, spare), (0, 0)))
+        q_ids, q_probs = mx.pad(q_ids, ((0, spare), (0, 0)), constant_values=-1), mx.pad(q_probs, ((0, spare), (0, 0)))
         decision, sound, odds = sampler_law.accept(
-            rows[: drafts + 1], mx.array([[0, *draft_tokens]], dtype=mx.int32), q_ids[None], q_probs[None],
-            sampler_law.laws([sampler]), shape, mx.array([list(u_accept)], dtype=mx.float32),
+            rows, mx.array([[0, *draft_tokens, *[0] * spare]], dtype=mx.int32), q_ids[None], q_probs[None],
+            sampler_law.laws([sampler]), shape, mx.array([[*u_accept, *[1.0] * spare]], dtype=mx.float32),
             mx.array(u_sample, dtype=mx.float32).reshape(1, -1),
         )
-        done = decision[0, 0], decision[1, 0], odds[0], sound[0]
+        done = decision[0, 0], decision[1, 0], odds[0, :drafts], sound[0]
         mx.eval(*done)
     kept, token, odds, sound = (part.tolist() for part in done[:4])
     if not sound:
