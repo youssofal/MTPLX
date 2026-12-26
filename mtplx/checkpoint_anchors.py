@@ -29,6 +29,8 @@ frontier advances, in this order:
 * the end of the prompt's system segment (``system_segment_end``), where a
   new session of the same client resumes;
 * the newest checkpoint;
+* where other conversations with the same beginning left it
+  (``SessionBank.learn_parting_place``): the next one leaves there too;
 * a fixed absolute grid: the first checkpoint in every ``grid_tokens`` cell,
   thinned by halving its resolution when the budget cannot hold every cell
   (every 16,384 tokens, then 32,768, ...), so a kept grid anchor keeps its
@@ -367,6 +369,23 @@ def next_prompt_leaves_at(tokens: Sequence[int] | None) -> int | None:
     return int(opens[-1]) + 1 if len(opens) else None
 
 
+def first_answer_start(tokens: Sequence[int]) -> int | None:
+    """Where a chat prompt's first answer begins. Before it stand the system prompt, the tools and the first message: what
+    different conversations can have in common. None without ChatML markers."""
+
+    markers = _TURN_MARKERS
+    if markers is None:
+        return None
+    import numpy as np
+
+    start_id, _user_ids, assistant_ids, _tool_id = markers
+    ids = token_numbers(tokens)
+    for start in np.flatnonzero(ids == start_id):
+        if ids[start + 1 : start + 1 + len(assistant_ids)].tolist() == list(assistant_ids):
+            return int(start)
+    return None
+
+
 @dataclass(frozen=True)
 class AnchorPlan:
     """What one prefill knows about its checkpoints before capturing any.
@@ -390,6 +409,7 @@ class AnchorPlan:
     grid keeps first, so it was the first one dropped.
     ``turn_start``: ``user_turn_start`` of the prompt, protected: the newest
     checkpoint at or before it is where the next user turn resumes.
+    ``parting``: ``SessionBank.learn_parting_place`` of the prompt, protected.
     """
 
     budget_bytes: int | None = None
@@ -404,6 +424,7 @@ class AnchorPlan:
     system_end: int | None = None
     turn_start: int | None = None
     reply_end: int | None = None
+    parting: tuple[int, ...] = ()
 
     def admits(self, position: int) -> bool:
         position = int(position)
@@ -520,6 +541,7 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
         plan.restore_point,
         plan.system_end,
         newest,
+        *plan.parting,
     ):
         if position is None:
             continue

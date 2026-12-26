@@ -44,6 +44,7 @@ from .checkpoint_anchors import (
     AnchorPlan,
     budget_bytes_for,
     default_tail_backoff,
+    first_answer_start,
     next_prompt_leaves_at,
     record_nbytes,
     retain_checkpoints,
@@ -51,7 +52,7 @@ from .checkpoint_anchors import (
     user_turn_start,
 )
 from .runtime import MTPLXRuntime
-from .token_ids import TokenTuple, as_token_tuple, token_id_bytes
+from .token_ids import TokenTuple, as_token_tuple, token_id_bytes, token_numbers
 from .runtime_options import block_prefix_restore_enabled
 from .token_prefix import common_prefix_len
 
@@ -892,6 +893,11 @@ DEFAULT_MAX_BYTES = 24 * GIB
 DEFAULT_PER_SESSION_MAX_BYTES = 8 * GIB
 DEFAULT_IDLE_TTL_S = 60 * 60
 DEFAULT_PREFIX_BLOCK_SIZE = 256
+# ``SessionBank.learn_parting_place``: what a checkpoint there has to save, how far before the place it stands (the next
+# prompt may leave a few tokens earlier: another path in the same line), and how many places are remembered.
+PARTING_MIN_TOKENS = 512
+PARTING_MARGIN = 64
+PARTING_PLACES_KEPT = 16
 DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS = 512
 DEFAULT_ACTIVE_SESSION_PIN_TTL_S = 600.0
 DEFAULT_ANON_ACTIVE_SESSION_PIN_TTL_S = 60.0
@@ -2591,6 +2597,7 @@ def _preserve_pinned_checkpoints(
         plan.restore_point,
         plan.system_end,
         newest,
+        *plan.parting,
     ):
         if raw_pos is None:
             continue
@@ -3389,6 +3396,8 @@ class SessionBank:
         )
         self.idle_ttl_s = float(idle_ttl_s)
         self._entries: dict[tuple[int, ...], SessionBankEntry] = {}
+        # The beginnings that conversations shared when they left each other (``learn_parting_place``), oldest first.
+        self._parting_places: tuple[Any, ...] = ()
         self.last_miss_reason: str | None = None
         self.last_put_nbytes: int = 0
         self.last_put_skipped_oversized_snapshot: bool = False
@@ -4559,6 +4568,7 @@ class SessionBank:
                 system_end=detected_sys_end,
                 turn_start=user_turn_start(tokens),
                 reply_end=latest_reply_end,
+                parting=self.parting_places(tokens),
             )
             all_boundaries = list(normalized_boundaries)
             # Charge projected rows together with the target checkpoint that
@@ -5621,6 +5631,31 @@ class SessionBank:
             if matched > best:
                 best = matched
         return best
+
+    def learn_parting_place(self, token_ids: list[int] | tuple[int, ...], restored: int) -> tuple[int, ...]:
+        """``parting_places`` of a prompt that goes on from token ``restored``.
+
+        A new session in another folder, or an agent of another kind, has the same rules and tools as a saved chat up to a
+        place inside its system prompt. No checkpoint stands there, so everything after an earlier one is read again: up to
+        5,839 tokens for each OpenCode, 4,611 for each Hermes. This prompt is the first one that shows the place; its read
+        records a checkpoint there, and every chat with that beginning keeps it, so the next one goes on from it.
+        """
+        head = first_answer_start(token_ids)
+        if head is not None and head - restored > PARTING_MIN_TOKENS:
+            tokens = as_token_tuple(token_ids)
+            shared = max((shared_prefix_len(tokens, prefix) for prefix in list(self._entries)), default=0)
+            place = min(shared, head) - PARTING_MARGIN
+            if place - restored >= PARTING_MIN_TOKENS and place not in self.parting_places(tokens, last=PARTING_PLACES_KEPT):
+                self._parting_places = (*self._parting_places, token_numbers(tokens)[:place].copy())[-PARTING_PLACES_KEPT:]
+        return self.parting_places(token_ids)
+
+    def parting_places(self, token_ids: list[int] | tuple[int, ...], *, last: int = 2) -> tuple[int, ...]:
+        """Where conversations that begin like this prompt have left each other: the ``last`` such places in it."""
+        if not self._parting_places:
+            return ()
+        ids = token_numbers(token_ids)
+        found = {len(p) for p in self._parting_places if len(p) < len(ids) and (ids[: len(p)] == p).all()}
+        return tuple(sorted(found)[-last:])
 
     def iter_prefixes(
         self,

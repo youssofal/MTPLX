@@ -24,7 +24,7 @@ import mlx.core as mx
 import pytest
 
 import mtplx.block_draft as block_draft
-from mtplx import checkpoint_anchors, generation, token_ids
+from mtplx import checkpoint_anchors, generation, session_bank, token_ids
 from mtplx.block_draft.runtime import FastBlockDrafterRuntime
 from mtplx.block_draft.serve_loop import TargetHead
 from mtplx.checkpoint_anchors import AnchorPlan, next_prompt_leaves_at, retain_checkpoints
@@ -309,6 +309,65 @@ def test_a_side_question_reads_only_its_own_message(chat):
         assert answer_aside == chat.ask(side, session=None, bank=False)[0]
         result = [END, NEWLINE, START, USER, NEWLINE, TOOL, *_words(30, 30 + number), END, NEWLINE]
         history, added = prompt + answer + result, len(result)
+
+
+def test_a_new_session_goes_on_from_where_the_last_one_left_the_others(chat, monkeypatch):
+    """Sessions in different folders share their rules and tools up to a place inside the system prompt. The second one
+    shows it, and from the third on only the own part is read (26 December 2026: each new OpenCode read 5,839 tokens
+    again, each Hermes 4,611). The place stays in a chat that goes on, and across a compaction."""
+    monkeypatch.setattr(session_bank, "PARTING_MIN_TOKENS", 32)
+    monkeypatch.setattr(session_bank, "PARTING_MARGIN", 8)
+    rules, reads = _words(300, 1), []
+
+    def session(number, question):
+        return _message(SYSTEM, rules + _words(40, 20 + number)) + _message(USER, question) + OPEN_ANSWER
+
+    for number in range(4):
+        prompt = session(number, _words(20, 30 + number))
+        answer, read = chat.ask(prompt, session=f"s{number}")
+        assert answer == chat.ask(prompt, session=None, bank=False)[0]
+        reads.append(read)
+    place = 3 + len(rules) - 8
+    assert reads[2:] == [len(prompt) - place] * 2 and min(reads[:2]) > reads[2]
+    for turn in range(3):
+        prompt = prompt + answer + [END, NEWLINE] + _message(USER, _words(200, 50 + turn)) + OPEN_ANSWER
+        answer, _read = chat.ask(prompt, session="s3")
+    chat.bank._entries = {ids: e for ids, e in chat.bank._entries.items() if ids[: len(prompt)] == tuple(prompt)}
+    answer, read = chat.ask(session(9, _words(20, 60)), session="s9")
+    assert read == reads[3]
+
+
+def test_a_place_is_remembered_only_where_it_saves_something(monkeypatch):
+    from tests.test_checkpoint_anchors import _boundary, _KV, _Recurrent, _runtime
+
+    bank = SessionBank()
+    rules = [START, SYSTEM, NEWLINE, *_words(3000, 1)]
+
+    def prompt(salt, question=20):
+        return rules + _words(300, salt) + [END, NEWLINE] + _message(USER, _words(question, salt)) + OPEN_ANSWER
+
+    def save(tokens, *points):
+        return bank.put(
+            runtime=_runtime(), token_ids=tokens, cache=[_KV(len(tokens)), _Recurrent(len(tokens))], logits=mx.zeros((1, 4)),
+            hidden=None, mtp_history_policy="cycle", gdn_boundaries=[_boundary(p) for p in points],
+        )
+
+    assert bank.learn_parting_place(prompt(2), 0) == ()  # nobody else is here
+    save(prompt(2), 1024)
+    place = len(rules) - session_bank.PARTING_MARGIN
+    assert bank.learn_parting_place(prompt(3), place - 511) == ()  # too little to gain
+    assert bank.learn_parting_place(prompt(2) + _words(9, 9), len(prompt(2)) - 3) == ()  # the same conversation goes on
+    assert bank.learn_parting_place(prompt(3), 1024) == (place,)
+    assert bank.learn_parting_place(prompt(4), 1024) == (place,) and len(bank._parting_places) == 1
+    assert bank.parting_places(prompt(5)) == (place,) and bank.parting_places(_words(4000, 7)) == ()
+    # A chat with more checkpoints than its budget holds keeps the one there.
+    long = prompt(3, question=80_000)
+    kept = save(long, place, place + 300, *range(8192, 80_000, 8192), len(long) - 3, len(long))
+    assert len(kept.gdn_boundaries) == 8 and kept.recurrent_boundary_at_or_below(len(rules))[0] == place
+    for salt in range(40):  # it never grows without end
+        save([START, SYSTEM, NEWLINE, *_words(2000 + salt, 10 + salt), *_words(50, 3)] + OPEN_ANSWER, 5)
+        bank.learn_parting_place([START, SYSTEM, NEWLINE, *_words(2000 + salt, 10 + salt), *_words(50, 4)] + OPEN_ANSWER, 5)
+    assert len(bank._parting_places) == session_bank.PARTING_PLACES_KEPT
 
 
 def test_a_warm_turn_turns_its_prompt_into_numbers_once(chat, monkeypatch):

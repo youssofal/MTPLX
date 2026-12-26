@@ -10624,6 +10624,7 @@ def _restore_near_prefix_prompt_state(
                     image_spans=checkpoint_image_spans,
                     system_end=_system_prompt_end(rt, prompt_ids),
                     turn_start=_user_turn_start(rt, prompt_ids),
+                    tokens=prompt_ids if vision_splice is None else None,
                 )
                 if _gdn_boundary_capture_enabled()
                 else None
@@ -10963,14 +10964,15 @@ def _mandatory_prefill_edges(
 ) -> tuple[int, ...]:
     """The chunk edges a prefill of ``length`` tokens after ``cached_tokens``
     must cut (or record in-forward), relative to its start: the stable
-    prompt-prefix edge and the end of the system prompt, each only when it
-    falls strictly inside the prefill and the sink shapes its forwards."""
+    prompt-prefix edge, the end of the system prompt and the places where
+    other conversations left this prompt, each only when it falls strictly
+    inside the prefill and the sink shapes its forwards."""
 
     if sink is None or not _sink_cuts_forwards(sink):
         return ()
     edges: set[int] = set()
-    system_end = getattr(getattr(sink, "plan", None), "system_end", None)
-    for edge in (stable_prefix_len, system_end):
+    plan = getattr(sink, "plan", None)
+    for edge in (stable_prefix_len, getattr(plan, "system_end", None), *getattr(plan, "parting", ())):
         if edge is None:
             continue
         relative = int(edge) - int(cached_tokens)
@@ -11007,12 +11009,16 @@ def _checkpoint_sink(
     cuts_forwards: bool = True,
     system_end: int | None = None,
     turn_start: int | None = None,
+    tokens: Sequence[int] | None = None,
 ) -> CheckpointSink:
     """The checkpoint list one prefill fills, with everything its retention
     needs known up front: the prompt end, the restore point, where the next
     prompt leaves this one (``_next_prompt_leaves_at``), the end of the system
     prompt (``_system_prompt_end``), the ceiling, an image prompt's image
-    spans and the session bank's byte budget."""
+    spans and the session bank's byte budget. ``tokens``: the prompt, for the
+    places where other conversations left it (``learn_parting_place``)."""
+
+    learn = getattr(session_bank, "learn_parting_place", None) if tokens is not None else None
 
     sink = CheckpointSink(
         records or (),
@@ -11030,6 +11036,7 @@ def _checkpoint_sink(
             ),
             system_end=None if system_end is None else int(system_end),
             turn_start=None if turn_start is None else int(turn_start),
+            parting=() if learn is None else learn(tokens, int(restore_point or 0)),
         ),
         cuts_forwards=cuts_forwards,
     )
@@ -12935,6 +12942,7 @@ def restore_or_prefill_prompt_state(
                         cuts_forwards=vision_splice is None,
                         system_end=_system_prompt_end(rt, prompt_tuple),
                         turn_start=_user_turn_start(rt, prompt_tuple),
+                        tokens=prompt_tuple if vision_splice is None else None,
                     )
                     if keep_checkpoints
                     else None
@@ -13130,6 +13138,7 @@ def restore_or_prefill_prompt_state(
             cuts_forwards=vision_splice is None,
             system_end=_system_prompt_end(rt, prompt_tuple),
             turn_start=_user_turn_start(rt, prompt_tuple),
+            tokens=prompt_tuple if vision_splice is None else None,
         )
         if keep_checkpoints
         else None
@@ -19462,6 +19471,7 @@ def _maybe_generate_block_draft(
             ),
             system_end=_bd_system_end,
             turn_start=_user_turn_start(rt, bank_key_ids) if vision_splice is None else None,
+            tokens=bank_key_ids if vision_splice is None else None,
             image_spans=_bd_image_spans,
             cuts_forwards=vision_splice is None,
         )

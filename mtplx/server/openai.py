@@ -39995,6 +39995,7 @@ class _Qwen4BatchedExecutionDriver:
             restore_point=int(getattr(slot, "prefix_restored_tokens", 0) or 0) or None,
             stable_prefix=self._next_prompt_leaves_at(slot_state, slot) or None,
             system_end=system_segment_end(slot.prompt_ids),
+            parting=self._parting_places(slot_state, slot),
         )
         kept = retain_checkpoints(records, plan)
         if not any(int(r[0]) == pos for r in kept):
@@ -44869,7 +44870,8 @@ class _Qwen4BatchedExecutionDriver:
                 if mid_bank is not None and end > 0:
                     existing_b = slot_state.extra.get("prompt_gdn_boundaries") or ()
                     last_ckpt_pos = max((int(r[0]) for r in existing_b if r), default=0)
-                    if end in (sys_end, self._next_prompt_leaves_at(slot_state, slot)) or end - last_ckpt_pos >= 4096:
+                    places = (sys_end, self._next_prompt_leaves_at(slot_state, slot), *self._parting_places(slot_state, slot))
+                    if end in places or end - last_ckpt_pos >= 4096:
                         mid_hidden = (
                             mx.contiguous(widened_i[:, -1:, :])
                             if (widened_i is not None and mtp_cache is not None)
@@ -44933,20 +44935,30 @@ class _Qwen4BatchedExecutionDriver:
             leaves = slot_state.extra["_next_prompt_leaves_at"] = int(leaves or 0)
         return leaves
 
+    @staticmethod
+    def _parting_places(slot_state: Any, slot: Any) -> tuple[int, ...]:
+        """Where other conversations left this prompt (``SessionBank.learn_parting_place``)."""
+        places = slot_state.extra.get("_parting_places")
+        if places is None:
+            learn = getattr(slot_state.extra.get("session_bank"), "learn_parting_place", None)
+            restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
+            known = callable(learn) and slot_state.extra.get("vision") is None
+            places = slot_state.extra["_parting_places"] = learn(slot.prompt_ids, restored) if known else ()
+        return places
+
     def _record_inside(self, slot_state: Any, slot: Any, start: int, end: int, vision: Any | None) -> tuple[int, ...]:
-        """The row of the chunk ``[start, end)`` whose recurrent state is worth a checkpoint, if there is one."""
-        leaves = self._next_prompt_leaves_at(slot_state, slot)
+        """The rows of the chunk ``[start, end)`` whose recurrent state is worth a checkpoint, if there are any."""
         bank = slot_state.extra.get("session_bank")
         if (
-            not start < leaves < end
-            or slot.prompt_len < 256 and not slot_state.extra.get("prompt_gdn_boundaries")
+            slot.prompt_len < 256 and not slot_state.extra.get("prompt_gdn_boundaries")
             or vision is not None
             or bank is None
             or getattr(bank, "checkpoint_budget_bytes", None) == 0
-            or not callable(getattr(self.lm.model, "take_boundary_captures", None))
         ):
             return ()
-        return (leaves - start,)
+        wanted = {self._next_prompt_leaves_at(slot_state, slot), *self._parting_places(slot_state, slot)}
+        rows = tuple(sorted(place - start for place in wanted if start < place < end))
+        return rows if rows and callable(getattr(self.lm.model, "take_boundary_captures", None)) else ()
 
     def _keep_recorded(
         self, slot_state: Any, slot: Any, rows: tuple[int, ...], *, start: int, cache: Any, widened: Any | None, leaves: list[Any]
@@ -45206,7 +45218,7 @@ class _Qwen4BatchedExecutionDriver:
             mid_step = 4096
             should_mid_ckpt = (
                 leader_hit_boundary
-                or end in (sys_end, self._next_prompt_leaves_at(slot_state, slot))
+                or end in (sys_end, self._next_prompt_leaves_at(slot_state, slot), *self._parting_places(slot_state, slot))
                 or (end - last_ckpt_pos >= mid_step)
             )
             if should_mid_ckpt:

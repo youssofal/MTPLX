@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from mtplx import checkpoint_anchors
 from mtplx.batching import layer_slices
 from mtplx.batching.admission import Qwen4PagedCapacity
 from mtplx.batching.layer_slices import LayerCosts, LayerSlices, run_to_end, sliced_by
@@ -266,6 +267,24 @@ def test_a_question_beside_a_chat_reads_only_itself(machine, model, agents):
                 assert all(mx.allclose(a, b, atol=1e-4).item() for a, b in zip(layer.state, state))
         m.finish(m.ask(f"question{i}", chat[:690] + prompt(30, 60)))
         assert m.forwards[-1] == 60
+
+
+def test_agents_in_other_folders_read_only_their_own_part(machine, monkeypatch):
+    """They share rules and tools up to a place inside the system prompt. The first one that leaves the others there records
+    a checkpoint on its way, and the next ones, alone or together, go on from it."""
+    start, user, answer, tool = 125, 121, 122, 123
+    monkeypatch.setattr(checkpoint_anchors, "_TURN_MARKERS", (start, (user,), (answer,), tool))
+    m = machine(width=2048)
+    m.bank.checkpoint_budget_bytes = None
+    rules = [start, 124, *prompt(2, 1500)]
+    agent = lambda i: rules + prompt(20 + i, 60) + [start, user] + prompt(30 + i, 40) + [start, answer]
+    size = len(agent(0))
+    for i in range(2):
+        m.finish(m.ask(f"a{i}", agent(i), keep=True))
+    m.finish(m.ask("a2", agent(2), keep=True))
+    m.finish(*[m.ask(f"a{i}", agent(i), keep=True) for i in (3, 4, 5)])
+    own = size - (len(rules) - 64)
+    assert m.forwards == [size, size, own, 3 * own]
 
 
 def test_nobodys_first_word_waits_for_the_others_prompts_to_be_saved(machine):
