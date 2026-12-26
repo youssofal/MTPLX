@@ -19623,6 +19623,8 @@ def _maybe_generate_block_draft(
                     )
                     prompt_put_entry = put_entry
                     prompt_snapshot_stored = put_entry is not None
+                    if put_entry is not None:
+                        put_entry.being_written = True
             except Exception:
                 prompt_put_entry = None
                 prompt_snapshot_stored = False
@@ -19798,6 +19800,9 @@ def _maybe_generate_block_draft(
             except Exception:
                 pass
         raise
+    finally:
+        if prompt_put_entry is not None:
+            prompt_put_entry.being_written = False
 
     if lease_back is not None and not prompt_snapshot_stored:
         try:

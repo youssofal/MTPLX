@@ -1610,7 +1610,7 @@ def _near_candidate_serves(
         return False
     if entry.live_ref_only and entry.cache_ref is None:
         return False  # a lease a restore already consumed
-    if entry.live_ref_only and _lease_advance(entry) is None:
+    if entry.live_ref_only and _lent_advance(entry) is None:
         return False  # a lease whose cache was trimmed behind it
     if _live_entry_missing_mtp_state(entry):
         return False
@@ -1775,6 +1775,13 @@ def _lease_advance(entry: Any) -> int | None:
     if current < int(recorded):
         return None
     return current - int(recorded)
+
+
+def _lent_advance(entry: Any) -> int | None:
+    """``_lease_advance`` for somebody who copies the entry's first rows. A running answer has left the entry's end
+    behind, and its cache counts in a tensor that only the thread that writes may read."""
+
+    return 1 if getattr(entry, "being_written", False) else _lease_advance(entry)
 
 
 def _mtp_lease_advance(entry: Any) -> int:
@@ -2054,16 +2061,16 @@ def _lease_mtp_rows(entry: Any) -> int:
     return full if recorded is None else min(full, int(recorded))
 
 
-def _lease_rewind_anchor(entry: Any) -> tuple[int, Any, Any] | None | bool:
+def _lease_rewind_anchor(entry: Any, *, lent: bool = False) -> tuple[int, Any, Any] | None | bool:
     """The anchor an advanced lease restores its recurrent state from.
 
     False when the lease has not advanced (the live state is the entry's own),
     the anchor at exactly the entry's length when it has, None when it has
     advanced without one (or is invalid): then it cannot serve an exact
-    restore.
+    restore. ``lent``: to somebody who takes a copy (``_lent_advance``).
     """
 
-    advance = _lease_advance(entry)
+    advance = _lent_advance(entry) if lent else _lease_advance(entry)
     if advance == 0:
         return False
     if advance is None:
@@ -2088,8 +2095,35 @@ def _lease_owned_by(entry: Any, session_id: str | None) -> bool:
     return owner is None or session_id is None or str(owner) == str(session_id)
 
 
+def _rows_of_a_writer(cache: list[Any], tokens: int) -> dict[int, tuple]:
+    """The first ``tokens`` rows of each attention layer that a running answer writes into, by layer.
+
+    Saved rows never change, but they have to be arrays of their own, and now: the writer's next round works in place
+    only while nobody else reads its buffers, and would copy the whole chat otherwise.
+    """
+
+    from .engine.site import private_copy
+
+    rows: dict[int, tuple] = {}
+    for index, layer in enumerate(cache):
+        if getattr(layer, "raw_keys", None) is None or hasattr(type(layer), "lend_to"):
+            continue
+        if getattr(layer, "kv_i8", None) is not None:
+            raise RuntimeError("a chat with 8-bit rows does not lend them while it is written")
+        blocks = tokens // layer.ratio
+        cut = (
+            layer.kv.keys[:, :, :tokens, :],
+            layer.kv.values[:, :, :tokens, :],
+            layer.raw_keys[:, :tokens, :],
+            layer.pooled[:, :blocks, :] if blocks else None,
+        )
+        rows[index] = tuple(None if leaf is None else private_copy(leaf) for leaf in cut)
+    mx.eval([leaf for state in rows.values() for leaf in state if leaf is not None])
+    return rows
+
+
 def _lease_view_snapshot(
-    entry: Any, *, include_mtp: bool = True
+    entry: Any, *, include_mtp: bool = True, tokens: int | None = None
 ) -> tuple[CacheSnapshot, CacheSnapshot | None] | None:
     """Views of a lease's live buffers, at the entry's own state, for a copy.
 
@@ -2098,19 +2132,26 @@ def _lease_view_snapshot(
     into buffers of its own, so the owner's in-place writes stay free), the
     recurrent layers cloned, from the entry's anchor when an answer ran the
     lease past its entry. The draft history comes back as views too. None
-    when the lease cannot serve its own state.
+    when the lease cannot serve its own state. While its answer is being
+    written, the copy of the first ``tokens`` rows is made here.
     """
 
     cache = getattr(entry, "cache_ref", None)
     if cache is None:
         return None
-    anchor = _lease_rewind_anchor(entry)
+    anchor = _lease_rewind_anchor(entry, lent=True)
     if anchor is None:
         return None
     if anchor is not False and not _snapshot_structurally_valid(anchor[1], cache):
         return None
     try:
-        snapshot = _views_or_loans(cache)
+        written = _rows_of_a_writer(cache, int(tokens)) if entry.being_written and tokens else {}
+        snapshot = _views_or_loans([None if i in written else layer for i, layer in enumerate(cache)])
+        if written:
+            snapshot = CacheSnapshot(
+                states=tuple(written.get(i, state) for i, state in enumerate(snapshot.states)),
+                meta_states=snapshot.meta_states,
+            )
     except RuntimeError:
         return None
     if anchor is not False:
@@ -2422,7 +2463,7 @@ def _exact_restore_serves(
 
     if entry.live_ref_only and entry.cache_ref is None:
         return False
-    if entry.live_ref_only and _lease_rewind_anchor(entry) is None:
+    if entry.live_ref_only and _lease_rewind_anchor(entry, lent=True) is None:
         return False
     effective_require_mtp = (
         require_mtp_history
@@ -2676,6 +2717,9 @@ class SessionBankEntry:
     cache_ref: list[Any] | None = None
     mtp_history_cache_ref: list[Any] | None = None
     live_ref_only: bool = False
+    # Set while the answer to this prompt is being written into the leased cache. Its own conversation cannot ask for
+    # it then; others copy its first rows (``_rows_of_a_writer``).
+    being_written: bool = False
     # Live-ref leases store nbytes=0 (no snapshot copy exists), which blinds
     # byte projections that scale from `longest_prefix().nbytes` — the
     # postcommit's oversized-snapshot estimate read 0 once a lease became the
@@ -6544,7 +6588,7 @@ class SessionBank:
                 if (
                     _entry.cache_ref is None
                     or not _entry.has_recurrent
-                    or _lease_advance(_entry) is None
+                    or _lent_advance(_entry) is None
                 ):
                     return False, _effective, _has_mtp, False
             if not _restore_identity_compatible(
@@ -6572,7 +6616,7 @@ class SessionBank:
                 return False, _effective, _has_mtp, False
 
             if _entry.live_ref_only:
-                _rewind = _lease_rewind_anchor(_entry)
+                _rewind = _lease_rewind_anchor(_entry, lent=True)
                 if _rewind is None or (
                     _rewind is not False
                     and not _snapshot_structurally_valid(_rewind[1], _entry.cache_ref)
@@ -7579,7 +7623,7 @@ class SessionBank:
             elif entry.live_ref_only:
                 # A copy of the lease at the entry's own state, as a snapshot
                 # would have served it; the lease stays with its conversation.
-                lease_views = _lease_view_snapshot(entry)
+                lease_views = _lease_view_snapshot(entry, tokens=entry.prefix_len)
                 if lease_views is None:
                     _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
                     continue
@@ -7931,7 +7975,7 @@ class SessionBank:
             ):
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
-            lease_views = _lease_view_snapshot(entry, include_mtp=restore_mtp)
+            lease_views = _lease_view_snapshot(entry, include_mtp=restore_mtp, tokens=restore_point)
             if lease_views is None:
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
