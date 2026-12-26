@@ -139,7 +139,12 @@ final class AppUpgradeHardeningTests: XCTestCase {
           fi
           if [ -n "$reason" ]; then
             echo "Traceback (most recent call last):" >&2
-            echo "\(MTPLXRuntimeBootstrapper.engineUnavailableMarker)$(cat "$reason")" >&2
+            last="\(MTPLXRuntimeBootstrapper.engineUnavailableMarker)$(cat "$reason")"
+            if [ -f '\(home.path)/last-line-late' ]; then
+              (sleep 0.3; echo "$last" >&2) &
+            else
+              echo "$last" >&2
+            fi
             exit 1
           fi
           exit 0
@@ -518,6 +523,17 @@ final class AppUpgradeHardeningTests: XCTestCase {
         XCTAssertEqual(statuses.snapshot, ["Checking MTPLX runtime", "Installing MTPLX runtime"])
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: executable.path))
         XCTAssertEqual(clearRebuilds(fixture), 0)
+        XCTAssertNotNil(recordedEngineRefusal(fixture))
+    }
+
+    /// The check's last line decides between keeping the runtime and a
+    /// rebuild from the network, and it can reach the app after the program
+    /// is gone: on a loaded Mac 39 of 1,440 programs were read without it.
+    func testTheLastLineOfTheImportCheckIsWaitedFor() throws {
+        let fixture = try makeRuntimeFixture()
+        try Data(Self.engineRefusal.utf8).write(to: fixture.engineRefused)
+        try Data().write(to: fixture.home.appendingPathComponent("last-line-late"))
+        _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
         XCTAssertNotNil(recordedEngineRefusal(fixture))
     }
 

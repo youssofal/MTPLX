@@ -609,20 +609,6 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         process.standardOutput = stdout
         process.standardError = stderr
 
-        let output = SubprocessTailBuffer(capacity: 4096)
-        stdout.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if !chunk.isEmpty { output.append(chunk) }
-        }
-        stderr.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if !chunk.isEmpty { output.append(chunk) }
-        }
-        defer {
-            stdout.fileHandleForReading.readabilityHandler = nil
-            stderr.fileHandleForReading.readabilityHandler = nil
-        }
-
         // Deadline watchdog instead of a bare waitUntilExit: a wedged child
         // (pip stuck on an unreachable index, brew waiting on a lock) held
         // the app forever with no error surface (#158). The handler is
@@ -639,6 +625,11 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
                 output: error.localizedDescription
             )
         }
+        // Read to the end: the last line decides. An engine that refuses says
+        // so there (`probeResult`), and taken for a failed import it would
+        // have the whole runtime rebuilt from the network.
+        let drains = [stdout, stderr].map { SubprocessPipeDrain($0, capacity: 4096) }
+        func output() -> String { drains.map { $0.snapshot() }.joined() }
         // Quit stops an install in flight too. The lock above dies with the
         // app, so a `pip` left running by the quit an app update asks for
         // would install the old wheel under the new app's install.
@@ -652,11 +643,12 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             throw MTPLXRuntimeBootstrapperError.commandFailed(
                 command: displayCommand,
                 exitCode: -2,
-                output: output.snapshot()
+                output: output()
                     + "\n[timed out after \(Int(timeout))s and was terminated]"
             )
         }
-        let tail = output.snapshot()
+        drains.forEach { $0.join() }
+        let tail = output()
         guard process.terminationStatus == 0 else {
             throw MTPLXRuntimeBootstrapperError.commandFailed(
                 command: displayCommand,
