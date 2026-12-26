@@ -6471,8 +6471,11 @@ def _batch_tree_verify_flat_forward(
 
         off_arr = off_all[visit : visit + 1].reshape(B)
         hs_arr = hs_all[visit : visit + 1].reshape(B)
-        nax_params = hc_all[visit] if hc_all.ndim == 3 else None
-        hc_arr = nax_params[:, 1].view(mx.int32) if nax_params is not None else hc_all[visit]
+        # A slice is a view. A plain number is a gather by a 4-byte index the library makes, and a program whose
+        # index was recycled while it was recorded is refused for good.
+        hc_visit = hc_all[visit : visit + 1].reshape(hc_all.shape[1:])
+        nax_params = hc_visit if hc_all.ndim == 3 else None
+        hc_arr = nax_params[:, 1].view(mx.int32) if nax_params is not None else hc_visit
 
         # Stage A: Pre-attention depth read + controllers + input norms (flattened [1, M, D]).
         q_in, k_in, v_in = _batch_attn_inputs(layer, x_flat, closed_flat, msg_flat, gpu=gpu)

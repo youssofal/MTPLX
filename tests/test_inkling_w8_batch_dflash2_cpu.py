@@ -724,6 +724,36 @@ def test_batch_tree_verify_and_nonlinear_commit_match_serial_ar_and_solo_tree():
         )
 
 
+class _Views:
+    """An input a recorded step may slice, never index by a plain number: ``array[3]`` is a gather by an index the
+    library makes itself. The engine refused a program for good when those four bytes were recycled while it was
+    recorded, and eight chats were checked by Python for as long as the server ran (26 December)."""
+
+    def __init__(self, array):
+        self.array = array
+
+    def __getattr__(self, name):
+        return getattr(self.array, name)
+
+    def __getitem__(self, key):
+        assert not isinstance(key, int), f"[{key}] gathers"
+        return self.array[key]
+
+
+def test_the_shared_check_slices_its_inputs_and_never_gathers_from_them(monkeypatch):
+    model, _ = _make_tiny_inkling_model(seed=211)
+    caches = []
+    for prompt in ([3, 5, 7, 9, 11, 13, 15, 17, 19], [2, 4, 6, 8]):
+        caches.append(model.make_cache())
+        model.forward(mx.array([prompt], dtype=mx.int32), caches[-1], None, ())
+    body = bk._batch_tree_verify_flat_forward
+    monkeypatch.setattr(bk, "_batch_tree_verify_flat_forward", lambda m, inputs, **how: body(
+        m, [*inputs[:4], *map(_Views, inputs[4:7]), *inputs[7:]], **how))
+    trees = [_make_tree([5, 6, 7], [-1, 0, 1]), _make_tree([8, 9], [-1, 0])]
+    logits, _, _ = bk.batch_tree_verify_step(model, trees, merge_inkling_caches(caches), use_metal=False)
+    assert logits.shape[:2] == (2, 3)
+
+
 # ---------------------------------------------------------------------------
 # 3. Batched DFlash2 Drafting Parity & Cross-Wave Interface Hooks
 # ---------------------------------------------------------------------------
