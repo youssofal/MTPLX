@@ -158,12 +158,12 @@ def test_replay_site_custom_program_budget_and_ram_scaling(
     monkeypatch.delenv(PROGRAM_BYTES_ENV, raising=False)
 
     stock = ReplaySite("test.stock")
-    assert stock._program_limit() == 96
+    assert stock._program_limit() == 192
     assert stock._program_budget() == 256 << 20
 
-    large = ReplaySite("test.large", program_limit=192, program_bytes=512 << 20)
-    assert large._program_limit() == 192
-    assert large._program_budget() == 512 << 20
+    large = ReplaySite("test.large", program_limit=144, program_bytes=384 << 20)
+    assert large._program_limit() == 144
+    assert large._program_budget() == 384 << 20
 
     monkeypatch.setenv(PROGRAMS_ENV, "32")
     monkeypatch.setenv(PROGRAM_BYTES_ENV, "128")
