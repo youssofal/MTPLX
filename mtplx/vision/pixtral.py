@@ -503,7 +503,9 @@ class PixtralPatchConv(nn.Module):
             .reshape(gh * gw, C * P * P)
         )
         w_flat = self.weight.reshape(self.hidden_size, C * P * P)
-        proj = patches.astype(w_flat.dtype) @ w_flat.T
+        # The last layer's sums reach 131,000 and FP16 ends at 65,504: an FP16 pack's tower adds in 32 bits.
+        sums = mx.float32 if w_flat.dtype == mx.float16 else w_flat.dtype
+        proj = patches.astype(sums) @ w_flat.T
         return proj[None, :, :], gh, gw
 
 
@@ -611,7 +613,8 @@ class PixtralVisionTower(nn.Module):
             features = self.pre_mm_projector_norm(features)
         if self.patch_merger is not None:
             features = self.patch_merger(features, gh, gw)
-        embeds = self.vision_language_adapter(features)
+        adapter = self.vision_language_adapter
+        embeds = adapter(features).astype(adapter.w_out.weight.dtype)
         if release_per_block:
             mx.eval(embeds)
         return embeds, (gh, gw)

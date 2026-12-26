@@ -165,6 +165,25 @@ def test_pixtral_2d_rope_interleaved_hw_freqs_and_norm_preservation() -> None:
     )
 
 
+def test_fp16_pack_survives_picture_sums_beyond_fp16() -> None:
+    """The last of Mistral's 30 picture layers adds sums up to 131,000, and FP16 ends at 65,504."""
+    cfg = _tiny_vision_cfg()
+    tower, exact = _random_tower(cfg, seed=29), _random_tower(cfg, seed=29)
+    last = tower.vision_encoder.transformer.layers[-1].feed_forward
+    for linear in (last.w1, last.w2, last.w3):
+        linear.weight = linear.weight * 100
+    half = [(k, v.astype(mx.float16)) for k, v in tree_flatten(tower.parameters())]
+    tower.load_weights(half)
+    exact.load_weights([(k, v.astype(mx.float32)) for k, v in half])
+    rgb = np.random.default_rng(123).integers(0, 255, size=(56, 28, 3), dtype=np.uint8)
+    chw, _, _ = preprocess_pixtral_image(rgb, cfg)
+
+    assert mx.max(mx.abs(exact.vision_encoder(chw)[0])).item() > 65504
+    have, want = tower.encode_chw(chw)[0], exact.encode_chw(chw)[0]
+    assert have.dtype == mx.float16  # what the text model takes
+    np.testing.assert_allclose(np.array(have.astype(mx.float32)), np.array(want), rtol=2e-3, atol=2e-3)
+
+
 def test_pixtral_forward_release_per_block_parity_and_multimodal_splice() -> None:
     cfg = _tiny_vision_cfg()
     tower = _random_tower(cfg, seed=29)
