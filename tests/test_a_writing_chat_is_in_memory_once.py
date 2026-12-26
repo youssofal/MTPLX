@@ -36,6 +36,8 @@ class Group:
         monkeypatch.setattr(d, "_has_mtp", lambda slot=None: True)
         self.short = False
         monkeypatch.setattr(d, "_memory_is_short", lambda: self.short)
+        ahead = {"pages_ahead": 48, "pages_early": 48}  # as the scheduler asks for: room for what everybody will write
+        monkeypatch.setattr(d, "_pool_pages_ahead", lambda: (ahead, ahead))
         self._arrive(1, OTHER, [_attention(OTHER), _recurrent(OTHER)], [_attention(OTHER[:-1])])
         d._sync_active_cohort((1,))
         trunk, draft = _attention(self.prompt), _attention(self.prompt[:-1])
@@ -52,6 +54,10 @@ class Group:
     @property
     def pool(self):
         return self.driver._active_cache[0]
+
+    @property
+    def draft_pool(self):
+        return self.driver._active_mtp_cache[0]
 
     def write(self, words):
         """One round: the chat writes ``words``, the other agent as many of its own."""
@@ -86,18 +92,19 @@ def _pages(tokens):
 
 def test_the_saved_prompt_and_its_older_states_read_the_pages_the_answer_is_written_in(group):
     before = group.agents.bank.total_nbytes
-    buffers = [weakref.ref(leaf) for leaf in group.entry.cache_snapshot.states[0]]
+    buffers = [weakref.ref(leaf) for layer in _layers(group.entry) for leaf in layer]
     group.driver._keep_prompts_once()
     group.write([700, 701, 702])
 
     assert len(group.saved()) >= 4
-    assert all(isinstance(_layers(entry)[0], q4.HeldQSACache) for entry in group.saved())
+    assert all(isinstance(layer, q4.HeldQSACache) for entry in group.saved() for layer in _layers(entry))
     gc.collect()
     assert not any(ref() is not None for ref in buffers), "the buffers the prompt was read into are still there"
     # One page more than the two chats take: the last of the prompt's, which the answer goes on in.
     assert group.pool.total_live_pages == _pages(group.prompt) + _pages(OTHER) + 1
+    assert group.draft_pool.total_live_pages == _pages(group.prompt[:-1]) + _pages(OTHER[:-1]) + 1
     # What the answer has anyway is not the store's to give back.
-    rows = sum(leaf.nbytes for leaf in _attention(group.prompt).state)
+    rows = 2 * sum(leaf.nbytes for leaf in _attention(group.prompt).state)
     assert before - group.agents.bank.total_nbytes >= 0.95 * rows
 
     _every_state_restores(group.agents, group.states)
@@ -111,7 +118,7 @@ def test_the_store_is_charged_again_when_the_answer_is_stopped(group):
     group.write([700])
     while_writing = group.agents.bank.total_nbytes
     group.driver.release_slot(2)
-    rows = sum(leaf.nbytes for leaf in _attention(group.prompt).state)
+    rows = 2 * sum(leaf.nbytes for leaf in _attention(group.prompt).state)
     assert group.agents.bank.total_nbytes - while_writing >= 0.95 * rows
     _every_state_restores(group.agents, group.states)
 
@@ -140,11 +147,15 @@ def test_pages_are_made_free_by_chats_that_rest_and_not_by_one_that_writes(group
     assert pool.room_price(sum(pool.slot_num_pages) + needed, ())[1], "the pool has to grow for it"
 
 
-def test_a_full_pool_leaves_the_saved_prompt_as_it_is(group):
+def test_a_full_pool_leaves_the_saved_prompt_as_it_is_until_a_page_is_free(group):
     pool = group.pool
     taken = [pool._alloc_page() for _ in range(pool.free_pages)]
     group.driver._keep_prompts_once()
-    assert not isinstance(_layers(group.entry)[0], q4.HeldQSACache) and pool.free_pages == 0 and taken
+    assert not isinstance(_layers(group.entry)[0], q4.HeldQSACache) and pool.free_pages == 0
+    _every_state_restores(group.agents, group.states)
+    pool._release_page_ref(taken.pop())
+    group.driver._keep_prompts_once()
+    assert isinstance(_layers(group.entry)[0], q4.HeldQSACache)
     _every_state_restores(group.agents, group.states)
 
 
@@ -164,11 +175,12 @@ def test_one_goes_on_alone_for_lack_of_memory_and_the_other_waits_with_all_that_
     group.driver._sync_active_cohort((1,))
     pool, written = group.pool, group.prompt + [700, 701]
     assert pool.total_live_pages == pool.slot_num_pages[0] and not pool._held
-    waiting = group.driver._slot_single_caches[2]
+    waiting = [group.driver._slot_single_caches[2][0], group.driver._slot_single_mtp_caches[2][0]]
     assert type(waiting[0]) is q4.QSACache and _spells([waiting[0], _recurrent(written)], None, written)
     assert len(group.saved()) >= 4
     for entry in group.saved():
-        assert [_buffer(leaf) for leaf in _layers(entry)[0].state] == [_buffer(leaf) for leaf in waiting[0].state]
+        for saved_layer, layer in zip(_layers(entry), waiting, strict=True):
+            assert [_buffer(leaf) for leaf in saved_layer.state] == [_buffer(leaf) for leaf in layer.state]
     _every_state_restores(group.agents, group.states)
 
     # Its turn comes: into the pages again, with the saved prompt.
@@ -176,6 +188,7 @@ def test_one_goes_on_alone_for_lack_of_memory_and_the_other_waits_with_all_that_
     group.driver._sync_active_cohort((1, 2))
     group.driver._keep_prompts_once()
     group.write([702])
+    # The draft head has not read the words written here, so its history stays with the chat until it has.
     assert all(isinstance(_layers(entry)[0], q4.HeldQSACache) for entry in group.saved())
     assert group.pool.total_live_pages == _pages(written) + _pages(OTHER) + 1
     _every_state_restores(group.agents, group.states)
@@ -194,11 +207,33 @@ def test_the_pages_go_back_when_nobody_writes_on(group):
     _every_state_restores(group.agents, group.states)
 
 
+def test_a_group_that_stops_drafting_keeps_no_more_of_its_draft_pool_than_is_saved(group, monkeypatch):
+    """Nine and more write plainly. The draft histories of those who write go, the saved ones stay readable."""
+
+    d = group.driver
+    d._keep_prompts_once()
+    group.write([700])
+    pool = weakref.ref(group.draft_pool)
+    monkeypatch.setattr(d, "_cohort_prefers_ar_locked", lambda ids: True)
+    third = [8 + i % 90 for i in range(700)]
+    group._arrive(3, third, [_attention(third), _recurrent(third)], [_attention(third[:-1])])
+    d._sync_active_cohort((1, 2, 3))
+    assert d._active_mtp_cache is None and any(ref() is pool() for ref in d._homes)
+    assert pool().total_live_pages == _pages(group.prompt[:-1])
+    _every_state_restores(group.agents, group.states)
+    group.agents.bank.clear()
+    del group.entry
+    gc.collect()
+    assert pool() is None
+
+
 @pytest.mark.parametrize("prompt_tokens", [1024, 1025, 1026, 1027, 1028, 1279])
 def test_every_length_of_the_last_page(monkeypatch, prompt_tokens):
     group = Group(monkeypatch, prompt_tokens=prompt_tokens, older_turns=1)
     group.driver._keep_prompts_once()
     group.write([700, 701, 702, 703, 704])
-    assert isinstance(_layers(group.entry)[0], q4.HeldQSACache)
+    assert all(isinstance(layer, q4.HeldQSACache) for layer in _layers(group.entry))
     assert group.pool.total_live_pages == -(-(prompt_tokens + 5) // PAGE) + _pages(OTHER) + bool(prompt_tokens % PAGE)
+    drafts = -(-(prompt_tokens - 1) // PAGE) + _pages(OTHER[:-1]) + bool((prompt_tokens - 1) % PAGE)
+    assert group.draft_pool.total_live_pages == drafts
     _every_state_restores(group.agents, group.states)

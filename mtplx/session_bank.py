@@ -10426,8 +10426,11 @@ class SessionBank:
         on, and the buffers go: five agents had each of their chats in memory
         twice while they wrote, 11 GB on the 35B (26 December 2026).
 
-        ``keep(layer, rows)`` is the group's hold on one attention layer of
-        the prompt, or None when it has no page to spare. Then all stays.
+        ``keep(layer, saved, rows)`` is the group's hold on the first ``rows``
+        rows of one attention layer, of which ``saved`` is a second copy, or
+        None when it has no page to spare. Then all stays. The draft
+        history's layers are asked for as ~0, ~1 and so on; it stays by
+        itself when the group has none.
         """
 
         if (
@@ -10437,51 +10440,75 @@ class SessionBank:
             or entry.cache_snapshot_prefix_len is not None
         ):
             return False
-        holds: list[Any] = []
-        for index, state in zip(entry.attention_layers, _attention_states(entry)[0]):
-            plain = isinstance(state, (tuple, list)) and len(state) == 4 and state[2] is not None
-            hold = keep(index, state) if plain and _saved_rows(state) == entry.prefix_len else None
-            if hold is None:
-                return False
-            holds.append(hold)
-        return self._read_the_running_chat(entry, holds)
 
-    def rows_wait_with_their_chat(self, entry: SessionBankEntry, chat: Sequence[Any]) -> None:
+        def hold(layer: int, state: Any, rows: int) -> Any | None:
+            plain = isinstance(state, (tuple, list)) and len(state) == 4 and state[2] is not None
+            return keep(layer, state, rows) if plain and _saved_rows(state) == rows else None
+
+        trunk, draft = _attention_states(entry)
+        holds = [hold(index, state, entry.prefix_len) for index, state in zip(entry.attention_layers, trunk)]
+        if any(kept is None for kept in holds):
+            return False
+        return self._read_the_running_chat(
+            entry, holds, [hold(~index, state, entry.prefix_len - 1) for index, state in enumerate(draft)]
+        )
+
+    def rows_wait_with_their_chat(
+        self, entry: SessionBankEntry, chat: Sequence[Any], drafts: Sequence[Any] = ()
+    ) -> None:
         """Memory is short, and the chat that writes on from ``entry`` waits
-        with its rows, ``chat``, still in its group's pages. Nobody writes
-        there now, so all that is saved of these rows reads the chat's own,
-        and leaves the pages with them: once, not a second time for the bank.
+        with its rows, ``chat`` and the draft history ``drafts``, still in its
+        group's pages. Nobody writes there now, so all that is saved of these
+        rows reads the chat's own, and leaves the pages with them: once, not
+        a second time for the bank.
         """
 
         if self._entries.get(entry.token_ids) is not entry or entry.rows is None or entry.live_ref_only:
             return
+        saved, history = _attention_states(entry)
         layers = [chat[index] for index in entry.attention_layers]
-        if all(map(_in_a_groups_pages, layers)):
-            saved = _attention_states(entry)[0]
-            self._read_the_running_chat(
-                entry, [_first_rows(own, state, int(own.offset), entry.prefix_len) for own, state in zip(layers, saved)]
-            )
+        if not all(map(_in_a_groups_pages, layers)):
+            return
+        if not all(map(_in_a_groups_pages, drafts)):
+            drafts = ()
+        self._read_the_running_chat(
+            entry,
+            [_first_rows(own, state, int(own.offset), entry.prefix_len) for own, state in zip(layers, saved)],
+            [_first_rows(own, state, int(own.offset), entry.prefix_len - 1) for own, state in zip(drafts, history)],
+        )
 
-    def _read_the_running_chat(self, entry: SessionBankEntry, holds: list[Any | None]) -> bool:
-        """``entry`` and the older states on its buffers read ``holds``, one for each attention layer, from here on."""
+    def _read_the_running_chat(
+        self, entry: SessionBankEntry, holds: list[Any | None], history: list[Any | None]
+    ) -> bool:
+        """``entry``, and the older states on its buffers, read ``holds`` from here on, one for each attention layer,
+        and ``history``, the draft history's."""
 
         if not holds or any(hold is None for hold in holds):
             return False
-        old, pages = entry.rows, _tree_nbytes(holds)
+        if any(hold is None for hold in history):
+            history = []
+        old, pages = entry.rows, _tree_nbytes(holds) + _tree_nbytes(history)
         rows = HistoryRows(pages, payer=id(entry), in_pages=pages)
+
+        def first_of(kept: list[Any], own: list[Any], whole: int, part: int) -> list[Any]:
+            views = [_first_rows(hold, state, whole, part) for hold, state in zip(kept, own)]
+            return views if len(views) == len(own) and all(view is not None for view in views) else []
+
         for state in [other for other in list(self._entries.values()) if other.rows is old]:
-            own = _attention_states(state)[0]
-            theirs = holds if state is entry else [
-                _first_rows(hold, layer, entry.prefix_len, state.prefix_len) for hold, layer in zip(holds, own)
-            ]
-            if len(theirs) != len(holds) or any(layer is None for layer in theirs):
-                continue
-            # The draft history, one layer, stays in the buffer these states share already.
-            draft_nbytes = max(0, state.rows_nbytes - _tree_nbytes(own))
-            self._read_rows_from(state, rows, theirs, [])
-            state.rows_nbytes += draft_nbytes
+            own, own_history = _attention_states(state)
             if state is entry:
-                rows.nbytes += draft_nbytes
+                trunk, draft = holds, history
+            else:
+                trunk = first_of(holds, own, entry.prefix_len, state.prefix_len)
+                draft = first_of(history, own_history, entry.prefix_len - 1, state.prefix_len - 1)
+            if not trunk:
+                continue
+            # A draft history that cannot come along stays in the buffer these states share already.
+            left = 0 if draft else max(0, state.rows_nbytes - _tree_nbytes(own))
+            self._read_rows_from(state, rows, trunk, draft)
+            state.rows_nbytes += left
+            if state is entry:
+                rows.nbytes += left
         self._charge_shared_once(entry.session_id)
         return True
 

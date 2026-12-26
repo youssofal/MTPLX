@@ -41944,7 +41944,7 @@ class _Qwen4BatchedExecutionDriver:
             for sid, chat in rows.items():
                 bank, entry, _ = self._saved_prompts.get(sid, (None, None, None))
                 if bank is not None and (prompt := entry()) is not None:
-                    bank.rows_wait_with_their_chat(prompt, chat)
+                    bank.rows_wait_with_their_chat(prompt, chat, draft_rows.get(sid, ()))
                     self._saved_prompts[sid] = bank, entry, False  # into the pages again when its turn comes
             for left, stays in ((group, kept), (drafts, kept_drafts)):
                 for idx in range(len(left or ())):
@@ -41954,8 +41954,10 @@ class _Qwen4BatchedExecutionDriver:
                     bring_chats_home([chat for chat in held if not (stays and pool.writes_on(chat))], room=False)
                     if stays and getattr(pool, "is_paged", False) and pool.shrink():
                         _release_allocator_pool()
+        if kept_drafts is None and (drafts is not None or not ids):
+            self._resting_drafts = self._rest(drafts)  # saved chats may still live in its pages
         if not ids:
-            self._resting_pools, self._resting_drafts = self._rest(group), self._rest(drafts)
+            self._resting_pools = self._rest(group)
             if group and self._awaited_pages()[0]:  # the next group needs them in a moment
                 self._ready_pools = int(self._being_read()[0].slot_id), [pool() for pool in self._resting_pools]
         elif not park or self._active_cache_is_paged():
@@ -41963,15 +41965,19 @@ class _Qwen4BatchedExecutionDriver:
 
     def _keep_prompts_once(self) -> None:
         """The rows of a prompt are in memory once while its answer is written: the saved prompt reads them in the
-        group's pages from the first round after its chat came in."""
-        for group, _, ids in self._groups():
+        group's pages from the first round after its chat came in, or as soon as a page is free."""
+        for group, drafts, ids in self._groups():
             for at, sid in enumerate(ids):
                 bank, entry, once = self._saved_prompts.get(sid, (None, None, True))
                 if once or not getattr(next((e for e in group if hasattr(e, "offsets")), None), "is_paged", False):
                     continue
-                self._saved_prompts[sid] = bank, entry, True
-                if (entry := entry()) is not None:
-                    bank.rows_are_in_pages(entry, lambda layer, rows: group[layer].keep_prompt(at, rows, entry.prefix_len))
+
+                def keep(layer: int, saved: Any, rows: int) -> Any | None:
+                    pool = group[layer] if layer >= 0 else drafts[~layer] if drafts else None
+                    return pool.keep_prompt(at, saved, rows) if getattr(pool, "is_paged", False) else None
+
+                prompt = entry()
+                self._saved_prompts[sid] = bank, entry, prompt is None or bank.rows_are_in_pages(prompt, keep)
 
     def _end_row_locked(self, sid: int, slot: Any, *, save: bool) -> bool:
         """Let the others go on without a stream that ended. Returns whether its rows are there to save."""
@@ -42303,7 +42309,7 @@ class _Qwen4BatchedExecutionDriver:
                 self._join(joining, drafting=drafting, seats=ar_batch_bucket(len(req_ids)) if prefers_ar else 0, **limits)
                 self._sync_scheduler_layout_state(req_ids, is_paged=self._active_cache_is_paged())
                 if prefers_ar:
-                    self._active_mtp_cache = None
+                    self._detach_draft_bank_locked(())
                 elif self._active_mtp_cache is not None:
                     if not drafting:
                         # The histories go on with their streams until everyone can draft.
@@ -45970,7 +45976,7 @@ class _Qwen4BatchedExecutionDriver:
         x = mx.array([[t] for t in prev_tokens], dtype=mx.int32)  # [B, 1]
         prev_widened_list = [st.extra.get("pending_widened") for st in slot_states]
         if any(bool(st.extra.get("mtp_hidden_stale")) for st in slot_states):
-            self._active_mtp_cache = None
+            self._detach_draft_bank_locked(())
         if B >= 2:
             self._maybe_extend_hc_verify_width(B)
         with attention_phase("decode"):
@@ -46001,7 +46007,7 @@ class _Qwen4BatchedExecutionDriver:
                             self._slot_single_mtp_caches[sid_b] = mtp_1
                         else:
                             self._slot_single_mtp_caches.pop(sid_b, None)
-                    self._active_mtp_cache = None
+                    self._detach_draft_bank_locked(())
             else:
                 # Mixed AR tick (e.g. an MTP-ready slot sharing a cohort with a
                 # trunk-only restore): keep each non-stale MTP-ready slot's private MTP
