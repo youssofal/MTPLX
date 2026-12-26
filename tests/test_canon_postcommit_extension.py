@@ -25,7 +25,11 @@ import pytest
 from mtplx.engine_session import EngineSession
 from mtplx.server import openai as oa
 
-MODEL_DIR = Path.home() / ".mtplx/models/Qwen3.8-27B-MTPLX-Optimized-Speed"
+# Any pack of the model that is installed: they all have the same template and tokenizer.
+MODEL_DIR = next(
+    (found.parent for found in Path.home().glob(".mtplx/models/*Qwen3.8-27B-MTPLX-*/chat_template.jinja")),
+    Path("not-installed"),
+)
 
 pytestmark = pytest.mark.skipif(
     not (MODEL_DIR / "chat_template.jinja").exists(),

@@ -614,7 +614,11 @@ def test_a_cancelled_finish_is_never_a_commit():
 
 # --- The same three turns through the real chat template ---------------------
 
-MODEL_DIR = Path.home() / ".mtplx/models/Qwen3.8-27B-MTPLX-Optimized-Speed"
+# Any pack of the model that is installed: they all have the same template and tokenizer.
+MODEL_DIR = next(
+    (found.parent for found in Path.home().glob(".mtplx/models/*Qwen3.8-27B-MTPLX-*/chat_template.jinja")),
+    Path("not-installed"),
+)
 
 
 def _reach(record: dict) -> int:
