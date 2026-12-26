@@ -14916,12 +14916,22 @@ def _run_server_child_with_app_parent_watchdog(
         )
         return 130
 
-    proc = subprocess.Popen(cmd, env=env, cwd=cwd)
+    proc: subprocess.Popen[Any] | None = None
     stop = threading.Event()
     triggered = [False]
     received_signal: list[int | None] = [None]
     thread: threading.Thread | None = None
-    previous_handlers: dict[int, Any] = {}
+
+    def stop_child() -> None:
+        # Not in the handler: it interrupts proc.wait() below, which holds
+        # the lock every other wait on the child needs. A wait in there never
+        # saw the child exit and always lasted the whole grace time.
+        threading.Thread(
+            target=_terminate_server_child,
+            args=(proc,),
+            kwargs={"grace_s": shutdown_grace_s},
+            daemon=True,
+        ).start()
 
     def handle_shutdown_signal(signum: int, _frame: Any) -> None:
         if received_signal[0] is None:
@@ -14929,42 +14939,35 @@ def _run_server_child_with_app_parent_watchdog(
             _safe_serve_watchdog_log(
                 f"[mtplx] serve wrapper received signal {signum}; stopping child daemon.",
             )
-            # Not in here: this handler interrupts proc.wait() below, which holds
-            # the lock every other wait on the child needs. A wait in here never
-            # saw the child exit and always lasted the whole grace time.
-            threading.Thread(
-                target=_terminate_server_child,
-                args=(proc,),
-                kwargs={"grace_s": shutdown_grace_s},
-                daemon=True,
-            ).start()
+            if proc is not None:
+                stop_child()
 
-    if app_parent_pid is not None:
-
-        def watch_parent() -> None:
-            while not stop.wait(max(0.05, float(poll_seconds))):
-                if proc.poll() is not None:
-                    return
-                if _pid_is_alive(app_parent_pid):
-                    continue
-                triggered[0] = True
-                _safe_serve_watchdog_log(
-                    "[mtplx] app parent exited; stopping app-owned daemon."
-                )
-                _terminate_server_child(proc, grace_s=shutdown_grace_s)
+    def watch_parent() -> None:
+        while not stop.wait(max(0.05, float(poll_seconds))):
+            if proc.poll() is not None:
                 return
+            if _pid_is_alive(app_parent_pid):
+                continue
+            triggered[0] = True
+            _safe_serve_watchdog_log(
+                "[mtplx] app parent exited; stopping app-owned daemon."
+            )
+            _terminate_server_child(proc, grace_s=shutdown_grace_s)
+            return
 
-        thread = threading.Thread(
-            target=watch_parent,
-            name="mtplx-app-parent-watchdog",
-            daemon=True,
-        )
-        thread.start()
-
+    # Before there is a child: a signal in between ended the wrapper alone and left the child running.
+    previous_handlers = {signum: signal.signal(signum, handle_shutdown_signal) for signum in (signal.SIGTERM, signal.SIGINT)}
     try:
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            previous_handlers[signum] = signal.getsignal(signum)
-            signal.signal(signum, handle_shutdown_signal)
+        proc = subprocess.Popen(cmd, env=env, cwd=cwd)
+        if received_signal[0] is not None:
+            stop_child()
+        if app_parent_pid is not None:
+            thread = threading.Thread(
+                target=watch_parent,
+                name="mtplx-app-parent-watchdog",
+                daemon=True,
+            )
+            thread.start()
         returncode = int(proc.wait())
     finally:
         for signum, previous in previous_handlers.items():

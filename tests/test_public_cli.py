@@ -186,12 +186,12 @@ def test_serve_wrapper_signal_stops_child_daemon(tmp_path):
         "from pathlib import Path\n"
         f"pid_file = Path({str(pid_file)!r})\n"
         f"term_file = Path({str(term_file)!r})\n"
-        "pid_file.write_text(str(__import__('os').getpid()))\n"
         "def stop(_signum, _frame):\n"
         "    term_file.write_text('terminated')\n"
         "    sys.exit(0)\n"
         "signal.signal(signal.SIGTERM, stop)\n"
         "signal.signal(signal.SIGINT, stop)\n"
+        "pid_file.write_text(str(__import__('os').getpid()))\n"
         "while True:\n"
         "    time.sleep(0.1)\n",
         encoding="utf-8",
