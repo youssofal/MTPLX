@@ -24898,9 +24898,10 @@ def generate_mtpk(
     # outside it drafts from the full head until they stop doing so
     # (mtplx/compact_vocab_guard.py; class B, exact either way). The lanes that
     # read the table's rows by themselves (shortlist, pre-scatter) keep it.
+    # An invented chat keeps it too: its text is nonsense, and what it proves are the table's steps.
     _vocab_guard = (
         _compact_vocab_guard.open_for(rt)
-        if _draft_shortlist_state is None and _draft_k20_prescatter_plan is None
+        if _draft_shortlist_state is None and _draft_k20_prescatter_plan is None and _rehearsal.active() is None
         else None
     )
     if _vocab_guard is None:

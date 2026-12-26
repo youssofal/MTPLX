@@ -211,6 +211,70 @@ def test_a_chat_that_grows_past_1024_and_4096_rows_meets_three_sizes(tmp_path, m
     assert met == {(4096, (1023, 1023)), (4096, (4095, 4095)), (8192, (8192, 8192))}, met
 
 
+@pytest.mark.parametrize("first", ["the full head first", "the table first"])
+@pytest.mark.parametrize("tied", [False, True], ids=["own head", "tied embedding"])
+def test_a_request_the_guard_moved_off_the_table_drafts_from_the_full_head(tmp_path, monkeypatch, tied, first):
+    """Chinese, Japanese or Russian text drafts from the full vocabulary (``compact_vocab_guard``). The compiled step
+    reads the head the model's own step reads, whichever of the two it met first, and stays compiled on both."""
+    import numpy as np
+    from mtplx import compact_vocab_guard, qwen4_draft_device_chain as sampling
+    from mtplx.draft_lm_head import _make_requantized_head
+    from mtplx.kernels import proposal_chain
+    from mtplx.sampling import SamplerConfig
+
+    monkeypatch.setenv(launch_cuts.ENV, "a,+exact_draft_step,+exact_proposal_chain,+draft_input_norms,+verify_qk_norm,+verify_qk_rotary,+verify_history_rows,+residual_norm")
+    if not engine.available():
+        pytest.skip(engine.unavailable())
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_WARM_CALLS", "1")
+    table, rt = make_runtime(tmp_path, mx.float16)
+    source = nn.Embedding(256, 256) if tied else nn.Linear(256, 256, bias=False)
+    source.set_dtype(mx.float16)
+    if tied:
+        full, _ = _make_requantized_head(nn.QuantizedEmbedding.from_embedding(source, group_size=64, bits=4),
+                                         bits=4, group_size=64, mode="affine")
+    else:
+        full = nn.QuantizedLinear.from_linear(source, group_size=64, bits=4)
+    rt.model.language_model._mtplx_frspec_saved_head = full
+    draft_step.install(rt, ProofCache(None, None))
+    guard = compact_vocab_guard.open_for(rt)
+    declined = {cut: dict(launch_cuts.report()[cut]["declined"]) for cut in (draft_step.CUT, proposal_chain.CUT)}
+    left, right = KVCache(), KVCache()
+    left.keys, left.values = [mx.random.normal((1, 1, 256, 128), key=mx.random.key(s)).astype(mx.float16) for s in (31, 98)]
+    right.keys, right.values, left.offset, right.offset = private_copy(left.keys), private_copy(left.values), 40, 40
+    mx.eval(left.keys, left.values)
+    how = dict(return_hidden=True, mtp_hidden_variant="post_norm", concat_order=rt.contract.concat_order)
+    for i in range(24):
+        guard.full = (i % 2 == 0) == (first == "the full head first")
+        h = mx.random.normal((1, 1, 256), key=mx.random.key(50 + i)).astype(mx.float16)
+        t = mx.array([[i + 4]], mx.int32)
+        rows = []
+        for run, cache in ((rt.model.mtp_forward, left), (rt.draft_mtp, right)):
+            logits, after = run(h, t, mtp_cache=[cache], **how)
+            assert (table.take_prescatter_row(logits) is None) == guard.full
+            rows += [logits, after]
+        assert launch_cuts.bits_equal(rows[0], rows[2]) and launch_cuts.bits_equal(rows[1], rows[3])
+        assert (mx.max(rows[2][..., 1::2]).item() > -1e4) == guard.full  # the table holds the even words
+    if not tied:  # the host reads the tied rows itself: no chain there
+        guard.full = True
+        plan, why = sampling.claim_full(rt, SamplerConfig(temperature=0.6, top_p=0.95, top_k=8))
+        assert why is None
+        for i in range(12):
+            h = mx.random.normal((1, 1, 256), key=mx.random.key(90 + i)).astype(mx.float16)
+            t, draws = mx.array([[i + 11]], mx.int32), [0.3, 0.7]
+            chain = proposal_chain.run(rt, plan, h, t, [right], draws, [None] * 2, "post_norm")
+            assert chain is not None, launch_cuts.report()[proposal_chain.CUT]
+            for got, u in zip(chain, draws):
+                logits, h = rt.model.mtp_forward(h, t, mtp_cache=[left], **how)
+                support = sampling.device_support(plan, logits)
+                t = sampling.device_predict(plan, *support, mx.array(u, mx.float32)).reshape(1, 1).astype(mx.int32)
+                assert all(launch_cuts.bits_equal(a, b) for a, b in zip(got, [*support, t, h]))
+    guard.close()
+    assert left.offset == right.offset and launch_cuts.bits_equal(left.keys, right.keys) and launch_cuts.bits_equal(left.values, right.values)
+    assert declined == {cut: dict(launch_cuts.report()[cut]["declined"]) for cut in declined}
+    native = [key for key, entry in draft_site(rt)._entries.items() if entry.native_runs]
+    assert len(native) == (2 if tied else 3), draft_site(rt).counters  # a step on each head, and the chain
+
+
 def test_draft_site_pins_activation_tables_and_settles_seed_const_and_ranked_head(tmp_path, monkeypatch):
     """Fix B regression: qwen35.draft pins expert_block activation/gate tables,
     enables settle_copies (preventing seed-vs-const refusals), and accepts

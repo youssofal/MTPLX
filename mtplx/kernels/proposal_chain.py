@@ -144,7 +144,7 @@ def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
     inputs = [hidden, token, entry.keys, entry.values, mx.array(start, mx.int32), mx.array(origin, mx.int32),
               mx.array(uniforms, mx.float32), plan.ids_mx]
     if key not in step.chains:
-        body = _body(step, plan, project, extents, order, variant)
+        body = _body(step, plan, draft_step._projection(project), extents, order, variant)
         classes = tuple(dense_attention_class(extent) for extent in extents)
         if classes not in checks and dense_attention_class(start + 1) != classes[0]:
             return decline(draft_step.CROSSING)

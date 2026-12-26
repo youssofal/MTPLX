@@ -288,7 +288,7 @@ def cohort_forward(runtime):
 
 def _project_descriptor(project):
     """Return ``(quantized_module, out_rows, leaves)`` for supported draft heads."""
-    if type(project) is nn.QuantizedLinear:
+    if type(project) in (nn.QuantizedLinear, nn.QuantizedEmbedding):
         return (
             project,
             int(project.weight.shape[0]),
@@ -307,6 +307,11 @@ def _project_descriptor(project):
             (src.weight, src.scales, getattr(src, "biases", None), project.ids),
         )
     return None
+
+
+def _projection(project):
+    """The call that reads a draft row from ``project``: a tied pack's embedding is read as a head."""
+    return project.as_linear if type(project) is nn.QuantizedEmbedding else project
 
 
 class Step:
@@ -459,6 +464,7 @@ class Step:
 
     def binding(self, rt, hidden, token, cache, position_offset, cut, *, dense_full=False):
         from mtplx import draft_program
+        from mtplx.compact_vocab_guard import draft_head, full_head
         from mtplx.dense_mrope import DenseMRopeAdapter, dense_mrope_state
 
         def decline(why):
@@ -499,13 +505,12 @@ class Step:
             kind, origin = state.plan(origin, 1)
             if kind != "shift":
                 return decline("image row uses separate rotary axes")
-        head = getattr(self.text, "_mtplx_draft_lm_head", None)
         if dense_full:
             from mtplx import draft_replay, round_program
-            from mtplx.compact_vocab_guard import full_head
 
             if draft_replay.recording():
                 return decline("draft diagnostics need the original forward")
+            head = getattr(self.text, "_mtplx_draft_lm_head", None)
             saved = getattr(self.text, "_mtplx_frspec_saved_head", None)
             rows = getattr(saved, "_mtplx_proposal_rows", None)
             tied = rows() if callable(rows) else None
@@ -519,6 +524,10 @@ class Step:
                 return decline("draft reserve memory")
             # Qualify and key the actual table, including its weight leaves.
             return entry, tied, tied, False, False, origin
+        head = draft_head(self.text)
+        tied = getattr(head, "_mtplx_proposal_rows", None)
+        if callable(tied):  # the full head of a tied pack: its own embedding
+            head = tied()
         compact = callable(getattr(head, "expand_logits", None))
         project = head.head if compact else head
         if _project_descriptor(project) is None:
@@ -546,11 +555,9 @@ class Step:
         if key not in self.plans:
             from mtplx.graphbank import dense_attention_class
 
-            projection = project.as_linear if dense_full else project
-
             def fn(*arrays):
                 return program(self.text, *arrays, extent=extent, order=order, variant=variant,
-                               table=self.table, project=projection)
+                               table=self.table, project=_projection(project))
 
             category = dense_attention_class(extent)
             if category not in checks and dense_attention_class(entry.offset + 1) != category:

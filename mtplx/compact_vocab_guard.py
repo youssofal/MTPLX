@@ -72,6 +72,20 @@ def full_head() -> bool:
     return bool(guard is not None and guard.full and not guard._closed)
 
 
+def draft_head(text: Any) -> Any:
+    """The head a draft step of ``text`` reads now: the compact table's, or for a request the guard
+    moved off it the full head it was cut from. None: the target's own.
+
+    The model's forward and the compiled draft steps both ask here. A compiled step that kept the
+    table while the forward read the full head was refused on its first use, for as long as the
+    server ran; proved before, it went on drafting from the table."""
+
+    head = getattr(text, "_mtplx_draft_lm_head", None)
+    if head is not None and head is getattr(text, "_mtplx_frspec_draft_head", None) and full_head():
+        return getattr(text, "_mtplx_frspec_saved_head", None) or head
+    return head
+
+
 def clear() -> None:
     """No guard for the request starting on this thread."""
 

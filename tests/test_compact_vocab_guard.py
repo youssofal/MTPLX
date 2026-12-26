@@ -98,6 +98,21 @@ def test_a_request_that_raises_leaves_no_guard_behind():
     assert not guard_module.full_head()
 
 
+def test_a_draft_step_reads_the_full_head_only_while_the_guard_says_so():
+    """The model's forward and the compiled steps ask the same function."""
+    text = SimpleNamespace(_mtplx_draft_lm_head="table", _mtplx_frspec_draft_head="table", _mtplx_frspec_saved_head="full")
+    guard = guard_module.Guard(_mask(), window=64, enter=0.1, exit=0.02, min_observed=32)
+    assert guard_module.draft_head(text) == "table"
+    guard.full = True
+    assert guard_module.draft_head(text) == "full"
+    text._mtplx_draft_lm_head = "a head of the user's own"
+    assert guard_module.draft_head(text) == "a head of the user's own"
+    assert guard_module.draft_head(SimpleNamespace()) is None
+    text._mtplx_draft_lm_head = "table"
+    guard.close()
+    assert guard_module.draft_head(text) == "table"
+
+
 def test_the_next_request_without_a_table_starts_clear():
     g = _guard()
     g.seed([OUT] * 64)
@@ -237,6 +252,15 @@ def test_greedy_text_is_the_targets_with_the_guard_on_or_off_and_more_proposals_
     assert list(plain.tokens) == list(off.tokens)
     assert guard_module.totals()["requests_on_full_head"] == 1
     assert not guard_module.full_head()
+
+
+def test_an_invented_chat_keeps_the_table(monkeypatch):
+    """Its text is nonsense. On the full head it would prove steps that hardly any chat asks for, and leave out the table's."""
+    from mtplx import rehearsal
+
+    with rehearsal.rehearsing(0, seconds=1.0):
+        out = _generate(_runtime(), prompt=[VOCAB - 1, VOCAB - 2] * 40)
+    assert out.stats.compact_vocabulary_guard == {}
 
 
 def test_a_prompt_outside_the_table_starts_on_the_full_head(monkeypatch):
