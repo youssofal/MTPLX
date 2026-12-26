@@ -127,15 +127,16 @@ def test_a_first_start_that_reads_its_prompt_slowly_keeps_its_rehearsals(monkeyp
     assert status["background"]["state"] == "pending"
 
 
-@pytest.mark.parametrize("drafter, takes, tried", [(True, 0.6, [0, 2696, 6792]), (True, 1.6, [0, 2696]), (False, 0.6, [0])])
-def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, drafter, takes, tried):
+@pytest.mark.parametrize("model, takes, tried", [
+    ("the 35B", 0.6, [0, 2696, 6792]), ("the 35B", 1.6, [0, 2696]), ("Nano", 0.6, [0, 2696]), ("a smaller pack", 0.6, [0])])
+def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, model, takes, tried):
     # Somebody asks the moment the server is ready. The answer went over 2,048 tokens before the server was ever idle,
     # and stood still for half a second while the check learned its next size.
     clock, ran = [100.0], []
     monkeypatch.setattr(server, "time", SimpleNamespace(
         perf_counter=lambda: clock[0], time=time.time, monotonic=time.monotonic, sleep=time.sleep))
     monkeypatch.setattr(server, "_rehearsal_sizes", lambda _state: (lambda tokens: 4096, (2048, 4096)))
-    monkeypatch.setattr(server, "_block_drafter_drafts", lambda *_: drafter)
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda *_: model == "the 35B")
     monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda _state: [])
 
@@ -148,13 +149,16 @@ def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, dr
         return {"stats": {}}
 
     monkeypatch.setattr(server, "_run_generation", generation)
-    status = server._run_startup_warmup(make_state(FakeScheduler()))
+    state = make_state(FakeScheduler())
+    if model == "Nano":
+        state.runtime.backend_id = "nemochonk"
+    status = server._run_startup_warmup(state)
     assert [context for context, _ in ran] == tried
     assert ran[0][1] == server.START_REHEARSAL_S
     assert [left for _, left in ran[1:]] == [1.5, 0.9][: len(tried) - 1]  # no slow Mac waits for all of them
     assert status["error"] is None and status["ran"] and status["background"]["state"] == "pending"
-    if drafter:
-        assert "507" in status["before_ready"]["an answer up to 4096 tokens"]["error"]
+    if len(tried) > 1:
+        assert "507" in status["before_ready"][f"an answer up to {16384 if model == 'Nano' else 4096} tokens"]["error"]
 
 
 def test_only_the_thread_that_rehearses_sees_the_rehearsal():

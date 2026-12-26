@@ -201,6 +201,26 @@ def test_the_start_rehearses_the_copied_round_before_the_rare_ones(on_cpu, monke
     assert list(start.walk.left)[:4] == first
 
 
+def test_the_start_can_lay_a_short_chat_out_past_the_length_where_nano_reads_selected_rows(on_cpu, monkeypatch):
+    """A first answer goes over 2,048 tokens before the server was ever idle: the start proves that check ahead."""
+    from mtplx import generation, graphbank, rehearsal
+    from mtplx.models.nemochonk import NemoChonkDSACache, nemochonk_reference_mode
+    from mtplx.runtime import MTPContract, MTPLXRuntime
+
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "on")
+    tokenizer = SimpleNamespace(eos_token_id=0, eos_token_ids={0}, encode=lambda t: [3, 9, 1, 5], decode=lambda ids, **kw: "")
+    rt = MTPLXRuntime(_make_random_nano(_tiny_nano_args(pattern="M-*E", mtp_layers=1)), tokenizer, pathlib.Path("."), True,
+                      MTPContract(), backend_id="nemochonk", config={})
+    rows, promote = set(), NemoChonkDSACache.promote_tensor_offset
+    monkeypatch.setattr(NemoChonkDSACache, "promote_tensor_offset", lambda self, size, *a: rows.add(size) or promote(self, size, *a))
+    with nemochonk_reference_mode(), rehearsal.rehearsing(2696, seconds=5.0) as start:
+        generation.generate_mtpk(
+            rt, [3, 9, 1, 5] * 6, max_tokens=64, sampler=SAMPLER, draft_sampler=SAMPLER, speculative_depth=2,
+            verify_strategy="capture_commit", mtp_cache_policy="persistent", mtp_history_policy="committed",
+        )
+    assert start.held == 2696 and rows == {graphbank.sparse_rows(2696)} == {16384}
+
+
 # A custom kernel runs on the GPU in a run pinned to the processor too, and several of these hold it for seconds.
 gpu = pytest.mark.skipif(not mx.metal.is_available() or mx.default_device() != mx.gpu, reason="needs a GPU")
 

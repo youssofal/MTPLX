@@ -61261,12 +61261,12 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         prompt_ids = _encode_prompt(state.runtime.tokenizer, "MTPLX warmup.")
         inkling = _proves_itself(state)
         rehearse = not inkling and _rehearsal_sizes(state) is not None
+        nano = getattr(state.runtime, "backend_id", None) == "nemochonk"
 
         def warm(context: int = 0, seconds: float = START_REHEARSAL_S) -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
             # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
-            nano = getattr(state.runtime, "backend_id", None) == "nemochonk"
             with _rehearsal.rehearsing(context, seconds=seconds) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
@@ -61342,13 +61342,15 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 receipt["error"] = f"{type(exc).__name__}: {exc}"
             receipt["elapsed_s"] = round(time.perf_counter() - step_started, 3)
 
-        if rehearse and _block_drafter_drafts(state, state.runtime):
+        if rehearse and (nano or _block_drafter_drafts(state, state.runtime)):
             # People ask the moment the server is ready, before it was ever idle. After a thousand words such a chat goes
-            # over 2,048 tokens and later over 4,096. Its check has a step of its own for each: the bank doubles.
+            # over 2,048 tokens and later over 4,096. Its check has a step of its own for each: the bank doubles, Nano's
+            # goes to 16,384 rows at once.
             until = time.perf_counter() + GROWTH_REHEARSAL_S
-            for rows in [step["rows"] for step in _rehearsal_steps(state, (4096, 8192))]:
+            contexts = {16384: 2696} if nano else {4096: 2696, 8192: 6792}
+            for rows in [step["rows"] for step in _rehearsal_steps(state, contexts)]:
                 if (left := until - time.perf_counter()) > 0:
-                    prove(f"an answer up to {rows} tokens", partial(warm, rows - 1400, left))
+                    prove(f"an answer up to {rows} tokens", partial(warm, contexts[rows], left))
         for step in _rehearsal.STEPS:
             if step.before_ready is not None:
                 prove(step.name, partial(step.before_ready, state))
