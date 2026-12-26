@@ -118,6 +118,18 @@ Thinking depth is a request-level setting with a server-level default.
 
 The levels that take effect depend on the family: Qwen 3.8 honours all four including `xhigh`, Step 3.5 clamps `xhigh` to `high`, and Qwen 3.6 has no effort tiers (the value is accepted and ignored). To turn thinking off entirely use `--reasoning off` on the server or `chat_template_kwargs: {"enable_thinking": false}` on the request. The request log records the requested and effective values and whether the request was downgraded.
 
+### A limit for the thinking
+
+`max_tokens` covers thinking and answer together. When it runs out while the model still thinks, the reply has `finish_reason: "length"`, an empty `content`, the thinking so far in `reasoning_content`, and `mtplx_stats.content_empty_reason: "truncated_inside_reasoning"`.
+
+To keep room for an answer, send `thinking_budget`, a number of tokens below `max_tokens`:
+
+```json
+{"max_tokens": 4000, "thinking_budget": 2000}
+```
+
+At that point MTPLX ends the thinking and the model writes its answer. `thinking_token_budget`, `reasoning.max_tokens` and, on `/v1/messages`, `thinking.budget_tokens` mean the same. Models that think between `<think>` marks, Inkling and Mistral 5 Nano hold the limit; Gemma 4 does not. Without a limit MTPLX never cuts the thinking short.
+
 ## `POST /v1/messages`
 
 Anthropic Messages baseline. Requests are translated into the same internal chat path as `/v1/chat/completions` and returned as Anthropic-shaped message payloads.
