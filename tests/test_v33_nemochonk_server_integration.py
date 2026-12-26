@@ -687,7 +687,7 @@ def test_tekken_v15_encoding_mistral_tools_and_pixtral_vision(
     assert ids_on.count(34) == 1
     assert ids_on.count(9) == 1
 
-    # Thinking OFF: still routes through Tekken v15 typed IDs with reasoning effort "none"
+    # Thinking OFF: the same typed IDs; the thought in the prompt is empty and closed
     ids_off = server._encode_messages(
         tokenizer,
         messages,
@@ -698,6 +698,7 @@ def test_tekken_v15_encoding_mistral_tools_and_pixtral_vision(
     assert ids_off[0] == 1
     assert 3 in ids_off and 4 in ids_off and 9 in ids_off and 32 in ids_off
     assert ids_off.count(3) == 1
+    assert ids_off[-2:] == [34, 35]
 
     # Batch Mistral tool parsing preserves literal [THINK] inside JSON arguments
     raw_tool_output = '[THINK]plan[/THINK][TOOL_CALLS]read[ARGS]{"path":"[THINK]hello[/THINK]"}'

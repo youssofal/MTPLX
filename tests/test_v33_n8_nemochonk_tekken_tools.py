@@ -244,14 +244,32 @@ def test_tekken_v15_encode_chat_protocol_and_sampling_defaults() -> None:
     routed_ctrl = [t for t in routed_ids if t < 1000 and t not in (10, 12, 13)]
     assert routed_ctrl == [1, 17, 18, 5, 6, 36, 37, 3, 4, 34, 35, 9, 32, 2, 7, 8, 3, 4]
 
-    # When reasoning_effort="none" / enable_thinking=False, omit [MODEL_SETTINGS].
-    enc_no_think = tok.encode_chat(
-        [{"role": "user", "content": "Hi"}],
-        reasoning_effort="none",
-        enable_thinking=False,
-    )
-    assert 36 not in enc_no_think.token_ids
-    assert enc_no_think.token_ids[-1] == 4
+    # Without thinking the shortest level is named, and the prompt ends in a thought that is empty and closed.
+    for asked in ({"reasoning_effort": "none"}, {"enable_thinking": False}, {"reasoning_effort": "max", "enable_thinking": False}):
+        ids = tok.encode_chat([{"role": "user", "content": "Hi"}], **asked).token_ids
+        assert ids[-3:] == [4, 34, 35]
+        assert '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]' in tok.decode(ids)
+
+
+def test_without_thinking_the_next_prompt_begins_with_the_chat_as_it_was_written() -> None:
+    """The chat kept after a turn is the beginning of the next prompt, or the answer would be read again."""
+    tok = _sample_tokenizer()
+    plain, end = tok.encode_plain, [tok.eos_token_id]
+    call = {"function": {"name": "lookup", "arguments": '{"q":"cat"}'}}
+    chat, kept = [{"role": "system", "content": "Be short."}, {"role": "user", "content": "Look."}], []
+    for said, wrote, then in (
+        ({"content": "", "tool_calls": [call]}, [9, *plain("lookup"), 32, *plain('{"q": "cat"}')], {"role": "tool", "content": "a cat"}),
+        ({"content": "It is a cat."}, plain("It is a cat."), {"role": "user", "content": "Sure?"}),
+        ({"content": "Yes.", "reasoning_content": ""}, plain("Yes."), {"role": "user", "content": "Bye."}),
+    ):
+        prompt = tok.encode_chat(chat, enable_thinking=False).token_ids
+        assert prompt[: len(kept)] == kept and prompt[-2:] == [34, 35]
+        kept = prompt + wrote + end
+        chat += [{"role": "assistant", **said}]
+        assert tok.encode_chat(chat, enable_thinking=False, add_generation_prompt=False).token_ids == kept
+        chat += [then]
+    assert tok.encode_chat(chat, enable_thinking=False).token_ids[: len(kept)] == kept
+    assert not {34, 35} & set(tok.encode_chat(chat, reasoning_effort="high").token_ids)
 
 
 def test_a_call_stands_in_the_prompt_as_the_model_wrote_it() -> None:

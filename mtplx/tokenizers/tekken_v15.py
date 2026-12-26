@@ -167,16 +167,12 @@ def resolve_tekken_reasoning_effort(
     *,
     enable_thinking: Optional[bool] = None,
 ) -> Optional[str]:
-    """Resolve requested reasoning effort onto Tekken v15's ``low|high|max|None`` enum."""
-    if enable_thinking is False:
+    """Resolve requested reasoning effort onto Tekken v15's ``low|high|max`` enum; None is a request without thinking."""
+    key = "" if effort is None else str(effort).strip().lower()
+    if enable_thinking is False or key in ("none", "off", "disabled", "false", "0"):
         return None
-    if effort is None:
-        return "high" if enable_thinking is not False else None
-    key = str(effort).strip().lower()
     if key in ("", "auto"):
-        return "high" if enable_thinking is not False else None
-    if key in ("none", "off", "disabled", "false", "0"):
-        return None
+        return "high"
     mapped = _EFFORT_ALIASES.get(key)
     if mapped is None:
         raise ValueError(
@@ -390,6 +386,11 @@ class TekkenV15Tokenizer:
         effort = resolve_tekken_reasoning_effort(
             reasoning_effort, enable_thinking=enable_thinking
         )
+        # The model has no level "none": without one it opened a long thought, which nobody saw and
+        # which used up a short limit. A request without thinking names the shortest level and gets a
+        # thought that is empty and closed; behind that mark the model writes its answer. Earlier
+        # answers carry it too, so the next prompt spells the chat as it was written.
+        no_thought = [TOK_THINK_OPEN, TOK_THINK_CLOSE] if effort is None else []
         # Control ids and texts in order; the texts are tokenized at the end.
         pieces: list[int | str] = [self.bos_token_id]
         image_pieces: list[int] = []
@@ -454,9 +455,7 @@ class TekkenV15Tokenizer:
 
         # Prepare tools + model settings payload (emitted before the first user [INST]).
         normalized_tools = _normalize_tools_for_tekken(tools) if tools else []
-        settings_payload: dict[str, Any] = {}
-        if effort is not None:
-            settings_payload["reasoning_effort"] = effort
+        settings_payload: dict[str, Any] = {"reasoning_effort": effort or "low"}
         if json_schema is not None:
             settings_payload["json_schema"] = dict(json_schema)
         ordered_settings = (
@@ -505,6 +504,8 @@ class TekkenV15Tokenizer:
                     pieces.append(self.special_token_id("[THINK]"))
                     pieces.append(reasoning)
                     pieces.append(self.special_token_id("[/THINK]"))
+                else:
+                    pieces.extend(no_thought)
                 if content_txt:
                     pieces.append(content_txt)
                 tool_calls = msg.get("tool_calls")
@@ -535,9 +536,10 @@ class TekkenV15Tokenizer:
                 _encode_multimodal_content(msg.get("content"))
                 pieces.append(self.special_token_id("[/TOOL_RESULTS]"))
 
-        # Tekken v15 prompts end directly at [/INST] or [/TOOL_RESULTS] for generation
-        # (the model emits [THINK]...[/THINK] or direct text/tool calls on its own).
-        _ = add_generation_prompt
+        # With thinking, Tekken v15 prompts end directly at [/INST] or [/TOOL_RESULTS] for
+        # generation (the model emits [THINK]...[/THINK] on its own).
+        if add_generation_prompt:
+            pieces.extend(no_thought)
         ids, starts, reuse = self._prompts.encode(pieces)
         return TekkenV15EncodedChat(
             token_ids=ids,
