@@ -46,6 +46,35 @@ def prepare_message(message, images, fetch_image):
     return message.model_copy(update={"content": item.get("content")})
 
 
+def name_results(messages, template):
+    """Put on every tool result the name of the call it answers.
+
+    The template writes that name into the result's header. Without it on
+    the message it goes through the whole chat, for every result: half a
+    million steps in a chat of 500 calls, at every turn. Only for a template
+    that takes the message's own name first and otherwise joins the names of
+    all calls with the result's id, as the publisher's does.
+    """
+    if not (
+        isinstance(template, str)
+        and "message.name is defined and message.name" in template
+        and "tc.id == message.tool_call_id" in template
+    ):
+        return
+    names = {}
+    for item in messages:
+        if item.get("role") == "assistant":
+            for call in item.get("tool_calls") or []:
+                if isinstance(call.get("id"), str):
+                    names.setdefault(call["id"], []).append(call["function"].get("name"))
+    for item in messages:
+        called = item.get("tool_call_id")
+        if item.get("role") == "tool" and called and isinstance(called, str) and not item.get("name"):
+            found = names.get(called)
+            if found and all(isinstance(name, str) for name in found):
+                item["name"] = "".join(found)
+
+
 def encode(
     tokenizer,
     messages,
@@ -56,13 +85,17 @@ def encode(
     strip_reasoning,
     add_generation_prompt,
     grammar=False,
+    encode_text=None,
 ):
     """The ids of the pack's chat template for `messages`.
 
     The template leaves the opening of the reply to the model, which may open a thought even at
     level 0. Nobody sees that thought, and a short limit left nothing to show. A prompt that asks
     for neither thought nor tools therefore ends with the opening of the visible answer, written
-    as the next turn's render writes it. A `grammar` writes that opening itself."""
+    as the next turn's render writes it. A `grammar` writes that opening itself.
+
+    `encode_text` turns the written chat into ids (the server's keeps the messages it has seen);
+    without it the tokenizer reads all of it."""
     normalized = []
     for message in messages:
         item = (
@@ -86,6 +119,7 @@ def encode(
         if calls:
             item["tool_calls"] = calls
         normalized.append(item)
+    name_results(normalized, getattr(tokenizer, "chat_template", None))
     rendered = tokenizer.apply_chat_template(
         normalized,
         tools=tools,
@@ -95,6 +129,8 @@ def encode(
     )
     if add_generation_prompt and not (thinking or tools or grammar):
         rendered += ANSWER_OPENING
+    if encode_text is not None:
+        return encode_text(rendered)
     return tokenizer.encode(rendered, add_special_tokens=False)
 
 

@@ -21305,6 +21305,15 @@ def _chat_segment_encoder(
 
 
 _CHAT_TURN_OPEN = "<|im_start|>"
+# Inkling's messages begin with one of four tokens and all end with this one.
+_INKLING_MESSAGE_END = "<|end_message|>"
+
+
+def _chat_turn_marker(tokenizer: Any) -> str:
+    """The token this tokenizer's renders are cut before."""
+    if getattr(tokenizer, "inkling_protocol", False) is True:
+        return _INKLING_MESSAGE_END
+    return _CHAT_TURN_OPEN
 
 
 def _encode_rendered_chat_turns(
@@ -21332,17 +21341,17 @@ def _encode_rendered_chat_turns(
         return _encode_rendered_chat_text_segmented(
             tokenizer,
             rendered,
-            _chat_turn_boundaries(rendered),
+            _chat_turn_boundaries(rendered, _chat_turn_marker(tokenizer)),
             template_observability=template_observability,
         )
 
 
-def _chat_turn_boundaries(rendered: str) -> list[int]:
+def _chat_turn_boundaries(rendered: str, marker: str = _CHAT_TURN_OPEN) -> list[int]:
     boundaries: list[int] = []
-    at = rendered.find(_CHAT_TURN_OPEN, 1)
+    at = rendered.find(marker, 1)
     while at > 0:
         boundaries.append(at)
-        at = rendered.find(_CHAT_TURN_OPEN, at + 1)
+        at = rendered.find(marker, at + 1)
     return boundaries
 
 
@@ -21398,6 +21407,18 @@ _CHAT_TURN_SEGMENT_PROBES = (
     "\ufeffbom<|im_start|>\ufeffbom",
     "zero\u200b<|im_start|>\u200dwidth\u2060<|im_start|>\u00a0nbsp",
     "e\u0301<|im_start|>\u0301a\u0308<|im_start|>\u0640",
+)
+# The same for Inkling's marker: the shape of its agent turn, and parts of it.
+_INKLING_SEGMENT_PROBES = (
+    "<|message_system|>tool_declare<|content_xml|>[{\"name\":\"read\"}]"
+    "<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9"
+    "<|end_message|><|message_user|><|content_text|>Fix it.<|end_message|>"
+    "<|message_model|><|content_thinking|>Read it first.\n<|end_message|>"
+    "<|message_model|>read<|content_invoke_tool_json|>"
+    "{\"name\":\"read\",\"args\":{\"path\":\"a.py\"}}<|end_message|>"
+    "<|content_model_end_sampling|><|message_tool|>read<|content_text|>ok\n\n"
+    "<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|>",
+    "partial <|end_me<|end_message|>ssage|> <|<|end_message|>|> <|end_message|<|end_message|>",
 )
 
 
@@ -21471,17 +21492,18 @@ def _prove_chat_turn_segments(tokenizer: Any) -> tuple[bool, str]:
     not cover (a pre-tokenizer or a slow tokenizer that treats the start of
     each encode call specially).
     """
+    marker = _chat_turn_marker(tokenizer)
     if not _chat_turn_open_is_atomic(tokenizer):
         return False, (
-            f"{_CHAT_TURN_OPEN} is not a special added token matched as "
+            f"{marker} is not a special added token matched as "
             "written (normalized, lstrip, rstrip and single_word all off)"
         )
     if _chat_tokenizer_splits_special_tokens(tokenizer):
         return False, "special tokens are encoded as plain text (split_special_tokens)"
     for content in _chat_added_token_contents(tokenizer):
-        if _chat_turn_open_conflicts(content):
+        if _chat_turn_open_conflicts(content, marker):
             return False, (
-                f"added token {content[:80]!r} contains {_CHAT_TURN_OPEN} or "
+                f"added token {content[:80]!r} contains {marker} or "
                 "runs into it"
             )
     probes = _chat_turn_segment_probes(tokenizer)
@@ -21501,12 +21523,13 @@ def _chat_turn_probe_failure(
     (or that cannot be encoded), described; None when they all match."""
     if probes is None:
         probes = _chat_turn_segment_probes(tokenizer)
+    marker = _chat_turn_marker(tokenizer)
     for index, probe in enumerate(probes):
         try:
             single_call = _encode_rendered_chat_text(tokenizer, probe)
             cut: list[int] = []
             start = 0
-            for boundary in [*_chat_turn_boundaries(probe), len(probe)]:
+            for boundary in [*_chat_turn_boundaries(probe, marker), len(probe)]:
                 cut.extend(_encode_rendered_chat_text(tokenizer, probe[start:boundary]))
                 start = boundary
         except Exception as exc:  # noqa: BLE001 - reported as the decision
@@ -21514,7 +21537,7 @@ def _chat_turn_probe_failure(
         if cut != single_call:
             return (
                 f"probe {index} {probe[:80]!r} gives other ids when cut before "
-                f"{_CHAT_TURN_OPEN}"
+                f"{marker}"
             )
     return None
 
@@ -21534,38 +21557,38 @@ def _chat_turn_segment_probes(tokenizer: Any) -> list[str]:
     with the marker (contains it, runs into it, starts inside it or is part
     of it), that token between two turns: glued to words, and with a space,
     newline or tab before it, after it, or both."""
-    probes = list(_CHAT_TURN_SEGMENT_PROBES)
+    marker = _chat_turn_marker(tokenizer)
+    probes = [p.replace(_CHAT_TURN_OPEN, marker) for p in _CHAT_TURN_SEGMENT_PROBES]
+    if marker == _INKLING_MESSAGE_END:
+        probes += _INKLING_SEGMENT_PROBES
     for content in _chat_added_token_contents(tokenizer):
-        for piece in _chat_turn_open_overlaps(content):
+        for piece in _chat_turn_open_overlaps(content, marker):
             for left in ("", " ", "\n", "\t"):
                 for right in ("", " ", "\n"):
-                    probes.append(
-                        f"{_CHAT_TURN_OPEN}hi{left}{piece}{right}hi{_CHAT_TURN_OPEN}"
-                    )
+                    probes.append(f"{marker}hi{left}{piece}{right}hi{marker}")
     return probes
 
 
-def _chat_turn_open_conflicts(content: str) -> bool:
+def _chat_turn_open_conflicts(content: str, marker: str = _CHAT_TURN_OPEN) -> bool:
     """True for an added token other than the marker that contains the
     marker at any position or runs into it."""
-    if content == _CHAT_TURN_OPEN:
+    if content == marker:
         return False
-    if _CHAT_TURN_OPEN in content:
+    if marker in content:
         return True
-    start = content.find(_CHAT_TURN_OPEN[0], 1)
+    start = content.find(marker[0], 1)
     while start > 0:
-        if _CHAT_TURN_OPEN.startswith(content[start:]):
+        if marker.startswith(content[start:]):
             return True
-        start = content.find(_CHAT_TURN_OPEN[0], start + 1)
+        start = content.find(marker[0], start + 1)
     return False
 
 
-def _chat_turn_open_overlaps(content: str) -> list[str]:
+def _chat_turn_open_overlaps(content: str, marker: str = _CHAT_TURN_OPEN) -> list[str]:
     """Texts that put the added token ``content`` against a marker, for the
     probe renders: the token itself when it contains the marker or is part
     of it, the token with the marker completed where it runs into it or
     starts inside it. Empty when the token shares no text with the marker."""
-    marker = _CHAT_TURN_OPEN
     if not content or content == marker:
         return []
     pieces: list[str] = []
@@ -21586,20 +21609,22 @@ def _chat_turn_open_overlaps(content: str) -> list[str]:
 
 
 def _chat_turn_open_is_atomic(tokenizer: Any) -> bool:
-    """True when ``<|im_start|>`` is a special added token the tokenizer
-    never normalizes or strips around, so encoding stops and restarts at it.
+    """True when the marker (``<|im_start|>``, Inkling's ``<|end_message|>``)
+    is a special added token the tokenizer never normalizes or strips
+    around, so encoding stops and restarts at it.
 
     It must also match anywhere, not only as a whole word: a ``single_word``
     marker glued to a word (``abc<|im_start|>`` in a message) stays plain
     text in the single-call encode, but the cut before it would make it the
     start of a segment, where it does match.
     """
+    marker = _chat_turn_marker(tokenizer)
     try:
         added = tokenizer.added_tokens_decoder.values()
     except AttributeError:
         return False
     return any(
-        getattr(token, "content", None) == _CHAT_TURN_OPEN
+        getattr(token, "content", None) == marker
         and getattr(token, "special", False) is True
         and getattr(token, "normalized", True) is False
         and getattr(token, "lstrip", True) is False
@@ -22165,7 +22190,8 @@ def _encode_messages_uncached(
 
         return encode(tokenizer, messages, tools=tools, effort=reasoning_effort, thinking=enable_thinking,
                       strip_reasoning=strip_assistant_reasoning_history, add_generation_prompt=add_generation_prompt,
-                      grammar=grammar)
+                      grammar=grammar,
+                      encode_text=lambda text: _encode_rendered_chat_turns(tokenizer, text, template_observability))
 
     resolved_qwen4_mt = (
         _extract_qwen4_model_type_from_obj(qwen4_model_type)
