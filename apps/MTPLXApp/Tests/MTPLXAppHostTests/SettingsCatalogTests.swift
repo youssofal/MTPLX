@@ -68,7 +68,7 @@ final class SettingsCatalogTests: XCTestCase {
     }
 
     func testCoolingCatalogOnlyOffersPlainFanControlsAndNeverOverdrive() {
-        XCTAssertEqual(SettingsGroupID.modelMode.items, [.computeMode, .fasterDrafter, .ngramTable])
+        XCTAssertEqual(SettingsGroupID.modelMode.items, [.computeMode, .fasterDrafter, .ngramTable, .memoryLimit])
         XCTAssertEqual(SettingsGroupID.fans.items, [.fanMode, .thermalPolling])
         XCTAssertEqual(SettingsSection.cooling.items, [.fanMode, .thermalPolling])
         for item in SettingsItem.allCases {
@@ -165,6 +165,29 @@ final class SettingsCatalogTests: XCTestCase {
         L10n.activate(.german)
         // "Speicherlimit" is the German label of Memory limit.
         XCTAssertTrue(SettingsSearch(query: "Speicherlimit").matches(.memoryLimit))
+    }
+
+    /// The memory limit belongs to a model and stands in one place only.
+    /// For a model that can run partly from the SSD its help ends with what
+    /// the chosen amount means on this Mac.
+    func testTheMemoryLimitStandsOnTheModelPageAndSaysWhatItMeans() throws {
+        XCTAssertEqual(SettingsItem.memoryLimit.section, .model)
+        XCTAssertEqual(SettingsSection.memory.items, [.allowSwap])
+        for query in ["memory limit", "ssd offload", "gb"] {
+            XCTAssertTrue(SettingsSearch(query: query).matches(.memoryLimit), query)
+        }
+
+        let nano = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "mistral5-nano-bare-speed" })
+        func lastLine(_ macGiB: Double, _ limit: Int?) -> String? {
+            ModelControlWording.memoryLimitCaption(nano, macGiB: macGiB, limit: limit)?
+                .split(separator: "\n").last.map(String.init)
+        }
+        XCTAssertEqual(lastLine(128, nil), "All of this model fits in memory.")
+        XCTAssertEqual(lastLine(128, 36), "Runs partly from the SSD on this Mac, at about 65% of full speed.")
+        XCTAssertEqual(lastLine(64, nil), "Runs partly from the SSD on this Mac, at about 80% of full speed.")
+        // Any other model keeps the setting's own help.
+        let dense = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "optimized-speed" })
+        XCTAssertNil(ModelControlWording.memoryLimitCaption(dense, macGiB: 32, limit: nil))
     }
 
     func testSettingsLeavesTheBottomBarButKeepsItsShortcutCase() {

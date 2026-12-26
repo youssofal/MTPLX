@@ -158,6 +158,23 @@ final class ReadoutsTests: XCTestCase {
         XCTAssertNil(EngineMemoryReading(mem: snapshot, allocatorFraction: 0.5, limitBytes: nil))
     }
 
+    /// While a model runs partly from the SSD, `/health` says what is in
+    /// memory; what is on the SSD alone follows from it. A server that sends
+    /// something else there is still a server that answers.
+    func testHealthSaysWhatOfTheModelIsOnTheSSD() throws {
+        func health(_ stream: String) throws -> HealthPayload {
+            try JSONDecoder().decode(HealthPayload.self, from: Data("""
+            {"ok":true,"model":"m","model_path":"/m","generation_mode":"mtp","load_mtp":true,"mtp_enabled":true,"depth":3,"profile":{},
+             "context_window":200000,"active_requests":0,"reasoning_parser":"none"\(stream)}
+            """.utf8))
+        }
+        let stream = try health(#","expert_stream":{"resident_gb":20.25,"slots_per_layer":230,"experts_per_layer":512,"turns":7}"#)
+        XCTAssertEqual(Double(stream.expertStream?.value?.bytesOnSSD ?? 0) / 1_073_741_824, 24.83, accuracy: 0.01)
+        XCTAssertNil(try health("").expertStream?.value)
+        XCTAssertNil(try health(#","expert_stream":null"#).expertStream?.value)
+        XCTAssertNil(try health(#","expert_stream":"off""#).expertStream?.value)
+    }
+
     /// The first start called a model 57 GB and the next page called the same
     /// download 52.66 GB: one counted as Finder does, the other as memory.
     func testADownloadIsCountedAsFinderCountsIt() {

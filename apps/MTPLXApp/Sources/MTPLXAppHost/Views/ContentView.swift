@@ -675,11 +675,13 @@ struct ModelDownloadSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             header
-            details
-            if pendingTune != nil {
-                tuneBlock
-            } else {
-                progressBlock
+            if !refused {
+                details
+                if pendingTune != nil {
+                    tuneBlock
+                } else {
+                    progressBlock
+                }
             }
             if let failure = backend.modelDownloadFailure {
                 failureBanner(failure, title: tr("Download failed"))
@@ -707,7 +709,31 @@ struct ModelDownloadSheet: View {
                 .font(.system(size: 12.5))
                 .foregroundStyle(Brand.typeSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if pendingTune == nil, !refused, let memoryNote {
+                Text(memoryNote.text)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Brand.typeSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+    }
+
+    /// That the model runs partly from the SSD here, or that this Mac is too
+    /// small for it: said before the download, not after it.
+    private var memoryNote: ModelMemoryNote? {
+        guard let request, let model = MTPLXModelOption.option(matching: request.repoID) else { return nil }
+        return ModelMemoryNote(
+            model: model,
+            ramGiB: HardwareInspector.memoryGiB,
+            limitGB: backend.configuration.memoryLimitGB,
+            isExternal: ModelStoreVolume.isExternal(request.destinationPath)
+        )
+    }
+
+    /// This Mac cannot run the model: the sheet says so and offers no
+    /// download.
+    private var refused: Bool {
+        pendingTune == nil && memoryNote?.runs == false
     }
 
     private var details: some View {
@@ -966,9 +992,7 @@ struct ModelDownloadSheet: View {
                 }
             } label: {
                 Label(
-                    backend.isModelDownloading
-                        ? "Stop"
-                        : "Cancel",
+                    backend.isModelDownloading ? tr("Stop") : (refused ? tr("Close") : tr("Cancel")),
                     systemImage: backend.isModelDownloading ? "stop.fill" : "xmark"
                 )
             }
@@ -977,7 +1001,7 @@ struct ModelDownloadSheet: View {
 
             Spacer()
 
-            if !backend.isModelDownloading {
+            if !backend.isModelDownloading, !refused {
                 Button {
                     backend.downloadPendingModelAndStart()
                 } label: {
@@ -1108,7 +1132,8 @@ struct ModelDownloadSheet: View {
             }
             return tr("Tune %@?", pendingTune.shortName)
         }
-        return tr("Download %@?", request?.shortName ?? tr("model"))
+        let name = request?.shortName ?? tr("model")
+        return refused ? name : tr("Download %@?", name)
     }
 
     private var headerSubtitle: String {
@@ -1118,7 +1143,8 @@ struct ModelDownloadSheet: View {
             }
             return tr("MTPLX can test this model on your Mac and save the fastest MTP setting. Fans may ramp for a few minutes.")
         }
-        return tr("MTPLX found only a partial model folder. The full weights need to download before this model can start.")
+        if refused, let memoryNote { return memoryNote.text }
+        return tr("This model isn't on this Mac yet. It downloads once, then starts by itself.")
     }
 
     private var headerIcon: String {
@@ -1126,7 +1152,7 @@ struct ModelDownloadSheet: View {
             if backend.modelTuneResult != nil { return "checkmark.circle.fill" }
             return "speedometer"
         }
-        return "arrow.down.circle.fill"
+        return refused ? "memorychip" : "arrow.down.circle.fill"
     }
 
     private var primaryTitle: String {

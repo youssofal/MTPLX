@@ -34,9 +34,11 @@ private struct SettingsBackendSnapshot: Equatable {
     let memoryPlan: MemoryPlanStatus?
     let settings: MutableSettings?
     let startupModelControls: ModelControls?
-    /// Download size of the configured model's pack, 0 when it is not a
-    /// catalog pack. The n-gram table's memory line is worked out from it.
-    let configuredModelPackBytes: Int64
+    /// The configured model's catalog entry, nil when it is not a catalog
+    /// pack: the memory lines are worked out from its sizes.
+    let configuredModelOption: MTPLXModelOption?
+    /// It can run partly from its drive, and that is not the Mac's own.
+    let configuredModelIsExternal: Bool
     /// Where the running daemon keeps the n-gram table, when it says.
     let ngramTableRunning: MTPLXNgramTableMode?
     /// The engine's check row for the configured model, once a check has
@@ -53,14 +55,16 @@ private struct SettingsBackendSnapshot: Equatable {
         backend: MTPLXBackendStore,
         configuredModelFamily: String,
         configuredModelHasLocalDrafter: Bool,
-        configuredModelPackBytes: Int64,
+        configuredModelOption: MTPLXModelOption?,
+        configuredModelIsExternal: Bool,
         configuredModelRepoID: String,
         configuredModelFolder: String?
     ) {
         configuration = backend.configuration
         self.configuredModelFamily = configuredModelFamily
         self.configuredModelHasLocalDrafter = configuredModelHasLocalDrafter
-        self.configuredModelPackBytes = configuredModelPackBytes
+        self.configuredModelOption = configuredModelOption
+        self.configuredModelIsExternal = configuredModelIsExternal
         configuredModelCheck = backend.modelUpdates.checkRow(
             installedPath: configuredModelFolder,
             repoID: configuredModelRepoID
@@ -108,7 +112,8 @@ private final class SettingsBackendProjection: ObservableObject {
     private var familyModel: String
     private var configuredModelFamily: String
     private var configuredModelHasLocalDrafter: Bool
-    private var configuredModelPackBytes: Int64
+    private var configuredModelOption: MTPLXModelOption?
+    private var configuredModelIsExternal: Bool
     /// The configured model's Hugging Face repo, looked up once per model:
     /// the name the engine's check rows are matched by.
     private var configuredModelRepoID: String
@@ -121,7 +126,6 @@ private final class SettingsBackendProjection: ObservableObject {
         let model = backend.configuration.model
         let family = MTPLXModelOption.modelFamily(for: model)
         let option = MTPLXModelOption.option(matching: model)
-        let packBytes = option?.sizeBytes ?? 0
         let repoID = option?.hfModelID ?? model
         let folder = Self.resolvedFolder(model)
         let hasLocalDrafter = backend.configuredModelHasLocalDrafter
@@ -129,14 +133,17 @@ private final class SettingsBackendProjection: ObservableObject {
         familyModel = model
         configuredModelFamily = family
         configuredModelHasLocalDrafter = hasLocalDrafter
-        configuredModelPackBytes = packBytes
+        let isExternal = Self.isExternal(option, folder: folder)
+        configuredModelOption = option
+        configuredModelIsExternal = isExternal
         configuredModelRepoID = repoID
         configuredModelFolder = folder
         snapshot = SettingsBackendSnapshot(
             backend: backend,
             configuredModelFamily: family,
             configuredModelHasLocalDrafter: hasLocalDrafter,
-            configuredModelPackBytes: packBytes,
+            configuredModelOption: option,
+            configuredModelIsExternal: isExternal,
             configuredModelRepoID: repoID,
             configuredModelFolder: folder
         )
@@ -152,23 +159,28 @@ private final class SettingsBackendProjection: ObservableObject {
         if model != familyModel {
             familyModel = model
             configuredModelFamily = MTPLXModelOption.modelFamily(for: model)
-            let option = MTPLXModelOption.option(matching: model)
-            configuredModelPackBytes = option?.sizeBytes ?? 0
-            configuredModelRepoID = option?.hfModelID ?? model
+            configuredModelOption = MTPLXModelOption.option(matching: model)
+            configuredModelRepoID = configuredModelOption?.hfModelID ?? model
             configuredModelFolder = Self.resolvedFolder(model)
+            configuredModelIsExternal = Self.isExternal(configuredModelOption, folder: configuredModelFolder)
         }
         configuredModelHasLocalDrafter = backend.configuredModelHasLocalDrafter
         let next = SettingsBackendSnapshot(
             backend: backend,
             configuredModelFamily: configuredModelFamily,
             configuredModelHasLocalDrafter: configuredModelHasLocalDrafter,
-            configuredModelPackBytes: configuredModelPackBytes,
+            configuredModelOption: configuredModelOption,
+            configuredModelIsExternal: configuredModelIsExternal,
             configuredModelRepoID: configuredModelRepoID,
             configuredModelFolder: configuredModelFolder
         )
         if next != snapshot {
             snapshot = next
         }
+    }
+
+    private static func isExternal(_ option: MTPLXModelOption?, folder: String?) -> Bool {
+        option?.streamedSpeed != nil && folder.map(ModelStoreVolume.isExternal) ?? false
     }
 
     private static func resolvedFolder(_ model: String) -> String? {
@@ -487,6 +499,7 @@ private struct SettingsTabContent: View {
             || draft.contextWindow != saved.contextWindow
             || MTPLXComputeMode.normalized(draft.computeMode) != MTPLXComputeMode.normalized(saved.computeMode)
             || draft.ngramTableMode != saved.ngramTableMode
+            || draft.memoryLimitGB != saved.memoryLimitGB
             || draft.modelControlsMode != saved.modelControlsMode
             || draft.speculationMode != saved.speculationMode
             || draft.draftDepth != saved.draftDepth
@@ -505,8 +518,7 @@ private struct SettingsTabContent: View {
             || draft.experimentalMTPCohorts != saved.experimentalMTPCohorts {
             sections.insert(.performance)
         }
-        if draft.memoryLimitGB != saved.memoryLimitGB
-            || draft.allowSwap != saved.allowSwap {
+        if draft.allowSwap != saved.allowSwap {
             sections.insert(.memory)
         }
         if draft.ramSessionCachePolicy != saved.ramSessionCachePolicy
@@ -719,6 +731,7 @@ private struct SettingsTabContent: View {
             if MTPLXNgramTableMode.isOffered(forFamily: settingsModelFamily) {
                 ngramTableRow
             }
+            memoryLimitRow
         }
         .onChange(of: draftConfig.model) { _, _ in
             sModeUnavailableHighlighted = false
@@ -824,16 +837,11 @@ private struct SettingsTabContent: View {
         return .trailing
     }
 
-    /// The pack's size, for the n-gram table's memory line. The projection
-    /// holds it for the saved model; a model typed into the field and not
-    /// yet saved is looked up here.
+    /// The n-gram table's memory line, from the pack's size.
     private var ngramTableHint: NgramTableMemoryHint? {
-        let packBytes = draftConfig.model == persistedConfiguration.model
-            ? projection.snapshot.configuredModelPackBytes
-            : (MTPLXModelOption.option(matching: draftConfig.model)?.sizeBytes ?? 0)
-        return NgramTableMemoryHint(
-            packBytes: packBytes,
-            macBytes: Int64(ProcessInfo.processInfo.physicalMemory),
+        NgramTableMemoryHint(
+            packBytes: settingsModelOption?.sizeBytes ?? 0,
+            macBytes: HardwareInspector.memoryBytes,
             tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: settingsModelFamily)
         )
     }
@@ -888,6 +896,44 @@ private struct SettingsTabContent: View {
             )
         }
         .animation(settingsMotionEnabled ? .easeOut(duration: 0.18) : nil, value: mode)
+    }
+
+    /// The catalog's entry for the model in the field, nil for a model it
+    /// does not know. The projection holds the saved model's.
+    private var settingsModelOption: MTPLXModelOption? {
+        draftConfig.model == persistedConfiguration.model
+            ? projection.snapshot.configuredModelOption
+            : MTPLXModelOption.option(matching: draftConfig.model)
+    }
+
+    /// The most memory the model may use (issues #431, #427). For a model
+    /// that can run partly from the SSD the help ends with what the chosen
+    /// amount means. A Mac with nothing to choose shows no row.
+    @ViewBuilder
+    private var memoryLimitRow: some View {
+        let model = settingsModelOption
+        let macGiB = HardwareInspector.memoryGiB
+        let limit = draftConfig.memoryLimitGB
+        let choices = ModelFeasibility.memoryLimitChoices(for: model, ramGiB: macGiB, current: limit)
+        if !choices.isEmpty {
+            SettingsRow(item: .memoryLimit, caption: ModelControlWording.memoryLimitCaption(
+                model,
+                macGiB: macGiB,
+                limit: limit,
+                isExternal: draftConfig.model == persistedConfiguration.model && projection.snapshot.configuredModelIsExternal
+            )) {
+                Picker(SettingsItem.memoryLimit.label, selection: $drafts.draft.memoryLimitGB) {
+                    Text(tr("Auto")).tag(Int?.none)
+                    ForEach(choices, id: \.self) { gigabytes in
+                        Text(tr("%.0f GB", Double(gigabytes))).tag(Int?.some(gigabytes))
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(width: 110, alignment: .trailing)
+                .accessibilityIdentifier(ModelControlIdentifier.memoryLimit)
+            }
+        }
     }
 
     // MARK: - Model > Advanced Settings
@@ -1275,34 +1321,18 @@ private struct SettingsTabContent: View {
         }
     }
 
-    // MARK: - Memory (limit + swap)
+    // MARK: - Memory (swap)
     //
-    // Issue #431: a 128 GB Mac hit "reached memory limit" long before its
-    // real ceiling, because the engine plans against 75% of RAM and the app
-    // exposed no way past it. The reporter had to launch the bundle by hand
-    // with MTPLX_MEMORY_LIMIT_BYTES to get their model served. Issue #427:
-    // a 32 GB Mac that used to run 60-70k contexts under 2.9.x was clamped
-    // to 40960 by the same fit calculation, and asked for an "I know what
-    // I'm doing" escape hatch. Both are engine env-only knobs, so the rows
-    // write them into the daemon's launch environment.
+    // Issue #427: a 32 GB Mac that used to run 60-70k contexts under 2.9.x
+    // was clamped to 40960 by the fit calculation, and asked for an "I know
+    // what I'm doing" escape hatch. The limit itself (#431) is a choice for
+    // each model and stands on the Model page.
 
     @ViewBuilder
     private var memorySection: some View {
         SettingsGroup(group: .memoryLimits) {
-            SettingsRow(item: .memoryLimit) {
-                HStack(spacing: 6) {
-                    TextField("", text: memoryLimitBinding, prompt: Text(tr("Auto")))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(.callout, design: .monospaced))
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 80)
-                    Text(tr("GB"))
-                        .font(.callout)
-                        .foregroundStyle(Brand.typeSecondary)
-                }
-            }
             SettingsToggleRow(item: .allowSwap, isOn: $drafts.draft.allowSwap)
-            SettingsInfoRow(item: .memoryLimit) {
+            SettingsInfoRow(item: .allowSwap) {
                 Label(memoryPlanCaption, systemImage: "memorychip")
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1947,20 +1977,7 @@ private struct SettingsTabContent: View {
         }
     }
 
-    private var memoryLimitBinding: Binding<String> {
-        Binding(
-            get: { draftConfig.memoryLimitGB.map(String.init) ?? "" },
-            set: { raw in
-                let digits = raw.filter(\.isNumber)
-                draftConfig.memoryLimitGB = MTPLXAppConfiguration.normalizedMemoryLimitGB(
-                    Int(digits)
-                )
-            }
-        )
-    }
-
-    /// What the running engine actually planned, so the number in the field
-    /// can be compared against a measured effect instead of a guess.
+    /// What the running engine actually planned for this Mac.
     private var memoryPlanCaption: String {
         guard let plan = projection.snapshot.memoryPlan, plan.available else {
             return tr("Start the model to see the plan the engine computes for this Mac.")

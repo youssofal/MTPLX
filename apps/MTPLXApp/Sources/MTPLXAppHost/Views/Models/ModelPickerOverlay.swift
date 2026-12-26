@@ -306,7 +306,8 @@ struct ModelPickerOverlay: View, Equatable {
                     .frame(height: modelListHeight(
                         rows: rows.count,
                         headers: showsHeaders ? sections.count : 0,
-                        drafterLines: rows.filter { drafterState(for: $0) != nil }.count
+                        drafterLines: rows.filter { drafterState(for: $0) != nil }.count,
+                        memoryLines: rows.filter { memoryNote(for: $0) != nil }.count
                     ))
                     .onAppear(perform: openAtModelInUse)
                     // The first open can come before the rows do.
@@ -771,6 +772,17 @@ struct ModelPickerOverlay: View, Equatable {
         )
     }
 
+    /// That the row's model runs partly from the SSD, or not at all, on this
+    /// Mac with the memory the user lets it use.
+    private func memoryNote(for row: ModelPickerPreparedOption) -> ModelMemoryNote? {
+        ModelMemoryNote(
+            model: row.option,
+            ramGiB: detectedHardware?.unifiedMemoryGiB ?? 0,
+            limitGB: row.selected ? configuration.memoryLimitGB : configuration.memoryLimitByModel[row.id],
+            isExternal: row.isOnExternalDrive
+        )
+    }
+
     @ViewBuilder
     private func modelRow(_ row: ModelPickerPreparedOption, visible: Bool) -> some View {
         let removalReference = removalReferences[row.id]
@@ -779,6 +791,7 @@ struct ModelPickerOverlay: View, Equatable {
         ModelRowView(
             displayName: row.displayName,
             detail: row.option.localizedDetail,
+            memoryNote: memoryNote(for: row),
             isInstalled: row.isInstalled,
             checking: row.checking,
             isOnDisconnectedDrive: row.option.isOnDisconnectedDrive,
@@ -1469,12 +1482,13 @@ struct ModelPickerOverlay: View, Equatable {
         )
     }
 
-    private func modelListHeight(rows rowCount: Int, headers: Int, drafterLines: Int) -> CGFloat {
+    private func modelListHeight(rows rowCount: Int, headers: Int, drafterLines: Int, memoryLines: Int) -> CGFloat {
         min(
             modelListMaxHeight,
             CGFloat(max(rowCount, 1)) * modelRowEstimatedHeight
                 + CGFloat(headers) * ModelFamilyHeader.height
                 + CGFloat(drafterLines) * ModelRowDrafterLine.height
+                + CGFloat(memoryLines) * ModelRowView.memoryLineHeight
         )
     }
 
@@ -1698,6 +1712,8 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
     /// there and the last run did not know it, so nobody has said yet
     /// whether the pack in it is whole. The checked list says.
     let checking: Bool
+    /// Asked only for a model that can run partly from its drive.
+    let isOnExternalDrive: Bool
     /// The section the row is listed under.
     let familyGroup: ModelPickerFamilyGroup
     /// What the V3 badge asks of the pack's config, read with the row.
@@ -1755,6 +1771,8 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
         self.isInstalled = effectiveInstalledPath != nil
         self.checking = PackCheckMemo.guessing && effectiveInstalledPath == nil && option.hasFolder(in: modelLibrary)
         self.installedPath = effectiveInstalledPath
+        self.isOnExternalDrive = option.streamedSpeed != nil
+            && effectiveInstalledPath.map(ModelStoreVolume.isExternal) ?? false
         self.localIntegrityReport = brokenReport
         self.resolvedReference = effectiveInstalledPath ?? option.hfModelID
         self.selected = selected
@@ -1993,8 +2011,14 @@ struct ModelRowView: View {
         let stop: () -> Void
     }
 
+    /// What the memory line adds to a row's height.
+    static let memoryLineHeight: CGFloat = 17
+
     let displayName: String
     let detail: String
+    /// Under the description: the model runs partly from the SSD, or this
+    /// Mac is too small for it and the row picks nothing.
+    var memoryNote: ModelMemoryNote? = nil
     let isInstalled: Bool
     /// The folder is there and its pack has not been verified yet.
     var checking = false
@@ -2022,6 +2046,9 @@ struct ModelRowView: View {
     var drafter: Drafter? = nil
 
     @State private var hovering = false
+
+    /// This Mac is too small for the model.
+    private var refused: Bool { memoryNote?.runs == false }
 
     var body: some View {
         // The select button and, under it, the drafter line. The line is a
@@ -2069,45 +2096,18 @@ struct ModelRowView: View {
         .animation(motionEnabled ? .smooth(duration: 0.16) : nil, value: selected)
         // No haptic on hover: sweeping the pointer down the list fired one
         // per row, a buzz that carried no information.
-        .onHover { hovering = $0 }
+        .onHover { hovering = $0 && !refused }
     }
 
     private var selectButton: some View {
-        Button(action: action) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: servedByNativeEngine ? .center : .firstTextBaseline, spacing: 9) {
-                        // .middle: builds of one model differ at the end of
-                        // their names (6-bit, a test suffix), which a tail
-                        // cut hides. Single-line, untracked text, the same
-                        // shape AttachmentCard ships; the macOS 26 layout
-                        // spin needs tracking or several lines.
-                        Text(displayName)
-                            .font(.system(size: 13, weight: .semibold, design: .rounded))
-                            .foregroundStyle(selected ? Brand.typeHi : Brand.typeBody)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(displayName)
-                        if servedByNativeEngine {
-                            V3Badge()
-                        }
-                        statusBadge
-                    }
-                    Text(detail)
-                        .font(.caption2)
-                        .foregroundStyle(Brand.typeTertiary)
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 10)
-                // The ZStack keeps the slot a single view, so an empty
-                // slot still holds its 28 points.
-                ZStack { trailingIcon }
-                    .frame(width: Self.accessorySlot, height: Self.accessorySlot)
+        Group {
+            if refused {
+                rowLabel.accessibilityElement(children: .combine)
+            } else {
+                Button(action: action) { rowLabel }
+                    .buttonStyle(.plain)
             }
-            .contentShape(Rectangle())
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(.plain)
         .contextMenu {
             if canRemoveFromPicker {
                 Button(tr("Remove from picker"), role: .destructive, action: removeAction)
@@ -2132,6 +2132,51 @@ struct ModelRowView: View {
         }
     }
 
+    private var rowLabel: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: servedByNativeEngine ? .center : .firstTextBaseline, spacing: 9) {
+                        // .middle: builds of one model differ at the end of
+                        // their names (6-bit, a test suffix), which a tail
+                        // cut hides. Single-line, untracked text, the same
+                        // shape AttachmentCard ships; the macOS 26 layout
+                        // spin needs tracking or several lines.
+                        Text(displayName)
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundStyle(selected ? Brand.typeHi : Brand.typeBody)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(displayName)
+                        if servedByNativeEngine {
+                            V3Badge()
+                        }
+                        statusBadge
+                    }
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(Brand.typeTertiary)
+                        .lineLimit(2)
+                }
+                // The model is greyed out, never the line that says why.
+                .opacity(refused ? 0.5 : 1)
+                if let memoryNote {
+                    Text(memoryNote.text)
+                        .font(.caption2)
+                        .foregroundStyle(Brand.typeSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 10)
+            // The ZStack keeps the slot a single view, so an empty
+            // slot still holds its 28 points.
+            ZStack { trailingIcon }
+                .frame(width: Self.accessorySlot, height: Self.accessorySlot)
+        }
+        .contentShape(Rectangle())
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     /// What the accessory slot shows. The spinner comes first. Only the
     /// chosen row wears a check; the arrow says that a pick restarts the
     /// server. A row with a removable download leaves the slot empty, and
@@ -2148,7 +2193,7 @@ struct ModelRowView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .symbolRenderingMode(.monochrome)
                 .foregroundStyle(Brand.accentChrome)
-        } else if restartRequired, removalAction == nil {
+        } else if restartRequired, removalAction == nil, !refused {
             Image(systemName: "arrow.clockwise")
                 .font(.system(size: 14, weight: .semibold))
                 .symbolRenderingMode(.monochrome)

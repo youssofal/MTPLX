@@ -296,9 +296,15 @@ struct SystemTab: View {
                 segments: segments,
                 total: Double(max(engine.limitBytes, engine.usedBytes)),
                 height: 22,
-                legendExtras: peakLegend(Double(mem.peakMemoryBytes ?? 0))
+                legendExtras: peakLegend(Double(mem.peakMemoryBytes ?? 0)) + ssdLegend
             )
         }
+    }
+
+    /// What of the model is on the SSD alone, named behind the parts in memory.
+    private var ssdLegend: [StackedBarSegment] {
+        guard let bytes = backend.health?.expertStream?.value?.bytesOnSSD, bytes > 0 else { return [] }
+        return [memorySegment(tr("On the SSD"), Double(bytes), Brand.separatorStrong)]
     }
 
     /// A bar part labelled with its size in GB (binary, as macOS labels memory).

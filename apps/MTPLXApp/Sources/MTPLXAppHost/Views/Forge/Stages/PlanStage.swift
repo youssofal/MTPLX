@@ -246,8 +246,8 @@ struct PlanStage: View {
             text = tr("Recommended for this Mac"); color = Brand.success; icon = "checkmark.circle.fill"
         case .tightFit:
             text = tr("Tight fit: may swap under long context"); color = Brand.warning; icon = "exclamationmark.triangle.fill"
-        case .streamsFromSSD:
-            text = tr("Runs with part of the model on the SSD"); color = Brand.warning; icon = "internaldrive"
+        case .streamsFromSSD(let percent):
+            text = tr("Runs partly from the SSD on this Mac, at about %lld%% of full speed.", percent); color = Brand.warning; icon = "internaldrive"
         case .insufficientMemory(let needs):
             text = tr("Insufficient memory: needs ~%.0f GB safely", needs); color = Brand.danger; icon = "xmark.octagon.fill"
         case .insufficientDisk(let needs):

@@ -19,6 +19,7 @@ enum ModelControlIdentifier {
     static let overdriveExplanation = "settings.model.overdrive.explanation"
     static let ngramTable = "settings.model.ngram-table"
     static let ngramTableExplanation = "settings.model.ngram-table.explanation"
+    static let memoryLimit = "settings.model.memory-limit"
     static let advancedDisclosure = "settings.model.advanced"
     static let advancedMode = "settings.model.advanced.mode"
     static let advancedReset = "settings.model.advanced.reset"
@@ -210,6 +211,15 @@ enum ModelControlWording {
     /// Every compute mode tag, for the slot that reserves their width.
     static var computeModeTags: [String] {
         MTPLXComputeMode.allCases.map(computeModeTag)
+    }
+
+    /// The memory limit's help, and for a model that can run partly from the
+    /// SSD what the chosen amount makes of it.
+    static func memoryLimitCaption(_ model: MTPLXModelOption?, macGiB: Double, limit: Int?, isExternal: Bool = false) -> String? {
+        guard let model, model.streamedSpeed != nil else { return nil }
+        let outcome = ModelMemoryNote(model: model, ramGiB: macGiB, limitGB: limit, isExternal: isExternal)?.text
+            ?? tr("All of this model fits in memory.")
+        return [SettingsItem.memoryLimit.caption, outcome].compactMap { $0 }.joined(separator: "\n")
     }
 
     /// What the selected n-gram placement means for this pack on this Mac.

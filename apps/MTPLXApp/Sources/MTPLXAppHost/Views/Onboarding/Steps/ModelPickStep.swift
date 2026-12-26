@@ -416,9 +416,15 @@ struct ModelPickStep: View {
         if let note = ModelFeasibility.note(for: verdict, model: model) {
             Text(note)
                 .font(.caption2)
-                .foregroundStyle(Self.isUsable(verdict) ? Brand.warning : Brand.danger)
+                .foregroundStyle(Self.noteColor(verdict))
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// Running partly from the SSD is how the model runs here, not a warning.
+    private static func noteColor(_ verdict: ModelFeasibilityVerdict) -> Color {
+        if case .streamsFromSSD = verdict { return Brand.typeSecondary }
+        return isUsable(verdict) ? Brand.warning : Brand.danger
     }
 
     // MARK: - Hugging Face row

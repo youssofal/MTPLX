@@ -64,6 +64,8 @@ struct LiveTile: View {
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .tracking(1)
                     .foregroundStyle(Brand.typeSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .opacity(unit == nil ? 0 : 1)
             }
 
@@ -394,7 +396,11 @@ struct TileRow: View {
         let base: String
         if let engine {
             pct = engine.fraction
-            base = tr("%@ of limit", Format.percent(pct, fractionDigits: 0))
+            // A model larger than its share fills it: that part of it is on
+            // the SSD says more than how full the share is.
+            base = machine?.expertStream?.value == nil
+                ? tr("%@ of limit", Format.percent(pct, fractionDigits: 0))
+                : tr("rest on the SSD")
         } else {
             guard let used = mem.flatMap({ ($0.activeMemoryBytes ?? 0) + ($0.cacheMemoryBytes ?? 0) }),
                   let total = machine?.unifiedMemoryBytes,

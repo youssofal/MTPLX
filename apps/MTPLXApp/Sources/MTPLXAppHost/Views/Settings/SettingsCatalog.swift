@@ -135,7 +135,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case launchOnOpen, autoRestart
     case about
     // Model
-    case computeMode, fasterDrafter, ngramTable
+    case computeMode, fasterDrafter, ngramTable, memoryLimit
     case model, contextWindow
     case modelFolders
     case downloadMirror
@@ -146,7 +146,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case schedulingMode, concurrencyCap
     case decodeBatchMax, admissionWindow, mtpCohorts
     // Memory
-    case memoryLimit, allowSwap
+    case allowSwap
     // Cache
     case ramPolicy, ramBlockPrefix, ramMaxEntries, ramTotalCap, ramPerSessionCap
     case ssdPolicy, ssdFolder, ssdMaxSize, ssdMinPrompt
@@ -181,7 +181,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .chatSystemPrompt: return .chat
         case .launchOnOpen, .autoRestart: return .startup
         case .about: return .info
-        case .computeMode, .fasterDrafter, .ngramTable: return .modelMode
+        case .computeMode, .fasterDrafter, .ngramTable, .memoryLimit: return .modelMode
         case .model, .contextWindow: return .modelIdentity
         case .modelFolders: return .modelFolders
         case .downloadMirror: return .downloads
@@ -190,7 +190,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return .advancedModel
         case .schedulingMode, .concurrencyCap: return .requests
         case .decodeBatchMax, .admissionWindow, .mtpCohorts: return .batching
-        case .memoryLimit, .allowSwap: return .memoryLimits
+        case .allowSwap: return .memoryLimits
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap: return .ramCache
         case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt: return .ssdCache
         case .clearCache: return .cacheReset
@@ -309,7 +309,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .decodeBatchMax: return tr("How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next.")
         case .admissionWindow: return tr("How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next.")
         case .mtpCohorts: return tr("A switch for a feature still in testing. In this version it changes nothing on any model; leave it off.")
-        case .memoryLimit: return tr("Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom.")
+        case .memoryLimit: return tr("The most memory this model may use. Auto takes about three quarters of this Mac's.")
         case .allowSwap: return tr("Serve contexts larger than what fits in memory. macOS pages to SSD, so speed drops sharply, but long sessions stop being refused.")
         case .ramPolicy: return tr("Target default budgets half the RAM left after the model loads; bounded uses the limits below.")
         case .ramBlockPrefix: return tr("Restore a shared prompt prefix and prefill only the changed suffix.")
@@ -377,7 +377,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .decodeBatchMax: return ["batch", "decode", "batch max"]
         case .admissionWindow: return ["batch", "wait", "ms", "admission", "window"]
         case .mtpCohorts: return ["mtp", "batch", "experimental", "cohorts"]
-        case .memoryLimit: return ["ram", "gb", "limit"]
+        case .memoryLimit: return ["ram", "gb", "limit", "ssd", "offload"]
         case .allowSwap: return ["swap", "ssd", "pager"]
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap:
             return ["ram", "sessionbank", "cache", "prefix"]
