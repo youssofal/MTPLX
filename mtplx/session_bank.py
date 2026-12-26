@@ -10415,11 +10415,32 @@ class SessionBank:
             if hold is None:
                 return False
             holds.append(hold)
-        if not holds:
+        return self._read_the_running_chat(entry, holds)
+
+    def rows_wait_with_their_chat(self, entry: SessionBankEntry, chat: Sequence[Any]) -> None:
+        """Memory is short, and the chat that writes on from ``entry`` waits
+        with its rows, ``chat``, still in its group's pages. Nobody writes
+        there now, so all that is saved of these rows reads the chat's own,
+        and leaves the pages with them: once, not a second time for the bank.
+        """
+
+        if self._entries.get(entry.token_ids) is not entry or entry.rows is None or entry.live_ref_only:
+            return
+        layers = [chat[index] for index in entry.attention_layers]
+        if all(map(_in_a_groups_pages, layers)):
+            saved = _attention_states(entry)[0]
+            self._read_the_running_chat(
+                entry, [_first_rows(own, state, int(own.offset), entry.prefix_len) for own, state in zip(layers, saved)]
+            )
+
+    def _read_the_running_chat(self, entry: SessionBankEntry, holds: list[Any | None]) -> bool:
+        """``entry`` and the older states on its buffers read ``holds``, one for each attention layer, from here on."""
+
+        if not holds or any(hold is None for hold in holds):
             return False
         old, pages = entry.rows, _tree_nbytes(holds)
         rows = HistoryRows(pages, payer=id(entry), in_pages=pages)
-        for state in [other for other in self._entries.values() if other.rows is old]:
+        for state in [other for other in list(self._entries.values()) if other.rows is old]:
             own = _attention_states(state)[0]
             theirs = holds if state is entry else [
                 _first_rows(hold, layer, entry.prefix_len, state.prefix_len) for hold, layer in zip(holds, own)
@@ -10434,14 +10455,6 @@ class SessionBank:
                 rows.nbytes += draft_nbytes
         self._charge_shared_once(entry.session_id)
         return True
-
-    def let_go_of_pages(self, entry: SessionBankEntry) -> None:
-        """Memory is short, and the chat that writes on from ``entry`` takes its
-        rows out of the group's pages. The states that read them there go, or
-        the pages would stay. The chat has everything and is saved at its end."""
-
-        for state in [other for other in self._entries.values() if other.rows is entry.rows]:
-            self._evict_entry(state, reason="memory_pressure", cancel_queued_persistence=True)
 
     @staticmethod
     def _read_rows_from(

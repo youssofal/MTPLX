@@ -41894,16 +41894,17 @@ class _Qwen4BatchedExecutionDriver:
         if park and self._memory_is_short():
             # One stream writes on alone, on what a group that splits up is priced at: the others take
             # their rows out, a layer at a time, and the pools shrink to what stays.
-            for sid in rows:
-                bank, entry, _ = self._saved_prompts.pop(sid, (None, None, None))
-                if bank is not None and (entry := entry()) is not None:
-                    bank.let_go_of_pages(entry)
+            for sid, chat in rows.items():
+                bank, entry, _ = self._saved_prompts.get(sid, (None, None, None))
+                if bank is not None and (prompt := entry()) is not None:
+                    bank.rows_wait_with_their_chat(prompt, chat)
+                    self._saved_prompts[sid] = bank, entry, False  # into the pages again when its turn comes
             for left, stays in ((group, kept), (drafts, kept_drafts)):
                 for idx in range(len(left or ())):
                     pool = stays[idx] if stays else left[idx]
                     left[idx] = None  # it holds the same buffers
                     held = list(getattr(pool, "_held", ()))
-                    bring_chats_home([chat for chat in held if not pool.writes_on(chat)], room=False)
+                    bring_chats_home([chat for chat in held if not (stays and pool.writes_on(chat))], room=False)
                     if stays and getattr(pool, "is_paged", False) and pool.shrink():
                         _release_allocator_pool()
         if not ids:

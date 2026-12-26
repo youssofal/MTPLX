@@ -536,6 +536,7 @@ def test_batched_decode_fn_isolates_ineligible_slot_without_dropping_cohort() ->
     drv._slot_single_caches = {3: [object()]}
     drv._slot_single_mtp_caches = {}
     drv._slot_mtp_position_bases = {}
+    drv._saved_prompts = {}
     drv._warmed_mtp_shapes = set()
     drv._cohort_epoch = 1
     drv.mtp_planner = MtpGroupPlanner()

@@ -13,6 +13,7 @@ import weakref
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from test_a_chat_at_rest_in_its_groups_pages import OTHER, _every_state_restores, _layers
 from test_chat_rows_held_once import Agents, _attention, _on_the_processor, _recurrent, _spells  # noqa: F401
@@ -147,16 +148,50 @@ def test_a_full_pool_leaves_the_saved_prompt_as_it_is(group):
     _every_state_restores(group.agents, group.states)
 
 
-def test_one_goes_on_alone_for_lack_of_memory_and_the_pages_of_the_others_go_back(group):
-    group.driver._keep_prompts_once()
+def _buffer(leaf):
+    return np.array(leaf, copy=False).__array_interface__["data"][0]
+
+
+@pytest.mark.parametrize("saved", ["in the pages", "in buffers of its own"])
+def test_one_goes_on_alone_for_lack_of_memory_and_the_other_waits_with_all_that_is_saved_of_it(group, saved):
+    """It takes its rows out of the pages, once, and its saved prompt and older states read them there. Nothing of it
+    is thrown away: a user who stops it while it waits and writes again would wait for its whole prompt."""
+
+    if saved == "in the pages":
+        group.driver._keep_prompts_once()
     group.write([700, 701])
     group.short = True
     group.driver._sync_active_cohort((1,))
-    pool = group.pool
+    pool, written = group.pool, group.prompt + [700, 701]
     assert pool.total_live_pages == pool.slot_num_pages[0] and not pool._held
     waiting = group.driver._slot_single_caches[2]
-    assert type(waiting[0]) is q4.QSACache
-    assert _spells([waiting[0], _recurrent(group.prompt + [700, 701])], None, group.prompt + [700, 701])
+    assert type(waiting[0]) is q4.QSACache and _spells([waiting[0], _recurrent(written)], None, written)
+    assert len(group.saved()) >= 4
+    for entry in group.saved():
+        assert [_buffer(leaf) for leaf in _layers(entry)[0].state] == [_buffer(leaf) for leaf in waiting[0].state]
+    _every_state_restores(group.agents, group.states)
+
+    # Its turn comes: into the pages again, with the saved prompt.
+    group.short = False
+    group.driver._sync_active_cohort((1, 2))
+    group.driver._keep_prompts_once()
+    group.write([702])
+    assert all(isinstance(_layers(entry)[0], q4.HeldQSACache) for entry in group.saved())
+    assert group.pool.total_live_pages == _pages(written) + _pages(OTHER) + 1
+    _every_state_restores(group.agents, group.states)
+
+
+def test_the_pages_go_back_when_nobody_writes_on(group):
+    """One of two was stopped for lack of memory, or makes way for the other."""
+
+    group.driver._keep_prompts_once()
+    group.write([700, 701])
+    pools = [weakref.ref(layer) for layer in (group.driver._active_cache[0], *group.driver._active_mtp_cache)]
+    group.short = True
+    group.driver._retain_cohort((), park=True)
+    gc.collect()
+    assert [pool() for pool in pools] == [None, None]
+    _every_state_restores(group.agents, group.states)
 
 
 @pytest.mark.parametrize("prompt_tokens", [1024, 1025, 1026, 1027, 1028, 1279])
