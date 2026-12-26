@@ -218,7 +218,7 @@ def test_a_request_the_guard_moved_off_the_table_drafts_from_the_full_head(tmp_p
     reads the head the model's own step reads, whichever of the two it met first, and stays compiled on both."""
     import numpy as np
     from mtplx import compact_vocab_guard, qwen4_draft_device_chain as sampling
-    from mtplx.draft_lm_head import _make_requantized_head
+    from mtplx.draft_lm_head import _make_embedding_as_linear_head
     from mtplx.kernels import proposal_chain
     from mtplx.sampling import SamplerConfig
 
@@ -229,9 +229,9 @@ def test_a_request_the_guard_moved_off_the_table_drafts_from_the_full_head(tmp_p
     table, rt = make_runtime(tmp_path, mx.float16)
     source = nn.Embedding(256, 256) if tied else nn.Linear(256, 256, bias=False)
     source.set_dtype(mx.float16)
-    if tied:
-        full, _ = _make_requantized_head(nn.QuantizedEmbedding.from_embedding(source, group_size=64, bits=4),
-                                         bits=4, group_size=64, mode="affine")
+    if tied:  # as the 4B's install does it
+        full, _ = _make_embedding_as_linear_head(nn.QuantizedEmbedding.from_embedding(source, group_size=64, bits=4),
+                                                 bits=4, group_size=64, mode="affine")
     else:
         full = nn.QuantizedLinear.from_linear(source, group_size=64, bits=4)
     rt.model.language_model._mtplx_frspec_saved_head = full
