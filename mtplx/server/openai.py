@@ -58258,8 +58258,21 @@ def _run_generation(state: ServerState, prompt_ids: list[int], **kwargs: Any) ->
     driven here, by an owner-thread caller that cannot wait for the hub) has its rounds run here, alone."""
 
     steps = _run_generation_steps(state, prompt_ids, **kwargs)
-    if not (kwargs.get("request_observability") or {}).get("warmup"):
-        return _drive_generation_steps(state, steps)
+    observability = kwargs.get("request_observability") or {}
+    if not observability.get("warmup"):
+        try:
+            return _drive_generation_steps(state, steps)
+        except _StreamCancelled as cut_off:
+            # Its client left, or a stop word came: Claude Code ends every safety check at
+            # "</block>". The end of an answer, which gives the pool back, was never reached,
+            # and the next turn waited until macOS had taken the pages: 131 ms in the middle
+            # instead of 26 (41 checks, 25 December 2026). The traceback goes first: it holds
+            # the answer's frames, and with them their memory.
+            cut_off.__traceback__ = None
+            _auto_clear_mlx_cache_after_completed_request(
+                state, session_id=kwargs.get("session_id"), request_observability=observability
+            )
+            raise
     from mtplx.engine.sites import rehearsed
 
     with rehearsed():
