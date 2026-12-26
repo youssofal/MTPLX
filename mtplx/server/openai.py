@@ -28669,6 +28669,8 @@ _PREFILL_GROWTH_OVER_PRICE_BYTES = 2 * 1024**3
 _RELEASE_SETTLE_MAX_S = 0.25
 _RELEASE_SETTLE_POLL_S = 0.01
 _RELEASE_SETTLE_SLACK_BYTES = 128 * 1024**2
+# What a pool's old layers may add up to before the next one waits until macOS has counted them.
+_UNCOUNTED_BYTES = 1 << 30
 
 
 def _footprint_overhang_now() -> int | None:
@@ -28712,11 +28714,17 @@ def _release_allocator_pool() -> dict[str, Any]:
     )
     before = phys_footprint_bytes() if pool else None
     _mx.clear_cache()
-    receipt: dict[str, Any] = {"pool_bytes": pool}
-    if not pool or not before:
+    return {"pool_bytes": pool, **_wait_until_gone(before, pool)}
+
+
+def _wait_until_gone(before: int | None, freed: int) -> dict[str, Any]:
+    """Wait until ``freed`` bytes have left a footprint that was ``before``. Returns the wait."""
+
+    receipt: dict[str, Any] = {}
+    if not freed or not before:
         return receipt
     started = time.monotonic()
-    line = int(before) - pool + _RELEASE_SETTLE_SLACK_BYTES
+    line = int(before) - int(freed) + _RELEASE_SETTLE_SLACK_BYTES
     try:
         while True:
             now = phys_footprint_bytes()
@@ -38292,8 +38300,13 @@ class _Qwen4BatchedExecutionDriver:
     _homes: tuple[Callable[[], Any], ...] = ()
     #: Pages nobody uses wait this long for the next agent before they go back to the Mac.
     SPARE_PAGES_WAIT_S = 2.0
+    #: What a layer has to win before it is moved because memory is short: this, or a sixteenth of it.
+    WORTH_A_MOVE_BYTES = 24 << 20
     _spare_since: float | None = None
     _pages_asked: bool = False  # the store dropped chats because memory is short
+    _asked_at: float = float("-inf")
+    #: For so long after that no pool grows for agents whose prompts are not read yet.
+    MEMORY_IS_SHORT_S = 10.0
 
     # The streams that write plainly while the others draft: (cache, draft bank, ids).
     _beside: tuple[Any, Any, tuple[int, ...]] = (None, None, ())
@@ -39398,11 +39411,25 @@ class _Qwen4BatchedExecutionDriver:
 
     def compact_active_paged_pool(self) -> int:
         """Give the free pages of every pool back, layer by layer. Returns the bytes freed."""
-        freed = 0
-        for pool in self._pools():
-            if gone := pool.shrink():
-                freed += gone
-                _release_allocator_pool()  # the old layer goes before the next one is copied
+        return self._shrink_in_turn([pool for pool in self._pools() if pool.spare_pages()])
+
+    def _shrink_in_turn(self, pools: Sequence[Any], *, tight: bool = False) -> int:
+        """Shrink ``pools`` and return the bytes that frees. Each old layer goes before the next one is copied. macOS
+        counts it as free a tenth of a second later, whatever its size: waited for once a GB, not once a layer, which
+        kept a prompt that was being read waiting for two seconds."""
+        import mlx.core as mx
+
+        if not pools:
+            return 0
+        _release_allocator_pool()
+        before, freed, uncounted = phys_footprint_bytes(), 0, 0
+        for pool in pools:
+            uncounted += int(pool.nbytes)
+            freed += pool.shrink(tight=tight)
+            mx.clear_cache()
+            if uncounted >= _UNCOUNTED_BYTES or pool is pools[-1]:
+                _wait_until_gone(before, freed)
+                uncounted = 0
         return freed
 
     def spare_page_bytes(self) -> int:
@@ -39411,11 +39438,11 @@ class _Qwen4BatchedExecutionDriver:
 
     def ask_pages_back(self) -> None:
         """The store dropped a chat because memory is short, and it may have lived in a pool."""
-        self._pages_asked = True
+        self._pages_asked, self._asked_at = True, time.monotonic()
 
     def give_pages_back(self) -> None:
         """What was asked for goes back now, or a first part of it now and the rest between the next rounds."""
-        self._pages_asked = True
+        self.ask_pages_back()
         scheduler = getattr(self.state, "model_scheduler", None)
         if scheduler is None or scheduler.is_owner_thread():
             self._trim_pools()
@@ -39439,21 +39466,26 @@ class _Qwen4BatchedExecutionDriver:
                     if getattr(pool, "is_paged", False):
                         pool._awaited = pages
             spare = [pool for pool in self._pools() if pool.spare_pages(tight=asked)]
-            if not asked:
+            if asked:
+                # A layer that moves is copied whole. For next to nothing it stays, and goes with the next chat that leaves.
+                spare = [p for p in spare if p.spare_nbytes(tight=True) >= min(p.nbytes // 16, self.WORTH_A_MOVE_BYTES)]
+            else:
                 # Somebody whose prompt is not read yet will want pages, and a pool that is half in use is no waste.
                 spare = [p for p in spare if 2 * p.compacted_pool_cap <= p.pool_cap and len(self._let_in()) <= writing]
             now = time.monotonic()
             self._spare_since = (self._spare_since or now) if spare else None
             if spare and not (asked or idle or now - self._spare_since >= self.SPARE_PAGES_WAIT_S):
                 return
+            if asked and not writing:
+                self._shrink_in_turn(spare, tight=True)
+                spare = []
             moved = 0
             for pool in spare:
                 if writing and moved >= _REGROUP_IN_FLIGHT_BYTES:
                     return
                 pool.shrink(tight=asked)
                 if asked:
-                    # The old layer goes before the next one is copied. Nobody who writes waits for the Mac to count it.
-                    mx.clear_cache() if writing else _release_allocator_pool()
+                    mx.clear_cache()  # the old layer goes. Nobody who writes waits for the Mac to count it.
                 moved += int(pool.nbytes)
             self._pages_asked = False
         finally:
@@ -42341,6 +42373,8 @@ class _Qwen4BatchedExecutionDriver:
         early = self._pages_early()
         group, beside, drafts = capacity.pool_needs(slots)
         here, theirs = (beside, 0) if self._on_beside else (group, drafts)
+        if time.monotonic() - self._asked_at < self.MEMORY_IS_SHORT_S:
+            here = theirs = 0  # they would be taken back at once: only what it needs now
         return {"pages_ahead": here, "pages_early": early}, {"pages_ahead": theirs, "pages_early": early}
 
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:

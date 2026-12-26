@@ -2601,14 +2601,13 @@ def test_r2_p1_multilayer_paged_compaction_releases_each_old_layer_immediately()
         with (
             patch.object(openai_mod, "_mlx_memory_stats_live", side_effect=_live_stats),
             patch.object(openai_mod, "_read_system_memory", return_value=mem),
-            patch.object(openai_mod, "_release_allocator_pool", side_effect=_record_trim),
+            patch.object(openai_mod, "_release_allocator_pool", return_value=None),
+            patch.object(mx, "clear_cache", side_effect=_record_trim),
         ):
             drv.growth_fits(proj, new_slot)
 
-        assert len(trims) == 11
-        assert trims[0] == (0, 10, 0)
-        for step_i in range(1, 11):
-            done, alive, extra = trims[step_i]
+        assert len(trims) == 10
+        for step_i, (done, alive, extra) in enumerate(trims, 1):
             assert done == step_i
             assert alive == 10 - step_i
             assert extra == -step_i * pool.reclaimable_compact_nbytes
