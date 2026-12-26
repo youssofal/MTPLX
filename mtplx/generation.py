@@ -24294,7 +24294,7 @@ def generate_mtpk(
     _copy_lane = None
     _others_s = 0.0  # what the turns of other chats took between this answer's rounds
     if (_copies_captured or _copies_batched) and copied_text.enabled() and not _penalties_active:
-        _streamed = getattr(getattr(rt, "model", None), "expert_stream", None)
+        _streamed = getattr(rt.model, "expert_stream", None)
         _copy_ladder = copied_rounds.ladder(
             "nano" if _nemochonk_verify else "flash" if _copies_batched else "routed" if routed_verify else "dense",
             speculative_depth + 1,
