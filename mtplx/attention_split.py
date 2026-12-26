@@ -33,10 +33,14 @@ _PREFILL_ATTENTION_NAX_MIN_ROWS = 256
 
 # macOS interactive GPU watchdog budgets (query_rows * kv_len) for eager
 # full-attention prefill on non-NAX Apple Silicon (#422). M1/M2 matches the
-# proven 4M budget used in the Inkling watchdog split; M3 gets 16M so only
-# long-context prefills/restored suffixes split. M4/M5+ stay single-launch (0).
+# proven 4M budget used in the Inkling watchdog split; M3 and M4 get 16M so only
+# long-context prefills/restored suffixes split. The M3 needs it for its time
+# limit, the M4 for its memory: without tensor units MLX writes the score of every
+# new token against every earlier one for a 256-wide head. For 16 heads, 2,048 rows
+# and 32,771 keys that call peaked at 2.2 GB, its slices at 0.6, and no memory bill
+# counts it. M5+ has a fused kernel without such a table and stays single-launch (0).
 _PREFILL_WATCHDOG_BUDGET_M1_M2 = 4 * 1024 * 1024
-_PREFILL_WATCHDOG_BUDGET_M3 = 16 * 1024 * 1024
+_PREFILL_WATCHDOG_BUDGET_M3_M4 = 16 * 1024 * 1024
 
 
 def _gpu_generation() -> int:
@@ -54,7 +58,7 @@ def _gpu_generation() -> int:
 def _prefill_watchdog_work_budget() -> int:
     """Max ``q_len * kv_len`` per synchronous SDPA Metal command buffer during eager prefill.
 
-    Returns 0 when disabled (M4/M5+ or explicit ``MTPLX_PREFILL_SDPA_WATCHDOG_SPLIT=0``).
+    Returns 0 when disabled (M5+ or explicit ``MTPLX_PREFILL_SDPA_WATCHDOG_SPLIT=0``).
     """
     raw = os.environ.get("MTPLX_PREFILL_SDPA_WATCHDOG_SPLIT")
     if raw is not None and raw.strip():
@@ -70,8 +74,8 @@ def _prefill_watchdog_work_budget() -> int:
     gen = _gpu_generation()
     if 0 < gen <= 14:
         return _PREFILL_WATCHDOG_BUDGET_M1_M2
-    if gen == 15:
-        return _PREFILL_WATCHDOG_BUDGET_M3
+    if gen in (15, 16):
+        return _PREFILL_WATCHDOG_BUDGET_M3_M4
     return 0
 
 
@@ -793,6 +797,10 @@ def split_sdpa_mask(
     return mask[..., query_start:query_end, :key_end]
 
 
+#: Keys MLX's product of scores and values takes at a time without tensor units.
+_KEY_STEP = 16
+
+
 def split_sdpa_output(
     *,
     queries: mx.array,
@@ -831,8 +839,18 @@ def split_sdpa_output(
         )
 
     outputs: list[mx.array] = []
-    for start in range(0, q_len, chunk):
-        end = min(start + chunk, q_len)
+    end = 0
+    while end < q_len:
+        start, end = end, end + chunk
+        if chunk >= 8 * _KEY_STEP:
+            # MLX adds a row's keys in steps of 16 and starts with what is left over. A slice whose keys end on a
+            # step adds them in the order of the single call, so past 4,096 keys, where its softmax is one kernel,
+            # every row gets the bits of the single call. A few last rows go with the slice before them: up to
+            # eight would take yet another kernel.
+            end -= (int(cached_prefix_len) + end) % _KEY_STEP
+            if q_len - end < _KEY_STEP:
+                end = q_len
+        end = min(end, q_len)
         key_end = min(kv_total, int(cached_prefix_len) + end)
         sliced_keys = _slice_kv_prefix(keys, key_end)
         sliced_values = _slice_kv_prefix(values, key_end)

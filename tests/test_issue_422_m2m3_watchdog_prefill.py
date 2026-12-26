@@ -36,8 +36,8 @@ def _clean_env(monkeypatch):
     [
         ("applegpu_g13s", attn_split._PREFILL_WATCHDOG_BUDGET_M1_M2),
         ("applegpu_g14s", attn_split._PREFILL_WATCHDOG_BUDGET_M1_M2),
-        ("applegpu_g15s", attn_split._PREFILL_WATCHDOG_BUDGET_M3),
-        ("applegpu_g16s", 0),
+        ("applegpu_g15s", attn_split._PREFILL_WATCHDOG_BUDGET_M3_M4),
+        ("applegpu_g16s", attn_split._PREFILL_WATCHDOG_BUDGET_M3_M4),
         ("applegpu_g17s", 0),
         ("", 0),
     ],
@@ -104,6 +104,28 @@ def test_watchdog_split_sdpa_matches_stock_and_syncs_each_slice(
     assert got.shape == ref.shape and got.dtype == ref.dtype
     max_diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
     assert max_diff <= 1e-2
+
+
+@pytest.mark.skipif(
+    nax_detect.nax_available() or not mx.metal.is_available(),
+    reason="with tensor units MLX has one kernel for the whole call (start the process as an older Mac)",
+)
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("keys, rows", [(9_003, 2048), (16_384, 2048), (20_011, 1500)])
+def test_the_slices_of_an_m3_or_m4_give_the_bits_of_the_single_call(dtype, keys, rows):
+    """At the 9B's widths, for histories that end anywhere."""
+
+    a, b, c = mx.random.split(mx.random.key(keys), 3)
+    q = mx.random.normal((1, 16, rows, 256), key=a).astype(dtype)
+    k, v = (mx.random.normal((1, 4, keys, 256), key=key).astype(dtype) for key in (b, c))
+    chunk = attn_split._PREFILL_WATCHDOG_BUDGET_M3_M4 // keys
+    assert chunk < rows
+    got = attn_split.split_sdpa_output(
+        queries=q, keys=k, values=v, scale=1 / 16, mask="causal", cache=None,
+        chunk_size=chunk, cached_prefix_len=keys - rows, sync_eval_chunks=True,
+    )  # fmt: skip
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=1 / 16, mask="causal")
+    assert mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
 
 
 def _widths(spans):
