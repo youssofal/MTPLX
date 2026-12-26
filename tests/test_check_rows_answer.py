@@ -202,7 +202,7 @@ def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypat
     assert len(first.extra["verify_width_counts"]) == 1 and outside(first) <= 8, (first.extra["verify_width_counts"], outside(first))
     with rehearsing() as trial:
         walk = trial.start((8, 4, 2))
-        _answer(chat, warm, 1500, walk=walk)
+        _answer(chat, warm, 150, walk=walk)  # as many words as the answers, so the same memory
     assert walk.proved, (walk.left, walk.unproved)
     again = _answer(chat, warm, 150, seed_explicit=False)
     assert len(again.extra["verify_width_counts"]) > 1 and outside(again) == 0, (again.extra["verify_width_counts"], outside(again))
