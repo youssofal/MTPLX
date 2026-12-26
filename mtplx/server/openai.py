@@ -60645,6 +60645,13 @@ def _idle_generation(
     """An answer nobody asked for: it ends when a request arrives and is stored nowhere."""
 
     temperature, top_p, top_k = sampler or (state.args.temperature, state.args.top_p, state.args.top_k)
+    rehearsal, stop = _rehearsal.active(), _ForegroundYield(state)
+
+    def wrote(words: list[int]) -> None:
+        rehearsal.wrote(words)
+        if rehearsal.walk is None:  # the plain loop looks at no stop flag: a client's stream ends it from here, too
+            _raise_if_stream_cancelled(stop, "the idle server gives way")
+
     return _run_generation(
         state,
         prompt_ids,
@@ -60654,8 +60661,8 @@ def _idle_generation(
         top_k=top_k,
         seed=int(seed),
         request_observability={"warmup": True, "warmup_background": True},
-        cancel_event=_ForegroundYield(state),
-        token_callback=getattr(_rehearsal.active(), "wrote", None),
+        cancel_event=stop,
+        token_callback=wrote if rehearsal is not None else None,
         prefill_chunk_tokens=chunk,
         vision_splice=vision_splice,
     )
@@ -60686,6 +60693,7 @@ class _BackgroundWarmup:
     #: Copied words in one answer that tell a chat which writes files back.
     MANY_COPIED = 100
     NO_ROOM = "the Mac has no room for a chat of this size now"
+    NO_DRAFTS = "nothing drafts here now"
 
     def __init__(
         self,
@@ -61049,7 +61057,8 @@ class _BackgroundWarmup:
                 return
         of = lambda s: (s["rows"], *s.get("bank", ()))  # noqa: E731
         known, wide = ({of(s) for s in self.steps if s["kind"] == kind and s.get("sampler") == own and s.get("wide", False) == many
-                        and s.get("error") != self.NO_ROOM and s.get("asked", asked) == asked} for many in (False, True))
+                        and s.get("error") not in (self.NO_ROOM, self.NO_DRAFTS) and s.get("asked", asked) == asked}
+                       for many in (False, True))
         banks = [(rows,) for rows in sizes]
         if kind == "picture" or (own and not own[0]):  # after the first one, those the next answer of its kind may need
             banks += [of(s) for s in self.steps if s["kind"] == "rehearsal" and "sampler" not in s]
@@ -61082,6 +61091,9 @@ class _BackgroundWarmup:
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
             return bool(lane.run(self.state, stop.is_set))
+        if _effective_generation_mode(self.state) == "ar":  # a slider switched drafting off since the plan was made
+            step["error"] = self.NO_DRAFTS
+            return False
         rows, splice = int(step["rows"]), None
         if not _rehearsal_steps(self.state, [rows]):  # the plan is as old as the start
             step["error"] = self.NO_ROOM
@@ -61103,10 +61115,16 @@ class _BackgroundWarmup:
             )
         context, reserve, past = step.get("bank") or _rehearsal_chat(self.state, rows)
         with _rehearsal.rehearsing(context, reserve=reserve, past=past, wide=step.get("wide", False)) as rehearsal:
-            generated = _idle_generation(
-                self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice,
-                sampler=step.get("sampler"),
-            )
+            try:
+                generated = _idle_generation(
+                    self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice,
+                    sampler=step.get("sampler"),
+                )
+            except _StreamCancelled:
+                if not rehearsal.is_set():
+                    raise  # a request came: the rest waits for the next pause
+                step["error"] = self.NO_DRAFTS
+                return False
         if rows > 32768:  # gigabytes the next message has no use for
             _release_allocator_pool()
         stats = generated.get("stats") or {}

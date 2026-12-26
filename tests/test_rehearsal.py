@@ -1253,3 +1253,80 @@ def test_a_prompt_step_without_tensor_units_counts_what_ran(monkeypatch):
             mx.zeros((1, 32, 8192), mx.bfloat16), mx.zeros((1, 3, 8192), mx.bfloat16), mx.zeros((8192, 4), mx.bfloat16), 1.0)
     assert (coverage.native_steps, coverage.total_steps) == (1, 2)
     assert coverage.routes["custom_kernel_chunks"]["gdn_prefill_prework"] == 1
+
+
+def _plain_loop(state, prompt_ids, *, cancel_event, token_callback, **_):
+    """What an answer without drafts does: it writes until it is through and looks at no stop flag."""
+
+    for written in range(10_000):
+        token_callback([1])
+        state.each_word()
+    raise AssertionError("nobody ended it")
+
+
+@pytest.mark.parametrize("ends, words, state_after", [("a request", 3, "ok"), ("its time", 5, "incomplete")])
+def test_a_rehearsal_in_the_plain_loop_ends_for_a_request_and_by_its_time(monkeypatch, ends, words, state_after):
+    """Six people waited 55 seconds for one that wrote 6,431 words: drafting had been switched off, the plain loop has no
+    rounds to prove, and only the rounds looked at the stop flag."""
+
+    clock, calls = [100.0], []
+    monkeypatch.setattr(rehearsal, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048,)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    scheduler = FakeScheduler()
+    state = make_state(scheduler)
+    written = []
+
+    def each_word():
+        written.append(1)
+        clock[0] += 1.1
+        if ends == "a request" and len(written) == words:
+            state._http_active_generation_requests = 1
+
+    def generate(state, prompt_ids, **kwargs):
+        calls.append(1)
+        if ends == "a request" and len(calls) == 2:  # the next pause
+            rehearsal.active().walk = SimpleNamespace(proved=True)
+            return {"stats": {}}
+        try:
+            return _plain_loop(state, prompt_ids, **kwargs)
+        finally:
+            state._http_active_generation_requests = 0
+
+    state.each_word = each_word
+    monkeypatch.setattr(server, "_run_generation", generate)
+    status = {}
+    server._BackgroundWarmup(state, status, [1]).submit(0)
+    scheduler.drain()
+    step = status["background"]["steps"][0]
+    assert len(written) == words and step["state"] == state_after
+    assert (len(calls), step.get("error")) == ((2, None) if ends == "a request" else (1, server._BackgroundWarmup.NO_DRAFTS))
+
+
+def test_nothing_is_rehearsed_while_drafting_is_off_and_its_sizes_are_when_it_comes_back(monkeypatch):
+    """The app's depth slider switches it off and on while the server runs."""
+
+    ran = []
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: (tokens // 4096 + 1) * 4096, (4096, 8192)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        ran.append(rehearsal.active().context // 4096 * 4096 + 4096)
+        rehearsal.active().walk, rehearsal.active().held = SimpleNamespace(proved=True), rehearsal.active().context
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    state = make_state(scheduler, generation_mode="ar")
+    warming = server._BackgroundWarmup(state, {}, [1])
+    warming.submit(0)
+    warming.follow(3000)
+    scheduler.drain()
+    assert ran == [] and {s["error"] for s in warming.steps} == {warming.NO_DRAFTS}
+    state.args.generation_mode = "mtp"
+    for _ in range(2):
+        warming.follow(3000)
+        scheduler.drain()
+    assert ran == [4096, 8192]
