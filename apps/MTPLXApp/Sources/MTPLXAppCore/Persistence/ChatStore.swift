@@ -249,15 +249,20 @@ public enum ChatStore {
         )
     }
 
-    /// SQLite leaves the text of a deleted chat readable in its write-ahead log and in the pages
-    /// it frees (#802). This gives those pages back and empties the log, beside the open store:
-    /// 15 ms for a store of 110 MB, where rewriting the whole store took 1.6 s.
+    /// SQLite leaves the text of a deleted chat readable in its write-ahead log, in the pages it frees
+    /// and now and then, as a copy of a short text, in a page it keeps (#802). A store under 32 MB is
+    /// written anew beside the open one, half a second at most. A larger one gives the freed pages
+    /// back: 15 ms at 110 MB, where writing it anew took 1.6 s. Then the log is emptied.
     static func eraseDeletedText(at storeURL: URL) {
         var store: OpaquePointer?
         defer { sqlite3_close_v2(store) }
         guard sqlite3_open_v2(storeURL.path, &store, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else { return }
         sqlite3_busy_timeout(store, 5_000)
-        sqlite3_exec(store, "PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: storeURL.path))?[.size] as? Int ?? .max
+        if bytes >= 32 << 20 || sqlite3_exec(store, "VACUUM;", nil, nil, nil) != SQLITE_OK {
+            sqlite3_exec(store, "PRAGMA incremental_vacuum;", nil, nil, nil)
+        }
+        sqlite3_exec(store, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil)
     }
 
     /// In-memory container for tests, previews, and the last-resort
