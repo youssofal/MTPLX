@@ -39014,8 +39014,9 @@ class _Qwen4BatchedExecutionDriver:
                 accepted = as_token_tuple(getattr(session, "committed_token_ids", ()) or ())
                 if len(accepted) > n and accepted[:n] == tuple(keys):
                     retry = self._ram_restore_plan(bank, slot, accepted, near_prefix=False)
-                    if retry is None or tuple(getattr(retry.get("source"), "token_ids", ()) or ()) == accepted:
-                        donor_keys.add(accepted)
+                    kept = accepted if retry is None else as_token_tuple(getattr(retry.get("source"), "token_ids", ()) or ())
+                    if kept in (accepted, accepted[:-1]):  # the last token may still be unread
+                        donor_keys.add(kept)
         # AR exact boundary retry donor.
         find_ar = getattr(bank, "exact_boundary_ram_candidate", None)
         if (
@@ -41130,7 +41131,8 @@ class _Qwen4BatchedExecutionDriver:
             accepted, near_prefix=False, model_path=str(rt.model_path), mtp_enabled=rt.mtp_enabled,
             require_mtp_history=False, **lookup_identity,
         )["source"]
-        if entry is None or entry.token_ids != accepted or not _has_valid_boundary_logits(entry, n):
+        # The last token of an answer may still be unread in its entry.
+        if entry is None or entry.token_ids not in (accepted, accepted[:-1]) or not _has_valid_boundary_logits(entry, n):
             return None
         anchor = _recurrent_boundary_record(entry, n)
         if anchor is None or int(anchor[0]) != n:
@@ -52071,8 +52073,10 @@ def _generation_final_bank_values(
                 None,
             ),
         }
+    # What the kept rows cover. Tokens at the end that no round has read are the next turn's to read.
+    covered = len(final_token_ids) - int(getattr(final_state, "unread_tail_tokens", 0) or 0)
     values = {
-        "token_ids": [int(token) for token in final_token_ids],
+        "token_ids": [int(token) for token in final_token_ids[:covered]],
         "cache": final_state.final_trunk_cache,
         "logits": final_state.final_logits,
         "hidden": final_state.final_hidden,
@@ -52677,9 +52681,6 @@ def _store_generation_final_history_snapshot(
     bank_token_ids = (
         prompt_boundary_ids if prompt_boundary_ids is not None else (compatibility.get("token_ids") or effective_prompt_ids)
     )
-    unread_tail = int(getattr(final_state, "unread_tail_tokens", 0) or 0)
-    if unread_tail and prompt_boundary_ids is None and not compatibility.get("use_prompt_boundary"):
-        bank_token_ids = bank_token_ids[:-unread_tail]  # what the saved rows cover; the next turn reads the rest
     finish_reply = (
         getattr(final_state, "finish_inkling_reply", None)
         if _bank_backend_id(state) == "inkling2_loop" else None
@@ -71059,7 +71060,8 @@ def create_app(state: ServerState) -> FastAPI:
                     prompt_vision_splice=vision_splice,
                     thinking_enabled=thinking_enabled,
                 )
-            if kept is not None and banked_tokens == len(kept["token_ids"]):
+            unread = getattr(generated.get("_final_state"), "unread_tail_tokens", 0) or 0
+            if kept is not None and banked_tokens in (len(kept["token_ids"]), len(kept["token_ids"]) - unread):
                 # The generation already banked the state that wrote this
                 # answer under what it wrote (and the session committed it):
                 # a background re-read of the guessed history would be a

@@ -4450,24 +4450,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
 
         return last_row, prompt_taps
 
-    def demote_final_cache(
-        self,
-        *,
-        last_token: int | None = None,
-        pre_stop_out: dict[str, Any] | None = None,
-    ) -> tuple[list[Any], mx.array | None, mx.array | None]:
-        """Flush deferred commits, demote fixed banks to stock caches, and advance ``last_token``.
+    def demote_final_cache(self) -> list[Any]:
+        """Flush deferred commits and demote fixed banks to stock caches, ready for ``session_bank``.
 
-        When ``pre_stop_out`` is supplied alongside ``last_token`` (terminal-stop
-        path only), snapshots ONLY the fixed-size untrimmable (recurrent/PLE)
-        layers right BEFORE forwarding ``last_token`` (zero full-history KV
-        copy), so callers stripping a trailing stop token (such as reasoning
-        completion repair) can rewind cleanly by 1 token without leaving
-        recurrent state 1 token ahead.
-
-        Returns ``(demoted_cache, final_logits_2d, last_tap_2d)`` ready for
-        ``session_bank`` storage on subsequent multi-turn requests.
-        """
+        The cache then holds every token but the last one of the answer, which no round has
+        read: the next turn reads it with the rest of its prompt."""
 
         from ..one_copy import one_copy_runtime
 
@@ -4496,80 +4483,8 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         # identity stays intact for one-copy lease handoff (boundary_logits
         # inheritance) and a mid-loop error never mixes adapters with stock entries.
         self.cache[:] = converted
-        demoted = self.cache
         progress_heartbeat.tick()
-
-        if last_token is not None and pre_stop_out is not None:
-            from ..cache_state import snapshot_untrimmable_cache
-            from ..generation import (
-                _cache_has_recurrent_entries,
-                _physical_trimmable_cache_offset,
-            )
-            from ..session_bank import _collect_mlx_arrays
-
-            pre_offsets_ok, pre_phys_offset = _physical_trimmable_cache_offset(demoted)
-            pre_has_recurrent = _cache_has_recurrent_entries(demoted)
-            pre_rec_snap = None
-            if pre_has_recurrent:
-                pre_rec_snap = snapshot_untrimmable_cache(demoted)
-                rec_leaves: list[mx.array] = []
-                _collect_mlx_arrays(pre_rec_snap.states, rec_leaves)
-                if rec_leaves:
-                    mx.eval(*rec_leaves)
-            pre_stop_out["length"] = int(self.length)
-            pre_stop_out["stop_token_id"] = int(last_token)
-            pre_stop_out["offsets_consistent"] = bool(pre_offsets_ok)
-            pre_stop_out["physical_offset"] = (
-                int(pre_phys_offset)
-                if pre_offsets_ok and pre_phys_offset is not None
-                else (int(self.length) if pre_offsets_ok else None)
-            )
-            pre_stop_out["has_recurrent"] = bool(pre_has_recurrent)
-            pre_stop_out["recurrent_snapshot"] = pre_rec_snap
-
-        final_logits: mx.array | None = None
-        last_tap: mx.array | None = None
-        if last_token is not None:
-            taps_dict: dict[Any, Any] | None = (
-                {**dict.fromkeys(self.tap_layers), "_reduced": True}
-                if self.tap_layers
-                else None
-            )
-            with (
-                attention_phase("ar_decode"),
-                self._vision_scope_factory(),
-                _smode_scope(self.smode_session, "tiered_rot_kv_attention_scope"),
-            ):
-                _tap_mode = getattr(self, "tap_mode", None)
-                logits = _forward_prefill_chunk(
-                    self.text_model,
-                    mx.array([[int(last_token)]], dtype=mx.int32),
-                    demoted,
-                    input_embeddings=None,
-                    emit_logits=True,
-                    logits_keep=1,
-                    taps=taps_dict,
-                    **({"tap_mode": _tap_mode} if _tap_mode is not None else {}),
-                )
-            final_logits = logits[:, -1, :] if logits.ndim == 3 else logits
-            if taps_dict:
-                tap_parts = [
-                    self._tap_rows(taps_dict[layer_idx], layer_idx)[0]
-                    for layer_idx in self.tap_layers
-                ]
-                last_tap = mx.concatenate(tap_parts, axis=-1)
-            cache_states = [
-                entry.state for entry in demoted if hasattr(entry, "state")
-            ]
-            mx.eval(
-                cache_states,
-                final_logits,
-                *([last_tap] if last_tap is not None else []),
-            )
-            progress_heartbeat.tick()
-            self._advance_ple_host_hist([int(last_token)])
-            self.length += 1
-        return demoted, final_logits, last_tap
+        return self.cache
 
     def _build_qsa_capacity_plan(
         self, context_len: int, reserve_tokens: int
@@ -8282,156 +8197,6 @@ def pack_block_draft_ring_snapshot(
     return snap
 
 
-def _capture_ring_pre_stop_evicted_row(
-    ring: Any,
-    pre_stop_len: int,
-    *,
-    max_rows: int = BLOCK_DRAFT_RING_MAX_PERSIST_ROWS,
-) -> dict[str, Any] | None:
-    """Capture ONLY the single oldest row that observing a terminal stop token would evict.
-
-    Returns ``None`` when observing 1 more row cannot shift the persisted window
-    start (zero work on short prompts). When the ring window is full, copies a
-    single ``[1, num_kv_heads, 1, head_dim]`` slice per drafter layer (~16 KiB)
-    so :func:`derive_pre_stop_ring_snapshot` can reconstruct the exact pre-stop
-    ring without packing two full rings on ordinary turns.
-    """
-    if ring is None or int(pre_stop_len) <= 0:
-        return None
-    keys = getattr(ring, "keys", None)
-    values = getattr(ring, "values", None)
-    if (
-        not isinstance(keys, (list, tuple))
-        or not isinstance(values, (list, tuple))
-        or not keys
-        or len(keys) != len(values)
-    ):
-        return None
-    if any(not isinstance(k, mx.array) or k.ndim != 4 for k in keys) or any(
-        not isinstance(v, mx.array) or v.ndim != 4 for v in values
-    ):
-        return None
-    try:
-        start = int(getattr(ring, "start", 0))
-        end = int(getattr(ring, "end", 0))
-    except (TypeError, ValueError):
-        return None
-    if end != int(pre_stop_len) or end <= start:
-        return None
-    cap = int(keys[0].shape[2])
-    if cap <= 0:
-        return None
-    raw_win = getattr(ring, "window", None)
-    win = int(raw_win) if raw_win is not None and int(raw_win) > 0 else int(max_rows)
-    persist_cap = min(cap, max(1, min(win, int(max_rows))))
-    held = end - start
-    if held < persist_cap:
-        return None
-    evicted_pos = end - persist_cap
-    if evicted_pos < start or evicted_pos >= end:
-        return None
-    circular = bool(
-        hasattr(ring, "capacity") and int(getattr(ring, "capacity", 0) or 0) == cap
-    )
-    evicted_keys = [
-        _ring_slice_logical(k, evicted_pos, evicted_pos + 1, circular=circular)
-        for k in keys
-    ]
-    evicted_values = [
-        _ring_slice_logical(v, evicted_pos, evicted_pos + 1, circular=circular)
-        for v in values
-    ]
-    mx.eval(*evicted_keys, *evicted_values)
-    return {
-        "position": int(evicted_pos),
-        "keys": evicted_keys,
-        "values": evicted_values,
-    }
-
-
-def derive_pre_stop_ring_snapshot(
-    final_ring_snap: Mapping[str, Any] | None,
-    *,
-    pre_stop_len: int,
-    evicted_oldest: Mapping[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Derive a packed ring snapshot ending cleanly at ``pre_stop_len`` from ``final_ring_snap``.
-
-    Removes the trailing stop-token row (position ``pre_stop_len``) and, when
-    ``evicted_oldest`` carries the single row displaced at ``start - 1``,
-    prepends it so the resulting snapshot is bit-identical to packing the ring
-    before the terminal stop token was observed.
-    """
-    target_end = int(pre_stop_len)
-    if target_end <= 0 or not isinstance(final_ring_snap, Mapping):
-        return None
-    if int(final_ring_snap.get("version") or 0) != 1:
-        return None
-    try:
-        orig_start = int(final_ring_snap["start"])
-        orig_end = int(final_ring_snap["end"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    keys = final_ring_snap.get("keys")
-    values = final_ring_snap.get("values")
-    if (
-        not isinstance(keys, (list, tuple))
-        or not isinstance(values, (list, tuple))
-        or not keys
-        or len(keys) != len(values)
-    ):
-        return None
-    if orig_end == target_end and orig_start < target_end:
-        return dict(final_ring_snap)
-    if orig_end != target_end + 1 or orig_start > target_end:
-        return None
-    keep_tail = target_end - orig_start
-    if keep_tail < 0:
-        return None
-    prepend = False
-    ev_keys: list[mx.array] | None = None
-    ev_values: list[mx.array] | None = None
-    if (
-        isinstance(evicted_oldest, Mapping)
-        and int(evicted_oldest.get("position", -1)) == orig_start - 1
-        and orig_start > 0
-    ):
-        cand_k = evicted_oldest.get("keys")
-        cand_v = evicted_oldest.get("values")
-        if (
-            isinstance(cand_k, (list, tuple))
-            and isinstance(cand_v, (list, tuple))
-            and len(cand_k) == len(keys)
-            and len(cand_v) == len(values)
-        ):
-            prepend = True
-            ev_keys = list(cand_k)
-            ev_values = list(cand_v)
-    new_start = orig_start - 1 if prepend else orig_start
-    if target_end <= new_start:
-        return None
-    new_keys: list[mx.array] = []
-    new_values: list[mx.array] = []
-    for idx, (k, v) in enumerate(zip(keys, values)):
-        k_tail = k[:, :, :keep_tail, :] if keep_tail > 0 else k[:, :, :0, :]
-        v_tail = v[:, :, :keep_tail, :] if keep_tail > 0 else v[:, :, :0, :]
-        if prepend and ev_keys is not None and ev_values is not None:
-            k_out = mx.concatenate([ev_keys[idx], k_tail], axis=2) if keep_tail > 0 else ev_keys[idx]
-            v_out = mx.concatenate([ev_values[idx], v_tail], axis=2) if keep_tail > 0 else ev_values[idx]
-        else:
-            k_out = k_tail
-            v_out = v_tail
-        new_keys.append(private_copy(k_out))
-        new_values.append(private_copy(v_out))
-    mx.eval(*new_keys, *new_values)
-    snap = dict(final_ring_snap)
-    snap["start"] = int(new_start)
-    snap["end"] = int(target_end)
-    snap["keys"] = new_keys
-    snap["values"] = new_values
-    return snap
-
-
 def _packed_ring_covers_length(payload: Any, target_end: int) -> bool:
     """Return True when a packed ring snapshot covers ``target_end`` (> 0)."""
     if not isinstance(payload, Mapping) or int(payload.get("version") or 0) != 1:
@@ -9730,7 +9495,7 @@ def generate_block_draft(
         if not one_copy_store(rt):
             return
         try:
-            adapter.demote_final_cache(last_token=None)
+            adapter.demote_final_cache()
         except Exception as exc:
             import sys
 
@@ -11747,7 +11512,6 @@ def generate_block_draft(
             compress_gdn(adapter.cache, stage="post_decode")
 
     total_s = time.perf_counter() - started_all
-    terminal_stop = bool(stopped and tokens and int(tokens[-1]) in stop_ids)
     if (
         capture_final_state
         and final_state_out is not None
@@ -11757,31 +11521,14 @@ def generate_block_draft(
         and int(adapter.length) == len(prompt_ids) + len(tokens) - 1
     ):
         try:
-            _pre_stop_sink: dict[str, Any] | None = {} if terminal_stop else None
-            _demote_fn = adapter.demote_final_cache
-            _demote_kwargs: dict[str, Any] = {"last_token": int(tokens[-1])}
-            if _pre_stop_sink is not None:
-                import inspect as _inspect
-
-                try:
-                    _demote_params = _inspect.signature(_demote_fn).parameters
-                    if "pre_stop_out" in _demote_params or any(
-                        p.kind == _inspect.Parameter.VAR_KEYWORD
-                        for p in _demote_params.values()
-                    ):
-                        _demote_kwargs["pre_stop_out"] = _pre_stop_sink
-                except (TypeError, ValueError):
-                    pass
-            demoted_cache, tail_logits, last_tap = _demote_fn(**_demote_kwargs)
+            # The client waits here. The last token stays unread: the next turn reads it with the
+            # rest of its prompt, where one more row costs nothing.
+            kept = int(adapter.length)
+            demoted_cache = adapter.demote_final_cache()
+            mx.async_eval([entry.state for entry in demoted_cache if hasattr(entry, "state")])
             final_state_out["trunk_cache"] = demoted_cache
-            final_state_out["logits"] = tail_logits
-            final_state_out["length"] = len(prompt_ids) + len(tokens)
-            if terminal_stop:
-                final_state_out["terminal_stop_token_id"] = int(tokens[-1])
-                if _pre_stop_sink is not None and _pre_stop_sink:
-                    if rounds == 0 and last_logits is not None:
-                        _pre_stop_sink["logits"] = last_logits
-                    final_state_out["pre_stop"] = _pre_stop_sink
+            final_state_out["logits"] = last_logits if rounds == 0 else None
+            final_state_out["length"] = kept
             if ring is not None:
                 try:
                     if (
@@ -11794,7 +11541,7 @@ def generate_block_draft(
                         # last_pos + last_committed_keep before observing last_taps_3d
                         # (which normally happens on the next round). Rewind ring.end
                         # to last_pos so observe() writes the final round's committed
-                        # taps cleanly before observing last_tap.
+                        # taps cleanly.
                         ring.end = int(last_pos)
                         if ring.start > ring.end:
                             ring.start = max(
@@ -11813,33 +11560,7 @@ def generate_block_draft(
                         drafter_rt.observe(
                             ring, p_taps[:p_keep], position=p_pos, sync=False
                         )
-                    last_tok_pos = len(prompt_ids) + len(tokens) - 1
-                    if (
-                        terminal_stop
-                        and _pre_stop_sink is not None
-                        and _pre_stop_sink
-                        and int(ring.end) == last_tok_pos
-                    ):
-                        if last_tap is not None:
-                            _evicted_row = _capture_ring_pre_stop_evicted_row(
-                                ring, last_tok_pos
-                            )
-                            if _evicted_row is not None:
-                                _pre_stop_sink["ring_evicted_oldest"] = _evicted_row
-                        else:
-                            _pre_ring_snap = pack_block_draft_ring_snapshot(ring)
-                            if _pre_ring_snap is not None:
-                                _pre_stop_sink["block_draft_ring"] = _pre_ring_snap
-                    if last_tap is not None:
-                        if int(ring.end) == last_tok_pos:
-                            drafter_rt.observe(
-                                ring,
-                                last_tap,
-                                position=last_tok_pos,
-                                sync=True,
-                            )
-                            progress_heartbeat.tick()
-                    if int(ring.end) == len(prompt_ids) + len(tokens):
+                    if int(ring.end) == kept:
                         final_state_out["ring"] = ring
                 except Exception as ring_exc:
                     import sys

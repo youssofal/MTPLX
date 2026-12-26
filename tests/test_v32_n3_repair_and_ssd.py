@@ -28,12 +28,7 @@ import mtplx.generation as gen
 import mtplx.ple_prefill_lookahead as ple_la_mod
 from mtplx.batching.v3_scheduler import RoundContext, round_context_scope
 from mtplx.block_draft.runtime import StaticContextRing
-from mtplx.block_draft.serve_loop import (
-    BlockDraftTargetAdapter,
-    _capture_ring_pre_stop_evicted_row,
-    derive_pre_stop_ring_snapshot,
-    pack_block_draft_ring_snapshot,
-)
+from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter, pack_block_draft_ring_snapshot
 from mtplx.cache_state import CacheSnapshot, snapshot_cache, snapshot_untrimmable_cache
 from mtplx.models.qwen4_exp import QSACache
 from mtplx.sampling import SamplerConfig
@@ -295,9 +290,9 @@ def _make_qsa_cache_at(offset: int, *, capacity: int = 32, ratio: int = 4) -> li
 # ===========================================================================
 
 
-def test_block_draft_terminal_stop_captures_pre_stop_and_rewinds_bit_identically():
-    """Terminal stop token forwarded at demote_final_cache must preserve exact
-    pre-stop recurrent state (zero KV copy) and rewind bit-identically on repair."""
+def test_block_draft_leaves_the_stop_token_unread_and_a_repair_continues_bit_identically():
+    """The state kept at the end of an answer ends before its stop token, recurrent layers
+    included, so a repair that strips the token goes on from it without a rewind."""
     text_model = _SyntheticBlockDraftTextModel(vocab_size=128, hidden_size=8)
     rt = SimpleNamespace(
         model=text_model,
@@ -322,85 +317,61 @@ def test_block_draft_terminal_stop_captures_pre_stop_and_rewinds_bit_identically
     adapter.finalize_pending_verify = lambda: None
     adapter.flush_deferred_gdn = lambda: None
     adapter._invalidate_layout_caches = lambda: None
-    adapter._advance_ple_host_hist = lambda toks: None
-    adapter._vision_scope_factory = lambda: contextlib.nullcontext()
-    adapter._tap_rows = lambda arr, layer_idx: arr
 
-    # Simulate Pass 1 having processed [1, 2, 3, 4], about to forward stop token 99.
+    # Pass 1 read [1, 2, 3, 4] and then wrote its stop token 99.
     cache = [_SyntheticKVLayer(dim=8), _SyntheticRecurrentLayer(dim=8)]
     text_model(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache)
     adapter.cache = cache
     adapter.length = 4
 
     kv_keys_before = cache[0].keys
-    rec_pre_stop_expected = [mx.array(x) for x in cache[1].state]
+    recurrent_before = [mx.array(x) for x in cache[1].state]
 
-    pre_stop_sink: dict[str, Any] = {}
-    demoted, tail_logits, last_tap = adapter.demote_final_cache(
-        last_token=99, pre_stop_out=pre_stop_sink
-    )
-    assert adapter.length == 5
-    assert demoted[0].offset == 5
-    assert pre_stop_sink["length"] == 4
-    assert pre_stop_sink["physical_offset"] == 4
-    assert pre_stop_sink["stop_token_id"] == 99
-    assert pre_stop_sink["has_recurrent"] is True
-    # ZERO full-history KV copy: trimmable layer slot in snapshot MUST be None!
-    assert pre_stop_sink["recurrent_snapshot"].states[0] is None
-    assert pre_stop_sink["recurrent_snapshot"].states[1] is not None
-    # Advancing stop token 99 visibly moved the live recurrent state 1 token ahead!
-    assert not np.allclose(
-        np.asarray(demoted[1].state[0]), np.asarray(rec_pre_stop_expected[0])
+    demoted = adapter.demote_final_cache()
+    assert adapter.length == 4
+    assert demoted[0].offset == 4
+    np.testing.assert_array_equal(
+        np.asarray(demoted[1].state[0]), np.asarray(recurrent_before[0])
     )
 
-    pre_stop_state = gen.PreStopBoundaryState(
-        content_token_ids=(1, 2, 3, 4),
-        physical_offset=4,
-        stop_token_id=99,
-        has_recurrent=True,
-        recurrent_snapshot=pre_stop_sink["recurrent_snapshot"],
-    )
     final_state = gen.GenerationFinalState(
         final_trunk_cache=demoted,
-        final_logits=tail_logits,
+        final_logits=None,
         final_hidden=None,
         final_committed_mtp_cache=None,
         generated_token_ids=(3, 4, 99),
         safe_to_commit=True,
         finish_reason="stop",
-        captured_content_token_ids=(1, 2, 3, 4, 99),
-        captured_physical_offset=5,
-        terminal_stop_token_id=99,
-        pre_stop_state=pre_stop_state,
+        captured_content_token_ids=(1, 2, 3, 4),
+        captured_physical_offset=4,
+        unread_tail_tokens=1,
     )
 
     # Repair strips stop token 99 and appends [70, 71, 72] (exact Astra R3 P0 shape).
     repair_prompt = [1, 2, 3, 4, 70, 71, 72]
     check = gen.check_live_state_handover_compatibility(final_state, repair_prompt)
     assert check.compatible is True
-    assert check.mode == "pre_stop_rewind"
-    assert check.reason == "ok_pre_stop_rewind"
+    assert check.mode == "final_exact"
     assert check.reused_tokens == 4
-    assert check.captured_content_token_ids == (1, 2, 3, 4)
     # Read-only check must NOT mutate cache or final_state!
-    assert demoted[0].offset == 5
+    assert demoted[0].offset == 4
     assert final_state.safe_to_commit is True
+    # Nothing to sample from when the prompt ends exactly here: refused, never guessed.
+    assert (
+        gen.check_live_state_handover_compatibility(final_state, [1, 2, 3, 4]).reason
+        == "missing_final_logits"
+    )
 
     handover, reason = gen.prepare_live_state_handover(final_state, repair_prompt)
-    assert handover is not None and reason == "ok_pre_stop_rewind"
-    assert handover.handover_mode == "pre_stop_rewind"
+    assert handover is not None and reason == "ok_final_exact"
     assert handover.physical_offset == 4
     assert handover.content_token_ids == (1, 2, 3, 4)
-    # Rewind must keep exact same KV buffer (zero full-history copy) and invalidate Pass 1 commit!
+    # Same KV buffer (zero full-history copy), and Pass 1's commit is invalidated!
     assert handover.trunk_cache[0].keys is kv_keys_before
     assert handover.trunk_cache[0].offset == 4
     assert final_state.safe_to_commit is False
-    np.testing.assert_allclose(
-        np.asarray(handover.trunk_cache[1].state[0]),
-        np.asarray(rec_pre_stop_expected[0]),
-    )
 
-    # Forward repair suffix [70, 71, 72] onto rewound live cache and compare vs cold prefill!
+    # Forward repair suffix [70, 71, 72] onto the live cache and compare vs cold prefill!
     repaired_logits = text_model(
         mx.array([[70, 71, 72]], dtype=mx.int32), handover.trunk_cache
     )
@@ -558,83 +529,6 @@ def test_ar_terminal_stop_end_to_end_live_handover_matches_cold_replay():
         np.asarray(cold.final_state.final_trunk_cache[1].state[1]),
         atol=1e-6,
     )
-
-
-def test_pre_stop_ring_derivation_preserves_full_circular_window_and_partial_window():
-    """Both partial-window and full-window circular StaticContextRing recover
-    the exact pre-stop ring snapshot via the single evicted-oldest-row capture."""
-    # Case 1: Full circular window (capacity=4, window=4) where observing pos=4 overwrites slot 0!
-    ring = StaticContextRing(
-        num_layers=2,
-        num_kv_heads=2,
-        head_dim=4,
-        capacity=4,
-        bounded=True,
-        dtype=mx.float32,
-        window=4,
-    )
-    for pos in range(4):
-        slot = pos % 4
-        for layer in range(2):
-            ring.keys[layer][:, :, slot : slot + 1, :] = float(pos + 1 + 10 * layer)
-            ring.values[layer][:, :, slot : slot + 1, :] = float(100 + pos + 10 * layer)
-    ring.start = 0
-    ring.end = 4
-    ring.initialized = True
-    mx.eval(*ring.keys, *ring.values)
-
-    expected_pre_stop_ring = pack_block_draft_ring_snapshot(ring, max_rows=4)
-    assert expected_pre_stop_ring is not None
-    assert expected_pre_stop_ring["start"] == 0 and expected_pre_stop_ring["end"] == 4
-
-    evicted_oldest = _capture_ring_pre_stop_evicted_row(ring, pre_stop_len=4, max_rows=4)
-    assert evicted_oldest is not None and evicted_oldest["position"] == 0
-
-    # Now observe terminal stop token at pos=4 (overwrites slot 0 in circular buffer!).
-    for layer in range(2):
-        ring.keys[layer][:, :, 0:1, :] = 999.0
-        ring.values[layer][:, :, 0:1, :] = 999.0
-    ring.start = 1
-    ring.end = 5
-    mx.eval(*ring.keys, *ring.values)
-    final_ring_snap = pack_block_draft_ring_snapshot(ring, max_rows=4)
-    assert final_ring_snap is not None
-    assert final_ring_snap["start"] == 1 and final_ring_snap["end"] == 5
-
-    derived = derive_pre_stop_ring_snapshot(
-        final_ring_snap, pre_stop_len=4, evicted_oldest=evicted_oldest
-    )
-    assert derived is not None
-    assert derived["start"] == 0 and derived["end"] == 4
-    for layer in range(2):
-        np.testing.assert_array_equal(
-            np.asarray(derived["keys"][layer]),
-            np.asarray(expected_pre_stop_ring["keys"][layer]),
-        )
-        np.testing.assert_array_equal(
-            np.asarray(derived["values"][layer]),
-            np.asarray(expected_pre_stop_ring["values"][layer]),
-        )
-
-    # Case 2: Non-full window (held=2 < window=4) needs NO evicted row capture!
-    ring2 = StaticContextRing(
-        num_layers=1, num_kv_heads=1, head_dim=4, capacity=4, bounded=True, dtype=mx.float32, window=4
-    )
-    for pos in range(2):
-        ring2.keys[0][:, :, pos : pos + 1, :] = float(pos + 1)
-        ring2.values[0][:, :, pos : pos + 1, :] = float(pos + 10)
-    ring2.start = 0
-    ring2.end = 2
-    ring2.initialized = True
-    assert _capture_ring_pre_stop_evicted_row(ring2, pre_stop_len=2, max_rows=4) is None
-    ring2.keys[0][:, :, 2:3, :] = 999.0
-    ring2.values[0][:, :, 2:3, :] = 999.0
-    ring2.end = 3
-    derived2 = derive_pre_stop_ring_snapshot(
-        pack_block_draft_ring_snapshot(ring2, max_rows=4), pre_stop_len=2
-    )
-    assert derived2 is not None and derived2["start"] == 0 and derived2["end"] == 2
-    assert np.asarray(derived2["keys"][0]).shape == (1, 1, 2, 4)
 
 
 def test_live_handover_fails_closed_on_all_mismatches_and_preserves_bank_fallback():
@@ -3455,23 +3349,13 @@ def test_text_only_finalization_o1_zero_full_sequence_rescan_and_no_duplicate_tu
     bd_cache = [_SyntheticKVLayer(dim=8), _SyntheticRecurrentLayer(dim=8)]
     bd_cache[0].append_tokens([1, 2, 3, 4])
     bd_cache[1].step_tokens([1, 2, 3, 4])
-    pre_rec_snap = snapshot_untrimmable_cache(bd_cache)
-    bd_cache[0].append_tokens([99])
-    bd_cache[1].step_tokens([99])
 
     def _fake_bd_with_final(rt_arg, pids_arg, **kw):
         sink = kw.get("final_state_out")
         if sink is not None:
             sink["trunk_cache"] = bd_cache
-            sink["logits"] = mx.zeros((1, 16), dtype=mx.float32)
-            sink["terminal_stop_token_id"] = 99
-            sink["pre_stop"] = {
-                "length": 4,
-                "physical_offset": 4,
-                "offsets_consistent": True,
-                "has_recurrent": True,
-                "recurrent_snapshot": pre_rec_snap,
-            }
+            sink["logits"] = None
+            sink["length"] = 4
         return SimpleNamespace(
             tokens=[3, 4, 99], text="ok", prompt_tokens=len(pids_arg), generated_tokens=3,
             prefill_s=0.001, decode_s=0.001, total_s=0.002, rounds=1, accepted_drafts=0,
@@ -3516,11 +3400,12 @@ def test_text_only_finalization_o1_zero_full_sequence_rescan_and_no_duplicate_tu
     )
     assert bd_out is not None and bd_out.final_state is not None
     assert bd_out.final_state.vision_pad_count == 0
-    assert bd_out.final_state.captured_content_token_ids == (1, 2, 3, 4, 99)
-    assert bd_out.final_state.pre_stop_state is not None
-    assert bd_out.final_state.pre_stop_state.vision_pad_count == 0
-    assert bd_out.final_state.pre_stop_state.pre_stop_len == 4
-    assert bd_out.final_state.pre_stop_state.content_token_ids is None
+    # The block drafter leaves the stop token unread: its state ends before it, and needs no rewind.
+    assert bd_out.final_state.generated_token_ids == (3, 4, 99)
+    assert bd_out.final_state.captured_content_token_ids == (1, 2, 3, 4)
+    assert bd_out.final_state.captured_physical_offset == 4
+    assert bd_out.final_state.unread_tail_tokens == 1
+    assert bd_out.final_state.pre_stop_state is None
 
     # 4. MTP terminal-stop finalization: ZERO scans, ZERO pre-stop tuple slice!
     monkeypatch.setattr(gen, "_maybe_generate_block_draft", lambda *a, **k: None)

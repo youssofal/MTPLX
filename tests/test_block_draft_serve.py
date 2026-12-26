@@ -1999,9 +1999,8 @@ def test_deferred_ple_and_zero_copy_width_switch_bit_exact(tmp_path, monkeypatch
     assert res_s.native_verify_rounds > 0
     assert res_s.extra["fused_round_native_rounds"] > 0
     assert sink_fused.get("trunk_cache") is not None
-    assert sink_fused.get("logits") is not None
     assert sink_fused.get("ring") is not None
-    assert sink_fused["ring"].end == len(prompt) + len(res_s.tokens)
+    assert sink_fused["ring"].end == sink_fused["length"] == len(prompt) + len(res_s.tokens) - 1
 
 
 def test_power_of_two_qsa_capacity_growth_helper():
@@ -2060,9 +2059,9 @@ def test_block_draft_warm_prefix_restore_matches_cold_bit_for_bit(tmp_path, monk
     )
     assert res_t1.tokens == _greedy_ar_reference(rt.model, prompt_t1, 14)
     assert final_sink.get("trunk_cache") is not None
-    assert final_sink.get("logits") is not None
     assert final_sink.get("ring") is not None
-    assert final_sink["length"] == len(prompt_t1) + len(res_t1.tokens)
+    # The answer's last token is unread: turn 2 reads it with its own.
+    assert final_sink["length"] == len(prompt_t1) + len(res_t1.tokens) - 1
     assert final_sink["ring"].end == final_sink["length"]
 
     # Turn 2 appends a new tool-result suffix and restores Turn 1's target cache + ring.

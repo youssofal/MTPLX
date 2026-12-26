@@ -812,9 +812,8 @@ def test_fix4a_demote_final_cache_keep_capacity_and_list_identity(
         orig_list = [promoted]
         adapter.cache = orig_list
 
-        demoted, logits, tap = adapter.demote_final_cache(last_token=None)
+        demoted = adapter.demote_final_cache()
         assert demoted is orig_list
-        assert logits is None and tap is None
         assert isinstance(demoted[0], QSACache)
         if one_copy:
             assert demoted[0].kv.keys is orig_keys
@@ -1320,12 +1319,12 @@ def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, on
             on_prompt_prefilled(cache, seed)
         if not expected:
             assert not any(e.prefix_len == len(ids) for e in bank._entries.values())
-        end = len(ids) + 2
+        end = len(ids) + 1  # the last token of an answer stays unread
         cache[0].kv.offset = end
         cache[0].pooled_len = end // 4
         tail = mx.full((1, 1, end, 2), marker, dtype=mx.float16)
         ring = SimpleNamespace(keys=[tail], values=[tail], start=0, end=end, window=256, _producer_identity="test")
-        final_state_out.update(trunk_cache=cache, logits=-seed, ring=ring)
+        final_state_out.update(trunk_cache=cache, logits=None, ring=ring)
         return _make_fake_bd_result(len(ids), tokens=[11, 12])
 
     monkeypatch.setattr(bd_pkg, "generate_block_draft", fake_turn)
@@ -1353,9 +1352,11 @@ def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, on
         )
         assert out.stats.cached_tokens == expected
         assert (out.stats.session_restore_mode != "cold") == bool(expected)
+        assert out.final_state.unread_tail_tokens == 1
         values = _generation_final_bank_values(server, out.final_state, prompt_ids=key, final_token_ids=key + [11, 12])
+        assert values["token_ids"] == key + [11]
         entry = bank.put(runtime=rt, **values, session_id="colors", keep_live_ref=one_copy,
-                         mtp_history_policy="cycle", hidden_variant="post_norm", snapshot_epoch=len(key) + 2)
+                         mtp_history_policy="cycle", hidden_variant="post_norm", snapshot_epoch=len(key) + 1)
         assert entry is not None
         if image:
             assert [p for p, *_ in entry.gdn_boundaries if p <= len(ids)] == [17, 81, 106]

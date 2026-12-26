@@ -267,6 +267,7 @@ class _Chat:
                 self.runtime, list(prompt), trace_metadata={"stable_prefix_len": marked}, **shared
             )
         if bank and save:
+            self.unread = result.final_state.unread_tail_tokens
             tokens = [*prompt, *result.tokens]
             values = openai._generation_final_bank_values(
                 SimpleNamespace(runtime=self.runtime), result.final_state,
@@ -298,8 +299,9 @@ def test_a_side_question_reads_only_its_own_message(chat):
         prompt = history + OPEN_ANSWER
         answer, read = chat.ask(prompt, session="main", out=6)
         assert answer == chat.ask(prompt, session=None, bank=False, out=6)[0]
-        if number:
-            assert read == added + len(OPEN_ANSWER)
+        if number:  # the block drafter leaves the last word of its answer to this turn
+            assert read == added + len(OPEN_ANSWER) + (chat.lane == "block")
+        assert chat.unread == (chat.lane == "block")
         question = _message(USER, _words(9, 40 + number))
         side = history + question + OPEN_ANSWER
         answer_aside, read = chat.ask(side, session=f"side-{number}")

@@ -1804,7 +1804,7 @@ def test_nemochonk_unbounded_ring_supersession_and_session_eviction(tmp_path: Pa
     small = FastBlockDrafterRuntime(dr, TargetHead(model))
     bank = SessionBank(runtime=rt)
     prompt = [1, 3] + [61, 62, 63, 64] * 8 + [4]
-    expected_cached = [0, 40, 48, 56, 64, 72]
+    expected_cached = [0, 39, 47, 55, 63, 71]  # an answer's last token is read with the next prompt
     orig_clone = StaticContextRing.clone
     drafter_patch = (
         contextlib.nullcontext()

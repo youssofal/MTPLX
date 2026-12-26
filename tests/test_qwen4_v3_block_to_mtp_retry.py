@@ -397,8 +397,8 @@ def test_solo_block_to_shared_exact_twice_and_return_solo_block_stamped_bank(com
                 refreshed_ring = extract_ring_snapshot_from_entry(refreshed, len(ids))
                 assert refreshed_ring is not None and int(refreshed_ring["end"]) == len(ids)
                 assert not getattr(env.rt, "_mtplx_block_draft_ring_cache", None)
-                f_logits = env.model(mx.array([gen_toks], dtype=mx.int32), cache=restored_cache)[:, -1, :]
-                end = len(ids) + len(gen_toks)
+                env.model(mx.array([gen_toks[:-1]], dtype=mx.int32), cache=restored_cache)
+                end = len(ids) + len(gen_toks) - 1  # the last token stays unread
                 tail_start = end - 2048  # Strictly > len(ids); cannot cover P.
                 assert tail_start > len(ids)
                 tail_k = mx.ones((1, 1, 2048, 4), dtype=mx.float32)
@@ -407,7 +407,7 @@ def test_solo_block_to_shared_exact_twice_and_return_solo_block_stamped_bank(com
                     keys=[tail_k], values=[tail_v], start=tail_start, end=end,
                     window=2048, bounded=True, _producer_identity=drafter.producer_identity,
                 )
-                final_state_out.update(trunk_cache=restored_cache, logits=f_logits, ring=final_ring)
+                final_state_out.update(trunk_cache=restored_cache, logits=None, ring=final_ring)
                 return _fake_bd_result(len(ids), gen_toks)
 
             monkeypatch.setattr("mtplx.block_draft.generate_block_draft", _fake_bd)
@@ -426,11 +426,11 @@ def test_solo_block_to_shared_exact_twice_and_return_solo_block_stamped_bank(com
                 thinking_enabled=False, policy_fingerprint=FP_RAW, keep_live_ref=True,
                 prompt_vision_splice=s_img,
             )
-            assert store_res["stored"] is True and store_res["prefix_len"] == len(p_img) + len(gen_toks)
+            assert store_res["stored"] is True and store_res["prefix_len"] == len(p_img) + len(gen_toks) - 1
             env.state.sessions.get_or_create(owner).commit(
                 prompt_ids=list(frontier), generated_ids=gen_toks, finish_reason="stop",
             )
-            e_final = env.bank._entries[frontier + tuple(gen_toks)]
+            e_final = env.bank._entries[frontier + tuple(gen_toks[:-1])]
             assert e_final.live_ref_only and frontier not in env.bank._entries
             assert e_final.boundary_logits is not None and int(e_final.boundary_logits[0]) == len(p_img)
             saved_p_ring = extract_ring_snapshot_from_entry(e_final, len(p_img))
@@ -716,8 +716,8 @@ def test_solo_return_ring_rebank_respects_budget_trim_cancel_and_clone(monkeypat
         def _tight_bd(_rt, ids, *, restored_cache, restored_length, restored_logits, on_prompt_prefilled, final_state_out, **_kw):
             assert restored_length == len(ids)
             on_prompt_prefilled(restored_cache, restored_logits)
-            f_logits = env.model(mx.array([[2, 3]], dtype=mx.int32), cache=restored_cache)[:, -1, :]
-            final_state_out.update(trunk_cache=restored_cache, logits=f_logits, ring=None)
+            env.model(mx.array([[2]], dtype=mx.int32), cache=restored_cache)
+            final_state_out.update(trunk_cache=restored_cache, logits=None, ring=None)
             return _fake_bd_result(len(ids), [2, 3])
 
         monkeypatch.setattr("mtplx.block_draft.generate_block_draft", _tight_bd)
@@ -749,14 +749,14 @@ def test_solo_return_ring_rebank_respects_budget_trim_cancel_and_clone(monkeypat
 
         def _clone_bd(_rt, ids, *, restored_cache, restored_length, on_prompt_prefilled, final_state_out, **_kw):
             assert restored_length == len(ids) and on_prompt_prefilled is None
-            fl = env.model(mx.array([gen_2100], dtype=mx.int32), cache=restored_cache)[:, -1, :]
-            end = len(ids) + len(gen_2100)
+            env.model(mx.array([gen_2100[:-1]], dtype=mx.int32), cache=restored_cache)
+            end = len(ids) + len(gen_2100) - 1
             tail = mx.ones((1, 1, 2048, 4), dtype=mx.float32)
             ring = SimpleNamespace(
                 keys=[tail], values=[tail], start=end - 2048, end=end,
                 window=2048, bounded=True, _producer_identity=drafter.producer_identity,
             )
-            final_state_out.update(trunk_cache=restored_cache, logits=fl, ring=ring)
+            final_state_out.update(trunk_cache=restored_cache, logits=None, ring=ring)
             return _fake_bd_result(len(ids), gen_2100)
 
         monkeypatch.setattr("mtplx.block_draft.generate_block_draft", _clone_bd)

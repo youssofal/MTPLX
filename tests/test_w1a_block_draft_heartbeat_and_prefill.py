@@ -233,7 +233,7 @@ def test_prefill_ticks_progress_heartbeat_per_chunk_and_on_restored_hit(monkeypa
     assert progress_heartbeat.value() > before_hit
 
 
-def test_demote_final_cache_ticks_before_and_after_flush_and_forward(monkeypatch) -> None:
+def test_demote_final_cache_ticks_before_and_after_flush_and_never_runs_the_model(monkeypatch) -> None:
     adapter = _make_bare_adapter()
     events: list[tuple[str, int]] = []
 
@@ -241,35 +241,19 @@ def test_demote_final_cache_ticks_before_and_after_flush_and_forward(monkeypatch
         events.append(("flush", progress_heartbeat.value()))
         return False
 
-    def _fake_forward(text_model, chunk_ids, cache, *, input_embeddings=None, emit_logits=True, logits_keep=1, taps=None):
-        events.append(("forward", progress_heartbeat.value()))
-        if taps is not None:
-            for layer_idx in adapter.tap_layers:
-                taps[layer_idx] = mx.zeros((1, 1, adapter.hidden_size), dtype=mx.float32)
-        return mx.zeros((1, 1, 32), dtype=mx.float32)
+    def _no_forward(*_args, **_kwargs):
+        raise AssertionError("the last token stays unread")
 
     adapter.flush_deferred_gdn = _fake_flush
-    monkeypatch.setattr(sl, "_forward_prefill_chunk", _fake_forward)
+    monkeypatch.setattr(sl, "_forward_prefill_chunk", _no_forward)
 
-    # Without last_token: tick before flush and tick after demote loop.
     hb0 = progress_heartbeat.value()
-    adapter.demote_final_cache(last_token=None)
+    demoted = adapter.demote_final_cache()
     hb1 = progress_heartbeat.value()
-    assert events[0][0] == "flush"
+    assert len(demoted) == 1 and demoted is adapter.cache
+    assert [name for name, _ in events] == ["flush"]
     assert events[0][1] > hb0
     assert hb1 > events[0][1]
-
-    # With last_token: tick before flush, before 1-token forward, and after eval.
-    events.clear()
-    hb2 = progress_heartbeat.value()
-    demoted, final_logits, last_tap = adapter.demote_final_cache(last_token=7)
-    hb3 = progress_heartbeat.value()
-    assert len(demoted) == 1
-    assert final_logits is not None and last_tap is not None
-    assert [name for name, _ in events] == ["flush", "forward"]
-    assert events[0][1] > hb2
-    assert events[1][1] > events[0][1]
-    assert hb3 > events[1][1]
 
 
 def test_decode_rounds_tick_heartbeat_for_fused_and_fallback_greedy_and_sampled(monkeypatch) -> None:
@@ -460,7 +444,7 @@ def test_adapter_methods_contain_direct_heartbeat_tick_calls() -> None:
                 ):
                     found_ticks[node.name] += 1
     assert found_ticks["prefill"] >= 2
-    assert found_ticks["demote_final_cache"] >= 3
+    assert found_ticks["demote_final_cache"] >= 2
     for name in ("fused_round_sampled", "fused_round_greedy", "_verify_compiled", "_verify_eager"):
         assert found_ticks[name] >= 1, f"missing progress_heartbeat.tick() in {name}"
 
@@ -528,10 +512,10 @@ def test_abort_check_skips_demote_final_cache_after_eos(monkeypatch) -> None:
         def flush_deferred_gdn(self) -> bool:
             return False
 
-        def demote_final_cache(self, *, last_token=None):
+        def demote_final_cache(self):
             nonlocal demote_calls
             demote_calls += 1
-            return (["demoted"], mx.zeros((1, spec.vocab_size)), mx.zeros((1, spec.hidden_size)))
+            return ["demoted"]
 
     monkeypatch.setattr(sl, "BlockDraftTargetAdapter", _AdapterWithDemote)
 
@@ -577,7 +561,7 @@ def test_abort_check_skips_demote_final_cache_after_eos(monkeypatch) -> None:
     assert res_ok.finish_reason == "stop"
     assert demote_calls == 1
     assert final_state_ok["trunk_cache"] == ["demoted"]
-    assert final_state_ok["length"] == 6
+    assert final_state_ok["length"] == 5  # prompt and answer without the stop token
 
 
 # ---------------------------------------------------------------------------

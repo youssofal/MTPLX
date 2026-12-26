@@ -6956,9 +6956,10 @@ class PreStopBoundaryState:
     token is forwarded into ``final_trunk_cache`` (zero full-history KV copy
     and zero duplicate token-tuple slice: represented by ``pre_stop_len``).
     Carries only the fixed-size untrimmable (recurrent/PLE) snapshot, aligned
-    pre-stop ring/draft/logit state, and verified physical offset so a
+    pre-stop draft/logit state, and verified physical offset so a
     stripped-stop repair can rewind ``final_trunk_cache`` by 1 token
-    losslessly without leaving recurrent state 1 token ahead.
+    losslessly without leaving recurrent state 1 token ahead. The block
+    drafter needs none: it leaves the stop token unread.
     """
 
     physical_offset: int
@@ -6969,8 +6970,6 @@ class PreStopBoundaryState:
     recurrent_snapshot: Any | None = None
     logits: Any | None = None
     hidden: Any | None = None
-    block_draft_ring: dict[str, Any] | None = None
-    ring_evicted_oldest: dict[str, Any] | None = None
     committed_mtp_offset: int | None = None
     committed_mtp_recurrent_snapshot: Any | None = None
     vision_pad_count: int = 0
@@ -7326,34 +7325,6 @@ def _capture_pre_stop_boundary_from_cache(
         committed_mtp_recurrent_snapshot=mtp_rec_snap,
         vision_pad_count=int(vision_pad_count),
     )
-
-
-def _resolve_pre_stop_ring_snapshot(
-    final_state: GenerationFinalState,
-    pre_stop: PreStopBoundaryState,
-    *,
-    drafter_rt: Any | None = None,
-) -> dict[str, Any] | None:
-    from .block_draft.serve_loop import (
-        _checked_ring_span,
-        _packed_ring_covers_length,
-        derive_pre_stop_ring_snapshot,
-    )
-
-    cand = pre_stop.block_draft_ring
-    if cand is None and final_state.final_block_draft_ring is not None:
-        cand = derive_pre_stop_ring_snapshot(
-            final_state.final_block_draft_ring,
-            pre_stop_len=int(pre_stop.physical_offset),
-            evicted_oldest=pre_stop.ring_evicted_oldest,
-        )
-    if cand is None or not _packed_ring_covers_length(cand, int(pre_stop.physical_offset)):
-        return None
-    if int(cand.get("end", -1)) != int(pre_stop.physical_offset):
-        return None
-    if drafter_rt is not None and _checked_ring_span(cand, drafter_rt) is None:
-        return None
-    return cand
 
 
 def _can_trim_trimmable_layers_to(cache: Any, target_offset: int) -> bool:
@@ -7801,11 +7772,7 @@ def check_live_state_handover_compatibility(
                     captured_physical_offset=pre_len,
                     has_recurrent=has_rec,
                 )
-            pre_ring = _resolve_pre_stop_ring_snapshot(
-                final_state, pre_stop, drafter_rt=drafter_rt
-            )
-            ring_ok = pre_ring is not None
-            if require_block_draft_ring and not ring_ok:
+            if require_block_draft_ring:  # only the block drafter has one, and its state never needs a rewind
                 return LiveStateHandoverCheck(
                     False, "incompatible", "missing_or_invalid_pre_stop_ring",
                     captured_content_token_ids=pre_ids,
@@ -7822,7 +7789,6 @@ def check_live_state_handover_compatibility(
                 captured_physical_offset=pre_len,
                 has_recurrent=has_rec,
                 has_logits=has_logits,
-                has_block_draft_ring=ring_ok,
                 has_committed_mtp_cache=committed_mtp is not None,
                 vision_pad_count=_resolve_pad_count(
                     int(
@@ -7879,7 +7845,7 @@ def prepare_live_state_handover(
       directly.
     - On ``pre_stop_rewind`` (terminal stop stripped), rewinds trimmable KV
       layers in place by 1 token (zero full-history copy) and restores the
-      captured pre-stop untrimmable recurrent snapshot + aligned draft ring.
+      captured pre-stop untrimmable recurrent snapshot.
     - When ``consume_final_state=True``, marks ``final_state.safe_to_commit =
       False`` so Pass 1's stale metadata can NEVER be banked if Pass 2 mutates
       the cache and later fails or cancels (leaving the session bank's prior
@@ -7935,11 +7901,6 @@ def prepare_live_state_handover(
     pre_stop = final_state.pre_stop_state
     if pre_stop is None:
         return None, "missing_pre_stop_state"
-    pre_ring = _resolve_pre_stop_ring_snapshot(
-        final_state, pre_stop, drafter_rt=drafter_rt
-    )
-    if require_block_draft_ring and pre_ring is None:
-        return None, "missing_or_invalid_pre_stop_ring"
     if not _rewind_cache_to_pre_stop_state(
         trunk_cache, pre_stop, committed_mtp_cache=committed_mtp
     ):
@@ -7959,7 +7920,6 @@ def prepare_live_state_handover(
             mtp_history_position_base=int(final_state.mtp_history_position_base or 0),
             mtp_position_mode=fs_pos_mode,
             extra_state=final_state.extra_state,
-            block_draft_ring=pre_ring,
             prompt_gdn_boundaries=inherited_bounds,
             handover_mode="pre_stop_rewind",
             vision_pad_count=int(verdict.vision_pad_count),
@@ -19835,7 +19795,6 @@ def _maybe_generate_block_draft(
     if (
         want_final_state
         and final_state_sink.get("trunk_cache") is not None
-        and final_state_sink.get("logits") is not None
         and bd.tokens
         and bd.finish_reason != "cancelled"
     ):
@@ -19846,49 +19805,16 @@ def _maybe_generate_block_draft(
             from .qwen4_reply_fold import fold_cache_reply_boundary
 
             _bd_generated_ids = tuple(int(t) for t in bd.tokens)
-            _bd_prompt_tuple = bank_key_ids
-            _bd_full_content_ids = (
-                (_bd_prompt_tuple + _bd_generated_ids)
-                if _bd_prompt_tuple is not None
-                else None
-            )
+            # The cache holds everything but the last token: the next turn reads that one.
+            _bd_read_ids = bank_key_ids + _bd_generated_ids[:-1]
             _bd_vision_pad_count = _vision_pad_count_from_splice(vision_splice)
             if _bd_vision_pad_count is None:
-                _bd_vision_pad_count = (
-                    _count_content_image_pads(_bd_prompt_tuple)
-                    if _bd_prompt_tuple is not None
-                    else 0
-                )
+                _bd_vision_pad_count = _count_content_image_pads(bank_key_ids)
             _bd_off_ok, _bd_phys_off = _physical_trimmable_cache_offset(demoted_final_cache)
-            _bd_term_stop = final_state_sink.get("terminal_stop_token_id")
-            _bd_pre_stop_state: PreStopBoundaryState | None = None
-            _bd_pre_sink = final_state_sink.get("pre_stop")
-            if (
-                isinstance(_bd_pre_sink, Mapping)
-                and _bd_term_stop is not None
-                and _bd_full_content_ids is not None
-                and bool(_bd_pre_sink.get("offsets_consistent", True))
-                and len(_bd_full_content_ids) >= 2
-                and int(_bd_pre_sink.get("length", -1)) == len(_bd_full_content_ids) - 1
-            ):
-                _pre_len = len(_bd_full_content_ids) - 1
-                _pre_phys = _bd_pre_sink.get("physical_offset")
-                if _pre_phys is not None and int(_pre_phys) == _pre_len:
-                    _bd_pre_stop_state = PreStopBoundaryState(
-                        physical_offset=int(_pre_phys),
-                        stop_token_id=int(_bd_term_stop),
-                        has_recurrent=bool(_bd_pre_sink.get("has_recurrent", False)),
-                        content_token_ids=None,
-                        pre_stop_len=_pre_len,
-                        recurrent_snapshot=_bd_pre_sink.get("recurrent_snapshot"),
-                        logits=_bd_pre_sink.get("logits"),
-                        block_draft_ring=_bd_pre_sink.get("block_draft_ring"),
-                        ring_evicted_oldest=_bd_pre_sink.get("ring_evicted_oldest"),
-                        vision_pad_count=int(_bd_vision_pad_count),
-                    )
+            final_logits = final_state_sink.get("logits")
             final_state = GenerationFinalState(
                 final_trunk_cache=demoted_final_cache,
-                final_logits=final_state_sink["logits"],
+                final_logits=final_logits.reshape(1, -1) if final_logits is not None else None,
                 final_hidden=None,
                 final_committed_mtp_cache=None,
                 generated_token_ids=_bd_generated_ids,
@@ -19907,31 +19833,23 @@ def _maybe_generate_block_draft(
                     else None
                 ),
                 reply_fold_snapshot=fold_cache_reply_boundary(
-                    demoted_final_cache,
-                    token_count=len(prompt_ids) + len(bd.tokens),
+                    demoted_final_cache, token_count=len(_bd_read_ids)
                 ),
-                captured_content_token_ids=_bd_full_content_ids,
+                captured_content_token_ids=_bd_read_ids,
                 captured_physical_offset=(
-                    int(_bd_phys_off)
-                    if _bd_off_ok and _bd_phys_off is not None
-                    else (
-                        len(_bd_full_content_ids)
-                        if _bd_off_ok and _bd_full_content_ids is not None
-                        else None
-                    )
+                    (int(_bd_phys_off) if _bd_phys_off is not None else len(_bd_read_ids))
+                    if _bd_off_ok
+                    else None
                 ),
-                terminal_stop_token_id=(
-                    int(_bd_term_stop) if _bd_term_stop is not None else None
-                ),
-                pre_stop_state=_bd_pre_stop_state,
+                unread_tail_tokens=1,
                 vision_pad_count=int(_bd_vision_pad_count),
             )
             final_ring = final_state_sink.get("ring")
-            if final_ring is not None and _bd_full_content_ids is not None:
+            if final_ring is not None:
                 try:
                     _put_block_draft_ring_cache(
                         rt,
-                        (len(_bd_full_content_ids), hash(_bd_full_content_ids)),
+                        (len(_bd_read_ids), hash(_bd_read_ids)),
                         final_ring,
                         session_id=session_id,
                     )

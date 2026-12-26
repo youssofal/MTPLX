@@ -856,11 +856,12 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
     assert res.extra["batched_accept_rounds"] == res.rounds
     demoted = final_state.get("trunk_cache")
     assert demoted is not None and len(demoted) == 2
-    assert demoted[0].offset == len(prompt) + len(res.tokens)
-    assert demoted[1].offset == len(prompt) + len(res.tokens)
+    kept = len(prompt) + len(res.tokens) - 1  # the last token stays unread
+    assert demoted[0].offset == kept
+    assert demoted[1].offset == kept
     assert demoted[1].tensor_offset_active is False
     assert final_state.get("ring") is not None
-    assert final_state["ring"].end == len(prompt) + len(res.tokens)
+    assert final_state["ring"].end == kept
 
 
 def test_nemochonk_fused_observe_boundary_preserves_full_layer_prefix() -> None:

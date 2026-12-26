@@ -375,16 +375,8 @@ class _DeterministicThinkingAdapter:
     def finalize_pending_verify(self) -> None:
         pass
 
-    def demote_final_cache(
-        self, *, last_token: int | None = None
-    ) -> tuple[list[Any], mx.array, mx.array]:
-        if last_token is not None:
-            self.length += 1
-        return (
-            [SimpleNamespace(offset=self.length)],
-            mx.zeros((1, VOCAB), dtype=mx.float32),
-            mx.ones((1, self.hidden_size), dtype=mx.float32),
-        )
+    def demote_final_cache(self) -> list[Any]:
+        return [SimpleNamespace(offset=self.length)]
 
 
 # ---------------------------------------------------------------------------
@@ -561,8 +553,8 @@ def test_c1_1_forced_budgets_exact_cutoff_zero_overrun_inside_8tok_block(
         assert ad.verify_rounds >= 2
     # 6. Target adapter length & captured final ring stay 100% synchronized!
     assert "ring" in final_sink
-    assert final_sink["ring"].end == len(prompt) + len(res.tokens)
-    assert ad.length == len(prompt) + len(res.tokens)
+    assert final_sink["ring"].end == len(prompt) + len(res.tokens) - 1
+    assert ad.length == len(prompt) + len(res.tokens) - 1
 
 
 def test_c1_1_sampled_t1_forced_budget_64_zero_overrun(
