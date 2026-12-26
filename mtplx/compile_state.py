@@ -72,7 +72,8 @@ def compile_step(body: Callable[..., Sequence[mx.array]]) -> Callable[..., Seque
     """``mx.compile`` for a step that comes in many sizes: dropped, it gives its whole graph back.
 
     MLX by itself keeps, for good, every operation with several outputs of which nobody used one,
-    and all that was computed before it (``native/engine/traced_graph.h``)."""
+    and all that was computed before it (``native/engine/traced_graph.h``). Not for use inside
+    another step's trace: dropped there, it would take that graph apart too."""
 
     from .engine import runtime as engine
 
