@@ -18,7 +18,7 @@ MTPLX is the project that brought native multi-token prediction (MTP) to the Mac
 
 - **Mistral 5 Nano**, with pictures and speculative decoding, in Bare Speed, Optimized Speed and Optimized Quality. Macs that cannot hold it read part of it from the SSD as they go. See [Mistral 5 Nano on a Mac](#mistral-5-nano-on-a-mac).
 - **The first answer of Qwen4-35B (from 36 GB) and Mistral 5 Nano is as fast as the next.** Their compiled rounds are tried out while the model loads, and the first start after an update builds its Metal kernels on all cores.
-- **Several agents share one Mac better.** They join and leave without copying anybody's text, keep writing while another one reads, and more of their chats stay in memory.
+- **Several agents on Qwen4-35B share one Mac better.** They join and leave without copying anybody's text, keep writing while another one reads, and more of their chats stay in memory.
 - **The Mac app opens its menus on the click** and starts a model without freezing the window. The chat remembers all of itself, attached documents included.
 - **Claude Code stays connected** through long files, and a chat that outgrows the Mac's memory compacts by itself.
 
