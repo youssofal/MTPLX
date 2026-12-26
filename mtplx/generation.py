@@ -25929,7 +25929,7 @@ def generate_mtpk(
             if _walk is not None:
                 _cc_ext = 0
                 if _walk_width < 0:
-                    _cc_block = _rehearsal.invented_tokens(-_walk_width - 1)
+                    _cc_block = [int(prompt_ids[i % len(prompt_ids)]) for i in range(-_walk_width - 1)]
             elif _cc_pos is not None and _cc_ext >= ccopy_min_ext:
                 # Probation: full-size blocks only after the acceptance EMA
                 # proves this content pays (>=2 sampled rounds holding the

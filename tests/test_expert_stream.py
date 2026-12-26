@@ -393,7 +393,8 @@ def test_a_chat_through_the_real_loop_gives_the_whole_models_tokens(tmp_path, mo
     counts = ("turns", "picks", "misses", "ordered_early", "prefill_misses", "bytes_read")
     here = lambda: ([stream.bank.resident(layer) for layer in range(3)], [stream.bank.stats()[name] for name in counts])
     before = here()
-    with rehearsal.rehearsing(0, seconds=2.0):
+    with rehearsal.rehearsing(0, seconds=2.0), monkeypatch.context() as patch:
+        patch.delattr(rehearsal, "invented_tokens")  # beyond these 192 words it reads whatever lies behind their table
         answers(split, [rng.integers(1, 192, 280).tolist()])
     assert here() == before and min(before[1]) > 0
     again = answers(split)
