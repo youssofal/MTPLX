@@ -1,7 +1,7 @@
-"""An answer that a stop word or its client cuts off gives MLX's pool back at its end, like any other.
+"""An answer that a stop word or its client cuts off ends like any other: its frames go, and with them
+their memory, before MLX's pool is seen to (which the default leaves to the idle turn and the memory check).
 
-Claude Code ends every safety check at "</block>". That left through an exception, past the end of an answer,
-so 1.4 GB (up to 5.5) stayed in the pool, and the chat's next turn waited until macOS had taken the pages.
+Claude Code ends every safety check at "</block>". That left through an exception, past the end of an answer.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ def cut_off(monkeypatch):
 
 
 @pytest.mark.parametrize("error", [oa._StopSequenceHit("</block>"), oa._StreamCancelled("client left")], ids=["stop word", "client"])
-def test_the_pool_goes_back_once_the_answers_frames_are_gone(cut_off, error):
+def test_the_pool_is_seen_to_once_the_answers_frames_are_gone(cut_off, error):
     assert cut_off(error) == [True]
 
 

@@ -1,5 +1,6 @@
-"""Working set between turns: the MLX buffer pool is returned to macOS after
-every completed request (class A: clear_cache never touches a live array)."""
+"""Working set between turns: an agent's next turn finds the buffers of the last one in MLX's
+pool. The pool goes back to macOS when the model's thread is idle (tests/test_owner_idle_pool.py)
+or a request finds the Mac short (tests/test_system_memory_guard.py), not after every answer."""
 
 from __future__ import annotations
 
@@ -30,19 +31,18 @@ def cleared(monkeypatch):
         ({"request_client_evidence": "aime"}, None),
     ],
 )
-def test_every_completed_request_releases_the_pool_by_default(
+def test_no_answer_empties_the_pool_by_default_and_the_switch_does(
     monkeypatch, cleared, observability, session_id
 ):
+    def end_of_answer():
+        return openai._auto_clear_mlx_cache_after_completed_request(
+            SimpleNamespace(), session_id=session_id, request_observability=observability
+        )
+
     monkeypatch.delenv("MTPLX_CLEAR_CACHE_AFTER_REQUEST", raising=False)
-
-    result = openai._auto_clear_mlx_cache_after_completed_request(
-        SimpleNamespace(), session_id=session_id, request_observability=observability
-    )
-
-    # On 50de43bb only a stateless AIME question cleared; an agent turn kept
-    # up to 8 GiB of freed buffers resident until the next request.
-    assert result == {"cleared": True, "reason": "after_request"}
-    assert cleared == ["after_request"]
+    assert end_of_answer() is None and cleared == []
+    monkeypatch.setenv("MTPLX_CLEAR_CACHE_AFTER_REQUEST", "always")
+    assert end_of_answer() == {"cleared": True, "reason": "after_request_forced"}
 
 
 def test_off_keeps_the_pool_and_aime_restricts_it(monkeypatch, cleared):
@@ -63,12 +63,19 @@ def test_off_keeps_the_pool_and_aime_restricts_it(monkeypatch, cleared):
         is None
     )
     assert cleared == []
+    openai._auto_clear_mlx_cache_after_completed_request(
+        SimpleNamespace(), session_id="s", request_observability={"request_client_evidence": "aime"}
+    )
+    assert cleared == ["aime_configured"]
 
 
-def test_run_generation_releases_the_pool_and_reports_it(monkeypatch, cleared):
+@pytest.mark.parametrize("switch, reported", [(None, None), ("always", "after_request_forced")])
+def test_an_answer_leaves_the_pool_to_the_next_turn(monkeypatch, cleared, switch, reported):
     from test_server_openai import _fake_streaming_session_state
 
     monkeypatch.delenv("MTPLX_CLEAR_CACHE_AFTER_REQUEST", raising=False)
+    if switch:
+        monkeypatch.setenv("MTPLX_CLEAR_CACHE_AFTER_REQUEST", switch)
     state = _fake_streaming_session_state()
     state.draft_sampler = None
     state.requests_completed = 0
@@ -107,8 +114,5 @@ def test_run_generation_releases_the_pool_and_reports_it(monkeypatch, cleared):
         request_observability={"request_client_evidence": "opencode"},
     )
 
-    assert cleared == ["after_request"]
-    assert out["stats"]["mlx_cache_cleanup"] == {
-        "cleared": True,
-        "reason": "after_request",
-    }
+    assert cleared == ([reported] if reported else [])
+    assert (out["stats"].get("mlx_cache_cleanup") or {}).get("reason") == reported

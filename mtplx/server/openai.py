@@ -177,7 +177,6 @@ from mtplx.gemma4_pair import (
 from mtplx.model_scheduler import (
     PRIORITY_WARNING_HEADER,
     ModelWorkScheduler,
-    current_owner_scheduler,
     parse_request_priority_with_warning,
 )
 from mtplx.os_memory import phys_footprint_bytes
@@ -32025,27 +32024,11 @@ def _run_prefill_admission(
             "reserved_for_streams": reserved,
         }
 
+    # The engine's scratch goes to MLX's pool, where this request's growth
+    # takes it from. It goes on to the Mac below, when the Mac looks short.
     early_temps_reclaimed = 0
     if _engine_idle_temporaries_bytes(state) > 0:
         early_temps_reclaimed = _release_engine_idle_temporaries(state)
-        if early_temps_reclaimed > 0:
-            skip_early_pool_clear = False
-            try:
-                from mtplx.server.prefill_safety import should_skip_prefill_cache_clear
-
-                pre_snap = measure()
-                skip_early_pool_clear = should_skip_prefill_cache_clear(
-                    engine_bytes=pre_snap["engine"],
-                    limit_bytes=limit,
-                    cache_bytes=pre_snap["cache"],
-                )
-            except Exception:
-                skip_early_pool_clear = False
-            if not skip_early_pool_clear:
-                try:
-                    _release_allocator_pool()
-                except Exception:
-                    pass
     now = measure()
     if now["active"] <= 0:
         return None
@@ -32427,15 +32410,22 @@ def _run_prefill_admission(
         now["system"] is not None
         and system_short(now, int(cheap["growth_bytes"]), "shed") > 0
     ):
-        # The Mac's line looks short: memory the previous request (or MLX at
-        # its own limit) gave back may still be in the footprint for a few
+        # The Mac's line looks short: the pool with the engine's scratch goes
+        # back to the Mac, and memory the previous request (or MLX at its own
+        # limit) gave back may still be in the footprint for a few
         # milliseconds. Read the Mac again once it has left
         # (``_settle_released_memory``); memory that stays is this process's,
-        # and the next request does not wait for it again.
+        # and the next request does not wait for it again. A request the Mac
+        # has room for does neither.
+        if early_temps_reclaimed > 0:
+            try:
+                _release_allocator_pool()
+            except Exception:
+                pass
         waited = _settle_released_memory(_STEADY_OVERHANG["bytes"])
-        if waited is not None:
-            if waited.get("timed_out"):
-                _note_steady_overhang(waited.get("overhang_after_bytes"))
+        if waited is not None and waited.get("timed_out"):
+            _note_steady_overhang(waited.get("overhang_after_bytes"))
+        if waited is not None or early_temps_reclaimed > 0:
             now = measure()
     if shed_deficit(now, cheap) <= 0:
         settle(cheap)
@@ -48315,37 +48305,19 @@ def _auto_clear_mlx_cache_after_completed_request(
     session_id: str | None,
     request_observability: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    # Every completed request returns the allocator's freed buffers to macOS
-    # (default "auto"). The pool holds what decode freed, up to the MLX cache
-    # limit (8 GiB on a 128 GB Mac): 0.5 GiB at the median and 3.5 GiB at
-    # p90 of 4,104 logged requests, max 8.0 GiB, resident through the
-    # client's whole think-and-tool time for nothing. Prefill clears the pool
-    # after every chunk already, and decode-sized buffers cannot serve the
-    # next prefill's shapes, so the next request re-allocates only its first
-    # decode rounds' small buffers. clear_cache never touches a live array:
-    # outputs are bit-identical. MTPLX_CLEAR_CACHE_AFTER_REQUEST=off keeps
-    # the pool; "aime" restricts the clear to that client.
+    # By default no answer does. MLX's pool goes back to macOS once the model's thread has had
+    # nothing to do for a second (``_return_mlx_pool_when_owner_idle``), or when a request's
+    # memory check finds the Mac short. An agent's next turn comes 15 to 50 ms after an answer.
+    # Handing the pool back in between, and again in that turn's check, cost each turn both
+    # releases, the wait until macOS had the pages, and fetching the same buffers again.
+    # MTPLX_CLEAR_CACHE_AFTER_REQUEST=always does it after every answer, "aime" for that client.
     raw = (os.environ.get("MTPLX_CLEAR_CACHE_AFTER_REQUEST") or "auto").strip().lower()
-    if raw in {"0", "false", "no", "off", "never"}:
-        return None
-    request_observability = request_observability or {}
-    client = str(
-        request_observability.get("request_client_evidence") or ""
-    ).lower()
+    client = str((request_observability or {}).get("request_client_evidence") or "").lower()
     if raw in {"1", "true", "yes", "always"}:
         reason = "after_request_forced"
-    elif raw == "auto":
-        reason = "after_request"
-    elif raw == "aime":
-        if client != "aime":
-            return None
+    elif raw == "aime" and client == "aime":
         reason = "aime_configured"
     else:
-        return None
-    # Only a later request needs the room, and this one's client waited for it: 36 ms an answer
-    # beside a busy processor (17 answers of real clients, 26 December 2026).
-    owner = current_owner_scheduler()
-    if owner is not None and owner.after_result(lambda: _clear_mlx_cache_after_request(state, reason=reason)):
         return None
     return _clear_mlx_cache_after_request(state, reason=reason)
 
@@ -58477,10 +58449,8 @@ def _run_generation(state: ServerState, prompt_ids: list[int], **kwargs: Any) ->
             return _drive_generation_steps(state, steps)
         except _StreamCancelled as cut_off:
             # Its client left, or a stop word came: Claude Code ends every safety check at
-            # "</block>". The end of an answer, which gives the pool back, was never reached,
-            # and the next turn waited until macOS had taken the pages: 131 ms in the middle
-            # instead of 26 (41 checks, 25 December 2026). The traceback goes first: it holds
-            # the answer's frames, and with them their memory.
+            # "</block>". The traceback goes first: it holds the answer's frames, and with them
+            # their memory, which belongs in MLX's pool by the next turn.
             cut_off.__traceback__ = None
             _auto_clear_mlx_cache_after_completed_request(
                 state, session_id=kwargs.get("session_id"), request_observability=observability

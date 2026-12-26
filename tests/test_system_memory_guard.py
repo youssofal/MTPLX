@@ -564,6 +564,33 @@ class TestAdmission:
         assert receipt.get("refused") is not True
         assert bank.shrink_calls == []
 
+    @pytest.mark.parametrize("free_gib, returns", [(40, []), (12, ["pool", "wait"])])
+    def test_the_pool_goes_back_only_to_a_mac_that_is_short(self, monkeypatch, free_gib, returns):
+        """Every turn after an answer finds the engine's scratch idle. On a Mac with
+        room it stays in MLX's pool for this read, and the turn waits for nothing."""
+
+        _pin_engine(monkeypatch, active_gib=78, cache_gib=3)
+        _install(monkeypatch, free_gib)
+        monkeypatch.setattr(srv, "_engine_idle_temporaries_bytes", lambda _state: 31 * MIB)
+        monkeypatch.setattr(srv, "_release_engine_idle_temporaries", lambda _state: 31 * MIB)
+        done: list[str] = []
+
+        def give_back():
+            done.append("pool")
+            _install(monkeypatch, 40)  # what the pool held is the Mac's again
+            return {"pool_bytes": 3 * GIB}
+
+        monkeypatch.setattr(srv, "_release_allocator_pool", give_back)
+        monkeypatch.setattr(srv, "_settle_released_memory", lambda _steady: done.append("wait"))
+        bank = _Bank(7 * GIB)
+        receipt = srv._prefill_admission_shed(
+            _state(), prompt_ids=PROMPT, session_bank=bank, session_id="pi"
+        )
+        assert done == returns
+        assert receipt["action"] == "prefill_admission_idle_temporaries"
+        assert receipt["idle_temporaries_released_bytes"] == 31 * MIB
+        assert bank.shrink_calls == []
+
     def test_an_unreadable_machine_changes_nothing(self, monkeypatch):
         _pin_engine(monkeypatch, active_gib=78, cache_gib=1)
         _install(monkeypatch, None)

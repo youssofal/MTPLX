@@ -318,31 +318,3 @@ def test_idle_keepalive_warm_flag_tracks_recent_owner_activity():
         assert "idle_keepalive" in scheduler.stats()
     finally:
         scheduler.shutdown(wait=True, cancel_futures=True)
-
-
-def test_what_only_a_later_request_needs_runs_after_the_result_and_before_the_next_item():
-    scheduler = ModelWorkScheduler(name="test-after-result", idle_grace_s=0.0)
-    order, handed_over, go_on = [], Event(), Event()
-    try:
-        def answer():
-            def tidy():
-                handed_over.set()
-                go_on.wait(5)
-                order.append("tidy")
-
-            assert scheduler.after_result(tidy)
-            assert scheduler.after_result(lambda: 1 / 0)  # logged, and the thread goes on
-            return "last words"
-
-        first = scheduler.submit_foreground(answer)
-        second = scheduler.submit_foreground(lambda: order.append("next"))
-        assert first.result(timeout=5) == "last words"  # while the tidying still waits
-        assert handed_over.wait(5) and order == []
-        go_on.set()
-        second.result(timeout=5)
-        assert order == ["tidy", "next"]
-        # Off the owner thread there is no running item: the caller does it itself.
-        assert not scheduler.after_result(lambda: None)
-    finally:
-        go_on.set()
-        scheduler.shutdown(wait=True, cancel_futures=True)
