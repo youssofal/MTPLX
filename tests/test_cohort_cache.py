@@ -52,27 +52,34 @@ def test_paged_members_use_their_own_solo_attention_reduction_ceiling(mode):
 
 
 def test_growing_dense_members_keep_the_solo_verify_bank_capacity():
+    """A member's bank has the rows a chat alone has: whole steps from its first round on. With the prompt's own rows, any
+    multiple of 256, a group met a new size with nearly every chat, and learned its steps for it inside their answers."""
+
     import mlx.core as mx
     from mlx_lm.models.cache import KVCache
     from mtplx.batching.cohort_cache import reserve_member_cache
-    from mtplx.graphbank import DENSE_CAPACITY_STEP, TensorOffsetKVCache, verify_growth_grant, verify_max_width
+    from mtplx.graphbank import DENSE_CAPACITY_STEP, promote_kv_cache_offsets, stepped_size
 
-    for offset, budget in ((12, 16), (249, 512), (4089, 512), (4123, 24)):
+    for offset in (12, 249, 4089, 4095, 4123, 8192):
         src = KVCache()
         src.update_and_fetch(*(mx.full((1, 2, offset, 8), value, mx.float16) for value in (2, 3)))
-        initial = verify_growth_grant(verify_max_width(), budget)
-        solo = TensorOffsetKVCache.from_kv_cache(src, reserve_tokens=initial, capacity_step=DENSE_CAPACITY_STEP)
-        cohort = CohortKV([src], geometry=None)
-        reserve_member_cache([cohort], 4, initial_dense_grant=initial, dense_capacity_step=DENSE_CAPACITY_STEP)
+        alone = [KVCache()]
+        alone[0].state = src.state
+        promote_kv_cache_offsets(
+            alone, reserve_tokens=4, initial_reserve_tokens=4, dense_capacity_step=DENSE_CAPACITY_STEP, whole_steps=True)
+        solo, cohort = alone[0], CohortKV([src], geometry=None)
+        reserve_member_cache([cohort], 4, initial_dense_grant=512, dense_capacity_step=DENSE_CAPACITY_STEP)
         row = cohort.rows[0]
         assert row.keys.shape == solo.keys.shape and int(row.offset) == int(solo.offset) == offset
-        assert mx.array_equal(row.keys, solo.keys).item() and mx.array_equal(row.values, solo.values).item()
+        assert row.keys.shape[2] == stepped_size(offset + 4, False)[0]
+        assert mx.array_equal(row.keys[..., :offset, :], solo.keys[..., :offset, :]).item()
+        assert mx.array_equal(row.values[..., :offset, :], solo.values[..., :offset, :]).item()
         edge = row.keys.shape[2] - 2
         cohort.bounds[0] = edge
         row.offset = solo.offset = edge
         reserve_member_cache([cohort], 4)
         solo.ensure_capacity(edge + 4)
-        assert row.keys.shape == solo.keys.shape and mx.array_equal(row.values, solo.values).item()
+        assert row.keys.shape == solo.keys.shape and row.keys.shape[2] % DENSE_CAPACITY_STEP == 0
 
 
 def test_mixed_growth_prices_every_replacement_before_either_bank_changes(monkeypatch):

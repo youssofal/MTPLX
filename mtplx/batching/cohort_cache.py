@@ -129,10 +129,12 @@ def reserve_member_cache(cache, count, *, initial_dense_grant=0, dense_capacity_
             row = entry.rows[0]
             needed = entry.bounds[0] + count
             if isinstance(row, TensorOffsetKVCache):
-                if dense_capacity_step:
-                    row.capacity_step = dense_capacity_step
-                needed = entry.bounds[0] + max(count, initial_dense_grant)
                 capacity = row.keys.shape[2]
+                if dense_capacity_step:  # whole steps from its first round on, as a chat alone has (graphbank.stepped_size)
+                    row.capacity_step = dense_capacity_step
+                    needed = max(needed, capacity + 1 if capacity % dense_capacity_step else 0)
+                else:
+                    needed = entry.bounds[0] + max(count, initial_dense_grant)
                 if needed > capacity:
                     unit = row.capacity_step or row.step
                     following = ((needed + unit - 1) // unit) * unit
