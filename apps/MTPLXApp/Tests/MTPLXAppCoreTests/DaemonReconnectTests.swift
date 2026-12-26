@@ -733,13 +733,37 @@ final class DaemonReconnectTests: XCTestCase {
         await store.startDaemon()
         XCTAssertEqual(store.daemonState, .running)
 
-        var next = store.configuration
+        let running = store.configuration.model
+        var own = store.configuration
+        own.reasoningEffort = "xhigh"
+        own.temperature = 0.4
+        own.liveSettingsModelFamily = "qwen4"
+        try store.saveSettings(own)
+
+        // The menu hands a model of another family over with that family's defaults.
+        var next = own
         next.model = "Example/NewModel"
+        next.temperature = nil
+        next.reasoningEffort = "high"
+        next.liveSettingsModelFamily = "nemochonk"
+        next.customModels.append(try XCTUnwrap(MTPLXModelOption.customHuggingFaceModel(repoID: "Example/NewModel")))
         try await store.applyConfiguration(next)
 
         XCTAssertEqual(store.pendingModelDownload?.repoID, "Example/NewModel")
         XCTAssertEqual(store.pendingModelDownload?.launchAction, .restart)
         XCTAssertEqual(store.daemonState, .running)
+
+        // Cancel: the running model is the chosen one again with everything
+        // that was set for it, also on disk. The new one stays in the list.
+        store.dismissModelDownloadPrompt()
+        XCTAssertNil(store.pendingModelDownload)
+        for kept in [store.configuration, try daemon.settingsStore.load()] {
+            XCTAssertEqual(kept.model, running)
+            XCTAssertEqual(kept.reasoningEffort, "xhigh")
+            XCTAssertEqual(kept.temperature, 0.4)
+            XCTAssertEqual(kept.liveSettingsModelFamily, "qwen4")
+            XCTAssertTrue(kept.customModels.contains { $0.hfModelID == "Example/NewModel" })
+        }
     }
 
     // MARK: A second start against the app's own daemon

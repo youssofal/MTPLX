@@ -1243,7 +1243,7 @@ public final class MTPLXBackendStore: ObservableObject {
         restartIfRunning: Bool = true
     ) async throws {
         let next = normalizedFanModeConfiguration(keepingStarPromptRecord(next))
-        let previousModel = configuration.model
+        let previous = configuration
         let shouldRecoverFromFailure: Bool
         switch daemonState {
         case .degraded, .crashed:
@@ -1301,6 +1301,7 @@ public final class MTPLXBackendStore: ObservableObject {
             target: target,
             launchAction: .restart
         ) {
+            configurationBehindQuestion = previous
             return
         }
 
@@ -1372,7 +1373,7 @@ public final class MTPLXBackendStore: ObservableObject {
                     restartLifecycleEpoch
                 )
             }
-            if next.model != previousModel {
+            if next.model != previous.model {
                 // New model, new metrics: never render the old daemon's
                 // health/snapshot under the new selection (mirrors
                 // startDaemon's wipe; also lets the header label fall
@@ -3545,8 +3546,23 @@ public final class MTPLXBackendStore: ObservableObject {
         throw BenchmarkDaemonReadinessError.unreachable(baseURL)
     }
 
+    /// What was chosen and set before the app asked whether to download
+    /// another model, while the one in use goes on running.
+    private var configurationBehindQuestion: MTPLXAppConfiguration?
+
+    /// Cancel. The model that kept running is the chosen one again, with the
+    /// settings the pick had put back to the other model's defaults, and the
+    /// next start does not ask for the same download. A model the pick added
+    /// to the list stays in it.
     public func dismissModelDownloadPrompt() {
         guard !isModelDownloading, !isModelTuning else { return }
+        if var previous = configurationBehindQuestion, supervisor.isRunning() {
+            previous.customModels = configuration.customModels
+            previous.hiddenModels = configuration.hiddenModels
+            configuration = previous
+            try? persistConfiguration(previous)
+        }
+        configurationBehindQuestion = nil
         pendingModelDownload = nil
         modelDownloadProgress = nil
         modelDownloadFailure = nil
@@ -5807,6 +5823,7 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     private func clearModelDownloadAndTuneState() {
+        configurationBehindQuestion = nil
         pendingModelDownload = nil
         modelDownloadProgress = nil
         modelDownloadFailure = nil
