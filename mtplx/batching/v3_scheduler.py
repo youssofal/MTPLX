@@ -886,6 +886,8 @@ class V3Slot:
     known_uncached_tokens: int | None = None
     #: What the driver could restore of this prompt when it was admitted.
     saved_prefix_tokens: int = 0
+    #: The driver's: rows of the model's table on disk, fetched ahead of the reading.
+    table_rows: Any = field(default=None, repr=False)
     warm_followup_hint: bool = False
     prefill_chunks_run: int = 0
     decode_rounds_run: int = 0
@@ -4053,6 +4055,10 @@ class V3ContinuousScheduler:
                         slot.phase = RequestPhase.PREFILLING
                         self._resolve_prefill_hints_locked(slot)
                         self._prefill.append(slot)
+                        will_read_from = getattr(self.hooks, "will_read_from", None)
+                        if callable(will_read_from):
+                            unread = slot.known_uncached_tokens
+                            will_read_from(slot, 0 if unread is None else slot.prompt_len - unread)
                     admitted_this_pass = True
                     admitted_any = True
                     break

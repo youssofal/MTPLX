@@ -44585,6 +44585,31 @@ class _Qwen4BatchedExecutionDriver:
             slot_state.extra["_system_segment_end"] = sys_end
         return sys_end
 
+    def _table_rows_ahead(self, slot: Any) -> Any:
+        """The rows of the model's table on disk for this prompt, ahead of the GPU. None without such a table."""
+        if slot.table_rows is None:
+            import numpy as np
+
+            from mtplx.batching.rows_ahead import RowsAhead
+            from mtplx.ple_prefill_lookahead import early_enabled
+
+            trunk, slot.table_rows = self.lm.model, False
+            ids = np.asarray(slot.prompt_ids, dtype=np.int64)
+            offered = getattr(trunk, "ple_prefill_lookahead", None)
+            if callable(offered) and offered(ids, [(0, len(ids))]) is not None:
+                table = trunk.layers[trunk._ple_stage_idx].ple.ple_embedding
+                slot.table_rows = RowsAhead(
+                    lambda start, end: table.prefill_lookahead_prepare(ids, start, end, vectorized=early_enabled()),
+                    len(ids),
+                )
+        return slot.table_rows or None
+
+    def will_read_from(self, slot: Any, start: int) -> None:
+        """``slot`` reads from ``start`` once it is its turn. By then its first table rows are there."""
+        rows = self._table_rows_ahead(slot)
+        if rows is not None:
+            rows.want_from(start)
+
     def prefill_fn(
         self,
         slot_state: Any,
@@ -44687,6 +44712,7 @@ class _Qwen4BatchedExecutionDriver:
             embedded = vision.embeddings(self.lm.model.embed_tokens, x, chunk) if vision is not None else None
             from mtplx.generation import _record_process_prefill_steps
 
+            table_rows = self._table_rows_ahead(slot)
             # Only the trunk uses image coordinates. Draft history and decode
             # share the draft head's cache-relative positions.
             with (
@@ -44694,14 +44720,16 @@ class _Qwen4BatchedExecutionDriver:
                 (vision.scope() if vision is not None else nullcontext()),
                 sliced_by(self._layer_slices(context)),
                 coverage.forward(),
+                (table_rows.reading(start, end) if table_rows is not None else nullcontext()),
             ):
                 # Only a chunk that somebody samples or banks from needs the vocabulary head.
-                logits = yield from self.model.read_steps(
+                forward = self.model.read_steps(
                     x,
                     cache,
                     input_embeddings=embedded,
                     emit_logits=done_prefill or leader_hit_boundary,
                 )
+                logits = yield from (forward if table_rows is None else table_rows.fetch_behind(forward, end))
             # Only count trunk chunks that used custom Metal without a decline.
             # Tower work, restored prefixes and draft-history reads do not qualify.
             warmup = bool((slot.metadata.get("request_observability") or {}).get("warmup"))
@@ -46190,6 +46218,10 @@ class _ServerV3SchedulerHooks:
 
     def saved_prefix_tokens(self, slot: Any) -> int:
         return self.qwen4_driver.saved_prefix_tokens(slot) if self.qwen4_driver is not None else 0
+
+    def will_read_from(self, slot: Any, start: int) -> None:
+        if self.qwen4_driver is not None:
+            self.qwen4_driver.will_read_from(slot, start)
 
     def dense_cow_handoff_fits(self, slot: Any) -> bool:
         if self.qwen4_driver is not None:
