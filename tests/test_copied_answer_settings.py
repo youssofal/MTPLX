@@ -4,41 +4,40 @@
 
 from __future__ import annotations
 
-import mlx.core as mx
 import pytest
 
+from mtplx.block_draft import serve_loop
 from mtplx.block_draft.chain import Sampler
 from mtplx.block_draft.depth import context_bucket, get_shared_depth_stats
 from mtplx.sampling import SamplerConfig
-from test_copied_answer import _answer, pytestmark, runtimes  # noqa: F401
+from test_copied_answer import _answer, _Ordered, pytestmark, repeating, runtimes  # noqa: F401
+
+SETTINGS = [
+    {"repetition_penalty": 1.3}, {"presence_penalty": 0.4}, {"frequency_penalty": 0.3}, {"logit_bias": ((5, 1.5), (7, -1.5))},
+    {"repetition_penalty": 1.1, "presence_penalty": 0.2, "frequency_penalty": 0.1, "logit_bias": ((5, 1.5),), "min_p": 0.1},
+]
 
 
-@pytest.fixture
-def repeating(runtimes):  # noqa: F811
-    """The tiny 35B, its next word decided more by the last one: it comes back to what it wrote."""
-    words = runtimes[0].model.model.embed_tokens
-    words.weight = words.weight * 3
-    mx.eval(words.weight)
-    return runtimes
-
-
-@pytest.mark.parametrize("setting", [
-    {"repetition_penalty": 1.05}, {"presence_penalty": 0.1}, {"frequency_penalty": 0.02}, {"logit_bias": ((5, 1.5), (7, 1.5))},
-], ids=lambda setting: next(iter(setting)))
-def test_a_penalty_at_temperature_zero_changes_no_word_of_a_copied_answer(repeating, monkeypatch, setting):
+@pytest.mark.parametrize("setting", SETTINGS, ids=lambda setting: next(iter(setting)) if len(setting) == 1 else "all")
+def test_a_copy_that_breaks_anywhere_changes_no_word_under_a_penalty(runtimes, monkeypatch, setting):  # noqa: F811
     """A penalty moves with every word, copied ones too, so these rounds are drawn like those above temperature 0."""
-    rt, drafter_rt = repeating
+    rt, drafter_rt = runtimes
     sampler = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0, **setting)
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    plain = _answer(rt, drafter_rt, sampler)
-    monkeypatch.delenv("MTPLX_CONTEXT_COPY")
-    copied = _answer(rt, drafter_rt, sampler)
-    seen = copied.extra["prompt_copy"]
-    assert copied.tokens == plain.tokens
-    assert seen["context_copy_rounds"] > 0 and seen["context_copy_accepted_tokens"] > 0, seen
+    known = _answer(rt, drafter_rt, sampler, words=60).tokens
+    for rows, right in ((4, 1), (4, 3), (8, 0), (8, 4), (8, 7)):
+        made = []
+
+        def lane(rt, adapter, chat, widths, **more):
+            made.append(_Ordered(chat, known, rows, right))
+            return made[-1], None
+
+        monkeypatch.setattr(serve_loop, "_copy_lane", lane)
+        assert _answer(rt, drafter_rt, sampler, words=60).tokens == known, (rows, right)
+        assert made[0].kept == (rows, right), (rows, right, made[0].kept)
 
 
-def test_a_chosen_seed_repeats_whatever_the_clock_and_other_answers_say(repeating):
+def test_a_chosen_seed_repeats_whatever_the_clock_and_other_answers_say(repeating):  # noqa: F811
     rt, drafter_rt = repeating
     sampler = Sampler(temperature=0.7, top_p=0.95, top_k=4)
     first = _answer(rt, drafter_rt, sampler, seed=7, seed_explicit=True)
