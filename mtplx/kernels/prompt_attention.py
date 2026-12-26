@@ -36,6 +36,9 @@ _DIM = 256
 _MIN_ROWS = 32
 #: The library takes the softmax of a longer row in turns of its largest thread group.
 _ONE_TURN = 4096
+#: The largest group the softmax takes, as the library's own does. Other kernels of ours get only 704 threads on an M1;
+#: this one gets all from the M1 on (Apple's compiler, asked for every chip), and ``proven`` starts it at this width first.
+M1_MAX_THREADS = 1024
 
 _HEADER = f"""
 constant constexpr ushort DARK = 65535;  // no row of the eight sees the block
@@ -272,7 +275,7 @@ def attend(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.arra
         inputs=[mx.array(scale, dtype=real) * q, k, seen, lit, count],
         grid=(32 * -(-keys // 32), eights, heads // together), output_shapes=[(1, heads, rows, wide)], **shape,
     )  # fmt: skip
-    threads = 1024 if keys > _ONE_TURN else 32 * -(-keys // 128)
+    threads = M1_MAX_THREADS if keys > _ONE_TURN else 32 * -(-keys // 128)
     (p,) = chances(
         inputs=[plane, place], template=[("T_", real), ("B", block)], grid=(threads, heads * rows, 1),
         threadgroup=(threads, 1, 1), output_shapes=[plane.shape], output_dtypes=[real],
