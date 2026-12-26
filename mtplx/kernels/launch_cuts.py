@@ -60,6 +60,7 @@ _HYBRID_INSTALLERS: dict[str, Callable] = {}
 _VERDICT: dict[str, str | None] = {}  # name -> "" (passed) or the reason it is off
 _ENGAGED: dict[str, int] = {}
 _DECLINED: dict[str, dict[str, int]] = {}
+_AT_INSTALL: set[tuple[str, str]] = set()  # the declines made when a load checked a kernel, not at a call
 _ANNOUNCED: set[tuple[str, bool]] = set()
 #: The admitted cuts that are on with the switch unset.  Every other cut is
 #: served only when the switch names it.
@@ -421,10 +422,23 @@ def declined(name: str, reason: str, *, at_install=False) -> None:
         return
     bucket = _DECLINED.setdefault(name, {})
     bucket[reason] = bucket.get(reason, 0) + 1
+    if at_install or reason.startswith("install"):
+        _AT_INSTALL.add((name, reason))
     entry = None if at_install else _request_entry(name)
     if entry is not None:
         reasons = entry["declined"]
         reasons[reason] = reasons.get(reason, 0) + 1
+
+
+def refused() -> dict[str, list[str]]:
+    """What this Mac refused when it checked our kernels, by name, with the reasons: the one place to look when a
+    Mac is slower than its kind. Another compiled kernel serves in each case."""
+
+    out = {name: [why] for name, why in _VERDICT.items() if why and requested(name)}
+    for name, why in sorted(_AT_INSTALL):
+        if why not in out.setdefault(name, []):
+            out[name].append(why)
+    return out
 
 
 def report() -> dict[str, dict]:
@@ -615,6 +629,7 @@ def reset_for_tests() -> None:
     _VERDICT.clear()
     _ENGAGED.clear()
     _DECLINED.clear()
+    _AT_INSTALL.clear()
     _ANNOUNCED.clear()
 
 

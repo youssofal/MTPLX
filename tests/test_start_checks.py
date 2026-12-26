@@ -80,3 +80,21 @@ def test_an_expert_width_that_could_not_be_checked_is_checked_again(tmp_path, wh
     _expert_start(first_use.ProofCache({"mac": 1}, tmp_path), {(1, 1): why})
     ran, serves = _expert_start(first_use.ProofCache({"mac": 1}, tmp_path), {})
     assert (ran[1] == []) is kept and (1 in serves[1]) is not kept
+
+
+def test_health_names_what_this_mac_refused(monkeypatch):
+    from types import SimpleNamespace
+
+    from mtplx.server import openai
+
+    for ledger, empty in (("_VERDICT", {}), ("_DECLINED", {}), ("_AT_INSTALL", set())):
+        monkeypatch.setattr(launch_cuts, ledger, empty)
+    monkeypatch.setenv(launch_cuts.ENV, "a,-hc_mixer_row")
+    launch_cuts._VERDICT.update(moe_shared="other bits", gdn_rows="", hc_mixer_row="switched off, so it is not missed")
+    launch_cuts.declined("moe_grouped_verify", "bit mismatch at M=13 (auto)", at_install=True)
+    launch_cuts.declined("moe_grouped_verify", "bit mismatch at M=13 (auto)", at_install=True)
+    launch_cuts.declined("gdn_commit", "install: the decay differs")
+    launch_cuts.declined("gdn_rows", "a call it was never meant for")
+    assert openai._health_degradation_payload(SimpleNamespace())["refused_kernels"] == {
+        "gdn_commit": ["install: the decay differs"], "moe_grouped_verify": ["bit mismatch at M=13 (auto)"], "moe_shared": ["other bits"],
+    }

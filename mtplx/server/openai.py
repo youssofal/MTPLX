@@ -26420,6 +26420,7 @@ def _health_degradation_payload(state: Any) -> dict[str, Any]:
         "demotions": demotions,
         "prefill_lanes": _health_prefill_lanes_payload(),
         "launch_cuts": _health_launch_cuts_payload(getattr(getattr(state, "runtime", None), "kernel_proofs", None)),
+        "refused_kernels": _refused_kernels(),
         **routed,
     }
 
@@ -26464,6 +26465,12 @@ def _compact_vocab_guard_totals() -> dict[str, Any]:
     from mtplx import compact_vocab_guard
 
     return {"enabled": compact_vocab_guard.enabled(), **compact_vocab_guard.totals()}
+
+
+def _refused_kernels() -> dict[str, list[str]]:
+    from mtplx.kernels import launch_cuts
+
+    return launch_cuts.refused()
 
 
 def _health_launch_cuts_payload(proofs=None) -> dict[str, Any]:
