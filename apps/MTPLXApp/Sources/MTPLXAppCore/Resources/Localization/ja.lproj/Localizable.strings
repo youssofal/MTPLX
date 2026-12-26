@@ -2120,3 +2120,6 @@
 "Saving your chats…" = "チャットを保存中…";
 "SoC energy since the start" = "起動後のSoCエネルギー";
 "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "回答の処理中（プロンプトの読み込みを含む）にチップ全体が使ったエネルギーを、起動後に生成したトークン1つあたりで示します。";
+"Getting ready" = "準備中";
+"First-time rounds" = "初回ラウンド";
+"After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time." = "起動後、MTPLXはチャットの長さごと、エージェントの数ごとに最初のラウンドを一度だけゆっくり実行し、記録して確認します。待機中に前もって行われます。";

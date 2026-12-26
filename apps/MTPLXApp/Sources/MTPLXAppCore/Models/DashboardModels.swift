@@ -1857,6 +1857,30 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         (runtimeReceipt?.declineCounters ?? declineCounters)?.ranked ?? []
     }
 
+    /// Why a round ran outside the compiled engine when nothing is wrong: it
+    /// was the first of its size, which the engine records and checks once
+    /// after a start before its own program may write.
+    public static let firstTimeReasons: Set<String> = [
+        "request_start", "warming", "key_new", "recording", "verifying",
+    ]
+
+    /// Sizes of chat and group the engine has recorded ahead after a start,
+    /// of how many (`startup.warmup.background`). It goes on in quiet moments.
+    /// Nil when it is through or has given up, and from a daemon that does not
+    /// say. The prompt ladder at the end is left out: it waits for a minute and
+    /// a half of quiet, and real prompts do its work.
+    public var preparation: (done: Int, of: Int)? {
+        guard case .object(let plan)? = startup?.warmup?.values["background"],
+              ["pending", "running"].contains(plan["state"]?.stringValue),
+              case .array(let steps)? = plan["steps"] else { return nil }
+        let states = steps.compactMap { step -> String? in
+            guard case .object(let step) = step, step["kind"]?.stringValue != "ladder" else { return nil }
+            return step["state"]?.stringValue
+        }
+        let open = states.filter { ["pending", "waiting_idle", "running", "yielded"].contains($0) }.count
+        return open > 0 ? (states.count - open, states.count) : nil
+    }
+
     /// What the daemon runs under the selected mode, if it says.
     public var effectiveSModeRuntime: SModeRuntimeHealth? {
         runtimeReceipt?.smodeRuntime ?? smodeRuntime
@@ -2188,6 +2212,9 @@ public struct NativeStageCoverage: Equatable, Sendable {
     /// and is nil too. The engine's rule (`compute_native_round_pct`), so
     /// the app and `/health` read the same.
     public let nativeRoundPct: Double?
+    /// Steps of all stages, and those of them that ran outside the Metal engine.
+    public let steps: Int
+    public let missed: Int
 
     public init(
         prefillTotalSteps: Int?,
@@ -2209,6 +2236,9 @@ public struct NativeStageCoverage: Equatable, Sendable {
         self.draftNativePct = draft
         self.verifyNativePct = verify
         reportsRounds = draftTotalRounds != nil || verifyTotalRounds != nil
+        let stages = [(prefill, prefillTotalSteps ?? 0), (draft, draftTotalRounds ?? 0), (verify, verifyTotalRounds ?? 0)]
+        steps = stages.reduce(0) { $0 + $1.1 }
+        missed = stages.reduce(0) { $0 + Int((Double($1.1) * (1 - ($1.0 ?? 100) / 100)).rounded()) }
         if (draftTotalRounds ?? 0) > 0, (verifyTotalRounds ?? 0) > 0 {
             nativeRoundPct = draft.flatMap { draft in verify.map { min(draft, $0) } }
         } else {

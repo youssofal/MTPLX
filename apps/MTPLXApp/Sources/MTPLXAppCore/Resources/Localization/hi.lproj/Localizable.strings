@@ -2120,3 +2120,6 @@
 "Saving your chats…" = "आपकी चैट सहेजी जा रही हैं…";
 "SoC energy since the start" = "शुरू होने के बाद से SoC ऊर्जा";
 "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "आपके उत्तरों पर काम करते समय पूरी चिप ने जितनी ऊर्जा ली, प्रॉम्प्ट पढ़ने सहित, शुरू होने के बाद से लिखे गए हर टोकन के लिए।";
+"Getting ready" = "तैयारी जारी";
+"First-time rounds" = "पहली बार के राउंड";
+"After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time." = "शुरू होने के बाद MTPLX चैट की हर लंबाई और एजेंटों की हर संख्या के पहले राउंड एक बार धीरे चलाता है, ताकि उन्हें रिकॉर्ड करके जाँच सके। शांत पलों में यह पहले से किया जाता है।";

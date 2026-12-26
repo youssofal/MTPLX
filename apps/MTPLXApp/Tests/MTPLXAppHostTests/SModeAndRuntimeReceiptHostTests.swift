@@ -330,6 +330,59 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
         XCTAssertNil(RuntimeReceiptReadout(health: busy, activeComputeMode: .lossless).energyPerToken)
     }
 
+    /// 26 December: agents that came eight seconds after a start read
+    /// "Fallbacks: recording 21, verifying 17" in the warning color.
+    func testFirstRoundsOfASizeAreNoFallbacksAndTheEngineSaysHowFarItIs() throws {
+        func receipt(_ declines: String, plan: String, native: Int = 1118) throws -> RuntimeReceiptReadout {
+            try RuntimeReceiptReadout(health: health("""
+              "native_engine_active": true, "native_engine_version": "0.7.0", "native_engine_api": 2,
+              "native_engine": {"active": true, "api": 2, "sites": {"qwen4_verify": {"native": 10}}},
+              "prefill_total_steps": 40, "prefill_native_pct": 100.0,
+              "draft_total_rounds": 667, "draft_native_pct": 97.6012,
+              "verify_total_rounds": 1140, "verify_native_pct": \(Double(native) * 100 / 1140),
+              "decline_counters": {\(declines)},
+              "startup": {"warmup": {"background": \(plan)}}
+            """), activeComputeMode: .lossless)
+        }
+        func plan(_ state: String, _ steps: String...) -> String {
+            let rows = steps.map { step in
+                let parts = step.split(separator: " ")
+                return #"{"kind":"\#(parts[0])","state":"\#(parts[1])"}"#
+            }
+            return #"{"mode":"background","state":"\#(state)","steps":[\#(rows.joined(separator: ","))]}"#
+        }
+        let agents = #""recording": 21, "verifying": 17"#
+        let waiting = plan("running", "rehearsal ok", "rehearsal incomplete", "picture failed", "lane waiting_idle", "rehearsal pending", "ladder pending")
+
+        let early = try receipt(agents, plan: waiting)
+        XCTAssertEqual(early.gettingReady, "3 of 5")
+        XCTAssertEqual(early.firstTimeRounds, "38")
+        XCTAssertTrue(early.fallbacks.isEmpty)
+        XCTAssertEqual(early.stages.map(\.value), ["97.6%", "100.0%", "97.6%", "98.1%"])
+        XCTAssertFalse(early.stages.contains(where: \.isShort), "nothing is wrong, so nothing wears the warning color")
+
+        // Only the prompt ladder is left, or the plan was given up: no more "getting ready".
+        for over in [plan("running", "rehearsal ok", "ladder waiting_idle"), plan("done", "rehearsal ok"),
+                     plan("abandoned_busy", "rehearsal pending"), "null", "7"] {
+            let later = try receipt(agents, plan: over)
+            XCTAssertNil(later.gettingReady, over)
+            XCTAssertEqual(later.firstTimeRounds, "38")
+        }
+
+        // A real fallback beside them keeps its name, its count and its color.
+        let real = try receipt(agents + #", "unavailable": 30"#, plan: waiting, native: 1088)
+        XCTAssertEqual(real.fallbacks.map(\.reason), ["unavailable"])
+        XCTAssertEqual(real.firstTimeRounds, "38")
+        XCTAssertEqual(real.stages.map(\.isShort), [true, false, true, true])
+        // So do rounds that ran outside the engine and that nothing explains.
+        XCTAssertTrue(try receipt(agents, plan: waiting, native: 1088).stages.contains(where: \.isShort))
+        // And an engine that never stops recording: that is no first time any more.
+        let forever = try receipt(#""recording": 300, "verifying": 200"#, plan: "null", native: 656)
+        XCTAssertNil(forever.firstTimeRounds)
+        XCTAssertEqual(forever.fallbacks.map(\.reason), ["recording", "verifying"])
+        XCTAssertEqual(forever.stages.map(\.isShort), [true, false, true, true])
+    }
+
     func testRuntimeReceiptRendersForBothEngineStates() async throws {
         let active = try health("""
           "native_engine_active": true, "native_engine_version": "3.0.0", "native_engine_api": 2,

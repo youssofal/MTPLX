@@ -2120,3 +2120,6 @@
 "Saving your chats…" = "Salvando seus chats…";
 "SoC energy since the start" = "Energia do SoC desde o início";
 "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "O que o chip inteiro consumiu enquanto trabalhava nas suas respostas, incluindo a leitura dos prompts, para cada token escrito desde o início.";
+"Getting ready" = "Preparando";
+"First-time rounds" = "Primeiras rodadas";
+"After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time." = "Após um início, o MTPLX executa uma vez, devagar, as primeiras rodadas de cada tamanho de chat e de cada número de agentes, para gravá-las e conferi-las. Em momentos tranquilos, ele faz isso com antecedência.";

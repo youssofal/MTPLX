@@ -2120,3 +2120,6 @@
 "Saving your chats…" = "正在保存聊天…";
 "SoC energy since the start" = "启动以来的 SoC 能耗";
 "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "整颗芯片在处理你的回答时（包括读取提示词）所用的能量，按启动以来生成的每个 token 计算。";
+"Getting ready" = "准备中";
+"First-time rounds" = "首批轮次";
+"After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time." = "启动后，MTPLX 会针对每种对话长度和每种智能体数量将首批轮次慢速运行一次，以便记录和检查。空闲时会提前完成。";

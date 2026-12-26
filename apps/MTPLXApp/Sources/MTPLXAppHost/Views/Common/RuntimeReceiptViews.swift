@@ -120,7 +120,7 @@ struct RuntimeReceiptReadout: Equatable {
         let value: String
         /// 0...1 for the bar; nil when nothing has run.
         let fraction: Double?
-        /// Measured, and short of fully native.
+        /// Measured, short of fully native, and not only by first-time rounds.
         let isShort: Bool
     }
 
@@ -150,6 +150,10 @@ struct RuntimeReceiptReadout: Equatable {
     let fallbacks: [Fallback]
     /// How many more reasons there are than the four shown.
     let moreFallbacks: Int
+    /// "6 of 13" while the engine prepares sizes of chat and group ahead.
+    let gettingReady: String?
+    /// "38", the rounds that were the first of their size. They are no fallbacks.
+    let firstTimeRounds: String?
     /// What the daemon runs as: mode, speculation, attention, KV, n-gram.
     let settings: [Setting]
     /// "12.40 J (IOREPORT)", only when energy is measured.
@@ -169,14 +173,25 @@ struct RuntimeReceiptReadout: Equatable {
         engineVersion = (version?.isEmpty == false && version != "0.0.0") ? version : nil
 
         let coverage = health.nativeStageCoverage
+        let declines = health.effectiveDeclineCounters
+        func isFirst(_ reason: String) -> Bool { HealthPayload.firstTimeReasons.contains(reason) }
+        let first = declines.reduce(0) { isFirst($1.reason) ? $0 + $1.count : $0 }
+        // A start needs a few dozen. More than that, and more than one step in
+        // twenty, is not the first time: something goes on recording, and that
+        // is a fallback like any other.
+        let once = first > 0 && first <= max(60, coverage.steps / 20)
+        firstTimeRounds = once ? Format.integer(first) : nil
+        gettingReady = health.preparation.map { tr("%@ of %@", Format.integer($0.done), Format.integer($0.of)) }
+
+        let explained = once && coverage.missed <= first
         stages = [
-            Self.stage("native-rounds", tr("Native Rounds"), health.effectiveNativeRoundPct),
-            Self.stage("prefill", tr("Prefill"), coverage.prefillNativePct),
-            Self.stage("draft", tr("Draft"), coverage.draftNativePct),
-            Self.stage("verify", tr("Verify"), coverage.verifyNativePct),
+            Self.stage("native-rounds", tr("Native Rounds"), health.effectiveNativeRoundPct, explained: explained),
+            Self.stage("prefill", tr("Prefill"), coverage.prefillNativePct, explained: explained),
+            Self.stage("draft", tr("Draft"), coverage.draftNativePct, explained: explained),
+            Self.stage("verify", tr("Verify"), coverage.verifyNativePct, explained: explained),
         ]
 
-        let ranked = health.effectiveDeclineCounters
+        let ranked = declines.filter { !(once && isFirst($0.reason)) }
         fallbacks = ranked.prefix(4).map {
             Fallback(reason: $0.reason, count: Format.integer($0.count))
         }
@@ -204,14 +219,14 @@ struct RuntimeReceiptReadout: Equatable {
         energyPerToken = joulesPerToken.map { String(format: "%.3f J/tok", $0) }
     }
 
-    private static func stage(_ id: String, _ label: String, _ pct: Double?) -> Stage {
+    private static func stage(_ id: String, _ label: String, _ pct: Double?, explained: Bool) -> Stage {
         let measured = pct.flatMap { $0.isFinite ? $0 : nil }
         return Stage(
             id: id,
             label: label,
             value: NativeStageCoverage.text(measured),
             fraction: measured.map { max(0, min(1, $0 / 100)) },
-            isShort: measured.map { $0 < fullyNativeFloor } ?? false
+            isShort: measured.map { $0 < fullyNativeFloor && !explained } ?? false
         )
     }
 }
@@ -270,11 +285,21 @@ struct RuntimeReceiptHUD: View {
                         fact(label: tr("Energy per token"), value: perToken)
                             .help(tr("What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start."))
                     }
+                    if let gettingReady = readout.gettingReady {
+                        fact(label: tr("Getting ready"), value: gettingReady).help(firstTimeHelp)
+                    }
+                    if let rounds = readout.firstTimeRounds {
+                        fact(label: tr("First-time rounds"), value: rounds).help(firstTimeHelp)
+                    }
                 }
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(ModelControlIdentifier.runtimeReceipt)
+    }
+
+    private var firstTimeHelp: String {
+        tr("After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time.")
     }
 
     /// One stage: its name, its share, and a hairline bar of that share.

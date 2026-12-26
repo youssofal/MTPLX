@@ -2120,3 +2120,6 @@
 "Saving your chats…" = "Menyimpan obrolan Anda…";
 "SoC energy since the start" = "Energi SoC sejak mulai";
 "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "Yang dipakai seluruh chip saat mengerjakan jawaban Anda, termasuk membaca prompt, untuk setiap token yang ditulis sejak mulai.";
+"Getting ready" = "Menyiapkan";
+"First-time rounds" = "Putaran pertama";
+"After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time." = "Setelah mulai, MTPLX menjalankan putaran pertama untuk setiap panjang chat dan setiap jumlah agen satu kali dengan lambat, untuk merekam dan memeriksanya. Saat senggang, ini dilakukan lebih awal.";

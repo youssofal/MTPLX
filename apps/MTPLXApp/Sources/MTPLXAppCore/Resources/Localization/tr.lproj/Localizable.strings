@@ -2120,3 +2120,6 @@
 "Saving your chats…" = "Sohbetleriniz kaydediliyor…";
 "SoC energy since the start" = "Başlangıçtan bu yana SoC Enerjisi";
 "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "Tüm çipin, istemleri okumak dahil, yanıtlarınız üzerinde çalışırken harcadığı enerji; başlangıçtan bu yana yazılan her token için.";
+"Getting ready" = "Hazırlanıyor";
+"First-time rounds" = "İlk turlar";
+"After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time." = "Başlangıçtan sonra MTPLX, her sohbet uzunluğu ve her ajan sayısı için ilk turları kaydedip denetlemek üzere bir kez yavaş çalıştırır. Sakin anlarda bunu önceden yapar.";

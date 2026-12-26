@@ -2120,3 +2120,6 @@
 "Saving your chats…" = "جارٍ حفظ محادثاتك…";
 "SoC energy since the start" = "طاقة الشريحة (SoC) منذ البدء";
 "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "ما استهلكته الشريحة كلها أثناء عملها على إجاباتك، بما في ذلك قراءة المطالبات، لكل رمز كتبته منذ البدء.";
+"Getting ready" = "قيد التحضير";
+"First-time rounds" = "الجولات الأولى";
+"After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time." = "بعد كل بدء، يشغّل MTPLX الجولات الأولى لكل طول محادثة ولكل عدد من الوكلاء ببطء مرة واحدة لتسجيلها والتحقق منها. وفي اللحظات الهادئة يفعل ذلك مسبقًا.";

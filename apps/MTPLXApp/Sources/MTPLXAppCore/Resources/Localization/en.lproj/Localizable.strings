@@ -2120,3 +2120,6 @@
 "Saving your chats…" = "Saving your chats…";
 "SoC energy since the start" = "SoC energy since the start";
 "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start.";
+"Getting ready" = "Getting ready";
+"First-time rounds" = "First-time rounds";
+"After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time." = "After a start, MTPLX runs the first rounds of each chat length and each number of agents slowly once, to record and check them. In quiet moments it does this ahead of time.";
