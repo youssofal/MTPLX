@@ -369,6 +369,14 @@ def test_dry_run_json_parity_without_mlx(
     monkeypatch.setattr(public_cmd, "cmd_quickstart_public", _stub_dry_run)
     monkeypatch.setattr(public_cmd, "cmd_serve_public", _stub_dry_run)
 
+    def answer(*argv: str) -> dict[str, Any]:
+        assert cli.main(list(argv)) == 0
+        payload = json.loads(capsys.readouterr().out)
+        # The chip's energy counter runs on between two calls, like a clock.
+        for part in (payload, payload["runtime_receipt"]):
+            part.pop("energy_joules")
+        return payload
+
     cases = (
         (["start", "--model", "toy-model"], ["pi", "--dry-run", "--json"]),
         (["serve", "--model", "toy-model"], ["--dry-run", "--json"]),
@@ -381,10 +389,8 @@ def test_dry_run_json_parity_without_mlx(
     )
     for cmd_prefix, tail in cases:
         for s_flag, shit_flag, expected_mode, expected_tok in flag_pairs:
-            assert cli.main([*cmd_prefix, s_flag, *tail]) == 0
-            payload_s = json.loads(capsys.readouterr().out)
-            assert cli.main([*cmd_prefix, shit_flag, *tail]) == 0
-            payload_shit = json.loads(capsys.readouterr().out)
+            payload_s = answer(*cmd_prefix, s_flag, *tail)
+            payload_shit = answer(*cmd_prefix, shit_flag, *tail)
             assert payload_shit == payload_s
             assert payload_shit["compute_mode"] == expected_mode
             assert payload_shit["env"]["MTPLX_COMPUTE_MODE"] == expected_mode
@@ -395,10 +401,8 @@ def test_dry_run_json_parity_without_mlx(
                 assert expected_tok in payload_shit["argv"]
                 assert expected_tok in payload_shit["pi"]["server_command"]
 
-        assert cli.main([*cmd_prefix, "--compare-s-mode", *tail]) == 0
-        cmp_s = json.loads(capsys.readouterr().out)
-        assert cli.main([*cmd_prefix, "--compare-shit-mode", *tail]) == 0
-        cmp_shit = json.loads(capsys.readouterr().out)
+        cmp_s = answer(*cmd_prefix, "--compare-s-mode", *tail)
+        cmp_shit = answer(*cmd_prefix, "--compare-shit-mode", *tail)
         assert cmp_shit == cmp_s
         assert cmp_shit["compare_s_mode"]["enabled"] is True
 
