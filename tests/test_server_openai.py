@@ -2013,9 +2013,9 @@ def test_implicit_session_live_refs_have_diagnostic_override(monkeypatch):
     )
 
 
-def test_opencode_tool_history_live_frontier_is_app_opt_in(monkeypatch):
+def test_opencode_tool_history_live_frontier_is_the_default_of_every_start(monkeypatch):
     monkeypatch.delenv("MTPLX_OPENCODE_TOOL_HISTORY_LIVE_FRONTIER", raising=False)
-    assert openai._opencode_tool_history_live_frontier_enabled() is False
+    assert openai._opencode_tool_history_live_frontier_enabled() is True
 
     monkeypatch.setenv("MTPLX_OPENCODE_TOOL_HISTORY_LIVE_FRONTIER", "1")
     assert openai._opencode_tool_history_live_frontier_enabled() is True
