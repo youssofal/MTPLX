@@ -29,6 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -279,14 +280,14 @@ def _build_widened_qwen4_runtime(
     )
 
 
-def _build_packed_qwen4_runtime(tmp_path: Path) -> SimpleNamespace:
+def _build_packed_qwen4_runtime(tmp_path: Path, **changes: Any) -> SimpleNamespace:
     """A tiny widened Qwen4 with an n-gram layer whose recurrent layers are packed as in the released packs, so that
-    a check commits the rows of the check before it."""
+    a check commits the rows of the check before it. ``changes`` to its arguments."""
 
     import mtplx.models.qwen4_exp as qwen4_exp
 
     mx.random.seed(507)
-    args = qwen4_exp.TextArgs(
+    args = qwen4_exp.TextArgs(**{**dict(
         hidden_size=128,
         num_hidden_layers=4,
         num_attention_heads=4,
@@ -312,7 +313,7 @@ def _build_packed_qwen4_runtime(tmp_path: Path) -> SimpleNamespace:
         tie_word_embeddings=False,
         partial_rotary_factor=1.0,
         mrope_section=[6, 5, 5],
-    )
+    ), **changes})
     model = qwen4_exp.TextModel(args)
     params = [
         (k, v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v)
@@ -2012,7 +2013,9 @@ def test_a_check_of_another_size_needs_no_step_in_between(tmp_path, monkeypatch)
     from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
 
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
-    rt = _build_packed_qwen4_runtime(tmp_path)
+    # Every row asks all experts and reads the whole history: a choice between two that are nearly level would turn on
+    # the last bits, and one other expert moves the scores as much as a word that is missing in the state.
+    rt = _build_packed_qwen4_runtime(tmp_path, num_experts_per_tok=4, indexer_budget=1024)
     prompt = [3, 9, 4, 22, 17, 8, 30, 31, 2, 64]
     cache = rt.model.make_cache()
     plain, scores = [int(mx.argmax(rt.model(mx.array([prompt]), cache=cache)[0, -1]).item())], []
@@ -2036,10 +2039,10 @@ def test_a_check_of_another_size_needs_no_step_in_between(tmp_path, monkeypatch)
         at += right + 1
         adapter.commit(right + 1, committed_tokens=at)
         routes.append(step.route)
-    # The last bits differ with the size of a check. Two places next to each other are 20 times further apart, and a
-    # state that misses one word five times.
+    # The last bits of the scores differ with the size of a check, by less than a hundredth of what lies between two places
+    # next to each other. A state that misses one word is off by eight hundredths.
     apart = np.median([np.abs(a - b).max() for a, b in zip(scores, scores[1:])])
-    assert max(off) < 0.05 * apart, (max(off), apart, int(np.argmax(off)))
+    assert max(off) < 0.02 * apart, (max(off), apart, int(np.argmax(off)))
     assert not any(worked_out)
     assert set(routes[-2 * len(turns) :]) == {"native"}, routes
 
