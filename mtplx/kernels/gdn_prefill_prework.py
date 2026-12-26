@@ -299,7 +299,7 @@ def gdn_prefill_prework(
     _STATS["calls"] += 1
     q, k, v = _kernel()(
         inputs=[
-            qkv[0],
+            qkv.squeeze(0),  # a view: qkv[0] would gather, a copy of the widest array of the layer
             mx.contiguous(conv_state),
             mx.contiguous(conv_w.reshape(-1)),
             silu_table(dtype),
