@@ -2034,6 +2034,8 @@ def test_r2_p0_lookup_ccopy_compiled_bank_zero_dense_copy_and_finite_guard(
             return logits
 
     class _FakeCompiledBank:
+        dense_capacity_step = 0
+
         def __init__(self, rt) -> None:
             self.rt = rt
             self.max_verify_len = 4

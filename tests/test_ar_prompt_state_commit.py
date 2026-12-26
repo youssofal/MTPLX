@@ -249,7 +249,7 @@ MTP_CALL_ARGUMENTS = frozenset(
         "online_hidden_corrector_decay", "online_hidden_corrector_key",
         "online_hidden_corrector_max_feed_depth", "online_hidden_corrector_warmup",
         "prefill_callback", "prompt_correction_cache", "prompt_correction_cache_min_depth",
-        "repetition_stop", "sampler", "seed", "session_bank",
+        "repetition_stop", "sampler", "seed", "seed_explicit", "session_bank",
         "session_draft_head_identity", "session_id", "session_policy_fingerprint",
         "session_restore_mode", "session_template_hash", "speculation_mode",
         "speculative_depth", "store_prefix_snapshot", "thinking_guard",
@@ -259,7 +259,7 @@ MTP_CALL_ARGUMENTS = frozenset(
 )
 
 
-def _served(monkeypatch, mode: str, *, commit_prompt_prefix: bool = True, bank: bool = True):
+def _served(monkeypatch, mode: str, *, commit_prompt_prefix: bool = True, bank: bool = True, seed: int | None = None):
     state = _fake_streaming_session_state()
     state.draft_sampler = None
     state.requests_completed = 0
@@ -298,7 +298,7 @@ def _served(monkeypatch, mode: str, *, commit_prompt_prefix: bool = True, bank: 
         temperature=None,
         top_p=None,
         top_k=None,
-        seed=None,
+        seed=seed,
         generation_mode=mode,
         depth=3,
         session_id="sess-tool",
@@ -343,3 +343,7 @@ def test_the_speculative_call_is_unchanged(monkeypatch):
     assert mtp["speculation_mode"] == "auto"
     assert mtp["capture_final_state"] is True
     assert mtp["store_prefix_snapshot"] is None
+    # The loop hears whether somebody can ask for this answer again.
+    assert mtp["seed_explicit"] is False
+    seeded = _served(monkeypatch, "mtp", seed=5)["mtp"]
+    assert (seeded["seed"], seeded["seed_explicit"]) == (5, True)
