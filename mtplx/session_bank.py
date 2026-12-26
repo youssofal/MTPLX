@@ -11334,7 +11334,13 @@ class SessionBank:
             )
             if candidate is not None:
                 matches.append((entry, candidate))
-        matches.sort(key=lambda item: (item[1], item[0].prefix_len), reverse=True)
+
+        def reach(entry: SessionBankEntry, candidate: int) -> int:
+            most = min(candidate, len(tokens) - 1) if require_block_draft_ring else candidate
+            return _recurrent_restore_point(entry, most) if entry.has_recurrent else most
+
+        # Agents share their beginning with many chats. The one with the checkpoint nearest to where they part comes first.
+        matches.sort(key=lambda item: (reach(*item), item[0].prefix_len), reverse=True)
         # First lane: only a candidate that beats the exact prefix (tried
         # when the exact prefix is shorter than the prompt). Last lane: any
         # candidate, reached only when the exact restore does not serve.
@@ -11354,20 +11360,7 @@ class SessionBank:
                     require_mtp_history=require_mtp_history,
                     require_suffix_token=bool(require_block_draft_ring),
                 ):
-                    if entry.has_recurrent:
-                        probe_cap = (
-                            min(int(candidate), len(tokens) - 1)
-                            if require_block_draft_ring
-                            else int(candidate)
-                        )
-                        reach = _recurrent_restore_point(entry, probe_cap)
-                    else:
-                        reach = (
-                            min(int(candidate), len(tokens) - 1)
-                            if require_block_draft_ring and int(candidate) >= len(tokens)
-                            else int(candidate)
-                        )
-                    take(entry, reach, "near_prefix")
+                    take(entry, reach(entry, candidate), "near_prefix")
                     break
         return plan
 

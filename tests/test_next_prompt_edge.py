@@ -372,6 +372,22 @@ def test_a_place_is_remembered_only_where_it_saves_something(monkeypatch):
     assert len(bank._parting_places) == session_bank.PARTING_PLACES_KEPT
 
 
+def test_of_several_chats_with_the_same_beginning_the_one_with_the_nearest_checkpoint_serves():
+    """Five agents share their rules with every other one, so all of them match the same tokens. The longest chat was taken,
+    also when its last checkpoint before the place where they part lay far below another one's."""
+    from tests.test_checkpoint_anchors import _boundary, _KV, _Recurrent, _runtime
+
+    bank, rules = SessionBank(), _words(3000, 1)
+    for salt, length, points in ((2, 900, (1024, 3400)), (3, 300, (1024, 2900, 3100)), (4, 600, (2048,))):
+        tokens = rules + _words(length, salt)
+        assert bank.put(
+            runtime=_runtime(), token_ids=tokens, cache=[_KV(len(tokens)), _Recurrent(len(tokens))], logits=mx.zeros((1, 4)),
+            hidden=None, mtp_history_policy="cycle", gdn_boundaries=[_boundary(p) for p in points],
+        )
+    plan = bank.restore_plan(rules + _words(400, 5))
+    assert (plan["reuse_tokens"], plan["source"].prefix_len) == (2900, 3300)
+
+
 def test_a_warm_turn_turns_its_prompt_into_numbers_once(chat, monkeypatch):
     """The turn's scans, hashes and comparisons all read one array of the
     prompt. Each used to make its own: 70 ms before the first word at 200,000
