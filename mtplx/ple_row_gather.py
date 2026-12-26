@@ -64,7 +64,7 @@ __all__ = [
     "NATIVE_SSD_ENV",
     "NOCACHE_ENV",
     "PIN_META_ENV",
-    "PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES",
+    "PLE_PIN_METADATA_FROM_RAM_BYTES",
     "PLE_PIN_SCOPED_UNPIN_META_BYTES",
     "PLE_PIN_SCOPED_UNPIN_MAX_RAM_BYTES",
     "PLE_PREWARM_TIGHTEN_RAM_FRACTION",
@@ -154,7 +154,9 @@ NATIVE_SSD_ENV = "MTPLX_PLE_NATIVE_SSD"
 PIN_META_ENV = "MTPLX_PLE_PIN_META"
 NOCACHE_ENV = "MTPLX_PLE_NOCACHE"
 HOT_CACHE_MB_ENV = "MTPLX_PLE_HOT_CACHE_MB"
-PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES = 32 * _GIB
+# Macs with less memory than this leave the table's scales and biases on the SSD. The 35B's are
+# 2.4 GiB: kept in memory on a 36 GB Mac they left it no room for a conversation (3.2.0).
+PLE_PIN_METADATA_FROM_RAM_BYTES = 48 * _GIB
 PLE_PIN_SCOPED_UNPIN_META_BYTES = 4 * _GIB
 PLE_PIN_SCOPED_UNPIN_MAX_RAM_BYTES = 128 * _GIB
 PLE_PREWARM_TIGHTEN_RAM_FRACTION = 0.55
@@ -722,7 +724,7 @@ def resolve_ple_pin_policy(
     Reads safetensors headers only (never loads or mmaps model or n-gram weights).
     Rules in precedence order:
     1. Explicit ``MTPLX_PLE_PIN_META`` / ``explicit_env`` override always wins.
-    2. Small Macs (``<= 32 GiB``) auto-disable metadata pinning.
+    2. Macs below 48 GiB auto-disable metadata pinning.
     3. Unquantized tables with no scales/biases do not pin metadata.
     4. When ``allow_scoped_auto_unpin=True`` (default after Stage G3), unpin when
        ``source_meta_bytes >= 4 GiB`` and ``total_ram_bytes <= 128 GiB``.
@@ -802,9 +804,9 @@ def resolve_ple_pin_policy(
     if explicit_pin is not None:
         pin_metadata = bool(explicit_pin)
         reason = "explicit_env_on" if pin_metadata else "explicit_env_off"
-    elif ram_bytes is not None and 0 < ram_bytes <= PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES:
+    elif ram_bytes is not None and 0 < ram_bytes < PLE_PIN_METADATA_FROM_RAM_BYTES:
         pin_metadata = False
-        reason = f"small_mac_auto_off(ram={ram_bytes / _GIB:.0f}GiB<=32GiB)"
+        reason = f"small_mac_auto_off(ram={ram_bytes / _GIB:.0f}GiB<48GiB)"
     elif insp.kind != "missing" and not insp.has_quant_meta:
         pin_metadata = False
         reason = "no_quant_metadata"
@@ -870,7 +872,7 @@ def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
     Explicit ``MTPLX_PLE_PIN_META`` always wins. When unset and an active
     pre-load :class:`PlePinDecision` is published (with ``total_memory_bytes``
     not overridden), returns that decision; otherwise resolves via
-    :func:`resolve_ple_pin_policy` (auto-OFF on ``<= 32 GiB`` Macs).
+    :func:`resolve_ple_pin_policy` (auto-OFF below 48 GiB).
     """
 
     raw = os.environ.get(PIN_META_ENV)
