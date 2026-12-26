@@ -38,6 +38,7 @@ def test_the_matrix_units_take_every_check_that_pays(served) -> None:
     assert _ask(1, 4, n=248320) is None and _ask(1, 3, n=12352) is None
     assert _ask(8, 2).shape == (8, 2, 4096)
     assert _ask(5, 3, n=12352).shape == (5, 3, 12352)  # five agents with two drafts each
+    assert _ask(5, 3, n=8192) is None and _ask(5, 3, n=4160) is None  # the library adds two halves apart, with other bits
     assert _ask(8, 2, one_row=True) is None and _ask(5, 3, n=12352, one_row=True) is None
     assert _ask(1, 17, n=12352) is None and _ask(1, 8, bits=4) is None and _ask(1, 8, k=2048 + 64) is None
     assert served == [("units", 8, False), ("units", 12, True), ("units", 4, False), ("units", 16, False), ("units", 15, False)]

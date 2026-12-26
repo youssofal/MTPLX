@@ -16,10 +16,10 @@ them add like a random walk. ``root`` is 2^-24 times the root of the squares of 
 large on purpose (the largest weight of a group stands for all 64). Over 110 million outputs of the 35B's
 own matrices the two sums were never more than 4 ``root`` apart; an output is in doubt within 8.
 
-Five agents with two drafts each check 15 rows. From 13 rows on the library multiplies a matrix with a side
-above ``SMALL`` on the matrix units itself, after rounding every unpacked weight to 16 bits, in tiles of 32
-rows by 64 columns. Its bits come from that rounding, so these widths unpack and round as it does
-(``_ROUNDED``) and compute only the 16 rows that a tile of theirs needs.
+Five agents with two drafts each check 15 rows. From 13 rows on the library multiplies a matrix of more than
+``WIDE`` outputs on the matrix units itself, after rounding every unpacked weight to 16 bits, in tiles of 32
+rows by 64 columns. Its bits come from that rounding, so ``_ROUNDED`` unpacks and rounds as it does and
+computes only the 16 rows that are needed.
 """
 
 from __future__ import annotations
@@ -35,11 +35,13 @@ from mtplx.kernels.first_use import Mismatch
 CUT = "packed_products"
 GROUP = 64
 MAX_K = 4096
-#: Row counts served. The library sums up to ANY rows of every matrix as its many-row product does. More
-#: rows of a matrix with a side above SMALL go to a matrix-unit product of its own (``_ROUNDED``).
+#: Row counts served. The library sums up to ANY rows of every matrix as its many-row product does, and more
+#: rows while no side is above SMALL. Past WIDE outputs these go to a matrix-unit product of its own
+#: (``_ROUNDED``). Between the two it adds two halves of the inputs apart, and nothing here serves.
 ROWS = range(4, 17)
 ANY = 12
 SMALL = 4096
+WIDE = 8192
 #: Four rows take one tile like eight. That pays for matrices of these widths, not for smaller ones or word scores.
 FOUR = range(8192, 65536)
 #: Up to this many output columns eight SIMD groups share a block of 32, above it four do: a narrow
@@ -257,19 +259,19 @@ def _kernel(rounded: bool = False):
     )
 
 
-def _rounded(rows: int, k: int, n: int) -> bool:
+def _rounded(rows: int, n: int) -> bool:
     """Whether the library rounds the unpacked weights of this product."""
 
-    return rows > ANY and max(k, n) > SMALL
+    return rows > ANY and n > WIDE
 
 
 def product(x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array, *, one_row: bool) -> mx.array:
     """``x @ W.T`` of ``[M, K]`` rows and an 8-bit affine ``[N, K]`` matrix, ``N`` a multiple of 32,
     with the bits of the library's one-row product or of its many-row product."""
 
-    (rows, k), n = x.shape, weight.shape[0]
+    (rows, _), n = x.shape, weight.shape[0]
     launch_cuts.engaged(CUT)
-    if _rounded(rows, k, n):
+    if _rounded(rows, n):
         return _kernel(True)(
             inputs=[x, weight, scales, biases], template=[("T", x.dtype)], grid=(64 * ((n + 63) // 64), 1, 1), threadgroup=(64, 1, 1),
             output_shapes=[(rows, n)], output_dtypes=[x.dtype],
@@ -293,7 +295,8 @@ PROVEN: set = set()  # types whose products kept their bits on this Mac, see ``q
 
 def serves(rows: int, k: int, n: int, dtype, *, bits: int, group_size: int, mode: str = "affine", one_row: bool = False) -> bool:
     return (
-        dtype in PROVEN and rows in ROWS and (rows > 4 or n in FOUR) and not (one_row and rows > ANY)
+        dtype in PROVEN and rows in ROWS and (rows > 4 or n in FOUR)
+        and (rows <= ANY or not one_row and (max(k, n) <= SMALL or _rounded(rows, n)))
         and bits == 8 and group_size == GROUP and mode == "affine" and k % (512 if one_row else 256) == 0 and k <= MAX_K and n % 32 == 0
     )
 
@@ -303,7 +306,7 @@ def check(dtype) -> tuple[int | None, Mismatch | None]:
 
     # Narrow and wide blocks of columns: 96 past NARROW leave the last thread group half empty.
     shapes = [(rows, 1024, n, one_row) for rows in ROWS if rows <= ANY for n in (96, NARROW + 96) for one_row in (False, True)]
-    shapes += [(rows, k, n, False) for rows in ROWS if rows > ANY for k, n in ((SMALL, 2048), (1024, SMALL + 96))]
+    shapes += [(rows, k, n, False) for rows in ROWS if rows > ANY for k, n in ((SMALL, 2048), (1024, WIDE + 96))]
     wrong = [
         f"{rows} rows of {k} by {n}{', one-row sums' if one_row else ''}"
         for rows, k, n, one_row in shapes if differing(rows, k, n, dtype, one_row)
