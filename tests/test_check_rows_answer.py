@@ -10,6 +10,7 @@ turn up as often as they say.
 
 from __future__ import annotations
 
+import itertools
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -196,6 +197,13 @@ def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypat
         "pairwise", seed=509, dtype=mx.bfloat16, hidden_size=128, intermediate_size=256, num_heads=4, num_kv_heads=2,
         head_dim=32, num_target_layers=4, tap_layers=[0, 2], block_size=ROWS, window=12, is_causal=True, candidates=4,
     )
+    turn = itertools.count()
+
+    def next_open(self, best, own, *, room):  # one after the other, whatever the drafter thinks
+        fits = [n for n in self.open if n <= len(best) + 1]
+        return fits[next(turn) % len(fits)]
+
+    monkeypatch.setattr(CheckRows, "choose", next_open)
     chat, warm = SimpleNamespace(rt=rt, drafter=FastBlockDrafterRuntime(drafter, TargetHead(rt.model))), Sampler(0.7, 1.0, 4)
     outside = lambda out: out.rounds - out.native_verify_rounds
     first = _answer(chat, warm, 150, seed_explicit=False)
@@ -205,4 +213,4 @@ def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypat
         _answer(chat, warm, 150, walk=walk)  # as many words as the answers, so the same memory
     assert walk.proved, (walk.left, walk.unproved)
     again = _answer(chat, warm, 150, seed_explicit=False)
-    assert len(again.extra["verify_width_counts"]) > 1 and outside(again) == 0, (again.extra["verify_width_counts"], outside(again))
+    assert {2, 4} <= set(again.extra["verify_width_counts"]) and outside(again) == 0, (again.extra["verify_width_counts"], outside(again))
