@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 import mlx.core as mx
+import numpy as np
 
 from mtplx import moe_sorted_gather, nax_detect
 from mtplx.kernels.launch_params import launch_params
@@ -64,6 +65,7 @@ _V3_SHADER_DIR = (
 _STANDALONE_MARKER = "// --- MTPLX_STANDALONE_ENTRY_POINTS ---"
 
 _PAIRED_MAX_ROWS = 32
+_ONE_READ = 4  # picks of one expert that share a read; kMaxPairRows in the Metal text
 _PAIRED_MAX_PICKS = 320
 # Up to here a Mac without tensor units reads a prompt faster with the kernels that write answers:
 # few rows share an expert yet, and they skip the inputs the activation left at zero. Below the
@@ -695,6 +697,48 @@ def moe_prompt_experts(
     return _run_sorted(hidden, _expert_words(w2_packed), w2_scales, plan, act=False, by_pick=True)
 
 
+def moe_answer_experts(
+    z: mx.array,
+    w1_packed: mx.array,
+    w1_scales: mx.array,
+    w2_packed: mx.array,
+    w2_scales: mx.array,
+    rows: np.ndarray,
+    experts: np.ndarray,
+    *,
+    clamp_scale: float = 16.0,
+    round_clamped_io: bool = True,
+) -> mx.array:
+    """Both multiplies of some picks with the kernels that write answers: ``[P, 768]``.
+
+    ``rows`` and ``experts``: each pick's row of ``z`` and its expert, the picks sorted by expert. One read
+    of an expert serves four of them, as in :func:`moe_build_paired_worklist`, and which four changes no bit.
+    """
+    P = len(experts)
+    size = max(P, 8)  # MLX builds another program for an input of fewer than eight numbers
+    begins = np.flatnonzero(np.diff(experts, prepend=-1))
+    place = np.arange(P) - np.repeat(begins, np.diff(begins, append=P))  # among the picks of its expert
+    read = np.cumsum(place % _ONE_READ == 0) - 1
+    reads = max(int(read[-1]) + 1, 8)
+    named, picks = np.full(reads, -1, np.int32), np.zeros((reads, _ONE_READ), np.int32)
+    named[read], picks[read, place % _ONE_READ] = experts, np.arange(P)
+    counts = np.bincount(read, minlength=reads).astype(np.uint32)
+    worklist = tuple(mx.array(a) for a in (named, counts, rows.astype(np.int32)[picks], picks))
+    of_pick = mx.array(np.pad(experts.astype(np.int32), (0, size - P), constant_values=-1)).reshape(size, 1)
+
+    _ROUTE_COUNTERS["moe_up_act_paired"] += 1
+    hidden = _run_rows(
+        z, _expert_words(w1_packed), w1_scales, of_pick, worklist,
+        act=True, x_per_pick=False, clamp_scale=clamp_scale, round_clamped_io=round_clamped_io,
+    )
+    weight = _expert_words(w2_packed)
+    _, _, K, _, columns = _layout(weight)
+    if columns:
+        return _run_columns(hidden.reshape(size, K), weight, w2_scales, of_pick.reshape(size))[:P]
+    _ROUTE_COUNTERS["moe_down_paired"] += 1
+    return _run_rows(hidden, weight, w2_scales, of_pick, worklist, act=False, x_per_pick=True)[:P, 0]
+
+
 def _run_wide(
     x: mx.array, weight: mx.array, scales: mx.array, topk_ids: mx.array, *, act: bool, x_per_pick: bool, **clamp
 ) -> mx.array:
@@ -749,7 +793,7 @@ def _run_rows(
             ("CLAMP", _float_to_u32(clamp_scale)),
             ("ROUND", round_clamped_io),
         ],
-        grid=((N + 15) // 16 * 128, T * top_k, 1),
+        grid=((N + 15) // 16 * 128, int(experts.shape[0]), 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(T, top_k, N)],
         output_dtypes=[mx.uint16],
@@ -758,6 +802,11 @@ def _run_rows(
 
 def _is_paired_width(T: int, top_k: int) -> bool:
     return T <= _PAIRED_MAX_ROWS and T * top_k <= _PAIRED_MAX_PICKS
+
+
+def short_prompt(T: int) -> bool:
+    """A prompt piece the kernels that write answers read faster than the sorted ones: on Macs without tensor units."""
+    return T <= _ROWS_BEFORE_SORTING and not nax_detect.nax_available()
 
 
 def moe_mxfp4_up_act(
@@ -1036,7 +1085,7 @@ def moe_mxfp4_latent_forward(
 
     if wide is None:
         wide = not _is_paired_width(T, top_k)
-        if wide and T <= _ROWS_BEFORE_SORTING and not nax_detect.nax_available():
+        if wide and short_prompt(T):
             step = min(_PAIRED_MAX_ROWS, _PAIRED_MAX_PICKS // top_k)
             return mx.concatenate([
                 moe_mxfp4_latent_forward(
