@@ -19,6 +19,7 @@ import mtplx.server.openai as srv
 from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import V3AdmissionRefusalError, V3RequestSpec
 from mtplx.models.qwen4_exp import PagedBatchedQSACache, pack_qsa_cow_pages
+from tests import test_memguard_admission as memguard
 from tests.client_simulation import Talk, report
 from tests.test_clients_find_their_cache import LINE, _chat_with_helpers, server  # noqa: F401  the fixture
 from tests.test_chat_rows_held_once import _attention
@@ -392,6 +393,27 @@ def test_the_numbers_of_a_refusal_are_those_of_the_last_look(desk: Any, line: An
     assert drv.growth_fits(GROWTH, helper, last_way_out=True) is False
     told = helper.metadata["live_room"]
     assert told["needed_bytes"] == GROWTH and told["free_bytes"] == pytest.approx(500, abs=5) and told["other_apps"] is False
+
+
+# ---------------------------------------------------------------- the chat comes back
+
+
+@pytest.mark.parametrize("saved, refused", [(0, True), (99_900, False)])
+def test_a_chat_on_the_ssd_is_not_priced_as_one_to_be_read_again(monkeypatch: pytest.MonkeyPatch, saved: int, refused: bool) -> None:
+    """Its helpers had taken its place. The SSD had all of it, but the check counted what memory had, the 9,042 tokens it
+    shares with them, and refused its next turn (the real 35B on a Mac of 48 GB, 26 December 2026)."""
+    monkeypatch.setattr(srv, "_record_guard_event", lambda *_: None)
+    manager, prompt = memguard._manager(), list(range(100_000))
+    monkeypatch.setattr(manager.bank, "cold_exact_prefix_metadata", lambda _ids, *, min_prefix_len, **_: {"prefix_len": saved} if saved >= min_prefix_len else None)
+    chat = manager.get_or_create("chat")
+    assert chat.try_begin_generation()
+    memguard._install(monkeypatch, memguard._Machine(manager.bank, base_gib=91.0, cache_gib=0.0, host_gib=2.0))
+    who = {"model_path": "models/flash-next", "mtp_enabled": True}
+    told = srv._prefill_admission_shed(
+        memguard._flash_next_state(manager), prompt_ids=prompt, session_bank=manager.bank, session_id="chat", restore_identity=who
+    )
+    chat.end_generation()
+    assert bool(told.get("refused")) is refused and told["miss_tokens"] == len(prompt) - saved
 
 
 # ---------------------------------------------------------------- the whole server; ``play`` fails when anybody is refused

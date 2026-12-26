@@ -33536,6 +33536,19 @@ def _run_prefill_admission(
                     reused_tokens = live_tokens
                     reused_mode = "live_session"
                     source_entry = None
+            # The restore takes a whole saved state from the SSD when it reaches further than memory does. Without that
+            # question a chat that had made way for its helpers was priced as one to be read again, and refused.
+            on_ssd = getattr(session_bank, "cold_exact_prefix_metadata", None)
+            if callable(on_ssd) and identity.get("model_path") and reused_tokens < prompt_tokens:
+                try:
+                    saved = on_ssd(probe_ids, min_prefix_len=reused_tokens + 1, **identity) or {}
+                except Exception:
+                    saved = {}
+                saved_tokens = int(saved.get("prefix_len") or 0)
+                if reused_tokens < saved_tokens and not _Qwen4BatchedExecutionDriver._v3_boundary_inside_image(
+                    probe_ids, saved_tokens
+                ):
+                    reused_tokens, reused_mode, source_entry, keys = saved_tokens, "ssd", None, set()
         copies = (
             _admission_restore_copies_prefix(
                 source_entry,
