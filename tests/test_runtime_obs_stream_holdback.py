@@ -166,14 +166,14 @@ def test_holdback_window_covers_default_first_fire_bound() -> None:
     config = RepetitionStopConfig(enabled=True)  # product defaults
     holdback = _repetition_stream_holdback_tokens(config)
     # Steady-state first-fire trim bound: max(min_repeats*max_block,
-    # min_repeated+max_block) = max(384, 288); +64 multi-commit margin.
-    assert holdback == 448
-    # Short armed responses stream untouched (safe prefix 768-448=320).
+    # min_repeated+max_block) = max(384, 288); +128, a copied round at most.
+    assert holdback == 512
+    # Short armed responses stream untouched (safe prefix 768-512=256).
     assert _repetition_stream_emit_limit(100, config, holdback) == 100
-    assert _repetition_stream_emit_limit(320, config, holdback) == 320
+    assert _repetition_stream_emit_limit(256, config, holdback) == 256
     # Past the safe prefix, exactly `holdback` trailing tokens are held.
-    assert _repetition_stream_emit_limit(400, config, holdback) == 320
-    assert _repetition_stream_emit_limit(1000, config, holdback) == 552
+    assert _repetition_stream_emit_limit(400, config, holdback) == 256
+    assert _repetition_stream_emit_limit(1000, config, holdback) == 488
     # Monotone: the wire cursor never moves backwards.
     limits = [
         _repetition_stream_emit_limit(total, config, holdback)

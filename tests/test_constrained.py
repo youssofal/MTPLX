@@ -19,6 +19,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mtplx import copied_rounds
 from mtplx.constrained import (
     ResponseFormatError,
     constraint_spec_from_response_format,
@@ -603,11 +604,6 @@ def _clear_decode_env(monkeypatch):
     # (see tests/test_context_copy_stats.py::_clean_env).
     for name in (
         "MTPLX_CONTEXT_COPY",
-        "MTPLX_CONTEXT_COPY_BATCHED",
-        "MTPLX_CONTEXT_COPY_K",
-        "MTPLX_CONTEXT_COPY_NGMIN",
-        "MTPLX_CONTEXT_COPY_NGMAX",
-        "MTPLX_CONTEXT_COPY_MINEXT",
         "MTPLX_LAZY_BONUS_VERIFY",
         "MTPLX_LAZY_BONUS_VERIFY_MIN_DEPTH",
         "MTPLX_STATE_REBASE_EVERY",
@@ -707,11 +703,7 @@ _MARKOV_PATHS = {
         None,
     ),
     "copy_capture_lane": ({}, "capture_commit", None),
-    "copy_batched_lane": (
-        {"MTPLX_CONTEXT_COPY_BATCHED": "1"},
-        "batched",
-        "committed",
-    ),
+    "copy_batched_lane": ({}, "batched", "committed"),
 }
 
 
@@ -728,6 +720,8 @@ def test_every_mtp_path_masks_at_its_own_grammar_position(monkeypatch, path):
     env, verify_strategy, history_policy = _MARKOV_PATHS[path]
     for name, value in env.items():
         monkeypatch.setenv(name, value)
+    # Copied rounds that cost next to nothing, so that a passage is worth one beside drafts that all stand.
+    monkeypatch.setattr(copied_rounds, "ladder", lambda *_, **__: {4: 0.2})
     greedy = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0)
     extra = {"mtp_history_policy": history_policy} if history_policy else {}
     out = generate_mtpk(

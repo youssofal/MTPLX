@@ -99,7 +99,7 @@ from . import compact_vocab_guard as _compact_vocab_guard
 from . import draft_shortlist as _draft_shortlist
 from . import draft_program as _draft_program
 from . import nemochonk_draft_program as _nc_draft_program
-from . import rehearsal as _rehearsal
+from . import copied_rounds, copied_text, rehearsal as _rehearsal
 from . import qwen4_draft_device_chain as _qwen4_sampled_chain
 from . import qwen4_draft_program as _qwen4_draft_program
 from . import qwen4_mtp_advance as _qwen4_mtp_advance
@@ -121,7 +121,6 @@ from .fast_sampling import (
     step_read_report,
     sparse_distribution_from_mlx_logits,
     sparse_distribution_from_mlx_logits_relaxed_ties,
-    sparse_distribution_rows_from_mlx_logits,
     sparse_distributions_from_mlx_logits,
 )
 from .gdn_capture import resolve_gdn_capture_backend
@@ -4550,7 +4549,6 @@ def _a3b_route_decline_reason(
     *,
     target_prefix_verify: bool,
     constrained: bool,
-    context_copy_takeover: bool,
     penalties: bool,
     image_grid_positions: bool,
 ) -> str | None:
@@ -4562,7 +4560,6 @@ def _a3b_route_decline_reason(
         return None
     for reason, applies in (
         ("constrained_decoding", constrained),
-        ("context_copy_takeover", context_copy_takeover),
         ("sampling_penalties", penalties),
         # The route's fixed caches carry no rotary delta (an image turn).
         ("image_grid_positions", image_grid_positions),
@@ -4619,46 +4616,6 @@ def _resolve_v3_compute_mode(rt: MTPLXRuntime, compute_mode: Any = None):
     if env_mode:
         return parse_compute_mode(env_mode)
     return ComputeMode.LOSSLESS
-
-
-def _ready_length(words: int, widths: Sequence[int]) -> int:
-    """How long a copied passage to ask for instead of ``words``: its check, with the word before it, fills the
-    next of ``widths`` rows (ascending). No widths: any number will do."""
-
-    return next((w - 1 for w in widths if w >= words), words)
-
-
-def _cut_to_widths(block: list[int], widths: Sequence[int]) -> list[int]:
-    """The longest start of ``block`` whose check has one of ``widths`` rows."""
-
-    return block[: max((w - 1 for w in widths if w <= len(block) + 1), default=0)] if widths else block
-
-
-def _v3_lookup_chain_enabled(*, verify_strategy: str | None = None) -> bool:
-    """4-gram prompt & self-copy lookup chain is ON by default (Law 2).
-
-    Kill switch: ``MTPLX_LOOKUP_CHAIN=0``.
-    When ``MTPLX_LOOKUP_CHAIN`` is unset and ``MTPLX_CONTEXT_COPY=0`` (or
-    ``MTPLX_CONTEXT_COPY_BATCHED=0`` on the batched lane) was set explicitly
-    to isolate pure-MTP tests, honor that isolation cleanly.
-    """
-    raw = os.environ.get("MTPLX_LOOKUP_CHAIN")
-    if raw is not None:
-        return raw.strip().lower() not in {"0", "false", "no", "off", ""}
-    cc_raw = os.environ.get("MTPLX_CONTEXT_COPY")
-    if cc_raw is not None and cc_raw.strip().lower() in {"0", "false", "no", "off"}:
-        return False
-    if verify_strategy == "batched":
-        cb_raw = os.environ.get("MTPLX_CONTEXT_COPY_BATCHED")
-        if cb_raw is not None and cb_raw.strip().lower() in {"0", "false", "no", "off"}:
-            return False
-    return True
-
-
-def _v3_lookup_chain_priority() -> bool:
-    """True when ``MTPLX_LOOKUP_CHAIN=1`` explicitly prioritizes 4-gram lookup over 6-gram ccopy."""
-    raw = os.environ.get("MTPLX_LOOKUP_CHAIN")
-    return raw is not None and raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _v3_coarse_to_fine_enabled() -> bool:
@@ -6514,11 +6471,8 @@ class GenerationStats:
     bonus_tokens: int = 0
     correction_tokens: int = 0
     verify_calls: int = 0
-    # Context-copy (prompt-lookup) drafting. Counters are cumulative per
-    # generation; the per-round detail stays in events. accepted_tokens counts
-    # verified matches (_cc_nacc), which can exceed emitted tokens when a stop
-    # token truncates the accepted block. suspended/backoff_tokens are gauges
-    # of the end-of-generation state, suspensions counts entries into backoff.
+    # Text copied from the chat or the answer itself (mtplx/copied_rounds.py). accepted_tokens are
+    # the copied words that stood; accepted_blocks the copied rounds that kept any.
     context_copy_active: bool = False
     context_copy_probes: int = 0
     context_copy_rounds: int = 0
@@ -6769,9 +6723,8 @@ def _repetition_stream_holdback_tokens(config: RepetitionStopConfig) -> int:
     max(min_repeats * max_block, min_repeated_tokens + max_block) — a
     longer periodic run would already have fired one pass earlier (the
     shifted block is a rotation with the same period). The margin covers
-    speculative lanes committing several tokens between detector passes
-    (primary + accepted window + bonus + context-copy block, K<=24
-    default). Returns 0 when the guard is disarmed: capped requests keep
+    what one round may commit between detector passes, a copied one of 128
+    rows at most (mtplx/copied_rounds.py). Returns 0 when the guard is disarmed: capped requests keep
     the exact historical emit pattern, byte for byte.
     """
     if not config.enabled:
@@ -6780,7 +6733,7 @@ def _repetition_stream_holdback_tokens(config: RepetitionStopConfig) -> int:
         int(config.min_repeats) * int(config.max_block_tokens),
         int(config.min_repeated_tokens) + int(config.max_block_tokens),
     )
-    return window + 64
+    return window + 128
 
 
 def _repetition_stream_emit_limit(
@@ -13331,6 +13284,7 @@ def _stop_origin_for_committed(
     stop_token_ids: set[int],
     *,
     has_correction: bool,
+    drafts: str = "accepted_draft",
 ) -> str | None:
     """Name the commit path of the first stop token in a committed block.
 
@@ -13346,7 +13300,7 @@ def _stop_origin_for_committed(
                 return "primary"
             if has_correction and index == len(committed) - 1:
                 return "residual_correction"
-            return "accepted_draft"
+            return drafts
     return None
 
 
@@ -13512,66 +13466,6 @@ def _round_reads_since(before: dict[str, Any]) -> dict[str, Any]:
         else:
             report[name] = value
     return report
-
-
-def _point_mass_block_accept(
-    block_logits: mx.array,
-    block: Sequence[int],
-    sampler: SamplerConfig,
-    rng: np.random.Generator,
-) -> tuple[int, int | None]:
-    """Sampled acceptance of a context-copy block, in block order.
-
-    Each copied token is a point-mass proposal, so it is accepted with the
-    target's own shaped probability of that token, and the first rejection
-    draws the correction from the residual (the target with that token's mass
-    removed, renormalized). That is the probability-ratio contract of the MTP
-    verify path: the emitted stream follows the target sampling distribution
-    exactly at any temperature. Row ``i`` of ``block_logits`` scores
-    ``block[i]``.
-
-    The target rows are read from the device a chunk at a time
-    (``sparse_distribution_rows_from_mlx_logits``: 8 rows at the Qwen 3.5+
-    vocabulary) instead of one read per examined row, which a 24-token block
-    used to pay up to 24 times; a fully accepted 24-token block now costs 3
-    reads, and a rejection stops the reading at its own chunk. Row ``i`` is
-    exactly the per-row reader's distribution for that row, the host
-    arithmetic runs only for the rows examined, and the generator is drawn in
-    the same order (one uniform per examined token, then the correction), so
-    the accepted count, the correction and the generator state afterwards are
-    those of the per-row loop.
-
-    Returns ``(accepted, correction)``; ``correction`` is None when every
-    copied token was accepted.
-    """
-
-    if not block:
-        return 0, None
-    vocab = int(block_logits.shape[-1])
-    rows = sparse_distribution_rows_from_mlx_logits(
-        block_logits[: len(block)], sampler
-    )
-    accepted = 0
-    for index, drafted in enumerate(block):
-        if rows is not None:
-            target_p = rows[index]
-        else:
-            target_p = _distribution_from_mlx_logits(
-                block_logits[index], sampler, token_counts=None
-            )
-        draft_q = SparseDistribution(
-            np.array([int(drafted)], dtype=np.int64),
-            np.array([1.0], dtype=np.float64),
-            vocab,
-        )
-        accept_prob = compute_acceptance_probability(target_p, draft_q, int(drafted))
-        if float(rng.random()) <= accept_prob:
-            accepted += 1
-            continue
-        return accepted, int(
-            sample_from_distribution(residual_distribution(target_p, draft_q), rng)
-        )
-    return accepted, None
 
 
 def _validate_target_prefix_sampler_request(config: SamplerConfig) -> None:
@@ -13960,27 +13854,6 @@ def _greedy_chain_draft_metrics(res: Any, index: int) -> dict[str, float]:
     if raw is not None and len(raw) >= 3:
         return _chain_draft_metrics_from_support(raw[1][index], raw[2][index])
     return {"top1_prob_topk": 0.5}
-
-
-def _snap_context_copy_block_to_ladder(
-    block: list[int],
-    compiled_widths: frozenset[int],
-) -> list[int]:
-    """Snap a truncated context-copy block onto ``compiled_widths`` or skip it.
-
-    Prevents short warmups and ``max_tokens`` tails from firing off-ladder eager
-    ``width_off_the_ladder`` / ``ccopy_block`` fallbacks when remaining tokens
-    fall below the minimum compiled ladder width.
-    """
-    if not compiled_widths or not block:
-        return block
-    width = 1 + len(block)
-    if width in compiled_widths:
-        return block
-    target_w = max((w for w in compiled_widths if 2 <= w <= width), default=0)
-    if target_w >= 2:
-        return block[: target_w - 1]
-    return []
 
 
 _GDN_WIDE_COUNTER_KEYS: tuple[str, ...] = (
@@ -21997,6 +21870,10 @@ def generate_mtpk(
     ``others_wait`` belongs to :func:`generate_mtpk_in_turns`, the only caller
     that stops between two rounds.
 
+    ``seed_explicit``: False when the server drew the seed itself. An answer
+    with a chosen seed, or at temperature 0, can be asked for again, so nothing
+    in it may hang on how fast this Mac ran.
+
     ``store_prefix_snapshot`` is this request's store-on-prefill decision
     (``restore_or_prefill_prompt_state``): None follows the
     MTPLX_SESSION_STORE_ON_PREFILL kill switch, False skips the prompt
@@ -22325,34 +22202,11 @@ def generate_mtpk(
     # while the #186 phase-3 grammar clamp expects a grammar-illegal
     # correction to be dropped so the next masked primary resamples it.
     # The stock target_prefix lane below carries that contract.
-    #
-    # Context-copy on this lane is a DRAFT SOURCE (a prompt match feeds the
-    # depth-1 draft; see context_copy_target_prefix_enabled), which conflicts
-    # with the compiled K1 route's device-draft (R1) contract.  So the
-    # compiled route stays STRICTLY K1/device-drafted: when the opt-in flag
-    # takes over the lane, the route steps aside (exactly like the constraint
-    # case) and the whole request runs the non-compiled target_prefix lane,
-    # whose 2-row verify cycles are byte-exact to AR for any draft source.
-    # The two improvement families never share a cycle: the compiled route
-    # wins on pure-K1 requests, prompt-lookup drafting wins on the
-    # non-compiled lane.  Keyed on the FLAG (not on whether streaks fire) so
-    # ccopy-off on this lane is a clean byte-exactness baseline.  Whole-MoE
-    # (needs the compiled route) and penalties (disable ccopy) both keep the
-    # compiled route -- mirrors the ccopy_active gate below.
-    from .context_copy import (
-        context_copy_target_prefix_enabled as _cc_tp_enabled_early,
-    )
     _penalty_bearing_request = bool(sampler.presence_penalty) or bool(
         sampler.frequency_penalty
     )
-    _ccopy_takes_over_lane = (
-        target_prefix_verify
-        and _cc_tp_enabled_early()
-        and not _penalty_bearing_request
-        and not bool(getattr(rt, "a3b_whole_moe_installed", False))
-    )
-    # Penalties are host-side sampler state (running token counts) that neither
-    # the ccopy takeover nor the compiled device-draft contract carries. Steer
+    # Penalties are host-side sampler state (running token counts) that the
+    # compiled device-draft contract does not carry. Steer
     # penalty-bearing requests to the eager host lane up front: letting them
     # fall onto the compiled route hard-fails its sampler validator (solo
     # requests 500'd on the composite daemon while penalty cohorts already took
@@ -22364,7 +22218,6 @@ def generate_mtpk(
     exact_a3b_target_prefix_factory = (
         rt.a3b_compiled_target_prefix_factory
         if target_prefix_verify and constraint is None
-        and not _ccopy_takes_over_lane
         and not _penalty_bearing_request
         and _dense_mrope_request is None
         else None
@@ -22374,7 +22227,6 @@ def generate_mtpk(
         rt,
         target_prefix_verify=bool(target_prefix_verify),
         constrained=constraint is not None,
-        context_copy_takeover=bool(_ccopy_takes_over_lane),
         penalties=bool(_penalty_bearing_request),
         image_grid_positions=_dense_mrope_request is not None,
     )
@@ -23856,6 +23708,25 @@ def generate_mtpk(
             target_cache, pending.hidden, list(pending.tokens), after_decode=after_decode
         )
 
+    # What copied rounds committed, for the draft head's history. The head reads it in one go
+    # when it drafts again, and every 512 tokens on the way: a wide step costs less than a step
+    # a round, and nothing piles up while a whole file is copied.
+    _copied_rows: list[mx.array] = []
+    _copied_tokens: list[int] = []
+
+    def keep_copied_rows(before: mx.array, checked: mx.array, token_ids: list[int]) -> None:
+        """``before`` is the row the first token was drawn from, ``checked`` the rows behind it."""
+        _copied_rows.append(mx.concatenate([before, checked[:, : len(token_ids) - 1]], axis=1))
+        _copied_tokens.extend(int(token) for token in token_ids)
+
+    def read_copied_rows(*, after_decode: bool = False) -> float:
+        if not _copied_tokens:
+            return 0.0
+        rows, ids = mx.concatenate(_copied_rows, axis=1), list(_copied_tokens)
+        _copied_rows.clear()
+        _copied_tokens.clear()
+        return append_mtp_history(mtp_history_cache, rows, ids, after_decode=after_decode)
+
     def append_mtp_history(
         mtp_cache,
         hidden_states: mx.array,
@@ -24100,6 +23971,8 @@ def generate_mtpk(
         _batched_target_tokens = None
         _pending_greedy_primary = None
         _pending_mtp_advance = None
+        _copied_rows.clear()
+        _copied_tokens.clear()
         mtp_history_cache = rebased.committed_mtp_cache
         trace_current_mtp_cache = mtp_history_cache
         target_time += max(
@@ -24252,8 +24125,8 @@ def generate_mtpk(
     def trace_totals() -> dict[str, Any]:
         return {
             "generated_tokens": len(tokens),
-            "lookup_rounds": _lc_rounds,
-            "lookup_accepted_tokens": _lc_accepted,
+            "lookup_rounds": _copy_lane.rounds if _copy_lane is not None else 0,
+            "lookup_accepted_tokens": _copy_lane.accepted if _copy_lane is not None else 0,
             "draft_native_rounds": _draft_native_rounds,
             "verify_native_rounds": _round_coverage.native_rounds,
             "accepted_drafts": accepted,
@@ -24407,115 +24280,40 @@ def generate_mtpk(
         )
 
     step = 0
-    # ---- context-copy (prompt-lookup) drafting: always on (kill switch
-    # MTPLX_CONTEXT_COPY=0); any temperature, no repetition penalties, on
-    # capture-commit verify strategies ----
-    from .context_copy import (JoinedTokens as _JoinedTokens,
-                               block_for_ext,
-                               give_back_prompt_ngram_index,
-                               take_prompt_ngram_index,
-                               context_copy_batched_enabled,
-                               context_copy_block_k,
-                               context_copy_enabled, context_copy_min_ext,
-                               context_copy_ng_max, context_copy_ng_min,
-                               context_copy_probation_k,
-                               ladder_widths as _ccopy_ladder_widths,
-                               context_copy_target_prefix_enabled)
-    # Temperature is supported through the same probability-ratio acceptance
-    # as the MTP path: the copy block is a point-mass proposal, so a copied
-    # token is accepted with the target's own shaped probability and a
-    # rejection samples the residual — the output law is exactly the target
-    # sampling distribution at any temperature (no greedy shortcut).
-    #
-    # Copy rounds normally require a capture-commit verify strategy.  The opt-in
-    # MTPLX_CONTEXT_COPY_TARGET_PREFIX flag also enables the target_prefix
-    # lane-takeover, where context-copy is a DRAFT SOURCE (streaks feed the
-    # depth-1 draft; block rounds stay capture_commit-only -- their T+1-row
-    # forwards are not AR-exact).  With whole-MoE installed the compiled
-    # route is kept and the flag is inert, recorded via disabled_reason.
-    _ccopy_capture_lane = verify_strategy in {"capture_commit", "graphbank_capture_commit"}
-    _ccopy_tp_requested = (
-        context_copy_target_prefix_enabled() and verify_strategy == "target_prefix"
-    )
-    _ccopy_whole_moe_conflict = _ccopy_tp_requested and bool(
-        getattr(rt, "a3b_whole_moe_installed", False)
-    )
-    # Batched-lane block rounds (2026-08-28): the copy mechanic for the
-    # qwen4_exp family. Partial accepts commit through the family
-    # capture-commit when the model carries it (the lane's live path), and
-    # otherwise through the pre-verify snapshot rollback + re-forward — so a
-    # snapshot is required either way and the lane is gated on being able to
-    # take one.
-    _ccopy_batched_lane = (
-        verify_strategy == "batched"
-        and context_copy_batched_enabled()
-        and rt.mtp_enabled
-    )
-    ccopy_active = (
-        context_copy_enabled()
-        and not _penalties_active
-        and (
-            _ccopy_capture_lane
-            or _ccopy_batched_lane
-            or (_ccopy_tp_requested and not _ccopy_whole_moe_conflict)
+    # Text the answer repeats, from its chat or from itself, is checked in the ordinary round in place of
+    # the drafts of the model's own head: one way for every model whose rounds keep their rows
+    # (mtplx/copied_rounds.py). On at any temperature; MTPLX_CONTEXT_COPY=0 switches it off. The
+    # penalties count words row by row, which a copied round does not do.
+    from . import nax_detect
+
+    # Flash-Next, and the 35B on its built-in heads: a round that breaks goes back through the
+    # family's own commit, or through the snapshot from before the check.
+    _copies_batched = verify_strategy == "batched" and rt.mtp_enabled
+    _copies_captured = verify_strategy in {"capture_commit", "graphbank_capture_commit"}
+    _copy_lane = None
+    _others_s = 0.0  # what the turns of other chats took between this answer's rounds
+    if (_copies_captured or _copies_batched) and copied_text.enabled() and not _penalties_active:
+        _streamed = getattr(getattr(rt, "model", None), "expert_stream", None)
+        _copy_ladder = copied_rounds.ladder(
+            "nano" if _nemochonk_verify else "flash" if _copies_batched else "routed" if routed_verify else "dense",
+            speculative_depth + 1,
+            hidden=int(hidden.shape[-1]),
+            tensor_units=nax_detect.nax_available(),
+            # With its experts on the SSD every layer needs a place for each expert of a round.
+            widest=compiled_verify_bank.max_verify_len
+            if _nemochonk_verify and compiled_verify_bank is not None
+            else _streamed.copied_words + 1 if _streamed is not None else None,
+            greedy=sampler.temperature <= 0,
         )
-    )
-    ccopy_rounds = ccopy_drafted = ccopy_accepted = 0
-    copy_bank_enabled = _env_truthy("MTPLX_CCOPY_BANK_ROUTE")
-    if _ccopy_capture_lane and "MTPLX_CCOPY_BANK_ROUTE" not in os.environ:
-        if _nemochonk_verify:
-            copy_bank_enabled = True
-        elif ccopy_active:
-            copy_bank_enabled = routed_verify or bool(getattr(rt, "dense_verify_default", False))
-    ccopy_probes = ccopy_blocks_accepted = ccopy_suspensions = 0
-    ccopy_capacity_growths = 0
-    ccopy_disabled_reason = None
-    if _ccopy_whole_moe_conflict:
-        # Requested the target_prefix takeover but whole-MoE is installed:
-        # whole-MoE requires the compiled route, whose device-draft contract
-        # excludes draft substitution.  The compiled route is kept.
-        ccopy_disabled_reason = "whole_moe_keeps_compiled_route"
-    ccopy_ema, ccopy_seen, ccopy_suspend_until = 0.5, 0, 0
-    ccopy_backoff = 64   # doubles on each suspension (self-repetitive novel text would
-                         # otherwise re-trigger copy rounds after every backoff and pay
-                         # the probe cost recurrently); a paying round resets it.
-    # Draft-source streak state (target_prefix takeover lane): the copy match
-    # feeds the depth-1 DRAFT instead of a block round, so every forward stays
-    # on the lane's proven 2-row verify geometry -- bit-exact by construction.
-    # _cc_src_idx = next prompt index the streak proposes; the streak advances
-    # by diffing committed tokens against the prompt continuation and breaks on
-    # the first mismatch (covers accept, bonus, and correction paths without
-    # touching the accept machinery).
-    _cc_src_idx: int | None = None
-    _cc_src_check_from = 0
-    _cc_streak_drafted = 0
-    _cc_streak_accepted = 0
-    _cc_streak_outstanding = 0  # substituted drafts not yet seen by the sync
-    ccopy_index = None
-    ccopy_k = context_copy_block_k()
-    ccopy_probation_k = min(ccopy_k, context_copy_probation_k())
-    ccopy_min_ext = context_copy_min_ext()
-    _cc_gate = None  # cost gate for copy rounds (mtplx/copy_gate.py); None unless MTPLX_CONTEXT_COPY_GATE is set
-    if ccopy_active and (os.environ.get("MTPLX_CONTEXT_COPY_GATE") or ""):  # _cc_gate
-        from . import copy_gate as _cc_gate_module
-        _cc_gate = _cc_gate_module.for_request()
-    ccopy_ng_min = context_copy_ng_min()
-    ccopy_ng_max = context_copy_ng_max()
-    # Bank-route v2: one-time (per generation) opt-in extended-window prewarm
-    # trigger; see the block-round dispatch site.
-    _cc_bank_prewarmed = False
-    ccopy_index_prompt: tuple = ()
-    _ccopy_index_reused = 0
-    if ccopy_active:
-        # Prompt-lookup semantics: the index covers the PROMPT only. Matches into
-        # the model's own generated text (self-repetition) tend to have weak
-        # continuation predictiveness and can cost more to verify than they commit,
-        # while grounded re-emission matches into the prompt (see the PR benchmarks).
-        # A conversation's next turn extends this index instead of rebuilding it
-        # over the whole prompt before its first token (the same index either way).
-        ccopy_index, ccopy_index_prompt, _ccopy_index_reused = take_prompt_ngram_index(
-            prompt_ids, ccopy_ng_min, ccopy_ng_max
-        )
+        if _copy_ladder:
+            _copy_lane = copied_rounds.rounds(
+                rt,
+                prompt_ids,
+                _copy_ladder,
+                mode="greedy" if sampler.temperature <= 0 else "",
+                clock=None if seed_explicit or sampler.temperature <= 0 else lambda: time.perf_counter() - _others_s,
+            )
+    _copied_growths = 0
     wants_policy_metrics = bool(
         getattr(adaptive_policy, "wants_draft_metrics", False)
     )
@@ -24559,7 +24357,7 @@ def generate_mtpk(
     # request-invariant, so it is decided once — the decode loop's prebound-
     # policy-surface contract (test_decode_loop_uses_prebound_policy_surfaces)
     # and one boolean per cycle instead of ~20 reads. Per-cycle terms
-    # (used_device_core, cycle_depth, _cc_draft_source_token, _steer_active —
+    # (used_device_core, cycle_depth, _steer_active —
     # guards can arm mid-generation) stay in the loop.
     _qwen4_draft_prog_enabled = _qwen4_draft_program.enabled()
     _policy_chain_supported = isinstance(
@@ -24655,36 +24453,22 @@ def generate_mtpk(
         and callable(getattr(rt.model, "commit_verified_window", None))
         and callable(getattr(rt.model, "verify_capture_scope", None))
     )
-    # Copy windows on the fixed-M4 lane (on; MTPLX_FIXED_M4_COPY_WINDOWS=0 is
-    # the rollback): the batched lane's full-length copy widths, replayed on
-    # the installed fixed-M4 bank by the native executor once it has the
-    # window's program, the eager forward until then
-    # (graphbank.replay_fixed_m4_copy_window).
-    # A partial accept must commit through the family capture-commit, which
-    # reads the captures the replay installs. Empty otherwise, and then every
-    # copy round runs the eager forward exactly as before.
-    _cb_compiled_widths = (
-        _ccopy_ladder_widths((ccopy_k, ccopy_probation_k))
-        if (
-            ccopy_active
-            and _ccopy_batched_lane
-            and family_capture_commit_active
-            and qwen4_fixed_m4_compiled_verify
-            and compiled_verify_bank is not None
-            and fixed_m4_copy_windows_enabled()
-        )
-        else frozenset()
+    # A copied check of Flash-Next's fixed bank runs compiled where a part of it can be kept, which takes
+    # the captures its own commit reads (MTPLX_FIXED_M4_COPY_WINDOWS=0 keeps them on the plain forward).
+    _compiled_copy_windows = (
+        _copy_lane is not None
+        and family_capture_commit_active
+        and qwen4_fixed_m4_compiled_verify
+        and compiled_verify_bank is not None
+        and fixed_m4_copy_windows_enabled()
     )
     # On a bank that grows in steps (the older Qwen packs) every width of a check is a program of its own at every
-    # length of a chat. Text that is copied or looked up keeps to the drafts' own widths and these, which the server
-    # proves ahead; any other would be learned inside the answer. A block is cut before anything is drawn, so what an
-    # answer may say, and how likely, stays. In eights: the kernels for few rows end at 8 and 16, on an M1 above all.
-    # (A greedy answer checks 8 rows at most: row_stable_verify.)
+    # length of a chat, which the server proves ahead: the drafts' own widths and the copied rounds'.
     _stepped_widths: tuple[int, ...] = ()
-    if compiled_verify_bank is not None and compiled_verify_bank.dense_capacity_step and copy_bank_enabled:
-        _copy_widths = (8,) if sampler.temperature <= 0 and row_stable_verify_enabled() else (8, 16, 24)
-        _stepped_widths = tuple(sorted({*range(2, speculative_depth + 2), *_copy_widths}))
+    if compiled_verify_bank is not None and compiled_verify_bank.dense_capacity_step:
+        _stepped_widths = tuple(sorted({*range(2, speculative_depth + 2), *(_copy_lane.widths if _copy_lane is not None else ())}))
     _widths_here = ()  # of them, those a round may take where the chat stands
+    _copied_rows_fit = max_tokens  # less once this Mac has refused the memory for a wide check
     # Phase-3 QSA/MTP staging stays explicitly dark until the fused selector
     # and compiled indexer pass their deferred model/MTP gates.  The disabled
     # branch below preserves v2.10's original rollback/reappend behavior.
@@ -25100,12 +24884,6 @@ def generate_mtpk(
     _round_coverage = _round_program.RoundCoverageTracker()
     _v3_coordinator = _round_program.v3_round_coordinator()
 
-    from .draft_lookup_chain import (
-        ADAPTIVE_DEPTH_DEFAULT as _V3_ADAPTIVE_DEPTH_DEFAULT,
-        DEFAULT_FIXED_DEPTH as _V3_LOOKUP_FIXED_DEPTH,
-        DEFAULT_MAX_DRAFT_LEN as _V3_LOOKUP_MAX_DRAFT_LEN,
-        LookupChainSlot as _V3LookupChainSlot,
-    )
     from .engine.contracts import (
         ProposalSource as _V3ProposalSource,
         RngCounter as _V3RngCounter,
@@ -25114,7 +24892,6 @@ def generate_mtpk(
     from .engine.v3_verifier import (
         SpeculativeTree as _V3SpeculativeTree,
         V3SpeculativeVerifier as _V3SpeculativeVerifier,
-        select_proposal_strategy as _v3_select_proposal_strategy,
     )
 
     _v3_relaxed_policy = (
@@ -25240,59 +25017,6 @@ def generate_mtpk(
                 rope_delta_active=_dense_rope_delta is not None,
             )
 
-    # 4-Gram Prompt & Self-Copy Lookup Chain (ON BY DEFAULT — Law 2; Class A lossless!)
-    # Fixed depth 3 baseline: ADAPTIVE_DEPTH_DEFAULT remains False.
-    _v3_lookup_active = (
-        _v3_lookup_chain_enabled(verify_strategy=verify_strategy)
-        and a3b_target_prefix_route is None
-        and not _penalty_bearing_request
-        and not target_prefix_verify
-    )
-    _v3_lookup_priority = _v3_lookup_chain_priority()
-    _lookup_slot: _V3LookupChainSlot | None = None
-    _lookup_synced_len = 0
-    _lc_ema = 0.5
-    _lc_seen = 0
-    _lc_backoff = 64
-    _lc_suspend_until = 0
-    _lc_suspensions = 0
-    _lc_rounds = 0
-    _lc_drafted = 0
-    _lc_accepted = 0
-    _lc_prompt_hits = 0
-    _lc_self_hits = 0
-    _lc_zero_draft_dispatches = 0
-    _lc_b5_pre_draw_selections = 0
-    _lc_disabled_reason: str | None = None
-    if _v3_lookup_active:
-        _lc_max_len = max(
-            int(_V3_LOOKUP_MAX_DRAFT_LEN),
-            min(16, int(ccopy_k) if ccopy_k else int(_V3_LOOKUP_MAX_DRAFT_LEN)),
-        )
-        _lookup_slot = _V3LookupChainSlot(
-            slot_id=session_id if session_id is not None else 0,
-            max_draft_len=_lc_max_len,
-            fixed_depth=int(_V3_LOOKUP_FIXED_DEPTH),
-            allow_self_copy=True,
-        )
-        _lookup_slot.seed_prompt(prompt_ids)
-    else:
-        if not _v3_lookup_chain_enabled():
-            _lc_disabled_reason = "env_disabled"
-        elif a3b_target_prefix_route is not None or target_prefix_verify:
-            _lc_disabled_reason = "target_prefix_lane"
-        elif _penalty_bearing_request:
-            _lc_disabled_reason = "penalties_active"
-    _lookup_esc_gate = (
-        adaptive_policy.lookup_gate
-        if isinstance(adaptive_policy, _adaptive_ev_depth.AdaptiveEVDepthController)
-        else (
-            _adaptive_ev_depth.LookupEscalationGate()
-            if _adaptive_ev_depth.lookup_escalation_enabled()
-            else None
-        )
-    )
-
     _round_lane = None
     _dense_loop = None
     _round_lane_admission: dict[str, Any] = {}
@@ -25397,8 +25121,7 @@ def generate_mtpk(
                     streaming=token_callback is not None,
                     single=bool(
                         trace.enabled or route_tape.enabled or repetition_config.enabled
-                        or late_depth_switch_after or _lookup_esc_gate is not None or _cc_gate is not None
-                        or (ccopy_active and (ccopy_ng_min < 4 or getattr(ccopy_index, "_ramp_fuzzy", None)))
+                        or late_depth_switch_after
                     ),
                 ) if _dense_round else None,
             )
@@ -25416,8 +25139,6 @@ def generate_mtpk(
         and adaptive_width_policy is None
         and draft_margin_threshold is None
     )
-    _lc_max_draft_env = _env_int("MTPLX_LOOKUP_CHAIN_MAX_DRAFT_LEN", 0)
-    _lc_skip_verify_snapshot = _skip_verify_snapshot()
     _event_dicts_enabled = _round_event_dicts_enabled(
         record_events=record_events,
         trace_enabled=bool(trace.enabled),
@@ -25487,18 +25208,19 @@ def generate_mtpk(
         # promised little. Copied and looked-up text: nearly every round of Nano's takes its most rows.
         _drafted, _copied = range(speculative_depth + 1, 1, -1), ()
         if _nemochonk_verify:
-            if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None:
-                _copied = range(compiled_verify_bank.max_verify_len, 1, -1)
+            _copied = _copy_lane.widths[::-1] if _copy_lane is not None else ()
         elif not _stepped_widths or _rehearsing.seconds is not None or _rehearsing.context >= LONG_ROWS:
             # The 35B's own heads check four rows whatever they draft. The older packs prove only what every
             # first answer needs before the server is ready (the rest takes an M1 seconds), and what the engine
             # takes at all in a chat past 65,536 rows.
             _drafted = [speculative_depth + 1]
-        elif ccopy_active:
+            if _compiled_copy_windows and _rehearsing.seconds is None:
+                _copied = [w for w in _copy_lane.widths if w not in _drafted]
+        else:
             # The one a copy starts with, then those it grows into.
             _copied = [w for w in _stepped_widths if w not in _drafted]
         _walk = _rehearsing.start(_drafted, _copied)
-        stop_token_ids, _v3_lookup_active = set(), False
+        stop_token_ids = set()
         if not qwen4_fixed_m4_compiled_verify:  # there every round is four rows wide, whatever the drafts
             adaptive_policy = None
         # It ends as an answer does, with the step that puts the chat away.
@@ -25508,7 +25230,9 @@ def generate_mtpk(
             _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held)
     while len(tokens) < max_tokens:
         if others_wait is not None and (step == 0 or others_wait()):
+            _left = time.perf_counter()
             yield
+            _others_s += time.perf_counter() - _left
         if _walk is not None:
             _walk_now = (_draft_native_rounds, _round_coverage.native_rounds)
             if _walk_width is not None:
@@ -25524,12 +25248,8 @@ def generate_mtpk(
                 # A message waits for the round that runs, not for the rest of a trial: the idle plan takes this size
                 # up again in the next pause. Before the server is ready nobody can wait.
                 _check_postcommit_abort(abort_check)
-            ccopy_suspend_until = 0
             if _walk.opening:
                 flush_pending_mtp_advance(mtp_history_cache)
-        if _lookup_slot is not None and _lookup_synced_len < len(tokens):
-            _lookup_slot.append_committed(tokens[_lookup_synced_len:])
-            _lookup_synced_len = len(tokens)
         if _vocab_guard is not None:
             _vocab_guard.observe(tokens)
             if _vocab_guard.full != _vocab_guard_applied_full:
@@ -25567,9 +25287,6 @@ def generate_mtpk(
             tokens, repetition_config, repetition_long_cycle
         )
         if repetition_result is not None:
-            if _lookup_slot is not None:
-                _lookup_slot.rollback(len(tokens))
-                _lookup_synced_len = len(tokens)
             events.append(
                 {
                     "step": step,
@@ -25636,7 +25353,6 @@ def generate_mtpk(
                 compiled_verify_bank.reserve_fixed_m4_round(
                     cache,
                     committed_count=len(tokens) - (1 if pending_primary is not None else 0),
-                    copy_window=(1 + max(4, int(ccopy_k))) if ccopy_active else 0,
                 )
             except FixedM4GrowthRefused as exc:
                 memory_stop = {**exc.receipt, "completion_tokens": len(tokens)}
@@ -25794,6 +25510,39 @@ def generate_mtpk(
             break
 
         cycle_depth = min(planned_depth, max_tokens - len(tokens))
+        _copied: Sequence[int] = ()
+        if _copy_lane is not None and _walk is not None:
+            _copied = [int(prompt_ids[i % len(prompt_ids)]) for i in range(-_walk_width - 1)]
+        elif _copy_lane is not None:
+            _copied = _copy_lane.next(
+                tokens, min(max_tokens - len(tokens), _widths_here[-1] if _widths_here else _copied_rows_fit), verify_calls
+            )
+            _copied_stand = 0 if _steer_active else len(_copied) if constraint is None else constraint.validate_prefix(_copied)
+            if _copied and (_copied_stand < len(_copied) or (_widths_here and len(_copied) + 1 not in _widths_here)):
+                _copied = _copy_lane.cut(_copied_stand, _widths_here)
+        if _copied and _copies_batched:
+            try:
+                if compiled_verify_bank is not None:  # settles the last round's recurrent state as well
+                    compiled_verify_bank.reserve_fixed_m4_window(
+                        cache, committed_count=len(tokens) - 1, window_tokens=len(_copied) + 1
+                    )
+                _copied_growths += bool(ensure_eager_window_capacity(cache, len(_copied) + 1))
+            except FixedM4GrowthRefused:
+                _copied, _copied_rows_fit = _copy_lane.cut(0), 4  # the drafts' four rows may still fit
+        _drafts_origin = "context_copy" if _copied else "accepted_draft"
+        if _copied:
+            cycle_depth = 0  # nothing for the draft head to do
+            if _nemochonk_draft_prog is not None:
+                _nemochonk_draft_prog.skip()
+            _nc_next_u = None
+            if _pending_mtp_advance is not None:
+                _copied_rows.append(_pending_mtp_advance.hidden)
+                _copied_tokens.extend(_pending_mtp_advance.tokens)
+                _pending_mtp_advance = None
+        if _copied_tokens and (not _copied or len(_copied_tokens) >= 512):
+            draft_time += read_copied_rows()
+            # What the way back from a copy takes is no part of what a drafted round costs at its depth.
+            _policy_cycle_started, _policy_draft_before = time.perf_counter(), draft_time
         cycle_draft_reader = adaptive_width_cycle_readers[
             min(cycle_depth - 1, len(adaptive_width_cycle_readers) - 1)
         ]
@@ -25809,6 +25558,7 @@ def generate_mtpk(
         if _mtp_history_uses_committed_cache(mtp_history_policy):
             if (
                 mtp_history_live_reset_threshold > 0
+                and not _copied
                 and mtp_history_cache is not None
                 and mtp_history_live_appended >= mtp_history_live_reset_threshold
             ):
@@ -25853,1468 +25603,11 @@ def generate_mtpk(
                     "mtp_indexer_precompute",
                     elapsed_indexer_stage,
                 )
-        # ---- context-copy as DRAFT SOURCE (target_prefix takeover lane) ----
-        # The block-round machinery is NOT AR-exact on this lane: its T+1-row
-        # block forward runs M>2 kernel paths (stock gather_qmm fallbacks)
-        # whose retained rows differ at ulp scale from the M<=2 decode path,
-        # surfacing as delayed argmax flips (windows 083910/085411).  Feeding
-        # the copy match as the depth-1 draft keeps every forward on the
-        # proven 2-row cycle: the accepted token is always the pre-sampled
-        # target id, so the emitted stream is bit-exact for ANY draft source,
-        # at any temperature.  MTP head compute is skipped during a streak.
-        if ccopy_active and _ccopy_takes_over_lane:
-            if _cc_src_idx is not None:
-                for _cc_committed in tokens[_cc_src_check_from:]:
-                    if _cc_src_idx < len(prompt_ids) and int(_cc_committed) == int(
-                        prompt_ids[_cc_src_idx]
-                    ):
-                        _cc_src_idx += 1
-                        # Acceptance stats count only tokens WE drafted; a
-                        # bonus/primary token that happens to continue the
-                        # prompt match advances the streak but is the
-                        # verify's own win, not copy acceptance.
-                        if _cc_streak_outstanding > 0:
-                            _cc_streak_outstanding -= 1
-                            _cc_streak_accepted += 1
-                            ccopy_accepted += 1
-                    else:
-                        _cc_src_idx = None
-                        _cc_streak_outstanding = 0
-                        break
-                if _cc_src_idx is not None and _cc_src_idx >= len(prompt_ids):
-                    _cc_src_idx = None
-                if _cc_src_idx is None:
-                    # Streak over: same acceptance-EMA suspend/backoff contract
-                    # as the round path, per streak.
-                    _cc_ratio = (
-                        _cc_streak_accepted / _cc_streak_drafted
-                        if _cc_streak_drafted
-                        else 0.0
-                    )
-                    ccopy_ema = 0.7 * ccopy_ema + 0.3 * min(1.0, _cc_ratio)
-                    ccopy_seen += 1
-                    if _cc_ratio >= 0.5:
-                        ccopy_backoff = 64
-                    if ccopy_seen >= 3 and ccopy_ema < 0.35:
-                        ccopy_suspend_until = len(tokens) + ccopy_backoff
-                        ccopy_backoff = min(ccopy_backoff * 2, 4096)
-                        ccopy_ema, ccopy_seen = 0.5, 0
-                        ccopy_suspensions += 1
-            _cc_src_check_from = len(tokens)
-            if _cc_src_idx is None and len(tokens) >= ccopy_suspend_until:
-                ccopy_probes += 1
-                _cc_pos, _cc_ext = ccopy_index.find(
-                    _JoinedTokens(prompt_ids, tokens), max_pos=len(prompt_ids)
-                )
-                if (
-                    _cc_pos is not None
-                    and _cc_ext >= ccopy_min_ext
-                    and int(_cc_pos) < len(prompt_ids)
-                ):
-                    _cc_src_idx = int(_cc_pos)
-                    _cc_streak_drafted = 0
-                    _cc_streak_accepted = 0
-                    _cc_streak_outstanding = 0
-                    ccopy_rounds += 1
-                    event["context_copy"] = {
-                        "mode": "draft_source",
-                        "extension": int(_cc_ext),
-                        "at_tokens": len(tokens),
-                        "block": 0,
-                        "accepted": 0,
-                        "correction": None,
-                    }
-        # Sync primary into 4-gram lookup slot so the 4-gram tail ends at `primary`.
-        if _lookup_slot is not None and _lookup_synced_len < len(tokens):
-            _lookup_slot.append_committed(tokens[_lookup_synced_len:])
-            _lookup_synced_len = len(tokens)
-        # ---- context-copy round: verbatim block from context, no MTP compute this cycle ----
-        if (
-            ccopy_active
-            and not _v3_lookup_priority
-            and _ccopy_capture_lane
-            and cycle_depth >= 1
-            and len(tokens) >= ccopy_suspend_until
-        ):
-            if _cc_gate is not None:
-                _cc_gate.cycle(len(tokens), verify_calls)
-            _cc_hist = _JoinedTokens(prompt_ids, tokens)
-            ccopy_probes += 1
-            # Prompt-only contract: candidates whose continuation starts at the
-            # prompt edge are dropped inside find() (the best VALID match wins),
-            # and the block is sliced from the prompt and capped at its
-            # boundary — never from already-generated output (self-repetition).
-            _cc_pos, _cc_ext = ccopy_index.find(_cc_hist, max_pos=len(prompt_ids))
-            _cc_block: list[int] = []
-            if _walk is not None:
-                _cc_ext = 0
-                if _walk_width < 0:
-                    _cc_block = [int(prompt_ids[i % len(prompt_ids)]) for i in range(-_walk_width - 1)]
-            elif _cc_pos is not None and _cc_ext >= ccopy_min_ext:
-                # Probation: full-size blocks only after the acceptance EMA
-                # proves this content pays (>=2 sampled rounds holding the
-                # 0.5 starting EMA or better). Misfired 16-24-token blocks
-                # are ~4x-cost verify forwards, and short coding-agent turns
-                # re-paid that tuition every turn before suspension armed
-                # (2026-08-29: verify 60-88 ms/round at 8k ctx, 21/96 copy
-                # tokens accepted, whole-turn decode 27 tok/s).
-                _cc_k_now = (
-                    ccopy_k
-                    if (ccopy_seen >= 2 and ccopy_ema >= 0.5)
-                    else ccopy_probation_k
-                )
-                _cc_klen = block_for_ext(_cc_ext, _cc_k_now)
-                if sampler.temperature <= 0 and row_stable_verify_enabled():
-                    # Issue #700: keep greedy verify width 1 + len(_cc_block) <= 8
-                    # so SDPA stays in MLX's bit-exact sdpa_vector kernel instead
-                    # of crossing into steel_attention at L_q >= 9.
-                    _cc_klen = min(_cc_klen, 7)
-                _cc_klen = _ready_length(_cc_klen, _widths_here)
-                if _cc_gate is not None:
-                    _cc_klen = _cc_gate.plan(_cc_klen)  # _cc_gate: 0 means no copy round this cycle
-                _cc_block = [int(t) for t in prompt_ids[_cc_pos:_cc_pos + _cc_klen]]
-                _cc_block = _cc_block[: max(1, max_tokens - len(tokens))]
-                if constraint is not None:
-                    # Truncate the copy proposal at the first grammar-illegal
-                    # token so masked rejections stay rare instead of
-                    # systematic; an empty result falls through to the normal
-                    # MTP round (#186 phase 3).
-                    _cc_block = _cc_block[: constraint.validate_prefix(_cc_block)]
-                if (
-                    _nemochonk_verify
-                    and _cc_block
-                    and copy_bank_enabled
-                    and compiled_verify_bank is not None
-                ):
-                    _nc_cc_max_d = max(
-                        1,
-                        int(getattr(compiled_verify_bank, "max_verify_len", 4) or 4) - 1,
-                    )
-                    if len(_cc_block) > _nc_cc_max_d:
-                        _cc_block = _cc_block[:_nc_cc_max_d]
-                _cc_block = _cut_to_widths(_cc_block, _widths_here)
-            _cc_bank_route = (
-                _cc_block
-                and compiled_verify_bank is not None
-                and copy_bank_enabled
-            )
-            # Bank-routed copy blocks v2 (2026-08-26, HYPER-PLAN 0.2): dispatch
-            # the block at its NATIVE ladder length through the compiled bank's
-            # extended window — routing only, the proposal is byte-unchanged.
-            # v1 capped the block to the bank's MTP window (<=5 tokens), which
-            # changed the trajectory (different acceptance stream) and made
-            # short blocks re-probe more; it was falsified as a net win
-            # (MEASUREMENTS 2026-08-25 12:05, 13.97 vs 16.08 tps). The eager
-            # block forward costs ~380 ms FLAT in T at 88k (eager-graph
-            # pathology; MEASUREMENTS 2026-08-25 11:26) vs ~137 ms through the
-            # compiled path; the bank refuses ineligible calls internally and
-            # its fallback is the identical runtime forward with the same
-            # capture backend, so the route is pure dispatch cost either way.
-            if _cc_bank_route and not _cc_bank_prewarmed:
-                _cc_bank_prewarmed = True
-                if _env_truthy("MTPLX_CCOPY_BANK_PREWARM"):
-                    # Opt-in: pay each ladder length's one-time mx.compile
-                    # trace here (once per process — shared traces) so A/B
-                    # cells measure steady-state block rounds, not first-trace
-                    # spikes. Ext domain mirrors NgramIndex.find.
-                    _cc_ladder = sorted(
-                        {
-                            1
-                            + (
-                                min(7, block_for_ext(_cc_e, ccopy_k))
-                                if sampler.temperature <= 0 and row_stable_verify_enabled()
-                                else block_for_ext(_cc_e, ccopy_k)
-                            )
-                            for _cc_e in range(
-                                0, max(0, ccopy_ng_max - ccopy_ng_min) + 1
-                            )
-                        }
-                    )
-                    with row_stable_verify(sampler.temperature <= 0):
-                        compiled_verify_bank.prewarm_extended_lengths(
-                            cache, _cc_ladder, hidden_variant=base_hidden_variant
-                        )
-            if _cc_block:
-                _cc_T = 1 + len(_cc_block)
-                if qsa_mtp_precompute_active:
-                    started_indexer_stage = time.perf_counter()
-                    target_indexer_plans = precompute_and_stage_qsa_replay_caches(
-                        cache,
-                        window_tokens=_cc_T,
-                    )
-                    if target_indexer_plans:
-                        _add_timing(
-                            event,
-                            "target_indexer_precompute",
-                            time.perf_counter() - started_indexer_stage,
-                        )
-                _cc_before = None
-                if not _lc_skip_verify_snapshot:
-                    started = time.perf_counter()
-                    _cc_before = snapshot_untrimmable_cache(cache)
-                    snapshot_time += time.perf_counter() - started
-                _cc_prof = _env_truthy("MTPLX_CCOPY_PROF")
-                _cc_stats_before = None
-                if _cc_prof and _cc_bank_route:
-                    _cc_stats_before = (
-                        int(compiled_verify_bank.stats["traces"]),
-                        int(compiled_verify_bank.stats["fallback_calls"]),
-                    )
-                started_forward = time.perf_counter()
-                with (
-                    _decode_trunk_scope(vision_splice),
-                    row_stable_verify(sampler.temperature <= 0),
-                ):
-                    event["verify_width"] = 1 + len(_cc_block)
-                    if _cc_bank_route:
-                        # Native-length dispatch; the bank's extended window
-                        # accepts T up to MTPLX_CCOPY_BANK_MAX_LEN and falls
-                        # back internally (same runtime forward, same capture
-                        # backend — byte-identical to the eager branch) when
-                        # a gate refuses.
-                        _cc_logits, _cc_hidden, _cc_captures = (
-                            compiled_verify_bank.forward_ar_capture(
-                                mx.array([[primary] + _cc_block]),
-                                cache=cache,
-                                return_hidden=True,
-                                hidden_variant=base_hidden_variant,
-                                extended_window=True,
-                                committed_count=len(tokens) - 1,
-                            )
-                        )
-                        event["verify_route"] = (
-                            compiled_verify_bank.last_dispatch_route("ccopy_bank")
-                        )
-                        compiled_verify_bank.stats["copy_rounds_offered"] = (
-                            compiled_verify_bank.stats.get("copy_rounds_offered", 0) + 1
-                        )
-                    else:
-                        event["verify_route"] = "ccopy_block"
-                        if compiled_verify_bank is not None:
-                            compiled_verify_bank.reserve_fixed_m4_window(
-                                cache,
-                                committed_count=len(tokens) - 1,
-                                window_tokens=_cc_T,
-                            )
-                        # Generic (non fixed-M4) banks reserve nothing for a
-                        # copy window; grow their fixed buffers before the
-                        # forward builds its mask. Without this a block that
-                        # straddled the growth edge lost its rows past the
-                        # end (functional clamp) or failed the write.
-                        _cc_grown = ensure_eager_window_capacity(cache, _cc_T)
-                        if _cc_grown:
-                            ccopy_capacity_growths += 1
-                            event["ccopy_capacity_growth"] = int(_cc_grown)
-                        _cc_logits, _cc_hidden, _cc_captures = rt.forward_ar_capture(
-                            mx.array([[primary] + _cc_block]),
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
-                            capture_backend=verify_core_backend,
-                        )
-                # Masked copy for acceptance only; the raw rows stay in
-                # _cc_logits for the row kept below (see accept_logits in the
-                # MTP verify window).
-                _cc_accept = (
-                    constraint.mask_window_logits(_cc_logits, _cc_block)
-                    if constraint is not None
-                    else _cc_logits
-                )
-                _cc_t_build = time.perf_counter()
-                if sampler.temperature <= 0:
-                    _cc_g = [int(x) for x in mx.argmax(_cc_accept[0], axis=-1).tolist()]
-                else:
-                    mx.eval(_cc_accept)
-                _cc_t_eval = time.perf_counter()
-                elapsed_verify = time.perf_counter() - started_forward
-                verify_forward_time += elapsed_verify
-                verify_time += elapsed_verify
-                target_time += elapsed_verify
-                verify_calls += 1
-                _cc_correction: int | None = None
-                if sampler.temperature <= 0:
-                    _cc_nacc = 0
-                    for _cc_d, _cc_t in zip(_cc_block, _cc_g):
-                        if _cc_d == _cc_t:
-                            _cc_nacc += 1
-                        else:
-                            break
-                else:
-                    # The copy block is a point-mass proposal, so each copied
-                    # token is accepted with the target's own shaped
-                    # probability of that token, and a rejection samples the
-                    # residual (target with the copied token's mass removed,
-                    # renormalized). Identical probability-ratio contract to
-                    # the MTP verify path: the emitted stream follows the
-                    # target sampling distribution exactly at any temperature.
-                    _uniform_stream.sync()
-                    if _nemochonk_verify:
-                        _cc_vocab = int(_cc_accept.shape[-1])
-                        _cc_point_probs = [
-                            SparseDistribution(
-                                token_ids=np.array([int(t)], dtype=np.int64),
-                                probs=np.array([1.0], dtype=np.float64),
-                                vocab_size=_cc_vocab,
-                            )
-                            for t in _cc_block
-                        ]
-                        _cc_u_acc = [float(rng.random()) for _ in range(len(_cc_block))]
-                        _cc_u_smp = float(rng.random())
-                        _cc_nacc, _cc_correction, _, _ = _nemochonk_mtp_on_device_accept(
-                            _cc_accept[0],
-                            _cc_block,
-                            _cc_point_probs,
-                            sampler,
-                            _cc_u_acc,
-                            _cc_u_smp,
-                            need_bonus=False,
-                        )
-                        if _walk is not None:
-                            # A looked-up text of this length also draws the token behind it: a
-                            # graph of its own, whose first use held answers for up to 2.5 s.
-                            _nemochonk_mtp_on_device_accept(
-                                _cc_accept[0], _cc_block, _cc_point_probs, sampler, _cc_u_acc,
-                                [_cc_u_smp] * (len(_cc_block) + 1), need_bonus=True,
-                            )
-                    else:
-                        _cc_nacc, _cc_correction = _point_mass_block_accept(
-                            _cc_accept[0], _cc_block, sampler, rng
-                        )
-                # An accepted stop token ends the response: never accept, commit,
-                # or select state past it (mirrors the MTP acceptance loop's stop
-                # break). Every downstream boundary — capture-commit trim, the
-                # logits/hidden row, MTP history, and the emitted tokens — derives
-                # from _cc_nacc, so capping it here keeps them all at the stop. A
-                # rejection past the stop is void: the response is already over.
-                for _cc_i in range(_cc_nacc):
-                    if _is_stop(int(_cc_block[_cc_i]), stop_token_ids):
-                        _cc_nacc = _cc_i + 1
-                        _cc_correction = None
-                        break
-                _cc_t_accept = time.perf_counter()
-                _cc_m = _cc_nacc + 1
-                _cc_ok = True
-                if _cc_nacc < len(_cc_block):
-                    from .gdn_capture import commit_captured_prefix
-                    started_commit = time.perf_counter()
-                    _cc_ok = commit_captured_prefix(
-                        cache, _cc_captures, keep_tokens=_cc_m, verified_tokens=_cc_T,
-                    )
-                    capture_commit_time += time.perf_counter() - started_commit
-                if _cc_prof:
-                    # Route attribution (v2): which dispatch served the round,
-                    # whether this call paid a fresh mx.compile trace (the
-                    # first-call-per-length cost that looked like a recurring
-                    # "~240ms/call dispatch tax" in the v1 cell), and the
-                    # bank's refusal reason when it fell back eager.
-                    if _cc_stats_before is not None:
-                        _cc_dtraces = (
-                            int(compiled_verify_bank.stats["traces"])
-                            - _cc_stats_before[0]
-                        )
-                        _cc_fell_back = (
-                            int(compiled_verify_bank.stats["fallback_calls"])
-                            - _cc_stats_before[1]
-                        ) > 0
-                        _cc_fb_reason = "-"
-                        if _cc_fell_back:
-                            _cc_fb_reason = (
-                                compiled_verify_bank.last_fallback_reason or "-"
-                            )
-                        _cc_route = (
-                            f"bank_eager:{_cc_fb_reason}"
-                            if _cc_fell_back
-                            else f"bank dtrace={_cc_dtraces}"
-                        )
-                    else:
-                        _cc_route = "eager"
-                    print(
-                        f"[ccopy-prof] T={_cc_T} nacc={_cc_nacc} "
-                        f"build={1000*(_cc_t_build-started_forward):.1f} "
-                        f"eval={1000*(_cc_t_eval-_cc_t_build):.1f} "
-                        f"accept={1000*(_cc_t_accept-_cc_t_eval):.1f} "
-                        f"commit={1000*(time.perf_counter()-_cc_t_accept):.1f} "
-                        f"route={_cc_route}",
-                        file=sys.stderr, flush=True,
-                    )
-                if not _cc_ok:
-                    # This capture core cannot commit a per-position prefix (for
-                    # example final-state-only cores). Roll the whole block back,
-                    # restore the primary's logits, and stop proposing copies.
-                    if _cc_before is None:
-                        raise RuntimeError(
-                            "context-copy: capture commit failed and the verify "
-                            "snapshot was skipped (MTPLX_SKIP_VERIFY_SNAPSHOT=1)"
-                        )
-                    started_rollback = time.perf_counter()
-                    rollback_after_verify(cache, _cc_before, verified_tokens=_cc_T)
-                    rollback_time += time.perf_counter() - started_rollback
-                    started = time.perf_counter()
-                    with (
-                        _decode_trunk_scope(vision_splice),
-                        row_stable_verify(sampler.temperature <= 0),
-                    ):
-                        _cc_l2, _cc_h2 = rt.forward_ar(
-                            mx.array([[primary]]),
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
-                        )
-                    _eval(_cc_l2, _cc_h2)
-                    repair_time += time.perf_counter() - started
-                    logits = _cc_l2[:, -1, :]
-                    hidden = _cc_h2[:, -1:, :]
-                    ccopy_active = False
-                    ccopy_disabled_reason = "no_per_position_commit"
-                    event["context_copy"] = {"disabled": "no_per_position_commit"}
-                    emit_round(event)
-                    emit_trace()
-                    continue
-                _cc_round_pos = len(tokens)
-                _cc_acc = _cc_block[:_cc_nacc]
-                _cc_stop_idx = next((i for i, t in enumerate(_cc_acc)
-                                     if _is_stop(int(t), stop_token_ids)), None)
-                if _cc_stop_idx is not None:
-                    _cc_acc = _cc_acc[:_cc_stop_idx + 1]
-                tokens.extend(_cc_acc)
-                _cc_finished = _cc_stop_idx is not None
-                if _cc_finished:
-                    stop_origin = "context_copy"
-                if constraint is not None and _cc_correction is not None and (
-                    constraint.validate_prefix([*_cc_acc, int(_cc_correction)])
-                    != len(_cc_acc) + 1
-                ):
-                    # Backstop (the copy rows are masked, so the residual is
-                    # legal): drop an illegal one; the next cycle's masked
-                    # primary resamples the position.
-                    _cc_correction = None
-                if _cc_correction is not None and not _cc_finished:
-                    # Exactness requires the rejected position's token to be
-                    # the residual sample drawn above, not a fresh draw from
-                    # the full distribution next cycle. Emit it now and defer
-                    # its forward exactly like an MTP rejection: the pending
-                    # primary's KV is computed by whichever forward runs next.
-                    tokens.append(int(_cc_correction))
-                    correction_tokens += 1
-                    pending_primary = int(_cc_correction)
-                    if _is_stop(int(_cc_correction), stop_token_ids):
-                        _cc_finished = True
-                        stop_origin = "residual_correction"
-                ccopy_rounds += 1
-                ccopy_drafted += len(_cc_block)
-                ccopy_accepted += _cc_nacc
-                if _cc_gate is not None:
-                    _cc_gate.observe_copy(len(_cc_block), _cc_nacc)
-                if _cc_nacc:
-                    ccopy_blocks_accepted += 1
-                ccopy_ema = 0.7 * ccopy_ema + 0.3 * (_cc_nacc / len(_cc_block))
-                ccopy_seen += 1
-                if _cc_nacc / len(_cc_block) >= 0.5:
-                    ccopy_backoff = 64          # copy is paying again: full retry rate
-                if ccopy_seen >= 3 and ccopy_ema < 0.35:
-                    # acceptance collapsed (novel region with incidental repeats):
-                    # suspend copy rounds and let the MTP head work; retry with
-                    # exponential backoff so recurring probes stay cheap
-                    ccopy_suspend_until = len(tokens) + ccopy_backoff
-                    ccopy_backoff = min(ccopy_backoff * 2, 4096)
-                    ccopy_ema, ccopy_seen = 0.5, 0
-                    ccopy_suspensions += 1
-                event["accepted_depths"] = int(_cc_nacc)
-                event["context_copy"] = {
-                    "block": len(_cc_block),
-                    "accepted": _cc_nacc,
-                    "extension": int(_cc_ext),
-                    "time_s": float(elapsed_verify),
-                    "correction": (
-                        int(_cc_correction) if _cc_correction is not None else None
-                    ),
-                    # Completion-stream position of the round (tokens emitted
-                    # BEFORE this round's block landed): byte-exactness gates
-                    # correlate a divergence index with round windows to tell
-                    # an accept/continuation fault from post-commit state
-                    # corruption.
-                    "at_tokens": int(_cc_round_pos),
-                }
-                # Committed-history MTP caches pair every committed token with the
-                # hidden state of the token before it, including (previous hidden,
-                # primary), which the drafting path would normally have added.
-                if _mtp_history_uses_committed_cache(mtp_history_policy) and mtp_cache is not None:
-                    _cc_committed_toks = [primary] + _cc_acc
-                    _cc_hiddens = mx.concatenate(
-                        [hidden, _cc_hidden[:, : len(_cc_acc), :]], axis=1
-                    )
-                    draft_time += append_mtp_history(
-                        mtp_cache, _cc_hiddens, _cc_committed_toks
-                    )
-                logits = _cc_logits[:, _cc_m - 1, :]
-                hidden = _cc_hidden[:, _cc_m - 1:_cc_m, :]
-                _record_bank_round_coverage(
-                    route=str(event.get("verify_route", "ccopy_block")),
-                    used_bank=bool(_cc_bank_route),
-                    proposal_source="context_copy",
-                )
-                emit_round(event)
-                emit_new_tokens()
-                emit_trace()
-                if _cc_finished:
-                    break
-                if _thermal_pacing_fn is not None:
-                    _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
-                continue
-        # ---- context-copy block rounds, BATCHED lane (2026-08-28) ----------
-        # The qwen4_exp family runs verify_strategy="batched", which the copy
-        # gate above never covered: grounded re-emission (file rewrites, code
-        # edits) decoded at plain MTP depth. A block round here forwards
-        # [primary]+block through the lane's normal verify forward (family
-        # capture scope armed) and commits the accepted prefix through the
-        # family capture-commit — row-count generic — with the capture-lane's
-        # rollback + primary re-forward as the refusal fallback. Acceptance is
-        # the identical point-mass probability-ratio contract, so the emitted
-        # stream follows the target sampling law exactly at any temperature.
-        if (
-            ccopy_active
-            and not _v3_lookup_priority
-            and _ccopy_batched_lane
-            and cycle_depth >= 1
-            and len(tokens) >= ccopy_suspend_until
-        ):
-            if _cc_gate is not None:
-                _cc_gate.cycle(len(tokens), verify_calls)
-            _cb_hist = _JoinedTokens(prompt_ids, tokens)
-            ccopy_probes += 1
-            _cb_pos, _cb_ext = ccopy_index.find(_cb_hist, max_pos=len(prompt_ids))
-            _cb_block: list[int] = []
-            if _cb_pos is not None and _cb_ext >= ccopy_min_ext:
-                # Same probation contract as the capture lane: full-size
-                # blocks only after the acceptance EMA proves this content
-                # pays (>=2 sampled rounds holding the 0.5 starting EMA).
-                _cb_k_now = (
-                    ccopy_k
-                    if (ccopy_seen >= 2 and ccopy_ema >= 0.5)
-                    else ccopy_probation_k
-                )
-                _cb_klen = block_for_ext(_cb_ext, _cb_k_now)
-                if sampler.temperature <= 0 and row_stable_verify_enabled():
-                    # Issue #700: keep greedy verify width 1 + len(_cb_block) <= 8
-                    # so SDPA stays in MLX's bit-exact sdpa_vector kernel instead
-                    # of crossing into steel_attention at L_q >= 9.
-                    _cb_klen = min(_cb_klen, 7)
-                if _cc_gate is not None:
-                    _cb_klen = _cc_gate.plan(_cb_klen)  # _cc_gate: 0 means no copy round this cycle
-                _cb_block = [int(t) for t in prompt_ids[_cb_pos:_cb_pos + _cb_klen]]
-                _cb_block = _cb_block[: max(1, max_tokens - len(tokens))]
-                if constraint is not None:
-                    _cb_block = _cb_block[: constraint.validate_prefix(_cb_block)]
-                if _cb_compiled_widths and _cb_block:
-                    _cb_block = _snap_context_copy_block_to_ladder(
-                        _cb_block, _cb_compiled_widths
-                    )
-            if _cb_block:
-                _cb_T = 1 + len(_cb_block)
-                if compiled_verify_bank is not None:
-                    try:
-                        compiled_verify_bank.reserve_fixed_m4_window(
-                            cache,
-                            committed_count=len(tokens) - 1,
-                            window_tokens=_cb_T,
-                        )
-                    except FixedM4GrowthRefused as exc:
-                        # The primary was emitted, but no row of this copy
-                        # window has run. The round's existing grant holds
-                        # this one token: let final capture commit it before
-                        # handing the conversation back to the session bank.
-                        pending_primary = int(primary)
-                        memory_stop = {**exc.receipt, "completion_tokens": len(tokens)}
-                        event["memory_stop"] = memory_stop
-                        emit_round(event)
-                        break
-                if qsa_mtp_precompute_active:
-                    started_indexer_stage = time.perf_counter()
-                    target_indexer_plans = precompute_and_stage_qsa_replay_caches(
-                        cache,
-                        window_tokens=_cb_T,
-                    )
-                    if target_indexer_plans:
-                        _add_timing(
-                            event,
-                            "target_indexer_precompute",
-                            time.perf_counter() - started_indexer_stage,
-                        )
-                # The commit path (family replay or rollback) needs the
-                # pre-verify snapshot regardless of MTPLX_SKIP_VERIFY_SNAPSHOT:
-                # a block round without one cannot repair a partial accept.
-                # Flush any pending deferred GDN commit first so the snapshot
-                # and copy-window forward both see the true committed GDN state.
-                if compiled_verify_bank is not None:
-                    compiled_verify_bank.flush_deferred_gdn(cache)
-                started = time.perf_counter()
-                _cb_before = (
-                    snapshot_untrimmable_cache_lazy(cache)
-                    if family_capture_commit_active
-                    else snapshot_untrimmable_cache(cache)
-                )
-                snapshot_time += time.perf_counter() - started
-                _cb_scope = (
-                    rt.model.verify_capture_scope()
-                    if family_capture_commit_active
-                    else contextlib.nullcontext()
-                )
-                # The QSA window was reserved before staging the copy. Grow
-                # any remaining dense buffers before the forward too: a
-                # restored entry may carry only its step rounding as slack.
-                _cb_grown = ensure_eager_window_capacity(cache, _cb_T)
-                if _cb_grown:
-                    ccopy_capacity_growths += 1
-                    event["ccopy_capacity_growth"] = int(_cb_grown)
-                started_forward = time.perf_counter()
-                _cb_ids = mx.array([[int(primary), *_cb_block]])
-                with (
-                    _decode_trunk_scope(vision_splice),
-                    model_forward_kind("target_verify"),
-                    row_stable_verify(sampler.temperature <= 0),
-                    _cb_scope,
-                ):
-                    # A full-length block replays on the fixed-M4 bank when
-                    # compiled copy windows are on; None is the eager forward.
-                    _cb_compiled = (
-                        compiled_verify_bank.replay_fixed_m4_copy_window(
-                            _cb_ids,
-                            widths=_cb_compiled_widths,
-                            host_input_ids=[int(primary), *_cb_block],
-                            completion_tokens=tokens,
-                            committed_count=len(tokens) - 1,
-                            cache=cache,
-                        )
-                        if _cb_compiled_widths
-                        else None
-                    )
-                    if _cb_compiled is not None:
-                        _cb_logits, _cb_hidden = _cb_compiled
-                    else:
-                        _cb_logits, _cb_hidden = rt.forward_ar(
-                            _cb_ids,
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
-                        )
-                        _note_demotion("copy_round_eager", _COPY_ROUND_EAGER_REASON)
-                # Masked copy for acceptance only; the raw rows stay in
-                # _cb_logits for the row kept below (see accept_logits in the
-                # MTP verify window).
-                _cb_accept = (
-                    constraint.mask_window_logits(_cb_logits, _cb_block)
-                    if constraint is not None
-                    else _cb_logits
-                )
-                if sampler.temperature <= 0:
-                    _cb_g = [int(x) for x in mx.argmax(_cb_accept[0], axis=-1).tolist()]
-                else:
-                    mx.eval(_cb_accept)
-                elapsed_verify = time.perf_counter() - started_forward
-                # Route Tape: the batched-lane copy block is a verify round like any other;
-                # it carries the block width so the census reads the copy lane's rounds.
-                # A compiled copy window reports the bank's compiled block route.
-                event["verify_route"] = (
-                    compiled_verify_bank.last_dispatch_route("ccopy_bank")
-                    if _cb_compiled is not None
-                    else "ccopy_block"
-                )
-                event["verify_width"] = int(_cb_T)
-                _add_timing(event, "verify_forward", elapsed_verify)
-                verify_forward_time += elapsed_verify
-                verify_time += elapsed_verify
-                target_time += elapsed_verify
-                verify_calls += 1
-                _cb_correction: int | None = None
-                if sampler.temperature <= 0:
-                    _cb_nacc = 0
-                    for _cb_d, _cb_t in zip(_cb_block, _cb_g):
-                        if _cb_d == _cb_t:
-                            _cb_nacc += 1
-                        else:
-                            break
-                else:
-                    _uniform_stream.sync()
-                    if _nemochonk_verify:
-                        _cb_vocab = int(_cb_accept.shape[-1])
-                        _cb_point_probs = [
-                            SparseDistribution(
-                                token_ids=np.array([int(t)], dtype=np.int64),
-                                probs=np.array([1.0], dtype=np.float64),
-                                vocab_size=_cb_vocab,
-                            )
-                            for t in _cb_block
-                        ]
-                        _cb_u_acc = [float(rng.random()) for _ in range(len(_cb_block))]
-                        _cb_u_smp = float(rng.random())
-                        _cb_nacc, _cb_correction, _, _ = _nemochonk_mtp_on_device_accept(
-                            _cb_accept[0],
-                            _cb_block,
-                            _cb_point_probs,
-                            sampler,
-                            _cb_u_acc,
-                            _cb_u_smp,
-                            need_bonus=False,
-                        )
-                    else:
-                        _cb_nacc, _cb_correction = _point_mass_block_accept(
-                            _cb_accept[0], _cb_block, sampler, rng
-                        )
-                for _cb_i in range(_cb_nacc):
-                    if _is_stop(int(_cb_block[_cb_i]), stop_token_ids):
-                        _cb_nacc = _cb_i + 1
-                        _cb_correction = None
-                        break
-                _cb_m = _cb_nacc + 1
-                _cb_ok = True
-                if family_capture_commit_active:
-                    started_commit = time.perf_counter()
-                    _cb_ok = rt.model.commit_verified_window(
-                        cache,
-                        _cb_before.states if _cb_before is not None else None,
-                        keep_tokens=_cb_m,
-                        verified_tokens=_cb_T,
-                    )
-                    elapsed_commit = time.perf_counter() - started_commit
-                    if _cb_ok:
-                        capture_commit_time += elapsed_commit
-                        _add_timing(event, "family_capture_commit", elapsed_commit)
-                elif _cb_nacc < len(_cb_block):
-                    started_trim_commit = time.perf_counter()
-                    _cb_ok = trim_verified_window_to_prefix(
-                        cache,
-                        _cb_before,
-                        verified_tokens=_cb_T,
-                        keep_tokens=_cb_m,
-                    )
-                    if _cb_ok:
-                        commit_time += time.perf_counter() - started_trim_commit
-                if not _cb_ok:
-                    # Cannot commit a per-position prefix on this cache stack:
-                    # roll the whole block back, restore the primary's row,
-                    # and stop proposing copies (mirrors the capture lane).
-                    started_rollback = time.perf_counter()
-                    rollback_after_verify(cache, _cb_before, verified_tokens=_cb_T)
-                    rollback_time += time.perf_counter() - started_rollback
-                    started = time.perf_counter()
-                    with (
-                        _decode_trunk_scope(vision_splice),
-                        row_stable_verify(sampler.temperature <= 0),
-                    ):
-                        _cb_l2, _cb_h2 = rt.forward_ar(
-                            mx.array([[primary]]),
-                            cache=cache,
-                            return_hidden=True,
-                            hidden_variant=base_hidden_variant,
-                        )
-                    _eval(_cb_l2, _cb_h2)
-                    repair_time += time.perf_counter() - started
-                    logits = _cb_l2[:, -1, :]
-                    hidden = _cb_h2[:, -1:, :]
-                    ccopy_active = False
-                    ccopy_disabled_reason = "no_per_position_commit"
-                    event["context_copy"] = {"disabled": "no_per_position_commit"}
-                    emit_round(event)
-                    emit_trace()
-                    continue
-                _cb_round_pos = len(tokens)
-                _cb_acc = _cb_block[:_cb_nacc]
-                event["accepted_depths"] = int(_cb_nacc)
-                _cb_stop_idx = next(
-                    (
-                        i
-                        for i, t in enumerate(_cb_acc)
-                        if _is_stop(int(t), stop_token_ids)
-                    ),
-                    None,
-                )
-                if _cb_stop_idx is not None:
-                    _cb_acc = _cb_acc[: _cb_stop_idx + 1]
-                tokens.extend(_cb_acc)
-                _cb_finished = _cb_stop_idx is not None
-                if _cb_finished:
-                    stop_origin = "context_copy"
-                if constraint is not None and _cb_correction is not None and (
-                    constraint.validate_prefix([*_cb_acc, int(_cb_correction)])
-                    != len(_cb_acc) + 1
-                ):
-                    _cb_correction = None
-                if _cb_correction is not None and not _cb_finished:
-                    tokens.append(int(_cb_correction))
-                    correction_tokens += 1
-                    pending_primary = int(_cb_correction)
-                    if _is_stop(int(_cb_correction), stop_token_ids):
-                        _cb_finished = True
-                        stop_origin = "residual_correction"
-                ccopy_rounds += 1
-                ccopy_drafted += len(_cb_block)
-                ccopy_accepted += _cb_nacc
-                if _cc_gate is not None:
-                    _cc_gate.observe_copy(len(_cb_block), _cb_nacc)
-                if _cb_nacc:
-                    ccopy_blocks_accepted += 1
-                ccopy_ema = 0.7 * ccopy_ema + 0.3 * (_cb_nacc / len(_cb_block))
-                ccopy_seen += 1
-                if _cb_nacc / len(_cb_block) >= 0.5:
-                    ccopy_backoff = 64
-                if ccopy_seen >= 3 and ccopy_ema < 0.35:
-                    ccopy_suspend_until = len(tokens) + ccopy_backoff
-                    ccopy_backoff = min(ccopy_backoff * 2, 4096)
-                    ccopy_ema, ccopy_seen = 0.5, 0
-                    ccopy_suspensions += 1
-                event["context_copy"] = {
-                    "lane": "batched",
-                    "block": len(_cb_block),
-                    "accepted": _cb_nacc,
-                    "extension": int(_cb_ext),
-                    "time_s": float(elapsed_verify),
-                    "correction": (
-                        int(_cb_correction) if _cb_correction is not None else None
-                    ),
-                    "at_tokens": int(_cb_round_pos),
-                }
-                if _mtp_history_uses_committed_cache(mtp_history_policy) and mtp_cache is not None:
-                    _cb_committed_toks = [primary] + _cb_acc
-                    _cb_hiddens = mx.concatenate(
-                        [hidden, _cb_hidden[:, : len(_cb_acc), :]], axis=1
-                    )
-                    draft_time += append_mtp_history(
-                        mtp_cache, _cb_hiddens, _cb_committed_toks
-                    )
-                logits = _cb_logits[:, _cb_m - 1, :]
-                hidden = _cb_hidden[:, _cb_m - 1 : _cb_m, :]
-                _record_bank_round_coverage(
-                    route=str(event.get("verify_route", "ccopy_block")),
-                    used_bank=bool(_cb_compiled is not None),
-                    proposal_source="context_copy",
-                )
-                emit_round(event)
-                emit_new_tokens()
-                emit_trace()
-                if _cb_finished:
-                    break
-                if _thermal_pacing_fn is not None:
-                    _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
-                continue
-        # ---- MTPLX v3 4-Gram Prompt & Self-Copy Lookup Chain (ON BY DEFAULT, Law 2) ----
-        # Proposes verified prompt/self-copy chains with ZERO GPU draft dispatches,
-        # preserving pre-draw strategy selection on greedy & sampled turns.
-        if (
-            _v3_lookup_active
-            and _lookup_slot is not None
-            and cycle_depth >= 1
-            and not _steer_active
-            and len(tokens) >= _lc_suspend_until
-            and len(tokens) < max_tokens
-            and (
-                _v3_lookup_priority
-                or not ccopy_active
-                or len(prompt_ids) >= 16
-                or len(tokens) < ccopy_suspend_until
-            )
-        ):
-            _lc_max_draft = (
-                max(1, min(31, _lc_max_draft_env))
-                if _lc_max_draft_env > 0
-                else max(1, min(31, int(getattr(_lookup_slot, "max_draft_len", 8) or 8)))
-            )
-            _lc_cap = max(1, min(_lc_max_draft, max_tokens - len(tokens)))
-            if sampler.temperature <= 0 and row_stable_verify_enabled():
-                _lc_cap = min(_lc_cap, 7)
-            if _lookup_esc_gate is not None:
-                _lc_row_cap = 8 if (sampler.temperature <= 0 and row_stable_verify_enabled()) else 15
-                _lc_cap = _lookup_esc_gate.plan_block_k(
-                    remaining_tokens=max_tokens - len(tokens),
-                    row_stable_max_rows=_lc_row_cap,
-                )
-            _lc_cap = min(_ready_length(_lc_cap, _widths_here), max(1, max_tokens - len(tokens)))
-            _lc_prop = _lookup_slot.propose(max_draft_len=_lc_cap)
-            if _lookup_esc_gate is not None and (_lc_prop is None or not _lc_prop.tokens):
-                _lookup_esc_gate.observe_probe_miss()
-            _lc_plan = _v3_select_proposal_strategy(
-                has_lookup_hit=_lc_prop is not None and bool(_lc_prop.tokens),
-                has_mtp=True,
-                max_width=min(32, _lc_cap + 1),
-            )
-            _lc_b5_pre_draw_selections += 1
-            if (
-                _lc_plan.source == _V3ProposalSource.LOOKUP_COPY
-                and _lc_prop is not None
-                and _lc_prop.tokens
-            ):
-                _lc_block = [int(t) for t in _lc_prop.tokens[:_lc_cap]]
-                if constraint is not None:
-                    _lc_block = _lc_block[: constraint.validate_prefix(_lc_block)]
-                _lc_fixed_m4_widths = (
-                    (frozenset({4, 9}) | frozenset(_cb_compiled_widths or ()))
-                    if (
-                        qwen4_fixed_m4_compiled_verify
-                        and family_capture_commit_active
-                        and compiled_verify_bank is not None
-                        and fixed_m4_copy_windows_enabled()
-                    )
-                    else ()
-                )
-                if _lc_fixed_m4_widths and _lc_block:
-                    # Snap lookup chain length onto the compiled fixed-M4 ladder
-                    # (T=4 reuses the already-live verify program with zero extra
-                    # trace; T=9 covers long 8-token coding/copy chains).
-                    if len(_lc_block) >= 8 and 9 in _lc_fixed_m4_widths:
-                        _lc_block = _lc_block[:8]
-                    elif len(_lc_block) >= 3 and 4 in _lc_fixed_m4_widths:
-                        _lc_block = _lc_block[:3]
-                    elif (1 + len(_lc_block)) not in _lc_fixed_m4_widths:
-                        _lc_block = []
-                elif (
-                    _nemochonk_verify
-                    and _lc_block
-                    and copy_bank_enabled
-                    and compiled_verify_bank is not None
-                ):
-                    # Align lookup chain length to the compiled verify bank's
-                    # live family (T <= max_verify_len, primary T=4 for d=3) so
-                    # lookup rounds reuse the native compiled verify bank with
-                    # zero eager fallbacks.
-                    _nc_lc_max_d = max(
-                        1,
-                        int(getattr(compiled_verify_bank, "max_verify_len", 4) or 4) - 1,
-                    )
-                    if len(_lc_block) > _nc_lc_max_d:
-                        _lc_block = _lc_block[:_nc_lc_max_d]
-                _lc_block = _cut_to_widths(_lc_block, _widths_here)
-                if _lc_block:
-                    if (
-                        _round_lane is not None
-                        and not _round_lane.sampled
-                        and constraint is None
-                        and not _steer_active
-                        and mtp_cache is not None
-                        and _mtp_history_uses_committed_cache(mtp_history_policy)
-                        and not (_vocab_guard is not None and _vocab_guard.full)
-                        and 1 <= len(_lc_block) <= min(4, _round_program.MAX_ROUND_DEPTH)
-                    ):
-                        if _pending_mtp_advance is not None and mtp_cache is mtp_history_cache:
-                            draft_time += flush_pending_mtp_advance(mtp_cache)
-                        _rl_lc_rotary = _mtp_position_offset(
-                            _mtp_cache_offset(mtp_cache) or 0,
-                            mode=mtp_position_mode,
-                            cap=mtp_position_cap,
-                            period=mtp_position_period,
-                            base=mtp_position_base,
-                        )
-                        _uniform_stream.sync()
-                        _rl_lc = _round_lane.round(
-                            cache,
-                            mtp_cache,
-                            hidden,
-                            int(primary),
-                            committed_count=len(tokens) - 1,
-                            stop=lambda token: _is_stop(token, stop_token_ids),
-                            exact=True,
-                            rng=rng,
-                            depth=len(_lc_block),
-                            max_new_tokens_remaining=max_tokens - len(tokens),
-                            rope_delta=_dense_rope_delta,
-                            draft_rotary_offset=_rl_lc_rotary,
-                            proposal_tokens=_lc_block,
-                        )
-                        if _rl_lc is not None:
-                            _rl_lc_nacc = int(_rl_lc["accepted"])
-                            _rl_lc_acc = [int(t) for t in _lc_block[:_rl_lc_nacc]]
-                            _rl_lc_anchor = (
-                                int(_rl_lc["anchor"])
-                                if _rl_lc["anchor"] is not None
-                                else None
-                            )
-                            verify_calls += 1
-                            verify_time += _rl_lc["seconds"]
-                            verify_forward_time += _rl_lc["seconds"]
-                            target_time += _rl_lc["seconds"]
-                            _add_timing(event, "round_program", _rl_lc["seconds"])
-                            event["verify_width"] = int(1 + len(_lc_block))
-                            event["verify_route"] = "round_program_lookup_copy"
-                            event["round_program"] = {
-                                "native": bool(_rl_lc["native"]),
-                                "lookup_copy": True,
-                            }
-                            _round_coverage.record_round(
-                                native=bool(_rl_lc["native"]),
-                                route="round_program_lookup_copy",
-                                decline_reason=_rl_lc.get("mlx_reason"),
-                                proposal_source="lookup_copy",
-                                rope_delta_active=_rl_lc.get("rope_delta") is not None,
-                            )
-                            tokens.extend(_rl_lc_acc)
-                            _rl_lc_finished = False
-                            if _rl_lc_anchor is not None and len(tokens) < max_tokens:
-                                tokens.append(_rl_lc_anchor)
-                                pending_primary = _rl_lc_anchor
-                                if _rl_lc_nacc == len(_lc_block):
-                                    bonus_tokens += 1
-                                else:
-                                    correction_tokens += 1
-                                if _is_stop(_rl_lc_anchor, stop_token_ids):
-                                    _rl_lc_finished = True
-                                    stop_origin = (
-                                        "bonus"
-                                        if _rl_lc_nacc == len(_lc_block)
-                                        else "residual_correction"
-                                    )
-                            _lookup_slot.record_verification(
-                                _rl_lc_acc,
-                                bonus_token=_rl_lc_anchor,
-                                rejected_count=max(0, len(_lc_block) - _rl_lc_nacc),
-                            )
-                            _lookup_synced_len = len(tokens)
-                            _lc_rounds += 1
-                            _lc_drafted += len(_lc_block)
-                            _lc_accepted += _rl_lc_nacc
-                            _lc_zero_draft_dispatches += 1
-                            if _lc_prop.source == "self":
-                                _lc_self_hits += 1
-                            else:
-                                _lc_prompt_hits += 1
-                            _lc_ema = 0.7 * _lc_ema + 0.3 * (_rl_lc_nacc / len(_lc_block))
-                            _lc_seen += 1
-                            if _rl_lc_nacc / len(_lc_block) >= 0.5:
-                                _lc_backoff = 64
-                            if _lc_seen >= 3 and _lc_ema < 0.35:
-                                _lc_suspend_until = len(tokens) + _lc_backoff
-                                _lc_backoff = min(_lc_backoff * 2, 4096)
-                                _lc_ema, _lc_seen = 0.5, 0
-                                _lc_suspensions += 1
-                            mtp_history_live_appended += _rl_lc_nacc + 1
-                            mtp_history_tokens_since_materialize += _rl_lc_nacc + 1
-                            event["accepted_depths"] = int(_rl_lc_nacc)
-                            event["v3_lookup_chain"] = {
-                                "source": str(_lc_prop.source),
-                                "match_len": int(_lc_prop.match_len),
-                                "block": len(_lc_block),
-                                "accepted": int(_rl_lc_nacc),
-                                "bonus_or_correction": _rl_lc_anchor,
-                                "selected_before_draw": True,
-                                "zero_gpu_draft_dispatches": True,
-                                "round_program_native": bool(_rl_lc["native"]),
-                                "time_s": float(_rl_lc["seconds"]),
-                            }
-                            logits, hidden = _rl_lc["logits"], _rl_lc["hidden"]
-                            detach_capture_committed_state(len(tokens))
-                            maybe_detach_dirty_state(len(tokens))
-                            maybe_rebase_decode_state(len(tokens))
-                            emit_round(event)
-                            emit_new_tokens()
-                            maybe_eval_state_roots(event, len(tokens))
-                            emit_trace()
-                            if _rl_lc_finished:
-                                break
-                            if _thermal_pacing_fn is not None:
-                                _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
-                            continue
-                    _lc_T = 1 + len(_lc_block)
-                    _lc_bank_route = (
-                        compiled_verify_bank is not None
-                        and not qwen4_fixed_m4_compiled_verify
-                        and copy_bank_enabled
-                    )
-                    _lc_fixed_m4_replayed = False
-                    if _lc_fixed_m4_widths and compiled_verify_bank is not None:
-                        try:
-                            compiled_verify_bank.reserve_fixed_m4_window(
-                                cache,
-                                committed_count=len(tokens) - 1,
-                                window_tokens=_lc_T,
-                            )
-                        except FixedM4GrowthRefused as exc:
-                            pending_primary = int(primary)
-                            memory_stop = {**exc.receipt, "completion_tokens": len(tokens)}
-                            event["memory_stop"] = memory_stop
-                            emit_round(event)
-                            break
-                    if qsa_mtp_precompute_active:
-                        precompute_and_stage_qsa_replay_caches(
-                            cache,
-                            window_tokens=_lc_T,
-                        )
-                    # Flush any pending deferred GDN commit BEFORE snapshotting
-                    # or forwarding a lookup-copy window so GDN state is exact.
-                    if compiled_verify_bank is not None:
-                        compiled_verify_bank.flush_deferred_gdn(cache)
-                    _lc_before = None
-                    if not _lc_skip_verify_snapshot or not _ccopy_capture_lane:
-                        started = time.perf_counter()
-                        _lc_before = (
-                            snapshot_untrimmable_cache_lazy(cache)
-                            if family_capture_commit_active
-                            else snapshot_untrimmable_cache(cache)
-                        )
-                        snapshot_time += time.perf_counter() - started
-                    started_forward = time.perf_counter()
-                    _lc_captures = None
-                    _lc_scope = (
-                        rt.model.verify_capture_scope()
-                        if family_capture_commit_active
-                        else contextlib.nullcontext()
-                    )
-                    _lc_ids = mx.array([[int(primary)] + _lc_block])
-                    with (
-                        _decode_trunk_scope(vision_splice),
-                        row_stable_verify(sampler.temperature <= 0),
-                        _lc_scope,
-                    ):
-                        event["verify_width"] = int(_lc_T)
-                        if _lc_bank_route:
-                            _lc_logits, _lc_hidden, _lc_captures = (
-                                compiled_verify_bank.forward_ar_capture(
-                                    _lc_ids,
-                                    cache=cache,
-                                    return_hidden=True,
-                                    hidden_variant=base_hidden_variant,
-                                    extended_window=True,
-                                    committed_count=len(tokens) - 1,
-                                )
-                            )
-                            event["verify_route"] = (
-                                compiled_verify_bank.last_dispatch_route("v3_lookup_bank")
-                            )
-                        elif _lc_fixed_m4_widths and compiled_verify_bank is not None:
-                            ensure_eager_window_capacity(cache, _lc_T)
-                            _lc_compiled = compiled_verify_bank.replay_fixed_m4_copy_window(
-                                _lc_ids,
-                                widths=_lc_fixed_m4_widths,
-                                host_input_ids=[int(primary), *_lc_block],
-                                completion_tokens=tokens,
-                                committed_count=len(tokens) - 1,
-                                cache=cache,
-                            )
-                            if _lc_compiled is not None:
-                                _lc_logits, _lc_hidden = _lc_compiled
-                                _lc_fixed_m4_replayed = True
-                                event["verify_route"] = (
-                                    compiled_verify_bank.last_dispatch_route("v3_lookup_bank")
-                                )
-                            else:
-                                event["verify_route"] = "v3_lookup_block"
-                                _lc_logits, _lc_hidden = rt.forward_ar(
-                                    _lc_ids,
-                                    cache=cache,
-                                    return_hidden=True,
-                                    hidden_variant=base_hidden_variant,
-                                )
-                        else:
-                            event["verify_route"] = "v3_lookup_block"
-                            if compiled_verify_bank is not None:
-                                compiled_verify_bank.reserve_fixed_m4_window(
-                                    cache,
-                                    committed_count=len(tokens) - 1,
-                                    window_tokens=_lc_T,
-                                )
-                            ensure_eager_window_capacity(cache, _lc_T)
-                            if verify_strategy in {"capture_commit", "graphbank_capture_commit"}:
-                                _lc_logits, _lc_hidden, _lc_captures = rt.forward_ar_capture(
-                                    _lc_ids,
-                                    cache=cache,
-                                    return_hidden=True,
-                                    hidden_variant=base_hidden_variant,
-                                    capture_backend=verify_core_backend,
-                                )
-                            else:
-                                _lc_logits, _lc_hidden = rt.forward_ar(
-                                    _lc_ids,
-                                    cache=cache,
-                                    return_hidden=True,
-                                    hidden_variant=base_hidden_variant,
-                                )
-                    _lc_g_native = False
-                    if constraint is not None:
-                        _lc_accept, _lc_g_receipt = _v3_coordinator.apply_constraint_window_masks(
-                            constraint,
-                            _lc_logits,
-                            _lc_block,
-                            slot_id=0,
-                            rope_delta=int(_dense_rope_delta or 0),
-                            offset=len(prompt_ids) + len(tokens) - 1,
-                            has_image_history=vision_splice is not None,
-                            prefer_native_cb=_v3_native_grammar_cb,
-                        )
-                        _lc_g_native = bool(_lc_g_receipt.get("gpu_grammar_masked", False))
-                        _v3_grammar_route_counts[str(_lc_g_receipt.get("route", "unknown"))] += 1
-                    else:
-                        _lc_accept = _lc_logits
-                    _lc_use_nemochonk_device_verify = (
-                        _nemochonk_verify
-                        and sampler.temperature > 0
-                        and not _penalties_active
-                        and (_v3_relaxed_policy is None or not _v3_relaxed_policy.enabled)
-                    )
-                    _uniform_stream.sync()
-                    _lc_rng_seed = int(rng.integers(0, 2**31 - 1)) if sampler.temperature > 0 else int(seed)
-                    if _lc_use_nemochonk_device_verify:
-                        from .fast_sampling import philox_uniform_f64_scalar as _lc_philox_u64
-
-                        _lc_base_pos = len(tokens)
-                        _lc_d = len(_lc_block)
-                        _lc_need_bonus = bool(
-                            not _omit_bonus_enabled and int(_lc_accept.shape[1]) >= _lc_d + 1
-                        )
-                        _lc_u_acc = [
-                            _lc_philox_u64(_lc_rng_seed, _lc_base_pos + _i, 0)
-                            for _i in range(_lc_d)
-                        ]
-                        _lc_u_smp = [
-                            _lc_philox_u64(
-                                _lc_rng_seed,
-                                _lc_base_pos + _i,
-                                1 if _i < _lc_d else 0,
-                            )
-                            for _i in range(_lc_d + (1 if _lc_need_bonus else 0))
-                        ]
-                        _lc_vocab = int(_lc_accept.shape[-1])
-                        _lc_point_probs = [
-                            SparseDistribution(
-                                token_ids=np.array([int(t)], dtype=np.int64),
-                                probs=np.array([1.0], dtype=np.float64),
-                                vocab_size=_lc_vocab,
-                            )
-                            for t in _lc_block
-                        ]
-                        _lc_nacc_raw, _lc_corr_raw, _lc_bonus_raw, _ = (
-                            _nemochonk_mtp_on_device_accept(
-                                _lc_accept[0],
-                                _lc_block,
-                                _lc_point_probs,
-                                sampler,
-                                _lc_u_acc,
-                                _lc_u_smp,
-                                need_bonus=_lc_need_bonus,
-                            )
-                        )
-                        _lc_acc = [int(t) for t in _lc_block[:_lc_nacc_raw]]
-                        if _omit_bonus_enabled and _lc_nacc_raw > 0:
-                            _lc_raw_next = None
-                        elif _lc_nacc_raw < _lc_d:
-                            _lc_raw_next = _lc_corr_raw
-                        else:
-                            _lc_raw_next = _lc_bonus_raw
-                        _v3_verifier_stats["rounds"] += 1
-                        _v3_verifier_stats["proposal_sources"]["lookup_copy"] += 1
-                        _v3_verifier_stats["exact_accepts"] += int(_lc_nacc_raw)
-                    else:
-                        _lc_tree = _V3SpeculativeTree.from_chain(
-                            int(primary),
-                            _lc_block,
-                            proposal_source=_V3ProposalSource.LOOKUP_COPY,
-                            is_copy=True,
-                            selected_before_draw=True,
-                            temperature=float(sampler.temperature),
-                            top_p=float(sampler.top_p),
-                            top_k=int(sampler.top_k),
-                        )
-                        _lc_base_off = len(prompt_ids) + len(tokens) - 1
-                        _lc_slot_in = _V3RoundSlotInput(
-                            slot_id=0,
-                            generation=step + 1,
-                            width=int(_lc_T),
-                            kept_count=int(_lc_T),
-                            offset=_lc_base_off,
-                            committed_base_offset=_lc_base_off,
-                            rope_delta=int(_dense_rope_delta or 0),
-                            max_output_tokens=int(max_tokens),
-                            emitted_tokens=len(tokens),
-                            sampled=bool(sampler.temperature > 0),
-                            has_grammar=constraint is not None,
-                            has_image_history=vision_splice is not None,
-                            lookup_copy_active=True,
-                            rng=_V3RngCounter(seed=_lc_rng_seed, position=len(tokens), draw=0),
-                        )
-                        _lc_res = _v3_verifier.verify_tree(
-                            _lc_tree,
-                            _lc_accept[0],
-                            _lc_slot_in,
-                            sampler,
-                            stop_token_ids=frozenset(int(t) for t in stop_token_ids),
-                            omit_bonus=_omit_bonus_enabled,
-                        )
-                        _record_v3_verify_telemetry(_lc_res, source_name="lookup_copy")
-                        _lc_acc = [int(t) for t in _lc_res.accepted_tokens]
-                        # v3_verifier stores the drawn bonus/correction in bonus_token_id
-                        # even when it hits EOS or max_tokens (where pending_input_token_id
-                        # is intentionally None); check bonus_token_id first so final/EOS
-                        # tokens are never silently dropped.
-                        _lc_raw_next = (
-                            _lc_res.commit.bonus_token_id
-                            if _lc_res.commit.bonus_token_id is not None
-                            else _lc_res.commit.pending_input_token_id
-                        )
-                    elapsed_verify = time.perf_counter() - started_forward
-                    verify_forward_time += elapsed_verify
-                    verify_time += elapsed_verify
-                    target_time += elapsed_verify
-                    verify_calls += 1
-                    _record_bank_round_coverage(
-                        route=str(event.get("verify_route", "v3_lookup_block")),
-                        used_bank=bool(_lc_bank_route or _lc_fixed_m4_replayed),
-                        proposal_source="lookup_copy",
-                        grammar_masked_native=_lc_g_native,
-                    )
-                    # Clamp accepted drafts at first stop token and remaining max_tokens
-                    # BEFORE committing cache so cache offset never overshoots emitted tokens.
-                    _lc_room = max(0, int(max_tokens) - len(tokens))
-                    if len(_lc_acc) > _lc_room:
-                        _lc_acc = _lc_acc[:_lc_room]
-                    _lc_stop_idx = next(
-                        (i for i, t in enumerate(_lc_acc) if _is_stop(int(t), stop_token_ids)),
-                        None,
-                    )
-                    if _lc_stop_idx is not None:
-                        _lc_acc = _lc_acc[: _lc_stop_idx + 1]
-                    _lc_nacc = len(_lc_acc)
-                    _lc_m = _lc_nacc + 1
-                    _lc_ok = True
-                    if _lc_captures is not None and _lc_nacc < len(_lc_block):
-                        from .gdn_capture import commit_captured_prefix
-
-                        started_commit = time.perf_counter()
-                        _lc_ok = commit_captured_prefix(
-                            cache, _lc_captures, keep_tokens=_lc_m, verified_tokens=_lc_T
-                        )
-                        capture_commit_time += time.perf_counter() - started_commit
-                    elif family_capture_commit_active:
-                        started_commit = time.perf_counter()
-                        _lc_ok = rt.model.commit_verified_window(
-                            cache,
-                            _lc_before.states if _lc_before is not None else None,
-                            keep_tokens=_lc_m,
-                            verified_tokens=_lc_T,
-                        )
-                        capture_commit_time += time.perf_counter() - started_commit
-                    elif _lc_nacc < len(_lc_block):
-                        started_trim = time.perf_counter()
-                        if _lc_before is not None:
-                            _lc_ok = trim_verified_window_to_prefix(
-                                cache, _lc_before, verified_tokens=_lc_T, keep_tokens=_lc_m
-                            )
-                        else:
-                            _lc_ok = trim_verified_window_without_snapshot(
-                                cache, verified_tokens=_lc_T, keep_tokens=_lc_m
-                            )
-                        if _lc_ok:
-                            commit_time += time.perf_counter() - started_trim
-                    if not _lc_ok:
-                        if _lc_before is None:
-                            raise RuntimeError(
-                                "v3 lookup chain: commit failed without verify snapshot"
-                            )
-                        started_rollback = time.perf_counter()
-                        rollback_after_verify(cache, _lc_before, verified_tokens=_lc_T)
-                        rollback_time += time.perf_counter() - started_rollback
-                        started = time.perf_counter()
-                        with (
-                            _decode_trunk_scope(vision_splice),
-                            row_stable_verify(sampler.temperature <= 0),
-                        ):
-                            _lc_l2, _lc_h2 = rt.forward_ar(
-                                mx.array([[int(primary)]]),
-                                cache=cache,
-                                return_hidden=True,
-                                hidden_variant=base_hidden_variant,
-                            )
-                        _eval(_lc_l2, _lc_h2)
-                        repair_time += time.perf_counter() - started
-                        logits = _lc_l2[:, -1, :]
-                        hidden = _lc_h2[:, -1:, :]
-                        _v3_lookup_active = False
-                        _lc_disabled_reason = "no_per_position_commit"
-                        event["v3_lookup_chain"] = {"disabled": "no_per_position_commit"}
-                        emit_round(event)
-                        emit_trace()
-                        continue
-                    tokens.extend(_lc_acc)
-                    _lc_finished = _lc_stop_idx is not None
-                    if _lc_finished:
-                        stop_origin = "lookup_copy"
-                    _lc_next_tok: int | None = None
-                    _lc_cand_next = -1 if _lc_raw_next is None else int(_lc_raw_next)
-                    if (
-                        not _lc_finished
-                        and _lc_cand_next >= 0
-                        and len(tokens) < max_tokens
-                    ):
-                        if constraint is None or (
-                            constraint.validate_prefix([*_lc_acc, _lc_cand_next])
-                            == len(_lc_acc) + 1
-                        ):
-                            _lc_next_tok = _lc_cand_next
-                            tokens.append(_lc_next_tok)
-                            pending_primary = _lc_next_tok
-                            if _lc_nacc == len(_lc_block):
-                                bonus_tokens += 1
-                            else:
-                                correction_tokens += 1
-                            if _is_stop(_lc_next_tok, stop_token_ids):
-                                _lc_finished = True
-                                stop_origin = (
-                                    "bonus"
-                                    if _lc_nacc == len(_lc_block)
-                                    else "residual_correction"
-                                )
-                    _lookup_slot.record_verification(
-                        _lc_acc,
-                        bonus_token=_lc_next_tok,
-                        rejected_count=max(0, len(_lc_block) - _lc_nacc),
-                    )
-                    _lookup_synced_len = len(tokens)
-                    _lc_rounds += 1
-                    _lc_drafted += len(_lc_block)
-                    _lc_accepted += _lc_nacc
-                    _lc_zero_draft_dispatches += 1
-                    if _lc_prop.source == "self":
-                        _lc_self_hits += 1
-                    else:
-                        _lc_prompt_hits += 1
-                    _lc_ema = 0.7 * _lc_ema + 0.3 * (_lc_nacc / len(_lc_block))
-                    _lc_seen += 1
-                    if _lc_nacc / len(_lc_block) >= 0.5:
-                        _lc_backoff = 64
-                    if _lc_seen >= 3 and _lc_ema < 0.35:
-                        _lc_suspend_until = len(tokens) + _lc_backoff
-                        _lc_backoff = min(_lc_backoff * 2, 4096)
-                        _lc_ema, _lc_seen = 0.5, 0
-                        _lc_suspensions += 1
-                    event["accepted_depths"] = int(_lc_nacc)
-                    event["v3_lookup_chain"] = {
-                        "source": str(_lc_prop.source),
-                        "match_len": int(_lc_prop.match_len),
-                        "block": len(_lc_block),
-                        "accepted": int(_lc_nacc),
-                        "bonus_or_correction": _lc_next_tok,
-                        "selected_before_draw": True,
-                        "zero_gpu_draft_dispatches": True,
-                        "time_s": float(elapsed_verify),
-                    }
-                    if _mtp_history_uses_committed_cache(mtp_history_policy) and mtp_cache is not None:
-                        _lc_committed_toks = [int(primary)] + _lc_acc
-                        _lc_hiddens = mx.concatenate(
-                            [hidden, _lc_hidden[:, : len(_lc_acc), :]], axis=1
-                        )
-                        draft_time += append_mtp_history(
-                            mtp_cache, _lc_hiddens, _lc_committed_toks
-                        )
-                    logits = _lc_logits[:, _lc_m - 1, :]
-                    hidden = _lc_hidden[:, _lc_m - 1 : _lc_m, :]
-                    emit_round(event)
-                    emit_new_tokens()
-                    emit_trace()
-                    if _lc_finished:
-                        break
-                    if _thermal_pacing_fn is not None:
-                        _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
-                    continue
         if (
             _round_lane is not None
             and 1 <= cycle_depth <= _round_program.MAX_ROUND_DEPTH
             and len(tokens) < max_tokens
             and not _steer_active
-            and _cc_src_idx is None
             and mtp_cache is not None
             and _mtp_history_uses_committed_cache(mtp_history_policy)
             # The program drafts from the compact table (its head and its
@@ -27478,24 +25771,9 @@ def generate_mtpk(
         next_token = primary
         device_draft_token = None
 
-        # Copy-streak draft substitution: propose the prompt continuation as
-        # this cycle's depth-1 draft and skip MTP head compute entirely.  The
-        # compiled route keeps its device-draft contract (no substitution).
-        _cc_draft_source_token: int | None = None
-        if (
-            _cc_src_idx is not None
-            and a3b_target_prefix_route is None
-            and cycle_depth == 1
-        ):
-            _cc_draft_source_token = int(prompt_ids[_cc_src_idx])
-            _cc_streak_drafted += 1
-            _cc_streak_outstanding += 1
-            ccopy_drafted += 1
-
         used_device_d2_core = False
         device_d2_eligible = (
-            _cc_draft_source_token is None
-            and draft_core == "device-d2"
+            draft_core == "device-d2"
             and cycle_depth == 2
             and speculative_depth == 2
             and mtp_cache_policy == "persistent"
@@ -27621,24 +25899,7 @@ def generate_mtpk(
                 )
             next_token = draft_tokens[-1]
             used_device_core = True
-        if _cc_draft_source_token is not None:
-            # Copy streak owns this cycle's draft: one host token, no MTP
-            # forward.  The accept path is draft-source-agnostic (the
-            # accepted token is always the pre-sampled target id).
-            draft_tokens = [int(_cc_draft_source_token)]
-            draft_probs = [None]
-            next_token = int(_cc_draft_source_token)
-            used_device_core = True  # skip the host MTP drafting loop below
-            event["drafts"].append(
-                {
-                    "depth": 1,
-                    "token": int(_cc_draft_source_token),
-                    "timing_s": {"draft": 0.0},
-                    "mtp_corrector": None,
-                    "draft_core": "context_copy",
-                }
-            )
-        elif not used_device_core and draft_core == "device":
+        if not used_device_core and draft_core == "device":
             device_core_eligible = (
                 2 <= cycle_depth <= 5
                 and cycle_depth == speculative_depth
@@ -27814,7 +26075,6 @@ def generate_mtpk(
             and verify_strategy not in {"capture_commit", "graphbank_capture_commit"}
             and not used_device_core
             and 1 <= cycle_depth <= 15
-            and _cc_draft_source_token is None
             and not _steer_active
             and not trace.enabled
             and constraint is None
@@ -28050,7 +26310,6 @@ def generate_mtpk(
             and not _greedy_chain_used
             and not used_device_core
             and cycle_depth > 0
-            and _cc_draft_source_token is None
             and not _steer_active
             and mtp_cache is not None
         ):
@@ -28710,7 +26969,6 @@ def generate_mtpk(
             and not _greedy_chain_used
             and not used_device_core
             and cycle_depth > 0
-            and _cc_draft_source_token is None
             and not _steer_active
             and mtp_cache is not None
         ):
@@ -28931,6 +27189,11 @@ def generate_mtpk(
                                 _draft_native_rounds += 1
                             else:
                                 _request_decline_counters["qwen4_draft_non_native"] += 1
+        if _copied:
+            # Drafts like any other, each proposed with certainty: the check below keeps or replaces them.
+            draft_tokens.extend(_copied)
+            if sampler.temperature > 0 and not _nc_check_follows:
+                draft_probs.extend(SparseDistribution.one_hot(token, int(logits.shape[-1])) for token in _copied)
         _nc_rollout_ready = bool(
             _nemochonk_draft_prog is not None
             and cycle_depth >= 1
@@ -28964,7 +27227,6 @@ def generate_mtpk(
             and not _greedy_chain_used
             and not used_device_core
             and cycle_depth > 0
-            and _cc_draft_source_token is None
             and not _steer_active
             and mtp_cache is not None
         ):
@@ -29176,6 +27438,8 @@ def generate_mtpk(
         _nc_rolled_out = False
         _nc_open = _nc_draws = _nc_accepted = None
         _nc_device_q = None
+        if _copied and _nc_check_follows:
+            _nc_open = _nc_draft_program.copied_drafts(int(primary), _copied, int(logits.shape[-1]))
         if (
             _nc_rollout_ready
             and _serial_draft_start == 0
@@ -29838,6 +28102,7 @@ def generate_mtpk(
         else:
             lazy_bonus_verify = (
                 lazy_bonus_verify_requested
+                and not _copied  # its size is the one that was prepared
                 and not lazy_target_distributions
                 and not target_prefix_verify
                 and len(draft_tokens) > 0
@@ -29941,6 +28206,7 @@ def generate_mtpk(
                                 return_hidden=True,
                                 hidden_variant=base_hidden_variant,
                                 committed_count=len(tokens) - 1,
+                                extended_window=bool(_copied),
                                 # One GPU submission: drafts, check, acceptance.
                                 **({"lead": True} if _nc_open is not None else {}),
                             )
@@ -29948,6 +28214,10 @@ def generate_mtpk(
                         event["verify_route"] = (
                             compiled_verify_bank.last_dispatch_route("compiled_bank")
                         )
+                        if _copied:
+                            compiled_verify_bank.stats["copy_rounds_offered"] = (
+                                compiled_verify_bank.stats.get("copy_rounds_offered", 0) + 1
+                            )
                     elif graphbank is not None:
                         event["verify_route"] = "graphbank"
                         verify_logits, verify_hidden, captures = (
@@ -29960,7 +28230,11 @@ def generate_mtpk(
                         )
                     else:
                         event["verify_route"] = "eager_capture"
-                        capture_forward = capture_forward_routes[len(draft_tokens) - 1]
+                        capture_forward = (
+                            rt.forward_ar_capture  # a copied draft is longer than the head's own
+                            if _copied
+                            else capture_forward_routes[len(draft_tokens) - 1]
+                        )
                         verify_logits, verify_hidden, captures = capture_forward(
                             verify_input_array,
                             cache=cache,
@@ -30011,6 +28285,29 @@ def generate_mtpk(
                         verify_logits, verify_hidden, a3b_primary_state = (
                             a3b_target_prefix_route.verify_m2(verify_input_array)
                         )
+                elif _copied and verified_token_count != 4:
+                    # Flash-Next's fixed bank has a program of its own for each of these row counts. Where
+                    # the engine does not take one yet, the plain forward runs over the same bank.
+                    _window = compiled_verify_bank.replay_fixed_m4_copy_window(
+                        verify_input_array,
+                        widths=_copy_lane.widths,
+                        host_input_ids=verify_input,
+                        completion_tokens=tokens,
+                        committed_count=len(tokens) - 1,
+                        cache=cache,
+                    ) if _compiled_copy_windows else None
+                    if _window is not None:
+                        event["verify_route"] = compiled_verify_bank.last_dispatch_route("ccopy_bank")
+                    else:
+                        event["verify_route"] = "ccopy_block"
+                        _window = rt.forward_ar(
+                            verify_input_array,
+                            cache=cache,
+                            return_hidden=True,
+                            hidden_variant=base_hidden_variant,
+                        )
+                        _note_demotion("copy_round_eager", _COPY_ROUND_EAGER_REASON)
+                    verify_logits, verify_hidden = _window
                 elif (
                     qwen4_fixed_m4_compiled_verify
                     and compiled_verify_bank is not None
@@ -30100,6 +28397,8 @@ def generate_mtpk(
             draft_time += _nc_lead_s
             elapsed_verify_forward = time.perf_counter() - started_forward - _nc_lead_s
             draft_tokens[:], _nc_open_q, draft_hidden = _nc_open.read()
+            if _copied:
+                draft_hidden = hidden
             if isinstance(_nc_open_q, _nc_draft_program.DeviceProposals):
                 _nc_device_q = _nc_open_q
             else:
@@ -30341,15 +28640,18 @@ def generate_mtpk(
         _mtp_verify_route = str(event.get("verify_route", "eager_plain"))
         _mtp_used_bank = (
             compiled_verify_bank is not None
-            and not _mtp_verify_route.startswith(("eager", "graphbank", "a3b_"))
+            and not _mtp_verify_route.startswith(("eager", "graphbank", "a3b_", "ccopy_block"))
         )
+        _native_before = _round_coverage.native_rounds
         _record_bank_round_coverage(
             route=_mtp_verify_route,
             used_bank=_mtp_used_bank,
-            proposal_source="mtp",
+            proposal_source="lookup_copy" if _copied else "mtp",
             grammar_masked_native=_mtp_g_native,
             accept_declined=_nc_accept_declined,
         )
+        if _copy_lane is not None and _round_coverage.native_rounds == _native_before:
+            _copy_lane.untimed()
         if trace.enabled:
             trace_accounting_started = time.perf_counter()
             trace_verify_output_nbytes += (
@@ -30378,7 +28680,7 @@ def generate_mtpk(
         if (
             sampler.temperature > 0
             and not target_distribution_precomputed
-            and not lazy_target_distributions
+            and (_copied or not lazy_target_distributions)
             and not _steer_active
             and not _nemochonk_full_vocab_accept
         ):
@@ -30387,7 +28689,7 @@ def generate_mtpk(
                 target_distribution_rows_needed,
             )
             target_distribution_logits = accept_logits[:, :target_distribution_rows, :]
-            if batch_target_arrays:
+            if batch_target_arrays or _copied:
                 target_distribution_batch = _batched_target_distributions(
                     compiled_verify_bank,
                     verify_logits,
@@ -30515,7 +28817,8 @@ def generate_mtpk(
             ).tolist()
         _v3_mtp_bonus: int | None = None
         if (
-            (_resolved_compute_mode == _V3ComputeMode.SMODE_EXTREME or _v3_verifier_env_enabled)
+            not _copied
+            and (_resolved_compute_mode == _V3ComputeMode.SMODE_EXTREME or _v3_verifier_env_enabled)
             and target_prefix_tokens is None
             and not _penalties_active
             and not _steer_active
@@ -30643,17 +28946,18 @@ def generate_mtpk(
                 if _need_draft_events and _nc_di < len(event["drafts"]):
                     event["drafts"][_nc_di]["accepted"] = _nc_acc_now
                     event["drafts"][_nc_di]["accept_probability"] = _nc_ap
-                accept_probability_sum_by_depth[_nc_di] += _nc_ap
+                if not _copied:
+                    accept_probability_sum_by_depth[_nc_di] += _nc_ap
+                    accepted_by_depth[_nc_di] += _nc_acc_now
+                    accepted += _nc_acc_now
+                    rejected += not _nc_acc_now
                 if _nc_acc_now:
-                    accepted += 1
                     accepted_count += 1
-                    accepted_by_depth[_nc_di] += 1
                     if _need_draft_events and _nc_di < len(event["drafts"]):
                         event["drafts"][_nc_di]["correction"] = int(_nc_dt)
                     if _is_stop(int(_nc_dt), stop_token_ids):
                         break
                 else:
-                    rejected += 1
                     event["rejected_at_depth"] = _nc_di + 1
                     if _nc_corr is not None:
                         if _need_draft_events and _nc_di < len(event["drafts"]):
@@ -30856,7 +29160,11 @@ def generate_mtpk(
             # is at 1. What it stops being is an estimator of the TV overlap
             # beta_d: E[alpha] = beta is a property of min(1, rho) and does
             # not survive the water-fill.
-            accept_probability_sum_by_depth[depth_index] += float(accept_prob)
+            if not _copied:
+                accept_probability_sum_by_depth[depth_index] += float(accept_prob)
+                accepted_by_depth[depth_index] += bool(accepted_now)
+                accepted += bool(accepted_now)
+                rejected += not accepted_now
             if _draft_conf_trace:
                 # After the constraint clamp: attribute to the COMMITTED
                 # outcome. Bounds guard covers lanes with no draft logits
@@ -30884,14 +29192,11 @@ def generate_mtpk(
                         draft_confidence_rejected_hist_flat[_conf_bucket] += 1
 
             if accepted_now:
-                accepted += 1
                 accepted_count += 1
-                accepted_by_depth[depth_index] += 1
                 if _is_stop(draft_token, stop_token_ids):
                     break
                 continue
 
-            rejected += 1
             event["rejected_at_depth"] = depth_index + 1
             if (
                 online_correction_cache
@@ -30965,7 +29270,7 @@ def generate_mtpk(
         event["accepted_depths"] = accepted_count
         if _sampled_chain_gate_table is not None:
             _sampled_chain_gate_table.note_accepted(accepted_count)
-        if _forkev is not None:
+        if _forkev is not None and not _copied:
             # Fork-EV shadow round observation (see mtplx/forkev_telemetry.py
             # for the full accounting contract). Runs once per verify round
             # after the accept outcome is final (post grammar clamp); reads
@@ -30988,7 +29293,9 @@ def generate_mtpk(
                 )
             except Exception:  # noqa: BLE001 — telemetry never breaks decode
                 _forkev.errors += 1
-        if adaptive_policy is not None:
+        if _copied:
+            _policy_cycle_started = time.perf_counter()
+        elif adaptive_policy is not None:
             _policy_now = time.perf_counter()
             _policy_kwargs: dict[str, float | int] = {}
             if (
@@ -31017,7 +29324,7 @@ def generate_mtpk(
                 **_policy_kwargs,
             )
 
-        if _dtemp_controller is not None and _cc_draft_source_token is None:
+        if _dtemp_controller is not None and not _copied:
             # Observe only rounds whose pos-1 draft was SAMPLED from the
             # draft sampler (the copy-streak substitution proposes the prompt
             # continuation as a point mass — not a dtemp observation; copy-
@@ -31202,7 +29509,9 @@ def generate_mtpk(
                         _ad_auth = verify_hidden[
                             :, : max(0, len(committed_pre) - 1), :
                         ]
-                        if qsa_mtp_precompute_active:
+                        if _copied:
+                            keep_copied_rows(hidden, _ad_auth, committed_pre)
+                        elif qsa_mtp_precompute_active:
                             if (
                                 _qwen4_mtp_adv_reconcile_active
                                 and not lazy_bonus_verify
@@ -31266,7 +29575,7 @@ def generate_mtpk(
                     tokens.extend(_ad_kept_draft)
                     tokens.append(_ad_stop_tok)
                     pending_primary = _ad_stop_tok
-                    stop_origin = "accepted_draft"
+                    stop_origin = _drafts_origin
                     detach_capture_committed_state(len(tokens) - 1)
                     maybe_detach_dirty_state(len(tokens) - 1)
                     maybe_eval_state_roots(event, len(tokens) - 1)
@@ -31284,7 +29593,9 @@ def generate_mtpk(
                     compiled_verify_bank.flush_deferred_gdn(cache)
             if _mtp_history_uses_committed_cache(mtp_history_policy):
                 assert mtp_cache is not None and cycle_mtp_offset is not None
-                if qsa_mtp_precompute_active:
+                if _copied:
+                    keep_copied_rows(hidden, verify_hidden, committed)
+                elif qsa_mtp_precompute_active:
                     if (
                         _qwen4_mtp_adv_reconcile_active
                         and not lazy_bonus_verify
@@ -31396,7 +29707,7 @@ def generate_mtpk(
                     verify_hidden[:, -1:, :],
                 )
             if any(_is_stop(token, stop_token_ids) for token in draft_tokens):
-                stop_origin = "accepted_draft"
+                stop_origin = _drafts_origin
                 _raw_accepted_len = len(tokens)
                 tokens = _truncate_after_first_stop(tokens, stop_token_ids)
                 if len(tokens) < _raw_accepted_len:
@@ -31649,7 +29960,7 @@ def generate_mtpk(
 
             if any(_is_stop(token, stop_token_ids) for token in committed):
                 stop_origin = _stop_origin_for_committed(
-                    committed, stop_token_ids, has_correction=True
+                    committed, stop_token_ids, has_correction=True, drafts=_drafts_origin
                 )
                 stop_index = next(
                     i
@@ -31933,7 +30244,13 @@ def generate_mtpk(
                     and _deferred_accepted_stop_token is not None
                 )
             )
-            if qsa_mtp_precompute_active:
+            if _copied:
+                keep_copied_rows(
+                    hidden,
+                    verify_hidden if committed_from_capture or committed_from_trim else repair_hidden,
+                    committed[:-1] if _defer_tail_in_mtp else committed,
+                )
+            elif qsa_mtp_precompute_active:
                 if committed_from_capture or committed_from_trim:
                     authoritative_history = verify_hidden[
                         :, : max(0, len(committed) - 1), :
@@ -32070,6 +30387,7 @@ def generate_mtpk(
                 committed,
                 stop_token_ids,
                 has_correction=rejection_correction is not None,
+                drafts=_drafts_origin,
             )
             stop_index = next(
                 i for i, token in enumerate(tokens) if _is_stop(token, stop_token_ids)
@@ -32083,9 +30401,11 @@ def generate_mtpk(
         if _thermal_pacing_fn is not None:
             _apply_thermal_pacing_delay(_thermal_pacing_fn, abort_check=abort_check)
 
-    if ccopy_index is not None:
-        # Decode no longer reads it: keep it for the conversation's next turn.
-        give_back_prompt_ngram_index(ccopy_index, ccopy_index_prompt)
+    _copy_seen: dict[str, Any] = {}
+    if _copy_lane is not None:
+        if _walk is None:
+            _copy_lane.finish(tokens, verify_calls)
+        _copy_seen = _copy_lane.figures()
     if token_callback is not None and _stream_gate.window > 0:
         # Armed-stream reconcile (F35): the trim decision is known here —
         # flush the held tail in full (no trim) or the post-trim remainder.
@@ -32180,6 +30500,7 @@ def generate_mtpk(
                 compiled_verify_bank.reserve_fixed_m4_window(
                     cache, committed_count=len(tokens) - 1, window_tokens=1, final_capture=True,
                 )
+            commit_time += read_copied_rows(after_decode=True)
             if _mtp_term_stop is not None and pending_token == _mtp_term_stop:
                 if mtp_history_cache is not None and _pending_mtp_advance is not None:
                     commit_time += flush_pending_mtp_advance(
@@ -32262,6 +30583,7 @@ def generate_mtpk(
                 file=sys.stderr,
             )
     if mtp_history_cache is not None:
+        commit_time += read_copied_rows(after_decode=True)
         if _pending_mtp_advance is not None:
             commit_time += flush_pending_mtp_advance(mtp_history_cache, after_decode=True)
         # The generation's last writes have no draft after them, and a rebase
@@ -32483,6 +30805,7 @@ def generate_mtpk(
                 terminal_stop_token_id=_mtp_term_stop,
                 pre_stop_state=_mtp_pre_stop_state,
                 vision_pad_count=int(_mtp_vision_pad_count),
+                copied_index=_copy_lane.index() if _copy_lane is not None else None,
             )
         else:
             final_state = None
@@ -32524,25 +30847,11 @@ def generate_mtpk(
     else:
         _v3_c2f_receipt = dict(_v3_c2f_install)
 
-    _lc_slot_stats = _lookup_slot.stats() if _lookup_slot is not None else {}
     _v3_lookup_receipt: dict[str, object] = {
-        "enabled": bool(_v3_lookup_active or _lc_rounds > 0),
-        "disabled_reason": _lc_disabled_reason,
-        "adaptive_depth_default": bool(_V3_ADAPTIVE_DEPTH_DEFAULT),
-        "fixed_depth_baseline": int(_V3_LOOKUP_FIXED_DEPTH),
-        "probes": int(_lc_slot_stats.get("queries", 0)),
-        "queries": int(_lc_slot_stats.get("queries", 0)),
-        "hits": int(_lc_slot_stats.get("hits", 0)),
-        "hit_rate": float(_lc_slot_stats.get("hit_rate", 0.0)),
-        "rounds": int(_lc_rounds),
-        "drafted_tokens": int(_lc_drafted),
-        "accepted_tokens": int(_lc_accepted),
-        "prompt_hits": int(_lc_prompt_hits),
-        "self_hits": int(_lc_self_hits),
-        "zero_gpu_draft_dispatches": int(_lc_zero_draft_dispatches),
-        "b5_pre_draw_selections": int(_lc_b5_pre_draw_selections),
-        "suspensions": int(_lc_suspensions),
-        "memory_bytes": int(_lc_slot_stats.get("memory_bytes", 0)),
+        "enabled": _copy_lane is not None,
+        "rounds": _copy_seen.get("context_copy_rounds", 0),
+        "accepted_tokens": _copy_seen.get("context_copy_accepted_tokens", 0),
+        **(_copy_lane.costs() if _copy_lane is not None else {}),
     }
     _v3_verifier_receipt: dict[str, object] = {
         "compute_mode": _compute_mode_label(_resolved_compute_mode),
@@ -32947,18 +31256,9 @@ def generate_mtpk(
         correction_tokens=correction_tokens,
         verify_calls=verify_calls,
         finish_stop_origin=stop_origin,
-        context_copy_active=bool(ccopy_active),
-        context_copy_probes=ccopy_probes,
-        context_copy_rounds=ccopy_rounds,
-        context_copy_drafted_tokens=ccopy_drafted,
-        context_copy_accepted_blocks=ccopy_blocks_accepted,
-        context_copy_accepted_tokens=ccopy_accepted,
-        context_copy_suspensions=ccopy_suspensions,
-        context_copy_capacity_growths=ccopy_capacity_growths,
-        context_copy_suspended=len(tokens) < ccopy_suspend_until,
-        context_copy_backoff_tokens=ccopy_backoff if ccopy_index is not None else 0,
-        context_copy_disabled_reason=ccopy_disabled_reason,
-        context_copy_index_reused_tokens=int(_ccopy_index_reused),
+        context_copy_active=_copy_lane is not None,
+        **_copy_seen,
+        context_copy_capacity_growths=_copied_growths,
         a3b_route_declined=a3b_route_declined,
         sampled_draft_chain_rounds=_sampled_chain_rounds,
         sampled_draft_chain_cuts=_sampled_chain_cuts,
@@ -33140,12 +31440,6 @@ def reclaim_host_caches(runtime: Any | None = None) -> dict[str, int]:
         cleared["chat_encode_entries"] = int(GLOBAL_CHAT_ENCODE_CACHE.clear())
         cleared["chat_segment_entries"] = int(GLOBAL_CHAT_SEGMENT_MEMO.clear())
         cleared["chat_prompt_entries"] = int(clear_piece_memos())
-    except Exception:
-        pass
-    try:
-        from .context_copy import clear_prompt_ngram_indexes
-
-        cleared["prompt_ngram_indexes"] = int(clear_prompt_ngram_indexes())
     except Exception:
         pass
     cleared["rot_k5v4_unpack_entries"] = len(_ROT_K5V4_UNPACK_CACHE)

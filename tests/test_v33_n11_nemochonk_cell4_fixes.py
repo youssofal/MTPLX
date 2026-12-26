@@ -21,6 +21,7 @@ Covers all four Cell 4 P0 fixes without touching the GPU:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -2071,6 +2072,9 @@ def test_r2_p0_lookup_ccopy_compiled_bank_zero_dense_copy_and_finite_guard(
         def can_defer_gdn_commit(self) -> bool:
             return False
 
+        def settling_into(self, snapshot):
+            return contextlib.nullcontext()
+
         def dispatch_committed_state(self) -> bool:
             return False
 
@@ -2118,8 +2122,6 @@ def test_r2_p0_lookup_ccopy_compiled_bank_zero_dense_copy_and_finite_guard(
             large_copies.append(int(arr.size))
         return arr
 
-    monkeypatch.delenv("MTPLX_CCOPY_BANK_ROUTE", raising=False)
-    monkeypatch.delenv("MTPLX_V3_LOOKUP", raising=False)
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "on")
     monkeypatch.setenv("MTPLX_NEMOCHONK_DRAFT_PROGRAM", "0")
     with (
@@ -2137,7 +2139,7 @@ def test_r2_p0_lookup_ccopy_compiled_bank_zero_dense_copy_and_finite_guard(
         )
 
     assert len(out.tokens) == 12
-    assert rt.eager_capture_calls == 0, "Lookup/ccopy must NOT fall back to eager rt.forward_ar_capture"
+    assert rt.eager_capture_calls == 0, "a copied round must not fall back to eager rt.forward_ar_capture"
     assert fake_bank.calls > 0
     assert all(w <= 4 for w in fake_bank.widths), f"Expected aligned widths <= 4, got {fake_bank.widths}"
     assert large_copies == [], f"Unexpected full-vocab NumPy copies: {large_copies}"

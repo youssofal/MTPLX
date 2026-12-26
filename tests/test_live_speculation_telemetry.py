@@ -161,7 +161,7 @@ def test_inkling_batch_routes_root_only_and_transitions_cpu(monkeypatch) -> None
 
         # 1) 4-way DFlash2 batch: unstamped in prefill, one-shot "block-drafter", zero extra steady writes.
         reqs = [make_req(f"bd-{i}", (2 + i, 4 + i, 6 + i, 8 + i), max_tokens=16) for i in range(4)]
-        slots = [bg._BatchSlot(r, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None) for r in reqs]
+        slots = [bg._BatchSlot(r, stop_tokens=frozenset()) for r in reqs]
         for s in slots:
             bg._prefill_slot(rt, s)
             assert calls[s.request.request_id] == []
@@ -189,7 +189,7 @@ def test_inkling_batch_routes_root_only_and_transitions_cpu(monkeypatch) -> None
         # 3) Per-slot remaining <= 1 inside a W>1 batch stamps "off" only on the root-only slot.
         r_last = make_req("bd-last", (3, 5, 7, 9), max_tokens=2)
         r_keep = make_req("bd-keep", (4, 6, 8, 10), max_tokens=12)
-        s_pair = [bg._BatchSlot(r, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None) for r in (r_last, r_keep)]
+        s_pair = [bg._BatchSlot(r, stop_tokens=frozenset()) for r in (r_last, r_keep)]
         for s in s_pair:
             bg._prefill_slot(rt, s)
         pair_cache = merge_inkling_caches([s.cache for s in s_pair])
@@ -210,7 +210,7 @@ def test_inkling_batch_routes_root_only_and_transitions_cpu(monkeypatch) -> None
         assert calls["ar-0"] == ["off"]
 
         # 5) Mid-flight mixed penalized arrival forces AR ("off"), then recovers to "block-drafter".
-        s_pen = bg._BatchSlot(make_req("mix-pen", (5, 7, 9), max_tokens=2, penalty=0.5), stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+        s_pen = bg._BatchSlot(make_req("mix-pen", (5, 7, 9), max_tokens=2, penalty=0.5), stop_tokens=frozenset())
         bg._prefill_slot(rt, s_pen)
         new_c = merge_inkling_caches([s_pen.cache])
         s_pen.cache = None
@@ -328,7 +328,7 @@ def test_inkling_solo_routes_cooldown_bypass_and_join_handoff_cpu(monkeypatch) -
                 request_id="join-2", prompt_ids=(3, 4, 5, 6), max_tokens=6,
                 sampler=SamplerConfig(temperature=0.0, presence_penalty=0.5), stop_token_ids=frozenset(),
             ),
-            stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None,
+            stop_tokens=frozenset(),
         )
         bg._prefill_slot(rt, declined_peer)
         promoted.cache = rt.make_cache()

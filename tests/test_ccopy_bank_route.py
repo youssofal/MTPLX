@@ -16,8 +16,7 @@ Contract under test:
   the shadow (the v1 "~240 ms/call dispatch tax" was the first-call trace,
   not a recurring clone — probe receipts 2026-08-26);
 - ``prewarm_extended_lengths`` traces without side effects on the live cache;
-- ``generate_mtpk`` with MTPLX_CCOPY_BANK_ROUTE=1 emits a byte-identical
-  stream vs route-off on the scripted copy lane, bank present or absent.
+- every copied round of ``generate_mtpk`` goes through the bank.
 """
 
 from __future__ import annotations
@@ -28,6 +27,7 @@ import pytest
 from mlx_lm.models.cache import KVCache
 
 from mtplx.gdn_capture import commit_captured_prefix
+from mtplx import copied_rounds
 from mtplx.graphbank import (
     CompiledVerifyBank,
     TensorOffsetKVCache,
@@ -85,10 +85,11 @@ def test_extended_window_ceiling_env(monkeypatch):
     assert bank.stats["compiled_calls"] == 1
     assert bank.stats["extended_calls"] == 1
 
-    # Default ceiling covers the whole default ladder (blocks up to 32).
+    # By default the widest copied round fits, one row more does not.
     monkeypatch.delenv("MTPLX_CCOPY_BANK_MAX_LEN", raising=False)
+    widest = max(copied_rounds.ladder("dense", tensor_units=True))
     bank.forward_ar_capture(
-        mx.array([_window(0, 34)]), cache=cache, extended_window=True
+        mx.array([_window(0, widest + 1)]), cache=cache, extended_window=True
     )
     assert bank.stats["fallback_reasons"]["length_outside_bank"] == 2
 
@@ -257,10 +258,10 @@ def test_prewarm_extended_lengths_traces_without_side_effects(monkeypatch):
     before = [np.array(leaf) for leaf in bank._read_state_leaves(cache)]
     offset_before = int(cache[1].size())
 
-    report = bank.prewarm_extended_lengths(cache, [3, 9, 13, 99])
+    report = bank.prewarm_extended_lengths(cache, [3, 9, 13, 999])
     assert [item["m"] for item in report["lengths"]] == [9, 13]
     assert any(s.startswith("m3:") for s in report["skipped"])
-    assert any(s.startswith("m99:") for s in report["skipped"])
+    assert any(s.startswith("m999:") for s in report["skipped"])
     assert bank.stats["extended_prewarm"] is report
 
     after = [np.array(leaf) for leaf in bank._read_state_leaves(cache)]
@@ -278,53 +279,12 @@ def test_prewarm_extended_lengths_traces_without_side_effects(monkeypatch):
     assert bank.stats["extended_calls"] == 1
 
 
-# --- end-to-end: generate_mtpk byte-identity under the route env ------------
+# --- end to end ---------------------------------------------------------------
 
 from test_context_copy_stats import _ScriptedModel, _mtpk  # noqa: E402
 
 
-@pytest.mark.parametrize("compiled_verify", ["off", "on"])
-def test_generate_mtpk_route_env_is_byte_identical(monkeypatch, compiled_verify):
-    for name in (
-        "MTPLX_CONTEXT_COPY",
-        "MTPLX_CONTEXT_COPY_K",
-        "MTPLX_CONTEXT_COPY_NGMIN",
-        "MTPLX_CONTEXT_COPY_NGMAX",
-        "MTPLX_CONTEXT_COPY_MINEXT",
-        "MTPLX_SKIP_VERIFY_SNAPSHOT",
-        "MTPLX_CCOPY_BANK_ROUTE",
-        "MTPLX_CCOPY_BANK_PREWARM",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
-    if compiled_verify == "on":
-        # A real CompiledVerifyBank drives BOTH the MTP verifies and the
-        # block rounds of the scripted lane end-to-end (the scripted model's
-        # empty cache list compiles with an empty state spec).
-        monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
-    else:
-        monkeypatch.delenv("MTPLX_COMPILED_VERIFY", raising=False)
-
-    prompt = [0, 1, 2, 3, 4, 5, 6, 7, 0]
-    baseline = _mtpk(_ScriptedModel(8, lambda t: t + 1), prompt, max_tokens=80)
-    monkeypatch.setenv("MTPLX_CCOPY_BANK_ROUTE", "1")
-    routed = _mtpk(_ScriptedModel(8, lambda t: t + 1), prompt, max_tokens=80)
-
-    assert list(routed.tokens) == list(baseline.tokens)
-    for field in (
-        "context_copy_rounds",
-        "context_copy_probes",
-        "context_copy_drafted_tokens",
-        "context_copy_accepted_tokens",
-        "context_copy_accepted_blocks",
-        "context_copy_suspensions",
-    ):
-        assert getattr(routed.stats, field) == getattr(baseline.stats, field), field
-
-
-def test_hybrid_expert_copy_windows_use_the_compiled_bank_at_the_original_lengths(monkeypatch):
-    from mtplx.engine import sites_qwen35
-
+def test_every_copied_round_is_compiled(monkeypatch):
     class Cycle(_ScriptedModel):
         # Reading input_ids on the host in the ordinary scripted model
         # cannot exercise a traced verify. This is the same mod-vocab cycle.
@@ -338,14 +298,7 @@ def test_hybrid_expert_copy_windows_use_the_compiled_bank_at_the_original_length
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "1")
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_PREWARM", "0")
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE", "0")
-    monkeypatch.setattr(sites_qwen35, "serves", lambda runtime: True)
-    prompt = [0, 1, 2, 3, 4, 5, 6, 7, 0]
-    monkeypatch.setenv("MTPLX_CCOPY_BANK_ROUTE", "0")
-    before = _mtpk(Cycle(8, lambda t: t + 1), prompt, max_tokens=80)
-    monkeypatch.delenv("MTPLX_CCOPY_BANK_ROUTE")
-    after = _mtpk(Cycle(8, lambda t: t + 1), prompt, max_tokens=80)
-    assert list(before.tokens) == list(after.tokens)
-    assert before.stats.context_copy_rounds == after.stats.context_copy_rounds > 0
-    blocks = [event for event in after.stats.events if (event.get("context_copy") or {}).get("block")]
-    assert len(blocks) == after.stats.context_copy_rounds
-    assert {event["verify_route"] for event in blocks} == {"ccopy_bank"}
+    out = _mtpk(Cycle(8, lambda t: t + 1), [0, 1, 2, 3, 4, 5, 6, 7, 0], max_tokens=80)
+    bank = out.stats.graphbank["compiled_verify"]
+    assert out.stats.context_copy_rounds == bank["copy_rounds_offered"] > 0
+    assert bank["fallback_calls"] == 0, bank["fallback_reasons"]

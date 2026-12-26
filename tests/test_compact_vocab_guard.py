@@ -27,6 +27,7 @@ def _clean(monkeypatch):
     for name in ("", "_WINDOW", "_ENTER", "_EXIT", "_MIN_OBSERVED"):
         monkeypatch.delenv(guard_module.ENV + name, raising=False)
     monkeypatch.delenv("MTPLX_DROP_EVENTS", raising=False)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")  # it would copy this model's repeated words, not draft them
     guard_module.reset_for_tests()
     yield
     guard_module.reset_for_tests()

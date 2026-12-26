@@ -353,7 +353,7 @@ def test_vision_rope_scope_helper_and_wiring():
     # raw index (tests/test_vision_trunk_forward_positions.py holds the
     # call-site proof and the bit-for-bit rows).
     src = inspect.getsource(generation.generate_mtpk)
-    assert src.count("_decode_trunk_scope(vision_splice)") >= 8
+    assert src.count("_decode_trunk_scope(vision_splice)") >= 5
     assert "_vision_rope_scope_for(vision_splice)" not in src
     assert 'attention_phase("decode_verify")' not in src
     # Helper: nullcontext for text, armed scope for a vision splice.

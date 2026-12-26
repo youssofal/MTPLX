@@ -149,7 +149,7 @@ def _run(monkeypatch, *, max_tokens: int = 220, **env: str):
 
 
 def test_batched_lane_copy_rounds_engage_and_output_is_exact(monkeypatch):
-    out = _run(monkeypatch, MTPLX_CONTEXT_COPY_BATCHED="1")
+    out = _run(monkeypatch, MTPLX_CONTEXT_COPY="1")
     assert out.stats.context_copy_active
     assert out.stats.context_copy_rounds > 0
     assert out.stats.context_copy_accepted_tokens > 0
@@ -159,8 +159,8 @@ def test_batched_lane_copy_rounds_engage_and_output_is_exact(monkeypatch):
 
 
 def test_batched_copy_kill_switch_keeps_stream_and_disables_lane(monkeypatch):
-    on = _run(monkeypatch, MTPLX_CONTEXT_COPY_BATCHED="1")
-    off = _run(monkeypatch, MTPLX_CONTEXT_COPY_BATCHED="0")
+    on = _run(monkeypatch, MTPLX_CONTEXT_COPY="1")
+    off = _run(monkeypatch, MTPLX_CONTEXT_COPY="0")
     assert list(on.tokens) == list(off.tokens)
     assert off.stats.context_copy_rounds == 0
     # Copy blocks commit far more per verify call on re-emission.
@@ -171,12 +171,12 @@ def test_committed_history_live_reset_fires_and_stream_is_unchanged(monkeypatch)
     bounded = _run(
         monkeypatch,
         MTPLX_MTP_HISTORY_LIVE_RESET_THRESHOLD="64",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     unbounded = _run(
         monkeypatch,
         MTPLX_MTP_HISTORY_LIVE_RESET_THRESHOLD="0",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert bounded.stats.mtp_history_live_resets >= 1
     assert bounded.stats.mtp_history_live_reset_threshold == 64
@@ -192,7 +192,7 @@ def test_committed_history_reset_keys_on_live_appends_not_seed(monkeypatch):
     out = _run(
         monkeypatch,
         MTPLX_MTP_HISTORY_LIVE_RESET_THRESHOLD="100000",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert out.stats.mtp_history_live_resets == 0
 
@@ -205,7 +205,7 @@ def test_clear_cache_live_latch_arms_past_threshold(monkeypatch):
         MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD="128",
         MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT="32",
         MTPLX_SUSTAINED_PREFILL_LAYOUT="contiguous_dense_decode",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert out.stats.clear_cache_events >= 1
 
@@ -218,7 +218,7 @@ def test_clear_cache_stays_off_below_threshold(monkeypatch):
         MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD="100000",
         MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT="32",
         MTPLX_SUSTAINED_PREFILL_LAYOUT="contiguous_dense_decode",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert out.stats.clear_cache_events == 0
 
@@ -238,7 +238,7 @@ def test_a_long_prefill_is_cleared_out_of_the_cache_at_the_first_round(monkeypat
         MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD="8",  # the 16-token prompt is "long"
         MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT="100000",  # the cadence alone never fires
         MTPLX_SUSTAINED_PREFILL_LAYOUT="contiguous_dense_decode",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert out.stats.clear_cache_events == 1
     assert calls.count("clear") >= 1
@@ -253,7 +253,7 @@ def test_a_short_prefill_keeps_the_cache_for_the_answer(monkeypatch):
         MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD="1000",
         MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT="100000",
         MTPLX_SUSTAINED_PREFILL_LAYOUT="contiguous_dense_decode",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert out.stats.clear_cache_events == 0
 
@@ -265,7 +265,7 @@ def test_an_operator_who_turned_the_clears_off_gets_none(monkeypatch):
         MTPLX_CLEAR_CACHE_EVERY="0",
         MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD="8",
         MTPLX_SUSTAINED_PREFILL_LAYOUT="contiguous_dense_decode",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert out.stats.clear_cache_events == 0
 
@@ -317,7 +317,7 @@ def test_a_long_conversation_restored_from_ssd_is_cleared_out_of_the_cache_at_th
         MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD="8",  # the 15 restored tokens are "long"
         MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT="100000",  # the cadence alone never fires
         MTPLX_SUSTAINED_PREFILL_LAYOUT="contiguous_dense_decode",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert out.stats.clear_cache_events == 1
     assert calls.count("clear") >= 1
@@ -335,6 +335,6 @@ def test_a_conversation_served_from_ram_keeps_the_cache_for_the_answer(monkeypat
         MTPLX_CLEAR_CACHE_EVERY_CONTEXT_THRESHOLD="8",
         MTPLX_CLEAR_CACHE_EVERY_LONG_CONTEXT="100000",
         MTPLX_SUSTAINED_PREFILL_LAYOUT="contiguous_dense_decode",
-        MTPLX_CONTEXT_COPY_BATCHED="0",
+        MTPLX_CONTEXT_COPY="0",
     )
     assert out.stats.clear_cache_events == 0

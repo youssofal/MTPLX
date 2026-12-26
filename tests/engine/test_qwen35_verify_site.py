@@ -36,7 +36,7 @@ pytest.importorskip("mlx_lm.models.qwen3_5_moe")
 from e2e_tiny import ReplayByFunction, native_report, real_engine_available  # noqa: E402
 
 import mtplx.graphbank as graphbank  # noqa: E402
-from mtplx import demotions, generation  # noqa: E402
+from mtplx import copied_rounds, demotions, generation  # noqa: E402
 from mtplx.engine import sites_qwen35, sites_qwen4  # noqa: E402
 from mtplx.engine.site import ReplaySite  # noqa: E402
 from mtplx.graphbank import VERIFY_SPEC_KIND_FULL_ATTN, VERIFY_SPEC_KIND_GDN  # noqa: E402
@@ -44,7 +44,7 @@ from mtplx.mtp_patch import MTPContract  # noqa: E402
 from mtplx.runtime import MTPLXRuntime  # noqa: E402
 from mtplx.sampling import SamplerConfig  # noqa: E402
 from mtplx.vision.splice import VisionSplice  # noqa: E402
-from tests import dense_mrope_synth as dsynth  # noqa: E402
+from tests import copied_walk, dense_mrope_synth as dsynth  # noqa: E402
 from tests.a3b_tiny_synth import prompt, tiny_model, tiny_model_with_draft_head  # noqa: E402
 
 gpu = pytest.mark.skipif(
@@ -490,25 +490,18 @@ def test_dense_copy_window_crosses_a_4096_row_grant_without_demoting(tmp_path):
 
 
 @gpu
-@gpu
 @pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
-@pytest.mark.parametrize("sampler,copied", [(FAMILY, {8, 16, 24}), (GREEDY, {8})], ids=["sampled", "greedy"])
-def test_text_that_is_looked_up_keeps_to_the_widths_the_server_proves(tmp_path, monkeypatch, sampler, copied):
-    """Every width of a check is a program of its own. Lookups of any length, one after the other: the answer
-    checks no width that an idle server does not prove, and never one that the drafts and copies do not need."""
+@pytest.mark.parametrize("sampler", [FAMILY, GREEDY], ids=["sampled", "greedy"])
+def test_copied_text_keeps_to_the_widths_the_server_proves(tmp_path, monkeypatch, sampler):
+    """Every width of a check is a program of its own. Copies wherever there is room for one, one after the other: the
+    answer checks no width that an idle server does not prove, and never one that the drafts and copies do not need."""
 
-    from mtplx import rehearsal
-    from mtplx.draft_lookup_chain import LookupChainSlot, LookupProposal
+    from mtplx import nax_detect, rehearsal
 
     rt = MTPLXRuntime(tiny_model_with_draft_head(tmp_path, dense=True), _Tokenizer(), tmp_path, True, MTPContract(),
                       dense_verify_default=True)
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
-    asked = []
-
-    def propose(self, max_draft_len=None, **_):
-        asked.append(max_draft_len)
-        length = min(max_draft_len, len(asked) % 31 + 1)
-        return LookupProposal(tuple(prompt(length)), "prompt", 0, 4)
+    copied = set(copied_rounds.ladder("dense", 4, tensor_units=nax_detect.nax_available(), greedy=sampler is GREEDY))
 
     def widths(result):
         return {int(key[1:key.index(":")]) for key in _bank(result)["compiled_keys"]}
@@ -520,14 +513,13 @@ def test_text_that_is_looked_up_keeps_to_the_widths_the_server_proves(tmp_path, 
     assert widths(walked) == ready and native_report(walked)["programs_live"] == len(ready)
     # (No draft step for a head this small, so the walk cannot call the drafted rounds proved. The copied ones have none.)
     assert not [pair for pair in invented.walk.unproved if pair[1] < 0]
-    monkeypatch.setattr(LookupChainSlot, "propose", propose)
+    rooms = copied_walk.offer(monkeypatch, prompt, every=2)
     met = set()
-    for seed in range(5):  # (Words that do not fit make the lane pause, so an answer looks up nine times.)
+    for seed in range(3):
         answer = _answer(rt, sampler=sampler, seed=seed, max_tokens=300)
         met |= widths(answer)
-        assert len(answer.tokens) == 300 and _bank(answer)["fallback_calls"] == 0
-    assert len(asked) > 31 and met <= ready and max(met) == max(copied - {24}), (len(asked), met)
-    assert max(asked) == max(copied - {24}) - 1  # the next ready length, not one short of it
+        assert len(answer.tokens) == 300 and _bank(answer)["fallback_calls"] == 0 and answer.stats.context_copy_rounds > 9
+    assert met <= ready and copied <= met and max(rooms) == max(copied), (met, max(rooms))
 
 
 @gpu
@@ -555,8 +547,6 @@ def test_an_answer_goes_from_one_size_to_the_next_and_meets_no_other(tmp_path, m
     from one size into the next, no round makes a pair that only it would ever ask for: the bank grows when the
     narrowest check needs it, and none ends on a length that is an attention class of its own."""
 
-    from mtplx.draft_lookup_chain import LookupChainSlot, LookupProposal
-
     rt = MTPLXRuntime(tiny_model_with_draft_head(tmp_path, dense=True), _Tokenizer(), tmp_path, True, MTPContract(),
                       dense_verify_default=True)
     met: list[tuple[int, int]] = []
@@ -567,10 +557,8 @@ def test_an_answer_goes_from_one_size_to_the_next_and_meets_no_other(tmp_path, m
         met.append(next((e.keys.shape[2], e.attention_rows) for e in cache if isinstance(e, graphbank.TensorOffsetKVCache)))
         return out
 
-    rounds = iter(range(1, 10**6))
     monkeypatch.setattr(graphbank.CompiledVerifyBank, "forward_ar_capture", note)
-    monkeypatch.setattr(LookupChainSlot, "propose", lambda self, max_draft_len=None, **_: LookupProposal(
-        tuple(prompt(min(max_draft_len, n % 31 + 1))), "prompt", 0, 4) if (n := next(rounds)) % 3 == 0 else None)
+    copied_walk.offer(monkeypatch, prompt, every=3)
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
     for seed in range(3):
         met.clear()
@@ -649,24 +637,6 @@ def test_prompt_lookup_windows_keep_the_tokens(runtime, monkeypatch, executor):
     on = _answer(runtime, seed=SEED + 1)
     assert on.tokens == off.tokens and tap.take() == off_rounds
     assert native_report(on)["programs_refused"] == {}
-
-
-@gpu
-def test_routed_copy_windows_take_the_compiled_bank_by_default(runtime, monkeypatch):
-    from mtplx.context_copy import NgramIndex
-
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
-    monkeypatch.delenv("MTPLX_CONTEXT_COPY_GATE", raising=False)
-    monkeypatch.setattr(NgramIndex, "find", lambda self, history, **kw: (3, 16))
-    monkeypatch.setenv("MTPLX_CCOPY_BANK_ROUTE", "0")
-    reference = _answer(runtime, sampler=GREEDY)
-    monkeypatch.delenv("MTPLX_CCOPY_BANK_ROUTE")
-    result = _answer(runtime, sampler=GREEDY)
-    assert result.tokens == reference.tokens
-    assert result.stats.context_copy_rounds > 0
-    assert _bank(result)["compiled_copy_calls"] == result.stats.context_copy_rounds
-    assert _bank(result)["fallback_calls"] == 0
-    print(f"[qwen35-site] copy windows: {result.stats.context_copy_rounds} compiled, 0 eager")
 
 
 @gpu

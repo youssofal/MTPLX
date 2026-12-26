@@ -47,6 +47,7 @@ import numpy as np
 import pytest
 from mlx_lm.models.cache import ArraysCache
 
+import copied_walk
 import mtplx.generation as generation
 import mtplx.graphbank as graphbank
 from mtplx import demotions, one_copy, runtime_options
@@ -1323,10 +1324,8 @@ def test_compiled_copy_windows_run_on_the_resized_bank(tiny, lane):
 
     Turn 0 leaves the walk in 512-row buffers. Turn 1 quotes walk[45:50] and
     asks for 200 tokens: its prompt fits the 512 rows, its 204-row reserve
-    does not. The primary and each copy round's acceptance are forced to
-    continue the walk after the real samplers ran, as in
-    tests/test_qwen4_fixed_m4_copy_windows.py: odd rounds accept the whole
-    block, even rounds half of it and take the next walk token.
+    does not. The copied words and how many of them stand are forced
+    (tests/copied_walk.py).
     """
 
     walk = _walk()
@@ -1336,33 +1335,6 @@ def test_compiled_copy_windows_run_on_the_resized_bank(tiny, lane):
     lane.setenv("MTPLX_FIXED_M4_COPY_WINDOWS", "1")
     lane.setitem(graphbank._FIXED_M4_LANE, "proven", True)
 
-    def forced(cursor, copy_rounds):
-        def apply(patch):
-            real_sample = generation._sample_from_logits
-            real_accept = generation._point_mass_block_accept
-
-            def primary(*args, **kwargs):
-                _token, distribution = real_sample(*args, **kwargs)
-                token = walk[cursor[0]]
-                cursor[0] += 1
-                return token, distribution
-
-            def accept(block_logits, block, sampler, rng):
-                real_accept(block_logits, block, sampler, rng)
-                assert list(block) == walk[cursor[0] : cursor[0] + len(block)]
-                copy_rounds.append((len(block) + 1, _bits(block_logits)))
-                keep = len(block) if len(copy_rounds) % 2 else len(block) // 2
-                cursor[0] += keep
-                if keep == len(block):
-                    return keep, None
-                cursor[0] += 1
-                return keep, walk[cursor[0] - 1]
-
-            patch.setattr(generation, "_sample_from_logits", primary)
-            patch.setattr(generation, "_point_mass_block_accept", accept)
-
-        return apply
-
     results = []
     for parent in (False, True):
         # Each arm proves its own windows, as a fresh process would.
@@ -1370,9 +1342,9 @@ def test_compiled_copy_windows_run_on_the_resized_bank(tiny, lane):
         session = _Session(tiny, lane, parent=parent)
         first = session.turn(walk, max_tokens=8)
         assert first.held == [(512, 512, 128)] * 2
-        cursor, copy_rounds = [50], []
-        turn = session.turn(walk[45:50], max_tokens=200, patches=[forced(cursor, copy_rounds)])
-        results.append((turn, copy_rounds))
+        copy_rounds = []
+        turn = session.turn(walk[45:50], max_tokens=200, patches=[lambda patch: copy_rounds.append(copied_walk.force(patch, walk[50:]))])
+        results.append((turn, copy_rounds[0]))
     (turn_new, rounds_new), (turn_parent, rounds_parent) = results
 
     assert turn_new.admission["engaged"] is True and turn_new.bank["fixed_m4"]["installed"]
@@ -1386,9 +1358,9 @@ def test_compiled_copy_windows_run_on_the_resized_bank(tiny, lane):
     parent_windows = turn_parent.bank["fixed_m4_copy_windows"]
     assert windows["compiled"] == parent_windows["compiled"]
     assert windows["eager"] == parent_windows["eager"]
-    assert [w for w, _ in rounds_new] == [w for w, _ in rounds_parent] and len(rounds_new) >= 4
-    for (width, got), (_w, want) in zip(rounds_new, rounds_parent):
-        assert got.shape == want.shape and np.array_equal(got, want), width
+    assert [w for w, *_ in rounds_new] == [w for w, *_ in rounds_parent] and len(rounds_new) >= 4
+    for (width, *got), (_w, *want) in zip(rounds_new, rounds_parent):
+        assert all(np.array_equal(a, b) for a, b in zip(got, want)), width
     _same_rounds(turn_new.rounds, turn_parent.rounds)
     _same_turn(turn_new, turn_parent)
 

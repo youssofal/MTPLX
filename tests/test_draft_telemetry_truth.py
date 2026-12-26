@@ -346,7 +346,7 @@ def test_ar_response_has_no_draft_sampler_telemetry(monkeypatch):
 def test_lookup_rounds_are_separate_from_context_copy_in_response_and_log(monkeypatch):
     client, state = _truth_client(monkeypatch, draft_sampler=None, captured=[])
     output = _fake_generation_output()
-    counts = dict(rounds=1, drafted_tokens=2, accepted_tokens=1, prompt_hits=1, self_hits=0)
+    counts = dict(rounds=1, drafted_tokens=2, accepted_tokens=1, prompt_hits=1, self_hits=0, offers=3, cost_5=1.25)
     output.stats.v3_lookup_chain = {**counts, "memory_bytes": 256}
     monkeypatch.setattr(openai, "generate_mtpk", lambda *_a, **_kw: output)
     for stats in (_chat(client, {})["mtplx_stats"], state.last_metrics[-1]):

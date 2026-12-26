@@ -1404,18 +1404,9 @@ def install_qwen4_fixed_verify_route(runtime: Any) -> dict[str, Any]:
     if fixed_m4_copy_windows_enabled():
         from mtplx.kernels import launch_cuts as _launch_cuts
 
-        from .context_copy import (
-            context_copy_block_k,
-            context_copy_probation_k,
-            ladder_widths,
-        )
+        from .copied_rounds import ladder
 
-        copy_rows = tuple(
-            sorted(
-                set(ladder_widths((context_copy_block_k(), context_copy_probation_k())))
-                | {9, 10, 11, 12, 13, 14, 15, 16}
-            )
-        )
+        copy_rows = tuple(rows for rows in ladder("flash") if rows > 4)
         if _launch_cuts.serves("hc_read_widths"):
             runtime._mtplx_hc_verify_read_copy_rows = hc_verify_read.extend(inner, copy_rows)
         if _launch_cuts.serves("qsa_select_widths"):

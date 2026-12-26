@@ -326,8 +326,6 @@ def test_p0_2_batch_prefill_chunk_width_clamping_and_tail_coalescing(monkeypatch
             stop_token_ids=frozenset(),
         ),
         stop_tokens=frozenset(),
-        verify_rows=4,
-        prompt_indexes=None,
     )
     _prefill_slot(rt_low, slot_low)
     assert observed_override_low == [(512, True)]
@@ -347,8 +345,6 @@ def test_p0_2_batch_prefill_chunk_width_clamping_and_tail_coalescing(monkeypatch
             stop_token_ids=frozenset(),
         ),
         stop_tokens=frozenset(),
-        verify_rows=4,
-        prompt_indexes=None,
     )
     _prefill_slot(rt_low, slot_nosust)
     assert observed_override_low == [(512, True)]
@@ -384,8 +380,6 @@ def test_p0_2_batch_prefill_chunk_width_clamping_and_tail_coalescing(monkeypatch
             stop_token_ids=frozenset(),
         ),
         stop_tokens=frozenset(),
-        verify_rows=4,
-        prompt_indexes=None,
     )
     _prefill_slot(rt_roomy, slot_roomy)
     assert observed_override_low == [(2048, False)]
@@ -580,8 +574,6 @@ def test_p0_4_fp32_nucleus_boundary_tie_exact_fp64_both_lanes(top_k):
                 stop_token_ids=frozenset(),
             ),
             stop_tokens=frozenset(),
-            verify_rows=2,
-            prompt_indexes=None,
         )
         t_ids, t_vals, t_se, t_bad = _extract_gpu_topk_target(
             mx.array(logits_1d[None, None, :]), [(0, slot_u)]
@@ -646,8 +638,6 @@ def test_p0_4_fp32_nucleus_boundary_tie_exact_fp64_both_lanes(top_k):
                 stop_token_ids=frozenset(),
             ),
             stop_tokens=frozenset(),
-            verify_rows=2,
-            prompt_indexes=None,
         )
         slot.tokens.append(0)
         for _ in range(400):
@@ -1412,8 +1402,6 @@ def test_p1_8_large_top_k_100k_fast_residual_and_full_gpu_routing(monkeypatch):
             stop_token_ids=frozenset(),
         ),
         stop_tokens=frozenset(),
-        verify_rows=2,
-        prompt_indexes=None,
     )
     slot_lk.tokens.append(1)
     t_step0 = time.perf_counter()

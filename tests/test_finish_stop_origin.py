@@ -97,13 +97,11 @@ class TestStatsField:
 class TestBatchedLoopWiring:
     def test_every_commit_path_stamps_an_origin(self):
         src = inspect.getsource(gen)
-        # Full-accept drafted stop (pre-stop rewind + overshoot fallback),
-        # bonus stop, both context-copy lanes, both partial-accept committed
-        # scans + round-program commit path, the cycle-start primary backstop,
-        # and the final derivation.
-        assert src.count('stop_origin = "context_copy"') == 2
-        assert src.count('stop_origin = "residual_correction"') == 2
-        assert src.count('stop_origin = "accepted_draft"') == 2
+        # Full-accept stop of drafted or copied words (pre-stop rewind +
+        # overshoot fallback), bonus stop, both partial-accept committed scans +
+        # round-program commit path, the cycle-start primary backstop, and the
+        # final derivation.
+        assert src.count("stop_origin = _drafts_origin") == 2 and src.count("drafts=_drafts_origin") == 2
         assert src.count('stop_origin = "bonus"') == 1
         assert src.count('stop_origin = "primary"') == 1
         assert src.count('stop_origin = "repetition_stop"') == 1

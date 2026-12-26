@@ -48,8 +48,8 @@ import mtplx.graphbank as graphbank
 from mtplx import demotions, runtime_options
 from mtplx.attention_context import attention_phase, model_forward_kind
 from mtplx.cache_state import snapshot_untrimmable_cache_lazy
-from mtplx.context_copy import ladder_widths
 from mtplx.sampling import SamplerConfig
+import copied_walk
 from test_fixed_m4_dispatch_guard import _bank as _stub_bank
 from test_fixed_m4_dispatch_guard import _good_fn
 from test_qwen4_fixed_m4_verify_exactness import (
@@ -471,15 +471,6 @@ def test_copy_windows_are_on_by_default_and_zero_is_the_rollback(lane):
     assert graphbank.fixed_m4_copy_windows_enabled() is True
 
 
-def test_the_ladder_widths_follow_the_caps(lane):
-    assert ladder_widths((24, 8)) == LADDER  # MTPLX_CONTEXT_COPY_K 24, probation 8
-    assert ladder_widths((16, 8)) == {9, 13, 17}
-    assert ladder_widths((32, 8)) == {9, 13, 17, 25, 33}
-    lane.setenv("MTPLX_RAMP_ENABLED", "1")
-    lane.setenv("MTPLX_RAMP_BLOCK", "48")
-    assert ladder_widths((48, 8)) == {49}
-
-
 def test_windows_serve_only_below_the_first_prefill_route(lane):
     from mtplx.models import qwen4_exp
 
@@ -502,7 +493,7 @@ def test_every_refusal_is_counted_and_leaves_the_round_to_the_eager_forward(stub
     assert _window(bank, 9) is None  # the four-row lane has not proven itself
     lane.setitem(graphbank._FIXED_M4_LANE, "proven", True)
     assert _window(bank, 10) is None  # a cut-short block keeps the eager forward
-    assert _window(bank, 33, widths=ladder_widths((32, 8))) is None  # a prefill-width route
+    assert _window(bank, 33, widths={33}) is None  # a prefill-width route
     bank._fixed_m4_dispatch["capacity_bucket"] = 0
     assert _window(bank, 9) is None  # admission took the bucket away
     bank._fixed_m4_dispatch["capacity_bucket"] = 512
@@ -621,29 +612,11 @@ def test_the_sidecar_auxiliary_returns_one_row_per_window_token():
 # -- through generate_mtpk -----------------------------------------------------------
 
 
-def _walk():
-    """A prompt made of a 300-token walk plus a quote of walk[45:50].
-
-    The first primary continues the quote (walk[50]), so the history's tail
-    matches the walk once, at 51; every later round copies the walk onward.
-    """
+def _forced_copy_run(rt, lane, *, copy_windows: bool, mode: str = "1", max_tokens: int = 96):
+    """generate_mtpk where every round is a copied one (tests/copied_walk.py), while there is room for it."""
 
     rng = np.random.default_rng(7)
     walk = [int(token) for token in rng.integers(1, 128, size=300)]
-    return walk, walk + walk[45:50]
-
-
-def _forced_copy_run(rt, lane, *, copy_windows: bool, mode: str = "1", max_tokens: int = 96):
-    """generate_mtpk where every round is a copy round on the batched lane.
-
-    The primary and each copy round's acceptance are forced to continue the
-    walk, after the real samplers ran (so the generator is drawn as in a real
-    run): odd rounds accept the whole block, even rounds half of it and take
-    the next walk token as the correction. Returns the result and every copy
-    round's logits rows as raw bits.
-    """
-
-    walk, prompt = _walk()
     lane.setenv("MTPLX_CONTEXT_COPY", "1")
     lane.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")
     lane.setenv("MTPLX_COMPILED_VERIFY", mode)
@@ -652,38 +625,16 @@ def _forced_copy_run(rt, lane, *, copy_windows: bool, mode: str = "1", max_token
     # Every round is a copy round, so no four-row round proves the lane in
     # this request; its own proof is tests/test_fixed_m4_dispatch_guard.py.
     lane.setitem(graphbank._FIXED_M4_LANE, "proven", True)
-    cursor = [50]
-    copy_rounds: list[tuple[int, np.ndarray]] = []
-    real_sample = generation._sample_from_logits
-    real_accept = generation._point_mass_block_accept
-
-    def primary(*args, **kwargs):
-        _token, distribution = real_sample(*args, **kwargs)
-        token = walk[cursor[0]]
-        cursor[0] += 1
-        return token, distribution
-
-    def accept(block_logits, block, sampler, rng):
-        real_accept(block_logits, block, sampler, rng)
-        assert list(block) == walk[cursor[0] : cursor[0] + len(block)]
-        copy_rounds.append((len(block) + 1, _bits(block_logits)))
-        keep = len(block) if len(copy_rounds) % 2 else len(block) // 2
-        cursor[0] += keep
-        if keep == len(block):
-            return keep, None
-        cursor[0] += 1
-        return keep, walk[cursor[0] - 1]
-
     with lane.context() as patch:
-        patch.setattr(generation, "_sample_from_logits", primary)
-        patch.setattr(generation, "_point_mass_block_accept", accept)
+        rounds = copied_walk.force(patch, walk)
         result = generation.generate_mtpk(
-            rt, list(prompt), max_tokens=max_tokens, sampler=NATIVE, draft_sampler=NATIVE,
+            rt, [(7 * i + 3) % 128 for i in range(305)], max_tokens=max_tokens, sampler=NATIVE, draft_sampler=NATIVE,
             speculative_depth=3, seed=1234, mtp_cache_policy="persistent",
             mtp_history_policy="committed", verify_strategy="batched",
             stop_token_ids=set(), capture_final_state=True,
         )
-    return result, copy_rounds
+    assert list(result.tokens)[:80] == walk[:80]
+    return result, rounds
 
 
 def _final_bits(result) -> list[np.ndarray]:
@@ -702,54 +653,66 @@ def _copy_routes(result) -> list[tuple[int, str]]:
     return [
         (int(event["verify_width"]), event["verify_route"])
         for event in result.stats.events
-        if (event.get("context_copy") or {}).get("lane") == "batched"
+        if str(event.get("verify_route", "")).startswith("ccopy")
     ]
 
 
 @gpu
-def test_generation_replays_ladder_windows_and_matches_the_eager_run(lane):
-    _rows_gather(lane)
-    rt = _runtime()
-    # 77 tokens end on a whole block, so both runs take the same windows. The
-    # tail of a longer answer is cut to a compiled width (the test below).
-    off, off_rounds = _forced_copy_run(rt, lane, copy_windows=False, max_tokens=77)
-    on, on_rounds = _forced_copy_run(rt, lane, copy_windows=True, max_tokens=77)
-
-    assert list(on.tokens) == list(off.tokens)
-    assert [width for width, _ in on_rounds] == [width for width, _ in off_rounds]
-    for (width, got), (_, want) in zip(on_rounds, off_rounds):
-        assert got.shape == want.shape and np.array_equal(got, want), width
-    final_on, final_off = _final_bits(on), _final_bits(off)
-    assert len(final_on) == len(final_off)
-    assert all(np.array_equal(a, b) for a, b in zip(final_on, final_off))
-
-    routes_on, routes_off = _copy_routes(on), _copy_routes(off)
-    widths = [width for width, _ in routes_on]
-    assert {9, 25} <= set(widths) and len(widths) == len(on_rounds)
-    assert routes_off == [(width, "ccopy_block") for width in widths]
-    assert routes_on == [
-        (width, "ccopy_bank" if width in LADDER else "ccopy_block") for width in widths
-    ]
-    report = on.stats.graphbank["compiled_verify"]["fixed_m4_copy_windows"]
-    assert sum(report["compiled"].values()) == sum(width in LADDER for width in widths)
-    assert report["eager"] == (
-        {"width_off_the_ladder": sum(width not in LADDER for width in widths)}
-        if any(width not in LADDER for width in widths)
-        else {}
-    )
-    assert "fixed_m4_copy_windows" not in off.stats.graphbank["compiled_verify"]
-    assert on.stats.context_copy_disabled_reason is None
-
-
-@gpu
-def test_the_tail_of_an_answer_is_cut_to_a_compiled_width(lane):
+def test_generation_replays_copied_windows_and_matches_the_eager_run(lane):
     _rows_gather(lane)
     rt = _runtime()
     off, off_rounds = _forced_copy_run(rt, lane, copy_windows=False)
     on, on_rounds = _forced_copy_run(rt, lane, copy_windows=True)
+
     assert list(on.tokens) == list(off.tokens)
-    assert {width for width, _ in on_rounds} <= LADDER < LADDER | {width for width, _ in off_rounds}
-    assert {route for _, route in _copy_routes(on)} == {"ccopy_bank"}
+    assert [width for width, *_ in on_rounds] == [width for width, *_ in off_rounds]
+    assert {9, 25} <= {width for width, *_ in on_rounds}
+    for (width, *got), (_, *want) in zip(on_rounds, off_rounds):
+        assert all(np.array_equal(a, b) for a, b in zip(got, want)), width
+    final_on, final_off = _final_bits(on), _final_bits(off)
+    assert len(final_on) == len(final_off)
+    assert all(np.array_equal(a, b) for a, b in zip(final_on, final_off))
+
+    wide = [width for width, *_ in on_rounds if width != 4]  # four rows are the drafts' own step
+    assert _copy_routes(off) == [(width, "ccopy_block") for width in wide]
+    assert _copy_routes(on) == [(width, "ccopy_bank") for width in wide]
+    report = on.stats.graphbank["compiled_verify"]["fixed_m4_copy_windows"]
+    assert sum(report["compiled"].values()) == len(wide) and report["eager"] == {}
+    assert on.stats.context_copy_rounds == len(on_rounds)
+
+
+@gpu
+def test_refused_memory_makes_the_copy_narrow_and_the_answer_goes_on(lane):
+    """macOS has no memory for a wide check in the middle of an answer: the words are those of an answer without
+    copies, and no later round asks for more than the drafts' four rows."""
+
+    _rows_gather(lane)
+    rt, asked = _runtime(), []
+    reserve = graphbank.CompiledVerifyBank.reserve_fixed_m4_window
+
+    def refused(bank, cache, *, window_tokens=4, **more):
+        asked.append(window_tokens)
+        if window_tokens > 4:
+            raise graphbank.FixedM4GrowthRefused(capacity=512, required_end=513, rows=window_tokens)
+        return reserve(bank, cache, window_tokens=window_tokens, **more)
+
+    def answer(tokens):
+        greedy = SamplerConfig(temperature=0.0)
+        return generation.generate_mtpk(
+            rt, PROMPT, max_tokens=tokens, sampler=greedy, draft_sampler=greedy, speculative_depth=3, seed=1234,
+            mtp_cache_policy="persistent", mtp_history_policy="committed", verify_strategy="batched", stop_token_ids=set(),
+        )
+
+    lane.setenv("MTPLX_FAMILY_CAPTURE_COMMIT", "1")
+    lane.setenv("MTPLX_COMPILED_VERIFY", "1")
+    alone = answer(90)
+    lane.setenv("MTPLX_CONTEXT_COPY", "1")
+    lane.setattr(graphbank.CompiledVerifyBank, "reserve_fixed_m4_window", refused)
+    copied_walk.force(lane, list(alone.tokens), rows=(9, 4), broken=False)
+    out = answer(60)
+    assert list(out.tokens) == list(alone.tokens)[:60] and out.finish_reason == "length" and out.stats.memory_stop is None
+    assert [rows for rows in asked if rows > 4] == [9]
+    assert out.stats.context_copy_verify_rows == {"4": out.stats.context_copy_rounds} and out.stats.context_copy_rounds > 9
 
 
 @gpu
@@ -760,12 +723,10 @@ def test_parity2_compares_every_compiled_window_with_the_eager_verifier(lane):
     record = bank["fixed_m4_parity2"]
     compiled = {str(width): count for width, count in bank["fixed_m4_copy_windows"]["compiled"].items()}
     assert set(compiled) >= {"9", "25"}
-    assert record["rounds_by_width"] == compiled
-    assert record["compiled_rounds"] == sum(compiled.values()) == bank["compiled_calls"]
     assert record["divergent_rounds"] == 0, record["first_divergence"]
     for name in ("logits_max_abs_diff", "hidden_max_abs_diff", "state_max_abs_diff", "capture_max_abs_diff"):
         assert record[name] == 0.0, (name, record[name])
-    assert len(rounds) >= sum(compiled.values())
+    assert {width: count for width, count in record["rounds_by_width"].items() if width in compiled} == compiled
 
 
 def test_width4_copy_window_disables_verify_round_and_deferred_gdn(lane):

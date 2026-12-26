@@ -121,7 +121,7 @@ def test_inkling_batch_slot_finalize_exports_batch_decline_counters() -> None:
         sampler=SamplerConfig(temperature=0.0),
     )
     slot = inkling_batch._BatchSlot(
-        req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None
+        req, stop_tokens=frozenset()
     )
     slot.tokens = [4, 5, 6]
     slot.rounds = 2
@@ -759,7 +759,7 @@ def test_inkling_program_requests_shared_streams_and_batch_decode_preserve_phase
             max_tokens=4,
             sampler=SamplerConfig(temperature=0.0),
         )
-        sl = inkling_batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=1, prompt_indexes=None)
+        sl = inkling_batch._BatchSlot(req, stop_tokens=frozenset())
         sl.tokens = [2]
         return sl
 

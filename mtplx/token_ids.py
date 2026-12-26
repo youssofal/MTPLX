@@ -39,6 +39,37 @@ class TokenList(list):
     __slots__ = ()
 
 
+class JoinedTokens:
+    """Prompt plus generated tokens as one read-only sequence.
+
+    For what looks at a few words once a round: building ``prompt_ids + tokens``
+    copied the whole prompt every time, about a millisecond at 131K tokens, inside
+    the gap where the GPU waits for the next round. Indexing and slicing return the
+    same values the concatenated list would.
+    """
+
+    __slots__ = ("_head", "_tail", "_split")
+
+    def __init__(self, head: list[int], tail: list[int]) -> None:
+        self._head = head
+        self._tail = tail
+        self._split = len(head)
+
+    def __len__(self) -> int:
+        return self._split + len(self._tail)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if index < 0 or index >= len(self):
+            raise IndexError("JoinedTokens index out of range")
+        if index < self._split:
+            return self._head[index]
+        return self._tail[index - self._split]
+
+
 def as_token_tuple(token_ids: Iterable[int]) -> TokenTuple:
     """Return ``token_ids`` as a tuple of ints, converting only when needed."""
     if type(token_ids) is TokenTuple:

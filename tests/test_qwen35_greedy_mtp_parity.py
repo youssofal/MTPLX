@@ -37,7 +37,7 @@ from mtplx.attention_context import (
     row_stable_verify_required,
 )
 from mtplx.attention_math import attention_gate
-from mtplx import generation, graphbank, nax_verify
+from mtplx import copied_rounds, generation, graphbank, nax_verify
 from mtplx.mtp_patch import MTPContract
 from mtplx.row_stable_verify import (
     ensure_row_stable_qmm_hook,
@@ -372,11 +372,13 @@ def test_compile_keys_separate_row_stable_verify_routes() -> None:
     assert summary["compiled_paths"] == ["plain:4"]
     assert summary["compiled_entry_count"] == 2
 
-    # Source-level pin on generation.py wiring (both greedy wrap and ccopy <= 7 cap).
+    # Source-level pin on generation.py wiring, and a greedy copy has no more rows than the row-stable check serves.
     src_mtpk = inspect.getsource(generation.generate_mtpk)
     assert "row_stable_verify(sampler.temperature <= 0)" in src_mtpk
-    assert "min(_cc_klen, 7)" in src_mtpk
-    assert "min(_cb_klen, 7)" in src_mtpk
+    assert "greedy=sampler.temperature <= 0" in src_mtpk
+    for family in ("dense", "routed", "flash"):
+        for tensor_units in (False, True):
+            assert max(copied_rounds.ladder(family, 4, tensor_units=tensor_units, greedy=True)) <= 8
 
 
 class _MiniKVCache:

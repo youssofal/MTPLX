@@ -386,7 +386,6 @@ def test_seam1_prebound_hotloop_zero_per_round_env_or_policy_lookups():
     decode_loop = src.split("while len(tokens) < max_tokens:", 1)[1]
     for forbidden in (
         "adaptive_width_policy",
-        '_env_int("MTPLX_LOOKUP_CHAIN_MAX_DRAFT_LEN"',
         '_env_truthy("MTPLX_SKIP_VERIFY_SNAPSHOT")',
         '_env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")',
         '_env_truthy("MTPLX_V3_VERIFIER")',
@@ -395,15 +394,16 @@ def test_seam1_prebound_hotloop_zero_per_round_env_or_policy_lookups():
         assert forbidden not in decode_loop, f"hot loop must pre-bind {forbidden}"
 
 
-def test_seam1_lookup_copy_and_v3_verifier_never_drop_eos_or_final_token(monkeypatch):
+def test_seam1_a_copy_and_the_v3_verifier_never_drop_eos_or_the_final_token(monkeypatch):
+    import copied_walk
+
     from mtplx import generation
     from mtplx.sampling import SamplerConfig
 
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "1")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.delenv("MTPLX_CONTEXT_COPY", raising=False)
 
-    # 1. Lookup-copy proposes [5, 6, 7] where 7 is EOS.
-    #    Verify EOS is emitted (never dropped) and cache trims before/at stop.
+    # 1. The first round copies [6, 7, 1], and 7 is EOS: it is written, and nothing behind it.
+    copied_walk.once(monkeypatch, [6, 7, 1])
     prompt = [1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4]
 
     def _next_tok(seq: list[int]) -> int:
@@ -429,8 +429,8 @@ def test_seam1_lookup_copy_and_v3_verifier_never_drop_eos_or_final_token(monkeyp
     assert out.tokens == [5, 6, 7]
     assert out.finish_reason == "stop"
 
-    # 2. Bonus/correction ITSELF is the exact final max_tokens token
-    #    (v3_verifier sets bonus_token_id=10 and pending_input_token_id=None).
+    # 2. The word that corrects a copy, and the last one the answer may have.
+    copied_walk.once(monkeypatch, [9])
     prompt2 = [1, 2, 3, 4, 5, 9, 1, 2, 3, 4]
 
     def _next_tok2(seq: list[int]) -> int:
@@ -438,24 +438,24 @@ def test_seam1_lookup_copy_and_v3_verifier_never_drop_eos_or_final_token(monkeyp
         if last == 4:
             return 5
         if last == 5:
-            return 10  # disagrees with lookup draft 9 -> correction token = 10 at max_tokens=2!
+            return 10  # not the 9 that was copied
         return 11
 
     rt2 = _TinyScriptedRuntime(vocab=16, hidden=16, next_token_fn=_next_tok2)
     out2 = generation.generate_mtpk(
         rt2,
         prompt2,
-        max_tokens=2,
+        max_tokens=3,
         sampler=SamplerConfig(temperature=0.0),
         speculative_depth=2,
         verify_strategy="batched",
         stop_token_ids=set(),
     )
-    assert out2.tokens == [5, 10]
-    assert out2.stats.v3_lookup_chain["rounds"] >= 1
+    assert out2.tokens == [5, 10, 11]
+    assert out2.stats.context_copy_rounds == 1 and out2.stats.context_copy_accepted_tokens == 0
 
     # 3. MTPLX_V3_VERIFIER=1 on MTP chain: bonus/correction at EOS/max_tokens preserved.
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
     monkeypatch.setenv("MTPLX_V3_VERIFIER", "1")
     rt3 = _TinyScriptedRuntime(vocab=16, hidden=16, next_token_fn=lambda seq: (seq[-1] + 1) % 16)
     out3 = generation.generate_mtpk(

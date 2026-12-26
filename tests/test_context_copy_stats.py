@@ -1,12 +1,9 @@
-"""Context-copy GenerationStats counters: probes, rounds, accepted blocks/tokens,
-suspend/backoff state, public-envelope exposure (#151 follow-up).
+"""Copied rounds as the app and the log count them, and where they must end (#151 follow-up).
 
 Deterministic next-token stub models drive generate_mtpk on CPU:
-- a mod-VOCAB cycle whose prompt continuation always agrees with the model
-  (full-accept copy rounds),
-- a non-repeating ramp whose tail never matches a prompt gram (probe misses),
-- a "trap" cycle whose prompt continuation always disagrees (zero-acceptance
-  rounds driving the EMA into suspension + exponential backoff).
+- a mod-VOCAB cycle whose prompt goes on as the model does (copies that hold),
+- a ramp that never repeats anything (nothing to copy),
+- a "trap" cycle whose prompt goes on otherwise every time (copies that would break).
 """
 
 from __future__ import annotations
@@ -15,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
+import pytest
 
 from mtplx.generation import GenerationStats, generate_mtpk
 from mtplx.mtp_patch import MTPContract
@@ -154,9 +152,7 @@ def test_full_accept_rounds_count_probes_rounds_blocks_tokens(monkeypatch):
     assert stats.context_copy_accepted_blocks == stats.context_copy_rounds
     assert stats.context_copy_drafted_tokens == stats.context_copy_accepted_tokens
     assert stats.context_copy_accepted_tokens > 0
-    assert stats.context_copy_suspensions == 0
-    assert stats.context_copy_suspended is False
-    assert stats.context_copy_backoff_tokens == 64
+    assert sum(stats.context_copy_verify_rows.values()) == stats.context_copy_rounds
 
 
 def test_kill_switch_disables_and_output_is_byte_identical(monkeypatch):
@@ -187,7 +183,7 @@ def test_probe_misses_count_probes_but_no_rounds(monkeypatch):
     assert stats.context_copy_suspensions == 0
 
 
-# --- zero-acceptance rounds -> suspension with exponential backoff ---
+# --- passages that go on otherwise ---
 
 
 def _trap_next(t: int) -> int:
@@ -199,25 +195,19 @@ def _trap_next(t: int) -> int:
     return 10
 
 
-def test_zero_acceptance_rounds_drive_suspension_and_backoff(monkeypatch):
+def test_a_passage_that_never_goes_on_as_before_is_hardly_ever_tried(monkeypatch):
     _clean_env(monkeypatch)
     # Every rotation of the 10..15 cycle appears in the prompt, each followed
-    # by a token the model never produces: whatever the generated tail's
-    # alignment, the probe finds a match and the copy block verifies 0 tokens.
+    # by a token the model never produces.
     cycle = [10, 11, 12, 13, 14, 15]
     prompt = []
     for i in range(6):
         prompt += cycle[i:] + cycle[:i] + [99 - i]
-    out = _mtpk(_ScriptedModel(128, _trap_next), prompt, max_tokens=200)
-    stats = out.stats
+    stats = _mtpk(_ScriptedModel(128, _trap_next), prompt, max_tokens=200).stats
     assert stats.context_copy_active is True
-    assert stats.context_copy_rounds >= 4
-    assert stats.context_copy_drafted_tokens > 0
-    assert stats.context_copy_accepted_blocks == 0
-    assert stats.context_copy_accepted_tokens == 0
-    assert stats.context_copy_suspensions >= 1
-    # Each suspension doubles the retry backoff from its 64-token floor.
-    assert stats.context_copy_backoff_tokens >= 128
+    # Its own answer repeats, so what is copied from there holds.
+    wrong = stats.context_copy_rounds - stats.context_copy_accepted_blocks
+    assert wrong <= 1, "a copied round that kept nothing"
 
 
 # --- defaults + public envelope exposure ---
@@ -287,34 +277,17 @@ def test_temperature_peaked_model_copy_rounds_fire_and_match_greedy(monkeypatch)
     assert list(on.tokens) == list(off.tokens)
 
 
-def test_temperature_trap_model_rejections_emit_residual_corrections(monkeypatch):
-    # The trap prompt proposes a continuation (99) the model never wants;
-    # under temperature every fired copy round must reject and emit a
-    # correction sampled from the residual, which with peaked logits is the
-    # model's own next token, so the stream still matches the copy-off arm.
+def test_temperature_where_the_prompt_goes_on_otherwise_changes_no_word(monkeypatch):
+    # The trap prompt goes on with words the model never wants; the peaked logits
+    # make the answer the same whatever is drawn.
     _clean_env(monkeypatch)
     cycle = [10, 11, 12, 13, 14, 15]
     prompt = []
     for i in range(6):
         prompt += cycle[i:] + cycle[:i] + [99 - i]
-    on = _mtpk_sampled(
-        _ScriptedModel(128, _trap_next),
-        prompt,
-        max_tokens=200,
-        temperature=0.6,
-        seed=11,
-    )
+    on = _mtpk_sampled(_ScriptedModel(128, _trap_next), prompt, max_tokens=200, temperature=0.6, seed=11)
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    off = _mtpk_sampled(
-        _ScriptedModel(128, _trap_next),
-        prompt,
-        max_tokens=200,
-        temperature=0.6,
-        seed=11,
-    )
-    assert on.stats.context_copy_rounds >= 1
-    assert on.stats.context_copy_accepted_tokens == 0
-    assert on.stats.context_copy_suspensions >= 1
+    off = _mtpk_sampled(_ScriptedModel(128, _trap_next), prompt, max_tokens=200, temperature=0.6, seed=11)
     assert list(on.tokens) == list(off.tokens)
 
 
@@ -335,63 +308,20 @@ class _SoftModel(_ScriptedModel):
 
 
 def test_temperature_copy_preserves_the_sampling_distribution(monkeypatch):
-    # The sharp exactness check: the prompt is a run of 2s, so whenever the
-    # generated tail re-enters a six-2 run the copy path proposes more 2s as
-    # a point-mass draft. Exact speculative sampling must leave the law of
-    # every emitted token at the model's own 60/40 regardless. Compare the
-    # marginal frequency of token 2 across many seeded runs, copy on vs off,
-    # and check the copy-armed conditional (the token right after a >=6-run
-    # of 2s, where copy rounds actually fire) stays at ~0.6.
+    # The prompt is a run of 2s, so wherever the answer has written a few 2s the
+    # lane proposes more of them. Every word must keep the model's own 60/40 all
+    # the same, above all right behind such a run, where the copies stand.
     _clean_env(monkeypatch)
-    prompt = [2] * 8
-    seeds = list(range(240))
-
-    def run_arm() -> tuple[list[int], int]:
-        emitted: list[int] = []
-        copy_rounds = 0
-        for seed in seeds:
-            out = _mtpk_sampled(
-                _SoftModel(), prompt, max_tokens=24, temperature=1.0, seed=seed
-            )
-            emitted.extend(int(t) for t in out.tokens)
-            copy_rounds += out.stats.context_copy_rounds
-        return emitted, copy_rounds
-
-    on_tokens, on_rounds = run_arm()
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    off_tokens, off_rounds = run_arm()
-
-    assert on_rounds > 0
-    assert off_rounds == 0
-
-    def freq2(tokens: list[int]) -> float:
-        return sum(1 for t in tokens if t == 2) / max(1, len(tokens))
-
-    # Marginal law matches between arms (both should sit near 0.6).
-    assert abs(freq2(on_tokens) - freq2(off_tokens)) < 0.03
-    assert abs(freq2(on_tokens) - 0.6) < 0.03
-
-    # Conditional law at copy-armed positions: right after six 2s in a row
-    # the next token is exactly where point-mass acceptance operates.
-    def conditional_freq2(tokens_per_seed: list[list[int]]) -> float:
-        hits = total = 0
-        for run in tokens_per_seed:
-            streak = 0
-            for token in run:
-                if streak >= 6:
-                    total += 1
-                    if token == 2:
-                        hits += 1
-                streak = streak + 1 if token == 2 else 0
-        return hits / max(1, total)
-
-    _clean_env(monkeypatch)
-    per_seed_on = [
-        [int(t) for t in _mtpk_sampled(_SoftModel(), prompt, max_tokens=24, temperature=1.0, seed=s).tokens]
-        for s in seeds
-    ]
-    conditional = conditional_freq2(per_seed_on)
-    assert abs(conditional - 0.6) < 0.05
+    answers, rounds = [], 0
+    for seed in range(120):
+        out = _mtpk_sampled(_SoftModel(), [2] * 8, max_tokens=96, temperature=1.0, seed=seed)
+        answers.append([int(t) for t in out.tokens])
+        rounds += out.stats.context_copy_rounds
+    assert rounds > 50
+    words = [t for answer in answers for t in answer]
+    assert abs(words.count(2) / len(words) - 0.6) < 0.02  # 4 sigma
+    behind = [t for answer in answers for i, t in enumerate(answer) if i >= 5 and answer[i - 5 : i] == [2] * 5]
+    assert len(behind) > 600 and abs(behind.count(2) / len(behind) - 0.6) < 0.075
 
 
 def test_public_mtplx_stats_expose_context_copy_counters():
@@ -439,84 +369,48 @@ def _mtpk_stop(
     )
 
 
-# Two full mod-8 cycles: every rotation is a prompt gram, so the generated
-# tail re-enters the prompt immediately and the copy block proposed from the
-# second cycle contains the stop token (5) mid-block.
-_TWO_CYCLE_PROMPT = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0]
+# The prompt holds the whole cycle twice, so the passage that goes on from the
+# first words of the answer runs past the stop token.
+_CYCLE = 64
+_TWO_CYCLE_PROMPT = [*range(_CYCLE), *range(_CYCLE), 0]
 
 
-def _assert_stop_boundary(out) -> None:
+def _assert_stop_boundary(out, stop: int) -> None:
     # The copy lane must actually have fired, or this test proves nothing.
     assert out.stats.context_copy_rounds >= 1
     # Emitted tokens end exactly at the first stop token.
-    assert list(out.tokens) == [1, 2, 3, 4, 5]
+    assert list(out.tokens) == list(range(1, stop + 1))
     assert out.finish_reason == "stop"
     final = out.final_state
     assert final is not None
     assert final.generated_token_ids == tuple(out.tokens)
     assert final.safe_to_commit is True
     # Cold-replay contract: the stored final logits row must be the model's
-    # next-token distribution AFTER the stop token (next_map(5) == 6), not a
-    # row selected past the stop from the rest of the accepted copy block.
-    next_after_stop = int(mx.argmax(final.final_logits[0]).item())
-    assert next_after_stop == 6
-    # Acceptance counters must not count tokens past the stop: the block from
-    # the second cycle is [2, 3, 4, 5, 6, 7, 0] and only [2, 3, 4, 5] commits.
-    assert out.stats.context_copy_accepted_tokens <= 4
+    # next-token distribution AFTER the stop token, not a row selected past
+    # the stop from the rest of the accepted copy block.
+    assert int(mx.argmax(final.final_logits[0]).item()) == stop + 1
+    # Acceptance counters must not count tokens past the stop.
+    assert out.stats.context_copy_accepted_tokens < stop
 
 
-def test_greedy_copy_round_stops_at_accepted_stop_token(monkeypatch):
+@pytest.mark.parametrize("temperature", [0.0, 0.6])
+def test_a_copied_round_ends_at_a_stop_token_wherever_it_stands(monkeypatch, temperature):
+    # Peaked one-hot logits: the sampled answer walks the same passage as the greedy one.
     _clean_env(monkeypatch)
-    out = _mtpk_stop(
-        _ScriptedModel(8, lambda t: t + 1), _TWO_CYCLE_PROMPT, 80, stop={5}
-    )
-    _assert_stop_boundary(out)
+    for stop in range(9, 33, 2):
+        out = _mtpk_stop(
+            _ScriptedModel(_CYCLE, lambda t: t + 1), _TWO_CYCLE_PROMPT, 80, stop={stop}, temperature=temperature
+        )
+        _assert_stop_boundary(out, stop)
 
 
-def test_sampled_copy_round_stops_at_accepted_stop_token(monkeypatch):
+# --- the answer's own text ---
+
+
+def test_an_answer_that_repeats_itself_is_copied_from_itself(monkeypatch):
     _clean_env(monkeypatch)
-    # Peaked one-hot logits: probability-ratio acceptance approaches 1 for the
-    # copied token, so the sampled branch walks the same copy block as greedy
-    # and must cap acceptance at the stop the same way.
-    out = _mtpk_stop(
-        _ScriptedModel(8, lambda t: t + 1),
-        _TWO_CYCLE_PROMPT,
-        80,
-        stop={5},
-        temperature=0.6,
-    )
-    _assert_stop_boundary(out)
-
-
-# --- prompt-boundary contract (copy blocks never slice generated output) ---
-
-
-def test_match_ending_at_prompt_edge_never_fires_a_self_copy_round(monkeypatch):
-    _clean_env(monkeypatch)
-    # The only prompt gram is (0..5) whose continuation starts exactly at the
-    # prompt edge: there is no prompt continuation to copy. Firing anyway
-    # (the pre-fix behavior) would slice the block out of the model's own
-    # generated output — exactly the self-repetition the module contract
-    # excludes.
-    out = _mtpk(_ScriptedModel(8, lambda t: t + 1), [0, 1, 2, 3, 4, 5], max_tokens=40)
-    assert out.stats.context_copy_probes > 0
-    assert out.stats.context_copy_rounds == 0
-    assert out.stats.context_copy_drafted_tokens == 0
-
-
-def test_copy_blocks_are_capped_at_the_prompt_boundary(monkeypatch):
-    _clean_env(monkeypatch)
-    out = _mtpk(_ScriptedModel(8, lambda t: t + 1), _TWO_CYCLE_PROMPT, max_tokens=60)
-    stats = out.stats
-    assert stats.context_copy_rounds >= 1
-    copy_events = [
-        event["context_copy"]
-        for event in stats.events
-        if isinstance(event, dict) and "context_copy" in event
-    ]
-    blocks = [event["block"] for event in copy_events if "block" in event]
-    assert blocks, "copy rounds fired but recorded no block events"
-    # Continuation positions in this prompt leave at most 7 prompt tokens; the
-    # confidence ladder alone would propose 8+ (up to 24), so any block longer
-    # than the prompt remainder proves a slice into generated output.
-    assert max(blocks) <= 7
+    # The prompt holds the cycle once and ends there: what follows is only in the answer.
+    on = _mtpk(_ScriptedModel(8, lambda t: t + 1), [0, 1, 2, 3, 4, 5], max_tokens=60)
+    assert on.stats.context_copy_rounds > 0
+    assert on.stats.context_copy_accepted_blocks == on.stats.context_copy_rounds
+    assert list(on.tokens) == [(6 + i) % 8 for i in range(60)]

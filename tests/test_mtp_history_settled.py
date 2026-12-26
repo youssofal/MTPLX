@@ -37,7 +37,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
-import mtplx.context_copy as context_copy
+import copied_walk
 import mtplx.generation as generation
 import mtplx.graphbank as graphbank
 from mtplx.cache_state import snapshot_cache
@@ -62,7 +62,6 @@ _RESET = {
     "MTPLX_SUSTAINED_PREFILL",
     "MTPLX_MTP_HISTORY_LIVE_RESET_THRESHOLD",
     "MTPLX_MTP_HISTORY_MATERIALIZE_EVERY",
-    "MTPLX_CONTEXT_COPY_TARGET_PREFIX",
     "MTPLX_LAZY_MTP_HISTORY_APPEND",
     "MTPLX_QSA_MTP_PRECOMPUTE",
 }
@@ -112,11 +111,8 @@ def _generate(
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
     if copy_streak:
-        # Propose the prompt's first block every round: the tiny random model
-        # rejects it, so the lane runs its probation rounds back to back.
-        monkeypatch.setattr(
-            context_copy.NgramIndex, "find", lambda self, history, max_pos=None: (0, 64)
-        )
+        # Every second round copies the prompt's first words, which the tiny random model rejects.
+        copied_walk.offer(monkeypatch, lambda words: prompt[:words], every=2)
     sampler = SamplerConfig(temperature=0.0) if greedy else SamplerConfig(
         temperature=0.6, top_p=0.95, top_k=20
     )
@@ -282,21 +278,6 @@ def test_a_rebase_inside_the_final_commit_hands_over_no_pending_history(
     assert run.out.stats.state_rebase_events > 0
     assert run.out.final_state.safe_to_commit
     assert _backlog(run.history) == 0
-
-
-def test_target_prefix_draft_substitution_leaves_no_history_pending(tiny_pack, monkeypatch):
-    run = _generate(
-        tiny_pack,
-        monkeypatch,
-        max_tokens=24,
-        copy_streak=True,
-        verify_strategy="target_prefix",
-        speculative_depth=1,
-        env={"MTPLX_CONTEXT_COPY_TARGET_PREFIX": "1"},
-    )
-    # The copy match served the depth-one draft; the draft head never ran.
-    assert run.out.stats.context_copy_drafted_tokens > 0
-    _assert_bounded(run)
 
 
 def test_a_generation_without_a_final_state_leaves_no_pending_history(tiny_pack, monkeypatch):

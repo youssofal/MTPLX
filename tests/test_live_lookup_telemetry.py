@@ -1,7 +1,8 @@
-"""CPU-only regression for a lookup round followed by ordinary drafting."""
+"""The live figures of an answer: a copied round, then ordinary drafting. On the processor only."""
 
 import time
 
+import copied_walk
 import mlx.core as mx
 from test_v3_hotloop_zero_fallback import _TinyScriptedRuntime
 
@@ -9,15 +10,13 @@ from mtplx import generation
 from mtplx.sampling import SamplerConfig
 
 
-def test_lookup_publishes_before_normal_drafting(monkeypatch):
+def test_the_live_figures_tell_a_copied_round(monkeypatch):
     monkeypatch.delenv("MTPLX_DECODE_TRACE_JSONL", raising=False)
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "off")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "1")
+    monkeypatch.delenv("MTPLX_CONTEXT_COPY", raising=False)
+    copied_walk.once(monkeypatch, [6, 7, 8])
     samples = []
     monkeypatch.setattr(generation, "_LIVE_DECODE_SINK", samples.append)
-    # The first primary completes a match. After 6, 7, 8 the prompt
-    # diverges from the scripted continuation, so normal drafts resume.
     started = time.time()
     with mx.stream(mx.cpu):
         out = generation.generate_mtpk(
@@ -32,11 +31,9 @@ def test_lookup_publishes_before_normal_drafting(monkeypatch):
 
     first, last = samples[0], samples[-1]
     assert started <= first["engine_sample_ts"] <= last["engine_sample_ts"] <= time.time()
-    assert first["verify_calls"] == first["lookup_rounds"] == 1
-    assert first["lookup_accepted_tokens"] == 3
-    assert first["generated_tokens"] < last["generated_tokens"] == len(out.tokens)
-    assert last["verify_calls"] > first["verify_calls"]
-    assert last["lookup_rounds"] == out.stats.v3_lookup_chain["rounds"]
-    assert last["lookup_accepted_tokens"] == out.stats.v3_lookup_chain["accepted_tokens"]
+    assert first["verify_calls"] == 1 and first["generated_tokens"] < last["generated_tokens"] == len(out.tokens)
+    # A copied round is counted when the next one begins.
+    assert last["lookup_rounds"] == out.stats.context_copy_rounds == 1
+    assert last["lookup_accepted_tokens"] == out.stats.context_copy_accepted_tokens == 3
     assert last["draft_native_rounds"] == out.stats.draft_native_rounds
     assert last["verify_native_rounds"] == out.stats.verify_native_rounds

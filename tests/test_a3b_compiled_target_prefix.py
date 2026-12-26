@@ -312,27 +312,6 @@ def test_exact_request_rejects_oversized_device_draft_before_prompt() -> None:
         )
 
 
-def test_takeover_lane_uses_draft_source_not_block_rounds() -> None:
-    # The block-round machinery is not AR-exact on the target_prefix lane
-    # (M>2 forwards leave ulp-perturbed retained rows).  The takeover lane
-    # must feed the copy match as the depth-1 draft (2-row proven geometry)
-    # and leave block rounds to the capture_commit lane.
-    from mtplx import generation
-
-    source = inspect.getsource(generation.generate_mtpk)
-    round_marker = source.index("# ---- context-copy round:")
-    round_gate_end = source.index("):", round_marker)
-    round_gate_cond = source[round_marker:round_gate_end]
-    assert "ccopy_active" in round_gate_cond
-    assert "_ccopy_capture_lane" in round_gate_cond
-    assert "cycle_depth >= 1" in round_gate_cond
-    substitution = source.index("_cc_draft_source_token: int | None = None")
-    assert "a3b_target_prefix_route is None" in source[substitution:substitution + 400]
-    # The streak proposes from the prompt and never runs its own forward.
-    streak = source.index('"mode": "draft_source"')
-    assert streak > 0
-
-
 def test_trim_lane_defers_correction_repairs() -> None:
     # The 2.3.0 deferred-correction fix, ported to the trim (target_prefix)
     # lane: a rejection must emit the correction as the pending primary and
@@ -807,9 +786,9 @@ def test_generation_exact_route_never_engages_with_penalties() -> None:
     compiled device-draft validator hard-fails on them, so a penalty-bearing
     request must steer to the eager host lane instead of the compiled route.
     Regression: a solo presence_penalty request on the composite daemon
-    answered HTTP 500 (A3BCompiledTargetPrefixConfigError) because losing the
-    ccopy takeover dropped it onto the compiled factory — while a penalty
-    cohort worked fine via the batch scheduler's dense host fallback."""
+    answered HTTP 500 (A3BCompiledTargetPrefixConfigError) because it fell onto
+    the compiled factory, while a penalty cohort worked fine via the batch
+    scheduler's dense host fallback."""
     from mtplx import generation
 
     source = inspect.getsource(generation.generate_mtpk)
@@ -820,11 +799,3 @@ def test_generation_exact_route_never_engages_with_penalties() -> None:
         )
     ]
     assert "and not _penalty_bearing_request" in factory_block
-    # The ccopy takeover keeps its own penalty gate; both lanes decline and the
-    # request lands on the host target-prefix path, which samples penalties.
-    ccopy_block = source[
-        source.index("_ccopy_takes_over_lane = (") : source.index(
-            "exact_a3b_target_prefix_factory = ("
-        )
-    ]
-    assert "not _penalty_bearing_request" in ccopy_block

@@ -618,7 +618,6 @@ def _install_fake_draft_program(
     monkeypatch.setenv("MTPLX_QWEN4_DRAFT_PROGRAM", "1")
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "off")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
 
     if sampled:
         monkeypatch.setattr(dc, "claim", lambda _rt, _ds: (SimpleNamespace(tag="plan", head=None), "ok"))
@@ -795,22 +794,6 @@ def test_adaptive_greedy_uses_native_draft_chain_ev_and_round_depth(
     assert called_rd[0] == 2
 
 
-def test_snap_context_copy_block_to_ladder() -> None:
-    ladder = frozenset({9, 13, 17, 25})
-    # Exact ladder widths preserved.
-    assert len(gen._snap_context_copy_block_to_ladder(list(range(8)), ladder)) == 8
-    assert len(gen._snap_context_copy_block_to_ladder(list(range(12)), ladder)) == 12
-    # Truncated intermediate width snaps down to largest fitting ladder width.
-    assert gen._snap_context_copy_block_to_ladder(list(range(10)), ladder) == list(range(8))
-    assert gen._snap_context_copy_block_to_ladder(list(range(20)), ladder) == list(range(16))
-    # Short warmup / tail below minimum ladder width (9 -> 8 draft tokens) skipped cleanly.
-    assert gen._snap_context_copy_block_to_ladder(list(range(7)), ladder) == []
-    assert gen._snap_context_copy_block_to_ladder(list(range(5)), ladder) == []
-    assert gen._snap_context_copy_block_to_ladder(list(range(3)), ladder) == []
-    # Empty compiled_widths leaves block unchanged.
-    assert gen._snap_context_copy_block_to_ladder([1, 2, 3], frozenset()) == [1, 2, 3]
-
-
 # ---------------------------------------------------------------------------
 # 6. block_draft GenerationStats, prefill_native_pct, delta gdn_wide
 # ---------------------------------------------------------------------------
@@ -970,7 +953,6 @@ def test_prefill_native_pct_none_and_gdn_wide_delta_for_ar_and_mtp(
 
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "off")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
 
     # Pre-existing cumulative count 360 must yield per-request delta 0 when untouched.
     counter = {"calls": 360, "checks": 2, "check_failures": 0, "fallbacks": 0, "unchecked_calls": 358}
@@ -1062,7 +1044,6 @@ def test_thermal_pacing_hook_noop_clamp_and_interruptible(monkeypatch: pytest.Mo
     monkeypatch.setattr(overdrive, "active_pacing_delay_ms", _fake_delay, raising=False)
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY", "off")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
     sleeps.clear()
     rt = _StubRuntime()
     gen.generate_mtpk(

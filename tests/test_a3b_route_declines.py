@@ -1,9 +1,9 @@
 """Why the A3B compiled target-prefix route did not take a request.
 
 The route is installed for the batch service (``--scheduler-mode mtp_batch``)
-and takes target-prefix requests only; constrained decoding, the copy lane's
-takeover, sampling penalties and image turns (its fixed caches carry no rotary
-delta) run the generic route instead. Each such request names its reason in
+and takes target-prefix requests only; constrained decoding, sampling penalties
+and image turns (its fixed caches carry no rotary delta) run the generic route
+instead. Each such request names its reason in
 the request log (``a3b_route_declined``) and /health counts them by reason, so
 a slower route is never silent.
 """
@@ -26,7 +26,6 @@ def _reason(rt, **overrides):
     flags = dict(
         target_prefix_verify=True,
         constrained=False,
-        context_copy_takeover=False,
         penalties=False,
         image_grid_positions=False,
     )

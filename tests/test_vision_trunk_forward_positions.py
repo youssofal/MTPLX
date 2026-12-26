@@ -41,6 +41,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import copied_walk
 from mtplx import generation
 from mtplx.attention_context import (
     current_attention_phase,
@@ -77,11 +78,11 @@ DELTA = -12
 IMAGE_DIGEST = 0xC0FFEE
 # The prompt ends on ANCHOR and holds the pair (ANCHOR, v) for every text id
 # v. Whatever token the model samples first, the last two tokens of the
-# stream then occur earlier in the prompt, so the first decode round is a
-# copy round (with the n-gram floor lowered to 2 below).
+# stream then occur earlier in the prompt, and the first decode round
+# copies what follows them there (``_lanes``).
 ANCHOR = 5
 HEAD = [3, 4, 6, 7]
-COPY_BLOCK = 8  # the probation block length
+COPY_BLOCK = 7  # eight rows, which a greedy check still rounds like single ones (issue #700)
 MAX_TOKENS = 24
 
 GREEDY = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0)
@@ -89,12 +90,6 @@ SAMPLED = SamplerConfig(temperature=0.6, top_p=0.95, top_k=20)
 
 _LANE_ENV = (
     "MTPLX_CONTEXT_COPY",
-    "MTPLX_CONTEXT_COPY_BATCHED",
-    "MTPLX_CONTEXT_COPY_TARGET_PREFIX",
-    "MTPLX_CONTEXT_COPY_K",
-    "MTPLX_CONTEXT_COPY_PROBATION_K",
-    "MTPLX_CONTEXT_COPY_NGMAX",
-    "MTPLX_CONTEXT_COPY_MINEXT",
     "MTPLX_RAMP_ENABLED",
     "MTPLX_FAMILY_CAPTURE_COMMIT",
     "MTPLX_LAZY_BONUS_VERIFY",
@@ -117,9 +112,12 @@ _LANE_ENV = (
 def _lanes(monkeypatch):
     for name in _LANE_ENV:
         monkeypatch.delenv(name, raising=False)
-    # Copy rounds are on by default; only the n-gram floor is lowered so a
-    # 145-token prompt can force one.
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_NGMIN", "2")
+    copied_walk.once(monkeypatch, _what_followed)
+
+
+def _what_followed(tokens):
+    pairs = list(zip(PROMPT, PROMPT[1:]))
+    return PROMPT[pairs.index((ANCHOR, tokens[-1])) + 2 :][:COPY_BLOCK] if (ANCHOR, tokens[-1]) in pairs else []
 
 
 def _tiny_args() -> TextArgs:
@@ -344,9 +342,9 @@ def _arm_lane(lane: str, monkeypatch, model: Model) -> None:
                        committed by the model (no re-forward), so the copy
                        round's kept rows and the final commit are the rows at
                        stake.
-    rollback_reforward the engine default without the family env: the copy
-                       round cannot commit a prefix (single-row repair) and
-                       every rejected round re-forwards its committed tokens.
+    rollback_reforward the engine default without the family env: every
+                       rejected round, a copied one too, re-forwards its
+                       committed tokens.
     lazy_bonus_commit  MTPLX_LAZY_BONUS_VERIFY with every draft accepted: the
                        omitted last draft is committed by its own forward.
     """
@@ -393,14 +391,7 @@ def _lane_receipts(
         "the prompt, so no copy round was forced: build the model from another seed"
     )
     # The first decode round is the forced copy round: primary + block.
-    # Issue #700 caps greedy copy blocks to <= 7 (L_q <= 8) when row-stable
-    # verify is active so SDPA stays in MLX's bit-exact sdpa_vector kernel.
-    if sampler.temperature <= 0:
-        assert generation.row_stable_verify_enabled()
-        expected_block = min(COPY_BLOCK, 7)
-    else:
-        expected_block = COPY_BLOCK
-    assert decode[0].rows == 1 + expected_block and decode[0].offset == n
+    assert decode[0].rows == 1 + COPY_BLOCK and decode[0].offset == n
     assert any(call.kind == "target_verify" and call.rows <= 4 for call in decode)
     # The final pending commit: one row, at the last committed index.
     assert out.final_state.safe_to_commit
@@ -410,10 +401,8 @@ def _lane_receipts(
         assert any(event.get("capture_repair") == "captured_prefix_commit" for event in events)
         assert not any(call.kind == "repair" for call in decode)
     elif lane == "rollback_reforward":
-        assert {"disabled": "no_per_position_commit"} in [
-            event.get("context_copy") for event in events
-        ]
-        assert (decode[1].rows, decode[1].offset) == (1, n)  # the single-row repair
+        # The kept rows of the broken copy are run again from the state before it.
+        assert decode[1].offset == n and decode[1].rows <= COPY_BLOCK
         assert any(call.kind == "repair" for call in decode)
     else:
         assert out.stats.lazy_bonus_verify_calls >= 1
@@ -567,11 +556,7 @@ def test_every_cached_row_is_roped_at_the_request_position_bit_for_bit(
     calls = _record_trunk_attention(model, monkeypatch)
     out = _generate(_runtime(model), splice=_splice(), sampler=sampler)
     assert len(out.tokens) == MAX_TOKENS and out.final_state.safe_to_commit
-    # A copy round ran (the rollback lane runs one, then retires the lane).
-    assert (
-        out.stats.context_copy_rounds >= 1
-        or out.stats.context_copy_disabled_reason == "no_per_position_commit"
-    )
+    assert out.stats.context_copy_rounds == 1
     total = len(PROMPT) + len(out.tokens)
 
     qsa = [entry for entry in out.final_state.final_trunk_cache if isinstance(entry, QSACache)]
@@ -689,9 +674,9 @@ def test_every_trunk_forward_call_site_sits_inside_the_scope_helper():
         and (_called_name(node) in _TRUNK_FORWARD_CALLS or _called_name(node) == "capture_forward")
     ]
     # Today's census: the main verify and its compiled, graph-bank and A3B
-    # routes, both copy lanes with their repairs, the repair forward, the
-    # lazy bonus commit and the final pending commit.
-    assert len(sites) >= 20
+    # routes, a copied round's plain forward, the repair forward, the lazy
+    # bonus commit and the final pending commit.
+    assert len(sites) >= 17
     assert {_called_name(node) for node in sites} == {*_TRUNK_FORWARD_CALLS, "capture_forward"}
     outside = [(_called_name(node), node.lineno) for node in sites if not in_trunk_scope(node)]
     assert not outside, f"trunk forwards outside _decode_trunk_scope: {outside}"

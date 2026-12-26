@@ -13,8 +13,6 @@ LANE_SWITCHES = (
     "MTPLX_NAX_M16_PIPELINED",
     "MTPLX_NAX_M32_TILE",
     "MTPLX_MULTIROW_QMM",
-    "MTPLX_CONTEXT_COPY_K",
-    "MTPLX_CONTEXT_COPY_PROBATION_K",
 )
 
 
@@ -54,11 +52,11 @@ def test_the_served_models_four_bit_widths_and_attention_are_read(served):
     assert served.attention == (6, 2, 16)
 
 
-def test_the_widths_run_from_the_shortest_full_block_to_the_longest(served, monkeypatch):
-    # A cut block forwards any width under its own, so none in between is left to a request.
-    assert warmup.copy_round_widths() == tuple(range(9, 26))
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_K", "16")
-    assert warmup.copy_round_widths() == tuple(range(9, 18))
+def test_the_widths_are_those_a_copied_round_may_have(monkeypatch):
+    monkeypatch.setattr(warmup.nax_detect, "nax_available", lambda: True)
+    assert warmup.copy_round_widths() == (9, 13, 16, 32, 64, 128)
+    monkeypatch.setattr(warmup.nax_detect, "nax_available", lambda: False)
+    assert warmup.copy_round_widths() == (9, 13, 32)
 
 
 def test_nothing_is_launched_with_no_wide_lane_on(served, monkeypatch):
@@ -78,14 +76,15 @@ def test_each_width_is_launched_once_per_product_shape_and_attention_only_with_i
         return mx.zeros(queries.shape, dtype=queries.dtype)
 
     monkeypatch.setattr(warmup, "sdpa_nax_flash_dsplit_wide", wide_attention)
+    monkeypatch.setattr(warmup, "copy_round_widths", lambda: (16, 64))
 
     monkeypatch.setenv("MTPLX_NAX_M16_PIPELINED", "1")
-    assert warmup.warm_copy_round_pipelines() == {"products": 34, "attention": 0}
+    assert warmup.warm_copy_round_pipelines() == {"products": 4, "attention": 0}
     assert seen == []
 
     monkeypatch.setenv("MTPLX_NAX_FLASH_WIDE", "1")
-    assert warmup.warm_copy_round_pipelines() == {"products": 34, "attention": 17}
-    assert [queries for queries, _, _ in seen] == [(1, 6, width, 16) for width in range(9, 26)]
+    assert warmup.warm_copy_round_pipelines() == {"products": 4, "attention": 2}
+    assert [queries for queries, _, _ in seen] == [(1, 6, width, 16) for width in (16, 64)]
     assert {keys for _, keys, _ in seen} == {(1, 2, 8192, 16)}
 
 

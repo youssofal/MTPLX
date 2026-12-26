@@ -2942,15 +2942,14 @@ def _ccopy_bank_max_len() -> int:
     Copy blocks are proposed at their native ladder lengths (block 8-32 ->
     T=9-33); the bank verifies them one-shot so the trajectory is byte-equal
     to the eager copy lane (v1's cap-to-bank-window changed the proposal and
-    was falsified as a net win, MEASUREMENTS 2026-08-25 12:05). Default 33
-    covers the full default ladder; longer custom MTPLX_CONTEXT_COPY_K
-    proposals fall back eager per call.
+    was falsified as a net win, MEASUREMENTS 2026-08-25 12:05). Default 128:
+    the widest copied round (``copied_rounds.ladder``).
     """
     raw = os.environ.get("MTPLX_CCOPY_BANK_MAX_LEN", "").strip()
     try:
-        return max(1, int(raw)) if raw else 33
+        return max(1, int(raw)) if raw else 128
     except ValueError:
-        return 33
+        return 128
 
 
 def _compiled_verify_growth_reserve() -> int:
@@ -6251,9 +6250,8 @@ class CompiledVerifyBank:
     ):
         """Replay a copy window on the installed bank: ``(logits, hidden)``, or None.
 
-        ``widths`` are the request's full-length copy widths
-        (``context_copy.ladder_widths``); a cut-short block keeps the eager
-        forward, so the ladder bounds the traces to one per width and bucket.
+        ``widths`` are the rows a copied round of this answer may have
+        (``copied_rounds.ladder``), so there is one trace per width and bucket.
         None means the caller runs its eager forward over an untouched cache;
         the reason is counted in ``fixed_m4_copy_windows["eager"]``. Otherwise
         the window ran like a verify round: the captures the family commit
@@ -7118,19 +7116,9 @@ class CompiledVerifyBank:
                 and (paged_walk_ok or dense_explicit_opt_in)
             ):
                 try:
-                    from .context_copy import (
-                        context_copy_block_k,
-                        context_copy_probation_k,
-                        ladder_widths,
-                    )
+                    from .copied_rounds import ladder
 
-                    copy_widths = sorted(
-                        w
-                        for w in ladder_widths(
-                            (context_copy_block_k(), context_copy_probation_k())
-                        )
-                        if self.max_verify_len < int(w) <= 16
-                    )
+                    copy_widths = [w for w in ladder("flash") if self.max_verify_len < w <= 16]
                     if copy_widths:
                         report["copy_windows"] = self.prewarm_extended_lengths(
                             cache, copy_widths, hidden_variant=hidden_variant

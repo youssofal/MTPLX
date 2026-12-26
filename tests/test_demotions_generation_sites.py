@@ -117,7 +117,7 @@ def test_generation_stats_carry_the_request_delta():
 
 def test_copy_round_and_vision_sites_are_wired():
     source = inspect.getsource(generation.generate_mtpk)
-    forward = source.index("_cb_logits, _cb_hidden = rt.forward_ar(")
+    forward = source.index("_window = rt.forward_ar(")
     note = source.index('_note_demotion("copy_round_eager", _COPY_ROUND_EAGER_REASON)')
     assert 0 < note - forward < 400
     # The reason on the per-round path is a constant: no formatting per round.

@@ -1077,6 +1077,8 @@ def test_mtp_deferred_gdn_flushed_before_pre_stop_capture_marker_exact(
             return logits, hidden, None
 
     class _FakeDeferredVerifyBank:
+        dense_capacity_step = 0
+
         def __init__(self, call_log: list[str]) -> None:
             self.call_log = call_log
             self.pending_keep = 0

@@ -175,8 +175,8 @@ def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, to
         assert sum(map(len, drafts)) == sum(live.stats.drafted_by_depth) > 0
 
 
-def test_the_start_rehearses_the_looked_up_round_people_meet_first(on_cpu, monkeypatch):
-    """Time runs out on the rare widths: 174 of 182 looked-up and copied rounds in real answers were the widest."""
+def test_the_start_rehearses_the_copied_round_before_the_rare_ones(on_cpu, monkeypatch):
+    """Time runs out on the rare widths, the last round of an answer. Copied text is checked at one width only."""
     from mtplx import generation, rehearsal
     from mtplx.models.nemochonk import nemochonk_reference_mode
     from mtplx.runtime import MTPContract, MTPLXRuntime
@@ -190,7 +190,7 @@ def test_the_start_rehearses_the_looked_up_round_people_meet_first(on_cpu, monke
             rt, [3, 9, 1, 5], max_tokens=64, sampler=SAMPLER, draft_sampler=SAMPLER, speculative_depth=2,
             verify_strategy="capture_commit", mtp_cache_policy="persistent", mtp_history_policy="committed",
         )
-    assert list(start.walk.left)[:4] == [(None, 3), (3, 3), (-6, -6), (-5, -5)]
+    assert list(start.walk.left)[:4] == [(None, 3), (3, 3), (-6, -6), (3, 2)]
 
 
 # A custom kernel runs on the GPU in a run pinned to the processor too, and several of these hold it for seconds.

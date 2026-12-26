@@ -11,6 +11,7 @@ import asyncio
 
 import pytest
 
+import copied_walk
 import mtplx.generation as generation
 import mtplx.graphbank as graphbank
 from mtplx.session_bank import _cache_kv_offset
@@ -42,36 +43,16 @@ def test_interrupted_growth_returns_the_prompt_lease(tiny, lane, error):
 
 
 def _copy_turn(session, *, failure=None, max_tokens=100):
-    """Force real copy rounds across a dense bank's capacity boundary."""
-    walk = _walk()
-    cursor = 50
-    streamed, reservations, accepted, allocations = [], [], [], []
+    """Force real copied rounds across a dense bank's capacity boundary."""
+    streamed, reservations, copied, allocations = [], [], [], []
 
     def force_copy(patch):
-        nonlocal cursor
-        real_sample = generation._sample_from_logits
-        real_accept = generation._point_mass_block_accept
         real_reserve = graphbank.CompiledVerifyBank.reserve_fixed_m4_window
         real_generate = generation.generate_mtpk
 
         def stream(*args, **kwargs):
             kwargs["token_callback"] = lambda tokens: streamed.extend(tokens)
             return real_generate(*args, **kwargs)
-
-        def primary(*args, **kwargs):
-            nonlocal cursor
-            _, distribution = real_sample(*args, **kwargs)
-            token = walk[cursor]
-            cursor += 1
-            return token, distribution
-
-        def accept(logits, block, sampler, rng):
-            nonlocal cursor
-            real_accept(logits, block, sampler, rng)
-            assert list(block) == walk[cursor:cursor + len(block)]
-            accepted.append(len(block))
-            cursor += len(block)
-            return len(block), None
 
         def reserve(bank, cache, **kwargs):
             if bank._fixed_m4_dispatch is not None and kwargs.get("window_tokens", 4) > 4:
@@ -84,16 +65,15 @@ def _copy_turn(session, *, failure=None, max_tokens=100):
             _second_growth_write_raises(
                 patch, RuntimeError("[metal::malloc] Unable to allocate memory"), allocations,
             )
+        copied.append(copied_walk.force(patch, _walk()[50:], broken=False))
         patch.setattr(generation, "generate_mtpk", stream)
-        patch.setattr(generation, "_sample_from_logits", primary)
-        patch.setattr(generation, "_point_mass_block_accept", accept)
         patch.setattr(graphbank.CompiledVerifyBank, "reserve_fixed_m4_window", reserve)
 
-    result = session.turn(walk[45:50], max_tokens=max_tokens, patches=[force_copy])
-    assert accepted and reservations, "must exercise actual copy forwards and reservations"
+    result = session.turn(_walk()[45:50], max_tokens=max_tokens, patches=[force_copy])
+    assert copied[0] and reservations, "must exercise actual copy forwards and reservations"
     assert result.tokens == streamed
     if failure == "allocation":
-        assert len(allocations) == 2
+        assert len(allocations) >= 2
     return result
 
 

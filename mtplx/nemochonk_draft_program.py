@@ -82,6 +82,23 @@ class Behind(NamedTuple):
     token: mx.array
 
 
+def copied_drafts(primary: int, tokens: Sequence[int], vocab_size: int) -> OpenRollout:
+    """Drafts taken from the text, as the check and the acceptance expect a rollout's.
+
+    Each token was proposed with certainty: all of its mass on itself, and the other
+    63 candidate places on neighbours with none.
+    """
+    import numpy as np
+
+    drafts = np.array(tokens, dtype=np.int32)
+    ids = (drafts[:, None] + np.arange(64, dtype=np.int32)) % vocab_size
+    probs = np.zeros(ids.shape, dtype=np.float32)
+    probs[:, 0] = 1.0
+    proposals = DeviceProposals(mx.array(drafts), mx.array(ids), mx.array(probs))
+    window = mx.array(np.array([[primary, *tokens]], dtype=np.int32))
+    return OpenRollout(window, proposals, lambda: (list(tokens), proposals, None), lambda kept: None, "")
+
+
 def native_min_p_probs(logits: mx.array) -> mx.array:
     """Nano's FP32 filter for compiled draft and verify graphs.
 
@@ -1405,6 +1422,10 @@ class NemoChonkDraftProgram:
         self._ahead = None
         rollout.settle(kept)
         return rollout
+
+    def skip(self) -> None:
+        """Leave them: this round checks something else, and that follows them on the GPU."""
+        self._ahead = None
 
     def drop(self) -> None:
         """Forget them. They wrote only rows behind the end of the draft history."""

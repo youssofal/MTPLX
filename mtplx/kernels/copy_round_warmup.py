@@ -1,6 +1,6 @@
 """Build a copy round's kernel pipelines before the first copy round needs them.
 
-A copy round verifies a block of 9 to 25 rows in one forward. Each wide lane that
+A copied round verifies up to 128 rows in one forward. Each wide lane that
 serves it builds a Metal pipeline the first time it meets a shape: the wide
 attention kernel once per window width, a product tile once per input width and
 group size. On the Qwen 3.8 27B that is about a second, and it was paid inside
@@ -26,10 +26,10 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from .. import nax_verify
+from .. import nax_detect, nax_verify
 from ..attention_context import attention_phase
 from ..attention_split import _env_enabled
-from ..context_copy import context_copy_block_k, context_copy_probation_k, ladder_widths
+from ..copied_rounds import ladder
 from .sdpa_nax_flash_dsplit import sdpa_nax_flash_dsplit_wide
 
 # A product kernel is built per input width and group size; the output count is
@@ -107,16 +107,14 @@ def wide_lane_on() -> bool:
 
 
 def copy_round_widths() -> tuple[int, ...]:
-    """Every verify width a copy round can forward on the wide lanes.
+    """The row counts past the drafts' own that a copied round may have here (``copied_rounds.ladder``)."""
 
-    A full block forwards one of the ladder's widths (9, 13, 17 and 25 at the
-    default caps). A block cut short by the token budget, the end of the prompt
-    or a grammar forwards any width under its own, and the attention kernel is
-    built per width, so every width from the shortest full block's up is warmed.
-    """
-
-    full = ladder_widths((context_copy_block_k(), context_copy_probation_k()))
-    return tuple(range(min(full), max(full) + 1))
+    wide = {
+        rows
+        for family, hidden in (("dense", 4096), ("dense", 8192), ("flash", 0))
+        for rows in ladder(family, hidden=hidden, tensor_units=nax_detect.nax_available())
+    }
+    return tuple(sorted(rows for rows in wide if rows > 8))
 
 
 def warm_copy_round_pipelines() -> dict[str, int]:

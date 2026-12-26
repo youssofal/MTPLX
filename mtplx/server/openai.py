@@ -25068,8 +25068,9 @@ def _lookup_chain_counts(stats: Mapping[str, Any]) -> dict[str, Any]:
     chain = stats.get("v3_lookup_chain")
     if not isinstance(chain, Mapping) or not chain.get("rounds"):
         return {}
-    fields = ("rounds", "drafted_tokens", "accepted_tokens", "prompt_hits", "self_hits")
-    return {"v3_lookup_chain": {key: chain[key] for key in fields if key in chain}}
+    fields = ("rounds", "drafted_tokens", "accepted_tokens", "prompt_hits", "self_hits", "offers")
+    # ``cost_5``: what a round with five copied tokens took on this Mac, in ordinary rounds.
+    return {"v3_lookup_chain": {key: value for key, value in chain.items() if key in fields or key.startswith("cost_")}}
 
 
 def _metrics_envelope(
