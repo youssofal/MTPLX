@@ -157,6 +157,7 @@ final class AppUpgradeHardeningTests: XCTestCase {
           rmdir '\(pipBusy.path)' 2>/dev/null
           if [ -f '\(home.path)/pip-rule' ]; then . '\(home.path)/pip-rule'; fi
           case "$*" in
+            *"--no-index pip") echo "Using pip 26.1 from $(dirname "$here")/lib/python3.13/site-packages/pip (python 3.13)";;
             *\(wheelName)*)
               cat > "$here/mtplx" <<'MTPLX'
         #!/bin/sh
@@ -325,6 +326,31 @@ final class AppUpgradeHardeningTests: XCTestCase {
         XCTAssertThrowsError(try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()) {
             XCTAssertTrue($0.localizedDescription.contains("No matching distribution found"), $0.localizedDescription)
         }
+    }
+
+    // MARK: - An owner's environment is not thrown away, and not trusted blindly
+
+    func testAFailingFirstStepLeavesAnEnvironmentWhosePipWorks() throws {
+        let fixture = try makeRuntimeFixture()
+        let bootstrapper = MTPLXRuntimeBootstrapper(environment: fixture.environment)
+        _ = try bootstrapper.installOrUpdate()
+        let python = URL(fileURLWithPath: try XCTUnwrap(fixture.environment["MTPLX_APP_PYTHON_PATH"]))
+        let script = try String(contentsOf: python, encoding: .utf8).dropFirst("#!/bin/sh\n".count)
+        let failing = #"case "$*" in "-m venv --clear"*) ;; "-m venv "*) echo "No space left on device" >&2; exit 1;; esac"#
+        try makeExecutable(python, "#!/bin/sh\n\(failing)\n\(script)")
+
+        try Data("wheel-B".utf8).write(to: fixture.wheel)
+        _ = try bootstrapper.installOrUpdate()
+
+        XCTAssertEqual(clearRebuilds(fixture), 0)
+        XCTAssertEqual(pipInvocations(fixture).filter { $0.contains("--force-reinstall") }.count, 2)
+
+        // With its pip broken too, only starting over helps.
+        try Data(#"case "$*" in *"--no-index pip") exit 1;; esac"#.utf8).write(to: fixture.pipRule)
+        try Data("wheel-C".utf8).write(to: fixture.wheel)
+        _ = try bootstrapper.installOrUpdate()
+
+        XCTAssertEqual(clearRebuilds(fixture), 1)
     }
 
     // MARK: - A quit ends an install, whatever step it is in

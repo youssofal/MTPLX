@@ -914,6 +914,17 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
                 displayCommand: "python -m venv \(runtimeDir.path)"
             )
         } catch {
+            // `--clear` costs every package and needs a network, so an
+            // environment whose own pip works is kept: the next steps renew
+            // it, and the import check at the end catches one beyond repair.
+            // Its own, `-v` names the folder: without `pyvenv.cfg` the venv
+            // runs the app's pip, which would install into the signed bundle.
+            if (try? run(
+                executable: venvPython,
+                arguments: ["-m", "pip", "install", "-v", "--no-index", "pip"],
+                displayCommand: "runtime python -m pip install --no-index pip",
+                timeout: 120
+            ))?.contains(runtimeDir.path + "/lib/") == true { return }
             _ = try run(
                 executable: python,
                 arguments: ["-m", "venv", "--clear", runtimeDir.path],
