@@ -2955,7 +2955,7 @@ def _check_rows_for(adapter: Any, drafter_rt: Any, *, greedy: bool, steady: bool
     if steady or greedy:
         # Such an answer can be asked for again. Where a round starts shows in the last bits of what the chat remembers,
         # and a close call can turn on them: neither the clock nor another answer has a say in it.
-        return CheckRows(prices)
+        return CheckRows(prices, drafts=(max(prices),) if greedy else None)
     learned = getattr(adapter.rt, _LEARNED_ROWS_ATTR, None)
     if learned is None:
         learned = Learned()
@@ -9908,7 +9908,7 @@ def generate_block_draft(
                         if explicit_draft_width is not None:
                             pass
                         elif row_rule is not None:
-                            verify_width = row_rule.sizes[-1]  # drafted in full, sized when the draft is known
+                            verify_width = row_rule.draft(max_tokens - len(tokens))  # sized when the draft is known
                         elif depth_ctrl is not None:
                             verify_width, is_depth_probe = depth_ctrl.choose_width(
                                 context_tokens=cur_ctx_len,
@@ -9952,7 +9952,7 @@ def generate_block_draft(
                                 pending_obs = None
                                 drafter_rt.observe(ring, p_taps[:p_keep], position=p_pos, sync=False)
                             if row_rule is not None:
-                                planned, verify_width = verify_width, row_rule.sizes[-1]
+                                planned, verify_width = verify_width, row_rule.draft_for(verify_width)
                         prev_verify_width = verify_width
                         if explicit_draft_width is not None:
                             propose_width = verify_width if causal_drafter else int(spec.block_size)

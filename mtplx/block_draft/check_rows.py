@@ -37,6 +37,8 @@ FIRST_PACE = 2.3
 PRICE_KEEP, PRICE_GUESS = 0.99, 40.0
 #: A measured price stays this near to the first guess: a busy Mac makes single rounds slow for its own reasons.
 PRICE_BOUND = 1.25
+#: Memory of the mean of kept words, and from which mean on every word is drafted (``CheckRows.draft``).
+KEPT_KEEP, MANY = 0.75, 1.5
 
 
 def _bin(chance: float) -> int:
@@ -77,16 +79,36 @@ class CheckRows:
     """The sizes of one answer's checks.
 
     ``prices``: each size (rows: the last word written and the drafted ones) and what a round with it costs against one
-    of four rows, before this Mac has said better. ``learned`` None: only this answer's own rounds count.
+    of four rows, before this Mac has said better. ``learned`` None: only this answer's own rounds count. ``drafts``:
+    the rows a draft may have, the two largest sizes if nothing is said.
     """
 
-    def __init__(self, prices: Mapping[int, float], learned: Learned | None = None) -> None:
+    def __init__(
+        self, prices: Mapping[int, float], learned: Learned | None = None, *, drafts: Sequence[int] | None = None
+    ) -> None:
         self.prices = {int(rows): float(price) for rows, price in sorted(prices.items())}
         self.sizes = tuple(self.prices)
+        # A short draft has to be able to show that a long one would be kept.
+        self.drafts = tuple(n for n in self.sizes[-2:] if n - 1 > MANY) if drafts is None else tuple(drafts)
         self.steady = learned is None
         self.learned = learned if learned is not None else Learned()
         self._words = self._cost = 0.0  # this answer's
+        self._kept = 2 * MANY  # drafted words the last rounds kept
         self._round: list[tuple[int, int, int]] = []
+
+    def draft(self, room: int) -> int:
+        """Rows of the next draft, from the rounds that are over.
+
+        Every further word drafted costs a little, and only a check of the largest size brings it back. Where the last
+        rounds kept hardly a word none will follow, so the draft ends where the size below ends.
+        """
+
+        return self.draft_for(min(room, self.drafts[-1 if self._kept >= MANY else 0]))
+
+    def draft_for(self, rows: int) -> int:
+        """Rows of the draft that a check of ``rows`` is taken from."""
+
+        return next((n for n in self.drafts if n >= rows), self.drafts[-1])
 
     def choose(self, best: Sequence[float], own: Sequence[float], *, room: int) -> int:
         """The size of this round's check.
@@ -126,6 +148,7 @@ class CheckRows:
         ``ms``: what it took, None when it says nothing about the next one.
         """
 
+        self._kept = KEPT_KEEP * self._kept + (1.0 - KEPT_KEEP) * stood
         with self.learned.lock:
             learned, price = self.learned, self._price().get(rows)
             for k, (place, top, own) in enumerate(self._round[: min(rows - 1, stood + 1)]):

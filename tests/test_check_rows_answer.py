@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 import test_block_draft_serve as tiny
+from mtplx import generation
 from mtplx.block_draft import FastBlockDrafterRuntime, TargetHead, generate_block_draft, serve_loop
 from mtplx.block_draft.chain import Sampler
 from mtplx.block_draft.check_rows import CheckRows
@@ -90,7 +91,8 @@ def _odds_of(chat, words, sampler) -> np.ndarray:
     logits = chat.rt.model(mx.array([[*PROMPT, *words]]), cache=chat.rt.model.make_cache())[0, len(PROMPT) - 1 : -1]
     z = np.asarray(logits.astype(mx.float32), dtype=np.float64) / sampler.temperature
     odds = np.exp(z - z.max(axis=1, keepdims=True))
-    odds[odds < np.sort(odds, axis=1)[:, [-sampler.top_k]]] = 0.0
+    odds[odds < np.sort(odds, axis=1)[:, [-sampler.top_k]]] = 0.0  # (all of them at top-k 0)
+    odds[odds < sampler.min_p] = 0.0  # the likeliest word has 1 here
     return odds / odds.sum(axis=1, keepdims=True)
 
 
@@ -127,7 +129,7 @@ def _far_off(chat, sampler, monkeypatch, words=700, seeds=(1, 2)) -> float:
             text = _answer(chat, sampler, words, seed=seed).tokens
         odds = _odds_of(chat, text, sampler)
         for at, word in enumerate(text):
-            for rank, likely in enumerate(np.argsort(-odds[at])[: sampler.top_k]):
+            for rank, likely in enumerate(np.argsort(-odds[at])[: sampler.top_k or None]):
                 count(("rank", rank), word == likely, odds[at, likely])
         assert len(rounds) > words // 20
         for first, block, favourites in rounds:
@@ -139,10 +141,34 @@ def _far_off(chat, sampler, monkeypatch, words=700, seeds=(1, 2)) -> float:
 
 
 @gpu
-def test_with_a_temperature_every_word_keeps_the_models_odds(chat, monkeypatch):
-    sampler = Sampler(temperature=0.7, top_p=1.0, top_k=4)
+@pytest.mark.parametrize(
+    "sampler", [Sampler(0.7, 1.0, 4), Sampler(0.2, 1.0, 0), Sampler(1.5, 1.0, 0, min_p=0.3)], ids=["top-k", "cool", "min-p"]
+)
+def test_with_a_temperature_every_word_keeps_the_models_odds(chat, monkeypatch, sampler):
     assert _far_off(chat, sampler, monkeypatch) < 4.0
-    _in_turn(monkeypatch, [4, 2, 8, 2, 2, 4, 8, 8, 4, 4])  # every size after every other
+
+
+@gpu
+def test_every_size_after_every_other_keeps_the_odds(chat, monkeypatch):
+    _in_turn(monkeypatch, [4, 2, 8, 2, 2, 4, 8, 8, 4, 4])
+    assert _far_off(chat, Sampler(0.7, 1.0, 4), monkeypatch) < 4.0
+
+
+@gpu
+def test_beside_copied_words_too(chat, monkeypatch):
+    """The copy lane is asked first in every round. Where it has nothing, also behind a copy that broke, the drafter
+    writes and its words are sized as ever: all of them have the model's odds."""
+
+    monkeypatch.delenv("MTPLX_CONTEXT_COPY")
+    monkeypatch.setattr(generation, "_default_lossless_block_drafter_family", lambda rt: True)
+    chat.rt.tokenizer, chat.rt.model.args.eos_token_id = SimpleNamespace(), 8
+    words = chat.rt.model.model.embed_tokens
+    words.weight = words.weight * 6  # the last word decides more of the next one, so passages come back
+    mx.eval(words.weight)
+    sampler = Sampler(0.5, 1.0, 4)
+    out = _answer(chat, sampler, 500, seed_explicit=False)
+    copied, sizes = out.extra["prompt_copy"]["context_copy_rounds"], out.extra["verify_width_counts"]
+    assert copied > 20 and out.rounds - copied > 20 and len(sizes) == 3, (copied, out.rounds, sizes)
     assert _far_off(chat, sampler, monkeypatch) < 4.0
 
 

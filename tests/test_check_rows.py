@@ -150,6 +150,28 @@ def test_a_size_that_costs_several_rows_at_once_is_taken_for_what_lies_behind_it
     assert 0.97 < 2.3 * (prices[8] - prices[4]), "the first word alone would have paid"
 
 
+def test_hard_text_gets_short_drafts_until_words_are_kept_again():
+    chooser = CheckRows(LARGE, Learned())
+    drafts = []
+    for kept in [0] * 8 + [3] * 4 + [7, 0, 1, 7]:
+        drafts.append(chooser.draft(99))
+        row = [0.5] * (drafts[-1] - 1)
+        chooser.observe(chooser.choose(row, row, room=99), kept, words=1 + kept)
+    assert drafts[0] == 8 and drafts[4:8] == [4] * 4  # not at the first bad round, and then it stays
+    assert drafts[8:11] == [4] * 3 and drafts[11:] == [8] * 5  # three short drafts kept whole bring the long one back
+    assert [chooser.draft(room) for room in (1, 4, 5)] == [4, 4, 8]  # what the answer may still write is enough
+    assert [chooser.draft_for(rows) for rows in (2, 4, 8)] == [4, 4, 8]
+    # Two sizes: a draft of one word could never show that more are kept.
+    assert CheckRows({2: 0.9, 4: 1.0}).drafts == (4,) and CheckRows({4: 1.0, 8: 1.3}).drafts == (4, 8)
+
+
+def test_the_size_of_a_draft_hears_of_finished_rounds_only():
+    chooser = CheckRows(LARGE, Learned())
+    for sure in (0.05, 0.99):
+        chooser.choose([sure] * 7, [sure] * 7, room=99)
+        assert chooser.draft(99) == 8
+
+
 def test_a_drafter_that_is_too_sure_is_found_out():
     chooser = CheckRows(LARGE, Learned())
     sure = [0.95] * 7
