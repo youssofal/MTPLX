@@ -21,8 +21,11 @@ class VisionPrompt:
             raise ValueError("Qwen4 vision row count does not match the expanded prompt")
         if self.rope is not None:
             table, slot.rope_delta = self.rope
-            if table is not None and tuple(table.shape) != (3, slot.prompt_len):
-                raise ValueError("Qwen4 vision positions do not cover the expanded prompt")
+            if table is not None:
+                # When the server asks once more, text follows the prompt the table was made for. It stands at index + delta.
+                axes, covered = table.shape
+                if axes != 3 or covered > slot.prompt_len or splice.image_pad_token_id in slot.prompt_ids[covered:]:
+                    raise ValueError("Qwen4 vision positions do not cover the expanded prompt")
 
     def scope(self):
         return vision_rope(*self.rope) if self.rope is not None else nullcontext()

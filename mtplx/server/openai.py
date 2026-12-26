@@ -12409,7 +12409,7 @@ def _looks_like_tool_control_payload_only(text: str) -> bool:
     ).strip()
     if not visible:
         return True
-    if not re.search(r"[A-Za-z]", visible):
+    if not any(map(str.isalpha, visible)):  # of any script: an answer in Chinese or Russian is one
         return True
     if "\n" not in visible and not re.search(r"\s", visible) and len(visible) <= 160:
         return True
