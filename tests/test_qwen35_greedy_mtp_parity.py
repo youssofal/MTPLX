@@ -380,6 +380,8 @@ def test_compile_keys_separate_row_stable_verify_routes() -> None:
     for family, most in (("dense", 8), ("routed", 4), ("flash", 4)):
         for tensor_units in (False, True):
             assert max(copied_rounds.ladder(family, 4, tensor_units=tensor_units, greedy=True)) <= most
+    # Above temperature 0: 128 rows of one word's experts each took 570 ms and more on the 35B-A3B, an ordinary check 24.
+    assert max(copied_rounds.ladder("routed", 4, tensor_units=True)) == 32
 
 
 class _MiniKVCache:
