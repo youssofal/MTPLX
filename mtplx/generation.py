@@ -25031,10 +25031,12 @@ def generate_mtpk(
     _batched_greedy_accept_enabled = _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
     _v3_verifier_env_enabled = _env_truthy("MTPLX_V3_VERIFIER")
     # Decided on the GPU by the request's whole law (kernels/sampler_law.py): every round of Nano's, and on
-    # the other models those of a request with a penalty, a bias or min-p. A grammar's mask and a guard's
-    # steering are in the rows already.
+    # the other models those of a request with a penalty, a bias, min-p or a grammar. The grammar's mask and
+    # a guard's steering are in the rows already.
     _law_decides = (
-        (_nemochonk_verify or _penalties_active) and not online_correction_cache and not _QWEN4_BLOCK_VERIFY
+        (_nemochonk_verify or _penalties_active or constraint is not None)
+        and not online_correction_cache
+        and not _QWEN4_BLOCK_VERIFY
     )
     _law = sampler_law.laws([sampler]) if _law_decides else None
     _told = sampler_law.Shape(sampler, prompt_ids, int(logits.shape[-1])) if _law_decides else None
@@ -28837,7 +28839,9 @@ def generate_mtpk(
                     if _nc_corr is not None:
                         if _need_draft_events and _nc_di < len(event["drafts"]):
                             event["drafts"][_nc_di]["correction"] = int(_nc_corr)
-                        rejection_correction = int(_nc_corr)
+                        # Where the grammar has ended, nothing may follow.
+                        if constraint is None or constraint.validate_prefix([*_nc_drafts[:_nc_di], _nc_corr]) == _nc_di + 1:
+                            rejection_correction = int(_nc_corr)
                     break
             if _nc_nacc == len(_nc_drafts) and _nc_bonus is not None:
                 _v3_mtp_bonus = int(_nc_bonus)
