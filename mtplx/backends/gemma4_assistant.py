@@ -2523,8 +2523,11 @@ def gemma4_exact_speculative_round(
     allow_unverified: bool = False,
     draft_block_size: int | None = None,
     draft_sampler: SamplerConfig | None = None,
+    copied: Sequence[int] = (),
 ) -> Gemma4ExactRoundResult:
     """Run one B=1 exact Gemma assistant-backed speculative round.
+
+    ``copied`` words (mtplx/copied_rounds.py) are checked in place of the assistant's.
 
     Gemma uses target-sampled prefix verification: the target samples one token
     from every verifier row, assistant drafts are accepted while they match that
@@ -2538,7 +2541,7 @@ def gemma4_exact_speculative_round(
     distribution_mode = _target_distribution_mode(runtime.config.target_distribution_mode)
     proposal_sampler = draft_sampler or sampler
     draft_started = time.perf_counter()
-    draft_block = runtime.propose_block(
+    drafts = tuple(int(token) for token in copied) or runtime.propose_block(
         last_token_id=primary_token_id,
         hidden=hidden,
         shared_kv_states=shared_kv_states,
@@ -2546,13 +2549,14 @@ def gemma4_exact_speculative_round(
         sampler=proposal_sampler,
         rng=rng,
         draft_block_size=draft_block_size,
-    )
+    ).token_ids
     draft_time_s = time.perf_counter() - draft_started
     verify_started = time.perf_counter()
-    lazy_target_sampling = float(getattr(sampler, "temperature", 0.0) or 0.0) > 0.0
+    # A round of drafts often ends early, so its rows are read one by one. Most of a copy stands: one read for all.
+    lazy_target_sampling = not copied and float(getattr(sampler, "temperature", 0.0) or 0.0) > 0.0
     verify = runtime.verify_block(
         primary_token_id=primary_token_id,
-        draft_token_ids=draft_block.token_ids,
+        draft_token_ids=drafts,
         cache=cache,
         compute_logits=not lazy_target_sampling,
     )
@@ -2573,7 +2577,7 @@ def gemma4_exact_speculative_round(
         "sampling_strategy": (
             "row_lazy_logits" if lazy_target_sampling else "all_rows_logits"
         ),
-        "target_sample_rows": int(len(draft_block.steps) + 1),
+        "target_sample_rows": len(drafts) + 1,
         "top_k": int(getattr(sampler, "top_k", 0) or 0),
         "batch_size": 1,
         "oracle_window_size": _gemma4_target_distribution_window_size(),
@@ -2581,7 +2585,7 @@ def gemma4_exact_speculative_round(
 
     target_sample_started = time.perf_counter()
     if lazy_target_sampling:
-        for depth in range(len(draft_block.steps) + 1):
+        for depth in range(len(drafts) + 1):
             row_logits = runtime.target.logits_from_hidden(
                 verify.output.hidden[:, depth : depth + 1, :]
             )
@@ -2589,31 +2593,29 @@ def gemma4_exact_speculative_round(
             mx.eval(target_token_arr)
             row_distribution_evals += 1
             target_token = int(target_token_arr.reshape(-1).tolist()[0])
-            if depth < len(draft_block.steps):
-                step = draft_block.steps[depth]
-                if int(step.token_id) == target_token:
-                    accepted.append(step.token_id)
+            if depth < len(drafts):
+                if drafts[depth] == target_token:
+                    accepted.append(target_token)
                     continue
                 correction = target_token
                 break
             bonus = target_token
     else:
         target_token_arr = _sample_token_ids_from_logits_mlx(
-            verify.output.logits[:, : len(draft_block.steps) + 1, :],
+            verify.output.logits[:, : len(drafts) + 1, :],
             sampler,
         )
         mx.eval(target_token_arr)
         target_tokens = [int(token) for token in target_token_arr.reshape(-1).tolist()]
         row_distribution_evals = len(target_tokens)
-        for depth, step in enumerate(draft_block.steps):
-            target_token = int(target_tokens[depth])
-            if int(step.token_id) == target_token:
-                accepted.append(step.token_id)
+        for draft, target_token in zip(drafts, target_tokens):
+            if draft == target_token:
+                accepted.append(target_token)
                 continue
             correction = target_token
             break
         if correction is None:
-            bonus = int(target_tokens[len(draft_block.steps)])
+            bonus = target_tokens[len(drafts)]
     target_distribution_time_s = time.perf_counter() - target_sample_started
     target_distribution_metadata["materialized_rows"] = int(row_distribution_evals)
     target_distribution_metadata["materialized_windows"] = 1 if row_distribution_evals else 0
@@ -4032,11 +4034,13 @@ def generate_gemma4_assistant(
     first_token_logprobs_top_k: int | None = None,
     abort_check: Any | None = None,
     vision_splice: Any | None = None,
+    seed_explicit: bool = True,
 ):
     """Generate with the external Gemma assistant using target-prefix exactness."""
 
     _ensure_thread_streams()
     mx = _require_mlx_core()
+    from mtplx import copied_rounds, copied_text, nax_detect
     from mtplx.generation import (
         GenerationFinalState,
         GenerationOutput,
@@ -4179,6 +4183,20 @@ def generate_gemma4_assistant(
         token_callback=token_callback,
     )
 
+    # Text the answer repeats, from its chat or from itself, is checked in place of the assistant's drafts.
+    copies = None
+    if copied_text.enabled():
+        greedy = float(getattr(sampler, "temperature", 0.0) or 0.0) <= 0.0
+        copies = copied_rounds.rounds(
+            runtime,
+            prompt_ids,
+            copied_rounds.ladder(
+                "gemma", block_size, hidden=int(hidden.shape[-1]), tensor_units=nax_detect.nax_available(), greedy=greedy
+            ),
+            mode="greedy" if greedy else "",
+            clock=None if seed_explicit or greedy else time.perf_counter,
+        )
+
     decode_started = time.perf_counter()
     while len(tokens) < int(max_tokens):
         primary = int(primary)
@@ -4207,8 +4225,10 @@ def generate_gemma4_assistant(
             break
 
         remaining = int(max_tokens) - len(tokens) + 1
-        round_block_size = max(min_block_size, min(current_block_size, remaining))
-        draft_block_sizes_used.append(int(round_block_size))
+        copied = copies.next(tokens, int(max_tokens) - len(tokens), verify_calls) if copies is not None else ()
+        round_block_size = max(min_block_size, min(current_block_size, remaining)) if not copied else 1
+        if not copied:
+            draft_block_sizes_used.append(int(round_block_size))
         round_bucket = (max(0, len(tokens) - 1) // 100) * 100
         round_started = time.perf_counter()
         result = gemma4_exact_speculative_round(
@@ -4222,6 +4242,7 @@ def generate_gemma4_assistant(
             draft_sampler=proposal_sampler,
             rng=rng,
             draft_block_size=round_block_size,
+            copied=copied,
         )
         verify_calls += 1
         drafted_tokens += round_block_size - 1
@@ -4271,10 +4292,11 @@ def generate_gemma4_assistant(
             token = int(token)
             tokens.append(token)
             emitted_accepted += 1
-            accepted_drafts += 1
-            if depth < len(accepted_by_depth):
-                accepted_by_depth[depth] += 1
-            events.append({"step": len(tokens) - 1, "token": token, "source": "assistant"})
+            if not copied:
+                accepted_drafts += 1
+                if depth < len(accepted_by_depth):
+                    accepted_by_depth[depth] += 1
+            events.append({"step": len(tokens) - 1, "token": token, "source": "copied" if copied else "assistant"})
             wire.emit()
             repetition_result = _trim_repeated_suffix(
                 tokens, repetition_config, repetition_long_cycle
@@ -4322,7 +4344,7 @@ def generate_gemma4_assistant(
         )
         bucket["verify_calls"] = int(bucket["verify_calls"]) + 1
         bucket["drafted"] = int(bucket["drafted"]) + max(0, int(round_block_size) - 1)
-        bucket["accepted"] = int(bucket["accepted"]) + int(result.accepted_count)
+        bucket["accepted"] = int(bucket["accepted"]) + (0 if copied else int(result.accepted_count))
         bucket["target_distribution_time_s"] = float(
             bucket["target_distribution_time_s"]
         ) + float((result.metadata.get("timing_s") or {}).get("target_distribution") or 0.0)
@@ -4341,7 +4363,7 @@ def generate_gemma4_assistant(
                     continue
         if result.next_primary_token_id is None:
             break
-        if adaptive_draft:
+        if adaptive_draft and not copied:
             if result.corrected_token_id is None:
                 current_block_size = min(max_block_size, int(current_block_size) + 2)
             else:
@@ -4356,6 +4378,8 @@ def generate_gemma4_assistant(
         pending_primary_needs_commit = False
 
     wire.flush()
+    if copies is not None:
+        copies.finish(tokens, verify_calls)
     final_state = None
     finish_reason = "stop" if any(token in stop_ids for token in tokens) else "length"
     if capture_final_state and pending_primary_needs_commit and tokens:
@@ -4422,6 +4446,8 @@ def generate_gemma4_assistant(
         verify_calls=int(verify_calls),
         correction_tokens=int(correction_tokens),
         bonus_tokens=int(bonus_tokens),
+        context_copy_active=copies is not None,
+        **(copies.figures() if copies is not None else {}),
         speculative_depth=int(block_size - 1),
         requested_speculative_depth=int(
             requested_speculative_depth
@@ -4513,6 +4539,7 @@ def generate_gemma4_assistant(
             prompt_boundary_logits=prompt_state.logits,
             prompt_boundary_hidden=prompt_state.hidden,
             prompt_boundary_extra_state=prompt_boundary_extra_state,
+            copied_index=copies.index() if copies is not None else None,
         )
     return GenerationOutput(
         tokens=tokens,

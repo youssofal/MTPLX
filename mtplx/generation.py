@@ -21959,6 +21959,7 @@ def generate_mtpk(
             first_token_logprobs_top_k=first_token_logprobs_top_k,
             abort_check=abort_check,
             vision_splice=vision_splice,
+            seed_explicit=seed_explicit,
         )
         _g4_executed = (
             "ar"
