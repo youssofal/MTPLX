@@ -6,10 +6,11 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import mlx.core as mx
 import pytest
 
 from mtplx import generation
-from mtplx.block_draft import FastBlockDrafterRuntime, TargetHead, generate_block_draft
+from mtplx.block_draft import FastBlockDrafterRuntime, TargetHead, generate_block_draft, serve_loop
 from mtplx.block_draft.chain import Sampler
 from mtplx.engine import runtime as engine
 from test_block_draft_serve import VOCAB, _build_widened_qwen4_runtime, _make_drafter
@@ -34,6 +35,15 @@ def runtimes(tmp_path, monkeypatch):
     return rt, FastBlockDrafterRuntime(drafter, TargetHead(rt.model))
 
 
+@pytest.fixture
+def repeating(runtimes):
+    """The same model, its next word decided more by the last one: it comes back to what it wrote, and not always to all of it."""
+    words = runtimes[0].model.model.embed_tokens
+    words.weight = words.weight * 3
+    mx.eval(words.weight)
+    return runtimes
+
+
 def _answer(rt, drafter_rt, sampler, words=160, seed=0, **more):
     return generate_block_draft(
         rt, [*PASSAGE, *PASSAGE, 9, *PASSAGE[:12]], drafter_rt=drafter_rt, sampler=sampler, max_tokens=words, seed=seed,
@@ -41,8 +51,8 @@ def _answer(rt, drafter_rt, sampler, words=160, seed=0, **more):
     )
 
 
-def test_at_temperature_zero_copying_changes_no_word(runtimes, monkeypatch):
-    rt, drafter_rt = runtimes
+def test_at_temperature_zero_copying_changes_no_word(repeating, monkeypatch):
+    rt, drafter_rt = repeating
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
     plain = _answer(rt, drafter_rt, GREEDY)
     assert plain.extra["prompt_copy"] == {"context_copy_disabled_reason": "disabled"}
@@ -50,23 +60,101 @@ def test_at_temperature_zero_copying_changes_no_word(runtimes, monkeypatch):
     copied = _answer(rt, drafter_rt, GREEDY)
     seen = copied.extra["prompt_copy"]
     assert copied.tokens == plain.tokens
-    # A model without training soon repeats itself, so there is plenty to copy.
     assert seen["context_copy_rounds"] > 3 and seen["context_copy_accepted_tokens"] > 20, seen
+    assert seen["context_copy_accepted_tokens"] < seen["context_copy_drafted_tokens"], "no copy ever broke"
     assert sum(seen["context_copy_verify_rows"].values()) == seen["context_copy_rounds"]
-    assert set(map(int, seen["context_copy_verify_rows"])) <= {4, 8}
+    # The rows of the ordinary rounds: with other rows a close call may fall the other way on a real model.
+    assert set(seen["context_copy_verify_rows"]) == {"8"} == set(map(str, copied.extra["verify_width_counts"]))
     assert copied.rounds < plain.rounds
 
 
-def test_a_chosen_seed_gives_the_same_answer_again(runtimes):
-    rt, drafter_rt = runtimes
+def test_at_temperature_zero_no_clock_decides(repeating, monkeypatch):
+    """The same words in the same rounds, however busy the Mac is and whatever the answer before has cost."""
+    import random
+    import time
+
+    rt, drafter_rt = repeating
+    first = _answer(rt, drafter_rt, GREEDY)
+    rt._mtplx_copy_costs = {"class_a_greedy": {0: 10.0, 4: 1.0, 8: 500.0}}
+    after_a_slow_answer = _answer(rt, drafter_rt, GREEDY)
+    rng, real, late = random.Random(3), time.perf_counter, [0.0]
+
+    def busy():
+        late[0] += rng.random() * 0.02
+        return real() + late[0]
+
+    monkeypatch.setattr(time, "perf_counter", busy)
+    on_a_busy_mac = _answer(rt, drafter_rt, GREEDY)
+    for other in (after_a_slow_answer, on_a_busy_mac):
+        assert (other.tokens, other.rounds) == (first.tokens, first.rounds)
+        assert other.extra["prompt_copy"]["context_copy_rounds"] == first.extra["prompt_copy"]["context_copy_rounds"]
+
+
+def test_a_chosen_seed_gives_the_same_answer_again(repeating, monkeypatch):
+    monkeypatch.setenv("MTPLX_BLOCK_DRAFT_WIDTH", "8")  # the drafter's own rounds choose their rows by the clock
+    rt, drafter_rt = repeating
     sampler = Sampler(temperature=0.7, top_p=0.95, top_k=4)
     first, second = (_answer(rt, drafter_rt, sampler, seed=7, seed_explicit=True) for _ in range(2))
     assert first.tokens == second.tokens
     assert first.extra["prompt_copy"]["context_copy_probes"] == second.extra["prompt_copy"]["context_copy_probes"]
 
 
-def test_an_answer_may_end_inside_a_copied_stretch(runtimes):
-    rt, drafter_rt = runtimes
+def test_an_answer_may_end_inside_a_copied_stretch(repeating):
+    rt, drafter_rt = repeating
     whole = _answer(rt, drafter_rt, GREEDY)
     for words in range(90, 107):
         assert _answer(rt, drafter_rt, GREEDY, words=words).tokens == whole.tokens[:words]
+
+
+class _Ordered:
+    """A lane that copies on command: at the first look with room, a draft of ``rows`` whose word ``right`` is wrong."""
+
+    def __init__(self, chat, answer, rows, right):
+        self.words, self.answer, self.rows, self.right, self.kept = list(chat), answer, rows, right, None
+        self.chat_length = len(chat)
+
+    def __len__(self):
+        return len(self.words)
+
+    def wrote(self, words):
+        self.words += words
+
+    def propose(self, room):
+        at = len(self.words) - self.chat_length
+        if self.kept is not None or at < 6 or room < self.rows:
+            return None
+        self.at, words = at, self.answer[at : at + self.rows - 1]
+        if self.right < len(words):
+            words[self.right] = (words[self.right] + 1) % VOCAB
+        return engine.native_module().CopyDraft(words, VOCAB)
+
+    def result(self, rows, kept, ms):
+        self.kept = (rows, kept)
+
+    def ordinary(self, words, ms):
+        pass
+
+    def chat(self):
+        return None
+
+    def stats(self):
+        return engine.native_module().CopyLane((4, 8)).stats()
+
+
+@pytest.mark.parametrize("sampler", [GREEDY, Sampler(temperature=1.0, top_p=1e-9, top_k=4)], ids=["greedy", "sampled, one word"])
+def test_a_copy_may_break_at_any_place(runtimes, monkeypatch, sampler):
+    """The words that follow show the state: this model is random, and a wrong one sends it elsewhere at once."""
+    rt, drafter_rt = runtimes
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    known = _answer(rt, drafter_rt, sampler, words=60).tokens
+    for rows in (4, 8):
+        for right in range(rows):
+            made = []
+
+            def lane(rt, adapter, chat, widths, **more):
+                made.append(_Ordered(chat, known, rows, right))
+                return made[-1], None
+
+            monkeypatch.setattr(serve_loop, "_copy_lane", lane)
+            assert _answer(rt, drafter_rt, sampler, words=60).tokens == known, (rows, right)
+            assert made[0].kept == (rows, right), (rows, right, made[0].kept)
