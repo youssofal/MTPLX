@@ -2068,7 +2068,9 @@ class V3SchedulerStats:
         }
 
 
-_DEFAULT_MAX_FINISHED_RETAINED = 4096
+# A finished request can be asked for by its id until its answer is on its way. It keeps its whole prompt, 2.6 MB at
+# 60,000 tokens, and a client's agents send such a prompt with every turn: 4,096 of them were 11 GB.
+_DEFAULT_MAX_FINISHED_RETAINED = 64
 
 
 # A cancel drops these from the caller's thread while the owner may be in the middle of a round

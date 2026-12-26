@@ -23,9 +23,8 @@ from .state import (
 
 # Upper bound on how many finished RequestState objects the scheduler keeps
 # around for deduplication. The monotonic ``finished_total`` counter tracks the
-# true count, so a long-running server does not accumulate every finished
-# request forever.
-_DEFAULT_MAX_FINISHED_RETAINED = 4096
+# true count. Each keeps its whole prompt (``v3_scheduler``).
+_DEFAULT_MAX_FINISHED_RETAINED = 64
 
 
 @dataclass(frozen=True)
