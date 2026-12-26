@@ -577,6 +577,13 @@ def test_synthetic_layer_timing_wy_and_fwht32_faster() -> None:
         mx.eval(*[fn() for _ in range(reps)])
         return (time.perf_counter() - t0) * 1000.0 / reps
 
-    old_fwht = _batch_ms(lambda: fwht_block(h, 32, si, sign_mode="pre"))
-    new_fwht = _batch_ms(lambda: pmt._rotate_lut4_input(h, signs=si, hadamard_block=32, sign_mode="pre"))
+    # In turns, and each side's best: anything else on the GPU only ever makes one of them slower.
+    turns = [
+        (
+            _batch_ms(lambda: fwht_block(h, 32, si, sign_mode="pre")),
+            _batch_ms(lambda: pmt._rotate_lut4_input(h, signs=si, hadamard_block=32, sign_mode="pre")),
+        )
+        for _ in range(5)
+    ]
+    old_fwht, new_fwht = (min(side) for side in zip(*turns))
     assert new_fwht < old_fwht, f"new_fwht={new_fwht:.3f}ms not faster than old={old_fwht:.3f}ms"
