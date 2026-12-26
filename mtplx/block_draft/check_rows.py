@@ -31,8 +31,8 @@ BINS = 10
 KEEP, GUESS = 0.995, 6.0
 #: Rounds an answer's own pace remembers, and how many rounds the pace of all answers is worth at its start.
 PACE_KEEP, PACE_GUESS = 0.98, 10.0
-#: Words a round of four rows brings, before anybody has written, and the chance of a drafted word that comes to that.
-FIRST_PACE, FIRST_CHANCE = 2.3, 0.64
+#: Words a round of four rows brings, before anybody has written.
+FIRST_PACE = 2.3
 #: Rounds the measured price of a size remembers, and how many of them the first guess is worth.
 PRICE_KEEP, PRICE_GUESS = 0.99, 40.0
 #: A measured price stays this near to the first guess: a busy Mac makes single rounds slow for its own reasons.
@@ -56,12 +56,6 @@ class _Stood:
 
     def chance(self, key: object, guess: float) -> float:
         stood, seen = self.counts.get(key, (0.0, 0.0))
-        return (stood + GUESS * guess) / (seen + GUESS)
-
-    def mean(self, place: int, guess: float) -> float:
-        """The same for a ``place`` in the block, however sure its words were."""
-
-        stood, seen = (sum(count[i] for key, count in self.counts.items() if key[0] == place) for i in (0, 1))
         return (stood + GUESS * guess) / (seen + GUESS)
 
     def add(self, key: object, stood: bool) -> None:
@@ -107,38 +101,21 @@ class CheckRows:
         self._kept = 2 * MANY  # drafted words the last rounds kept
         self._round: list[tuple[int, int, int]] = []
 
-    def only(self, proved: Sequence[int], drafted: int) -> None:
-        """Take the ``proved`` sizes, whose check the engine has recorded for this much memory, and those of a whole draft.
+    def only(self, proved: Sequence[int]) -> None:
+        """Take the sizes whose check the engine has recorded for this much memory (``proved``), and those a draft may have.
 
-        Recording one takes a few slow rounds, and every pair of sizes has a check of its own. Where a chat has grown
-        into memory the idle server has not got to yet, it records one alone, of what is ``drafted`` at most. From then on
-        four rows and eight are both open, whatever is still missing between them. With the proved ones only, a check of eight
-        rows shut the way back until "four behind eight" was recorded too, which then never happened: a plain answer behind
-        one with code checked eight rows to its end and was 20% slower. A size whose check cannot be recorded, or that the
-        engine turns down each time, is left out after sixteen rounds, while another one is left.
+        Every pair of sizes has a check of its own, and recording one takes a few slow rounds. Where a chat has grown into
+        memory the idle server has not got to yet, its answer records the checks of whole drafts, the shorter and the longer
+        one, and leaves smaller ones to the idle server. An agent that makes no pause may stay there for thousands of words:
+        with one size for sure and unsure words alike it would write a tenth less.
+
+        A size whose check cannot be recorded, or that the engine turns down each time, is left out after sixteen rounds,
+        while another one is left. Where the engine takes none, or is off, all of them stay: outside it the liked size is
+        the right one too.
         """
 
-        if proved:
-            fit = tuple(n for n in self.sizes if n in proved or n in self.drafts)
-            self.open = tuple(n for n in fit if self._outside.get(n, 0) < PATIENCE) or fit
-        elif len(self.open) > 1:
-            self.open = (self._alone(drafted),)
-
-    def _alone(self, drafted: int) -> int:
-        """The size that brings most for its time as the only one, by the rounds that are over.
-
-        Ordinary text keeps one or two drafted words a round. There a check of eight rows takes a quarter to a third
-        longer than one of four and brings hardly a word more. Where most words stand, as in code, it is the better one.
-        """
-
-        with self.learned.lock:
-            first, later = (self.learned.before.mean(place, FIRST_CHANCE) for place in (0, 1))
-            price = self._price()
-
-        def pace(rows: int) -> float:
-            return (1.0 + first * sum(later**k for k in range(rows - 1))) / price[rows]
-
-        return max((n for n in self.drafts if n <= drafted), key=pace, default=drafted)
+        fit = tuple(n for n in self.sizes if n in proved or n in self.drafts)
+        self.open = tuple(n for n in fit if self._outside.get(n, 0) < PATIENCE) or fit
 
     def draft(self, room: int) -> int:
         """Rows of the next draft, from the rounds that are over.

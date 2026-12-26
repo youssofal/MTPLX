@@ -10481,7 +10481,7 @@ def generate_block_draft(
                         if row_rule is not None and copied is None:
                             if planned is None and learns and not draft_sampler.greedy:
                                 # (A chosen seed keeps to sizes every start proves: what is recorded is a question of time.)
-                                row_rule.only(adapter.proved_checks(row_rule.sizes, int(gpu_cand_ids_mx.shape[1])), len(block))
+                                row_rule.only(adapter.proved_checks(row_rule.sizes, int(gpu_cand_ids_mx.shape[1])))
                             rows = planned or row_rule.choose(*np.asarray(sure_mx).T.tolist(), room=max_tokens - len(tokens))
                             active_drafts = active_drafts[: rows - 1]
                             if draft_sampler.greedy:
