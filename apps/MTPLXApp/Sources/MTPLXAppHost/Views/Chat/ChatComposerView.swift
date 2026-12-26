@@ -195,8 +195,16 @@ struct ChatComposerView: View {
         .accessibilityValue(isOn ? "on" : "off")
     }
 
+    /// The second click of a double click belongs to the first: on Send it
+    /// would stop the answer that was just asked for.
+    static func isSecondClick(_ event: NSEvent?) -> Bool {
+        guard let event, event.type == .leftMouseUp || event.type == .leftMouseDown else { return false }
+        return event.clickCount > 1
+    }
+
     private var sendOrStopButton: some View {
         Button {
+            guard !Self.isSecondClick(NSApp.currentEvent) else { return }
             if viewModel.isStreaming {
                 Task { await viewModel.cancel() }
             } else {

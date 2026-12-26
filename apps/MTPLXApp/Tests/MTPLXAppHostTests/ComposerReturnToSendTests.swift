@@ -111,4 +111,24 @@ final class ComposerReturnToSendTests: XCTestCase {
         XCTAssertFalse(scrollView.hasVerticalScroller)
     }
 
+    /// Send turns into Stop at once: the second click of a double click
+    /// landed on it and ended the answer. A key press has no click count.
+    @MainActor
+    func testTheSecondClickOfADoubleClickIsNoPressOfItsOwn() throws {
+        func click(_ count: Int) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, eventNumber: 0, clickCount: count, pressure: 0
+            ))
+        }
+        let space = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49
+        ))
+        XCTAssertTrue(ChatComposerView.isSecondClick(try click(2)))
+        XCTAssertTrue(ChatComposerView.isSecondClick(try click(3)))
+        XCTAssertFalse(ChatComposerView.isSecondClick(try click(1)))
+        XCTAssertFalse(ChatComposerView.isSecondClick(space))
+        XCTAssertFalse(ChatComposerView.isSecondClick(nil))
+    }
 }
