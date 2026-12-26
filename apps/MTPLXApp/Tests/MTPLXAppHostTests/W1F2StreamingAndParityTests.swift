@@ -352,6 +352,29 @@ final class W1F2StreamingAndParityTests: XCTestCase {
         XCTAssertEqual(host.surface.textStorage.string, "thinking harder")
     }
 
+    /// It read "light p / referentially" and "tides pa / rtially" on 26 December.
+    @MainActor
+    func testTheReasoningBoxBreaksLinesBetweenWords() throws {
+        let store = StreamingDocumentStore(mode: .tailOnly)
+        let (host, coordinator) = makeViewport(store: store)
+        defer { withExtendedLifetime(coordinator) {} }
+        store.append(String(repeating: "Water scatters light preferentially while tides partially cancel. ", count: 12))
+        host.surface.layout()
+
+        let storage = host.surface.textStorage
+        let text = storage.string as NSString
+        let layout = try XCTUnwrap(storage.layoutManagers.first)
+        layout.ensureLayout(forCharacterRange: NSRange(location: 0, length: text.length))
+        var lineEnds: [Int] = []
+        layout.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)) { _, _, _, glyphs, _ in
+            lineEnds.append(NSMaxRange(layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)))
+        }
+        XCTAssertGreaterThan(lineEnds.count, 8)
+        for end in lineEnds.dropLast() {
+            XCTAssertEqual(text.substring(with: NSRange(location: end - 1, length: 1)), " ", "a line ends inside a word")
+        }
+    }
+
     @MainActor
     func testTheReasoningBoxHoldsABoundedTailOfALongTrace() {
         let store = StreamingDocumentStore(mode: .tailOnly)

@@ -81,7 +81,7 @@ final class LiveTailTextSurface: NSView {
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         updateBackingScale()
         textContainer.lineFragmentPadding = 0
-        textContainer.lineBreakMode = .byCharWrapping
+        textContainer.lineBreakMode = .byWordWrapping
         textContainer.widthTracksTextView = false
         textContainer.heightTracksTextView = false
         layoutManager.allowsNonContiguousLayout = true
