@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from mtplx import rehearsal
@@ -100,12 +101,14 @@ def test_no_round_of_a_group_leaves_the_engine_and_the_words_stay_the_same(monke
     state = _state(rt, chats=4, window=4096)
     assert group_rehearsal.run(state, lambda: False, lambda _state: 1 << 40) is True
 
-    # Chats of different lengths that end one after the other: groups of four, three and two, then one alone.
+    # Chats of different lengths that end one after the other: groups of four, three and two, then one alone. Words the
+    # small model knows: a number beyond its table reads whatever memory lies behind it.
+    vocab = int(cfg["text_config"]["vocab_size"])
     law = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0)
-    words = cfg["vocab_size"]  # the model has so few: a number behind them reads memory that belongs to something else
     asked = [
         batch.InklingBatchRequest(
-            str(i), tuple(1 + n % (words - 1) for n in range(39 + 130 * i)), 12 + 9 * i, law, seed=5 + i, stop_token_ids=frozenset())
+            str(i), tuple(np.random.default_rng(i).integers(1, vocab, 39 + 130 * i).tolist()), 12 + 9 * i, law, seed=5 + i,
+            stop_token_ids=frozenset())
         for i in range(4)
     ]
     answers = batch.generate_batch(rt, asked)
