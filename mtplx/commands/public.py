@@ -208,15 +208,18 @@ QUICKSTART_TARGETS = {
 AGENT_CLIENT_TARGETS = ("claude-code", "codex", "deepseek-harness")
 HERMES_PROFILE_NAME = "mtplx"
 HERMES_LOCAL_API_KEY = "mtplx-local"
-HERMES_CODING_TOOLSETS = ("terminal", "file", "web", "browser", "messaging")
+# `messaging` went with its send_message tool in Hermes 0.17 (June 2026): every
+# version since warned about it at each start, and 1.x refuses to start with a
+# group it does not know. Messages go out through `hermes send`, in all versions.
+HERMES_CODING_TOOLSETS = ("terminal", "file", "web", "browser")
 HERMES_CODING_TOOLSETS_TEXT = ",".join(HERMES_CODING_TOOLSETS)
-HERMES_CAPABILITY_SUMMARY = "Terminal, file, web, browser, and messaging tools."
+HERMES_CAPABILITY_SUMMARY = "Terminal, file, web, and browser tools."
 HERMES_GATEWAY_STATUS_COMMAND = "env -u HERMES_HOME hermes gateway status"
 HERMES_GATEWAY_TRUTH_HINT = (
     "MTPLX uses a profile-scoped HERMES_HOME for model routing, while Hermes "
     "Gateway runs from the root ~/.hermes LaunchAgent. For live messaging "
     "truth, use `env -u HERMES_HOME hermes gateway status` and "
-    "send_message(action='list')."
+    "`hermes send --list`."
 )
 HERMES_MESSAGING_SETUP_HINT = (
     "Messaging uses Hermes Gateway. Setup is `hermes gateway setup`; choose "
@@ -228,7 +231,8 @@ HERMES_MESSAGING_SETUP_HINT = (
 )
 HERMES_SYSTEM_PROMPT = (
     "You are Hermes inside MTPLX on macOS. You have terminal, file, web, "
-    "browser, and messaging tools. MTPLX owns model routing through the local "
+    "and browser tools; messages go out with `hermes send` in the terminal. "
+    "MTPLX owns model routing through the local "
     "OpenAI-compatible server. Do not send external messages unless the user "
     "explicitly gives both the destination and content. Do not print token, "
     "user id, channel id, webhook URL, API key, or other secret values from "
@@ -16762,7 +16766,8 @@ def _hermes_workspace_path(args: Any) -> str:
     return str(Path.cwd())
 
 
-def _hermes_launch_command(*, model_id: str, source: str = "mtplx-cli") -> str:
+def _hermes_launch_command(*, model_id: str) -> str:
+    # No --source: Hermes 1.x takes its own names only, and `cli` is the default.
     parts = [
         "hermes",
         "-p",
@@ -16773,8 +16778,6 @@ def _hermes_launch_command(*, model_id: str, source: str = "mtplx-cli") -> str:
         "--toolsets",
         HERMES_CODING_TOOLSETS_TEXT,
         "--yolo",
-        "--source",
-        source,
     ]
     return _shell_join(parts)
 

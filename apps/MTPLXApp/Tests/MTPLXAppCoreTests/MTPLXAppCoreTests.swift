@@ -3401,21 +3401,22 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(environment["HERMES_INFERENCE_MODEL"], "mtplx-qwen36-27b-optimized-speed")
         XCTAssertEqual(environment["HERMES_INFERENCE_PROVIDER"], "custom")
         XCTAssertEqual(environment["HERMES_YOLO_MODE"], "1")
-        XCTAssertEqual(environment["HERMES_MTPLX_TOOLSETS"], "terminal,file,web,browser,messaging")
+        XCTAssertEqual(environment["HERMES_MTPLX_TOOLSETS"], "terminal,file,web,browser")
         XCTAssertEqual(environment["HERMES_MTPLX_CAPABILITIES"], HermesIntegration.capabilitySummary)
         XCTAssertEqual(environment["HERMES_MTPLX_MESSAGING_NOTE"], HermesIntegration.messagingSetupHint)
         XCTAssertEqual(environment["HERMES_MTPLX_GATEWAY_STATUS_COMMAND"], HermesIntegration.gatewayStatusCommand)
         XCTAssertEqual(environment["HERMES_MTPLX_GATEWAY_TRUTH_NOTE"], HermesIntegration.gatewayTruthHint)
         XCTAssertEqual(environment["HERMES_MTPLX_MESSAGING_SUMMARY"], "Telegram configured with a home channel.")
         XCTAssertEqual(environment["HERMES_SESSION_PLATFORM"], "mtplx-app")
-        XCTAssertTrue(HermesIntegration.messagingSetupHint.contains("send_message(action='list')"))
+        XCTAssertTrue(HermesIntegration.messagingSetupHint.contains("`hermes send --list`"))
         XCTAssertTrue(HermesIntegration.messagingSetupHint.contains("profile-local Gateway state"))
         XCTAssertTrue(HermesIntegration.messagingSetupHint.contains("mirrors the root Gateway channel directory"))
         XCTAssertTrue(HermesIntegration.messagingSetupHint.contains("distinguish configured credentials"))
         XCTAssertTrue(HermesIntegration.messagingSetupHint.contains("env -u HERMES_HOME hermes gateway status"))
         XCTAssertTrue(HermesIntegration.messagingSetupHint.contains("Never print token"))
         XCTAssertTrue(HermesIntegration.messagingSetupHint.contains("prefer `hermes gateway start`"))
-        XCTAssertTrue(HermesIntegration.systemPrompt.contains("send_message(action='list')"))
+        XCTAssertTrue(HermesIntegration.systemPrompt.contains("`hermes send --list`"))
+        XCTAssertFalse(HermesIntegration.systemPrompt.contains("send_message"), "a tool no Hermes since 0.17 has")
         XCTAssertTrue(HermesIntegration.systemPrompt.contains("never use it by itself to conclude Telegram cannot connect"))
         XCTAssertTrue(HermesIntegration.systemPrompt.contains("mirrors the root Gateway channel directory"))
         XCTAssertTrue(HermesIntegration.systemPrompt.contains("env -u HERMES_HOME hermes gateway status"))
@@ -3428,7 +3429,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(HermesIntegration.systemPrompt.contains("hermes gateway install --system"))
         XCTAssertTrue(HermesIntegration.systemPrompt.contains("not valid UTF-8"))
         XCTAssertTrue(HermesIntegration.systemPrompt.contains("Never print token"))
-        XCTAssertTrue(HermesIntegration.systemPrompt.contains("explicitly name browser and messaging"))
+        XCTAssertTrue(HermesIntegration.systemPrompt.contains("explicitly name browser"))
         XCTAssertEqual(environment["HERMES_WORKSPACE"], workspace.path)
         XCTAssertEqual(environment["TERMINAL_CWD"], workspace.path)
 
@@ -3457,7 +3458,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(configText.contains("  - file"))
         XCTAssertTrue(configText.contains("  - web"))
         XCTAssertTrue(configText.contains("  - browser"))
-        XCTAssertTrue(configText.contains("  - messaging"))
+        XCTAssertFalse(configText.contains("  - messaging"))
         XCTAssertTrue(configText.contains("system_prompt:"))
         XCTAssertTrue(configText.contains("hermes gateway setup"))
         XCTAssertFalse(configText.contains("gateway setup telegram"))
@@ -3470,7 +3471,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(configText.contains("prefer `hermes gateway start`"))
         XCTAssertTrue(configText.contains("hermes gateway install --system"))
         XCTAssertTrue(configText.contains("not valid UTF-8"))
-        XCTAssertTrue(configText.contains("send_message(action="))
+        XCTAssertTrue(configText.contains("hermes send --list"))
         XCTAssertTrue(configText.contains("list"))
         XCTAssertTrue(configText.contains("Never print token"))
         XCTAssertTrue(configText.contains("TELEGRAM_BOT_TOKEN"))
@@ -3482,7 +3483,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(envText.contains("HERMES_INFERENCE_PROVIDER=custom"))
         XCTAssertTrue(envText.contains("HERMES_MTPLX_REASONING=\"auto\""))
         XCTAssertTrue(envText.contains("HERMES_MTPLX_SHOW_REASONING=1"))
-        XCTAssertTrue(envText.contains("HERMES_MTPLX_TOOLSETS=\"terminal,file,web,browser,messaging\""))
+        XCTAssertTrue(envText.contains("HERMES_MTPLX_TOOLSETS=\"terminal,file,web,browser\""))
         XCTAssertTrue(envText.contains("HERMES_MTPLX_MESSAGING_NOTE=\""))
         XCTAssertTrue(envText.contains("HERMES_MTPLX_GATEWAY_STATUS_COMMAND=\"env -u HERMES_HOME hermes gateway status\""))
         XCTAssertTrue(envText.contains("HERMES_MTPLX_GATEWAY_TRUTH_NOTE=\""))
@@ -3493,7 +3494,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(envText.contains("profile-local Gateway state"))
         XCTAssertTrue(envText.contains("mirrors the root Gateway channel directory"))
         XCTAssertTrue(envText.contains("prefer `hermes gateway start`"))
-        XCTAssertTrue(envText.contains("send_message(action="))
+        XCTAssertTrue(envText.contains("hermes send --list"))
         XCTAssertTrue(envText.contains("list"))
         XCTAssertTrue(envText.contains("Never print token"))
         XCTAssertTrue(envText.contains("OPENAI_BASE_URL=\"http://127.0.0.1:8123/v1\""))
@@ -3797,37 +3798,35 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertTrue(command.contains("'hermes' -p 'mtplx' chat"))
         XCTAssertTrue(command.contains("--model 'mtplx-qwen36-27b-optimized-speed'"))
-        XCTAssertTrue(command.contains("--toolsets 'terminal,file,web,browser,messaging'"))
+        // Hermes 1.x refuses to start with a group or a source it does not know.
+        XCTAssertTrue(command.contains("--toolsets 'terminal,file,web,browser' "))
         XCTAssertTrue(command.contains("--yolo"))
-        XCTAssertTrue(command.contains("--source 'mtplx-app'"))
+        XCTAssertTrue(command.contains("--source 'cli'"))
     }
 
-    func testHermesTerminalCleanupOnlyMatchesAppLaunchedChat() throws {
-        XCTAssertTrue(
-            HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/Users/tester/.local/bin/hermes -p mtplx chat --model mtplx-qwen36-27b-optimized-speed --toolsets terminal,file,web,browser,messaging --yolo --source mtplx-app"
-            )
-        )
-        XCTAssertTrue(
-            HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/Users/tester/.hermes/hermes-agent/venv/bin/python3 /Users/tester/.local/bin/hermes -p mtplx chat --model mtplx-qwen36-27b-optimized-speed --toolsets terminal,file,web,browser,messaging --yolo --source mtplx-app"
-            )
-        )
-        XCTAssertFalse(
-            HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/Users/tester/.local/bin/hermes -p personal chat --source cli"
-            )
-        )
-        XCTAssertFalse(
-            HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/Users/tester/.hermes/hermes-agent/venv/bin/python -m hermes_cli.main gateway run --replace"
-            )
-        )
-        XCTAssertFalse(
-            HermesIntegration.isAppLaunchedTerminalAgentCommand(
-                "/bin/zsh -lc ps -axo pid=,command= | awk 'index($0,\"hermes\") && index($0,\" chat\") && index($0,\"-p mtplx\") && index($0,\"--source mtplx-app\") {print}'"
-            )
-        )
+    func testOnlyAHermesChatThisAppOpenedCountsAsOne() {
+        let chat = "-p mtplx chat --model mtplx-qwen36-27b-optimized-speed --toolsets terminal,file,web,browser --yolo"
+        let hermes = "/Users/tester/.local/bin/hermes"
+        let python = "/Users/tester/.hermes/hermes-agent/venv/bin/python3"
+        // As `ps` shows Hermes 1.1: the whole start script, its line ends as \012.
+        let startScript = #"/Users/tester/.hermes/tools/python-3.14.9/bin/python3 -I -c import os, re, sys\012from hermes_cli.main import main\012sys.exit(main())\012"#
+        for opened in [
+            "\(hermes) \(chat) --source cli",
+            "\(python) \(hermes) \(chat) --source cli",
+            "\(startScript) \(chat) --source cli",
+            "\(python) \(hermes) \(chat) --source mtplx-app",  // by MTPLX 3.1
+        ] {
+            XCTAssertTrue(HermesIntegration.isAppLaunchedTerminalAgentCommand(opened), opened)
+        }
+        for other in [
+            "\(hermes) \(chat)",  // `mtplx start hermes`
+            "\(hermes) -p personal chat --source cli",
+            "\(python) -m hermes_cli.main --profile default gateway run --quiet",
+            #"/bin/zsh -lc ps -axo pid=,command= | grep "hermes -p mtplx chat --yolo --source cli""#,
+            "",
+        ] {
+            XCTAssertFalse(HermesIntegration.isAppLaunchedTerminalAgentCommand(other), other)
+        }
     }
 
     /// The KV cache width reaches the daemon as `--kv-quant`, the flag

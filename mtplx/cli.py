@@ -436,7 +436,7 @@ Aliases:
   `terminal`            -> terminal chat (same as `cli`)
   `pi`                  -> Pi coding-agent connection
   `opencode`, `oc`      -> OpenCode Desktop coding-agent connection
-  `hermes`              -> Hermes Agent with terminal/file/web/browser/messaging tools
+  `hermes`              -> Hermes Agent with terminal/file/web/browser tools
 {v3_text(_V3_START_ALIASES)}  `dashboard`, `live`   -> live engine dashboard
   (hyphenated forms like `open-webui`, `open-code`, `hermes-agent` also work)
 """

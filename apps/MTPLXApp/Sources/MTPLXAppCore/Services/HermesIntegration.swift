@@ -625,13 +625,17 @@ public struct HermesIntegration: Sendable {
     public static let profileName = "mtplx"
     public static let localAPIKey = PiIntegration.localAPIKey
     public static let nativeDashboardSupported = false
-    public static let codingToolsetNames = ["terminal", "file", "web", "browser", "messaging"]
+    /// SYNC PAIR: public.HERMES_CODING_TOOLSETS. `messaging` went with its
+    /// send_message tool in Hermes 0.17 (June 2026): every version since
+    /// warned about it at each start, and 1.x refuses to start with a group it
+    /// does not know. Messages go out through `hermes send`, in all versions.
+    public static let codingToolsetNames = ["terminal", "file", "web", "browser"]
     public static let codingToolsets = codingToolsetNames.joined(separator: ",")
-    public static let capabilitySummary = "Terminal, file, web, browser, and messaging tools."
+    public static let capabilitySummary = "Terminal, file, web, and browser tools."
     public static let gatewayStatusCommand = "env -u HERMES_HOME hermes gateway status"
-    public static let gatewayTruthHint = "MTPLX uses a profile-scoped HERMES_HOME for model routing, while Hermes Gateway runs from the root ~/.hermes LaunchAgent. Plain `hermes status` can therefore report profile-local Gateway state as not loaded even when Telegram is connected. MTPLX mirrors the root Gateway channel directory into the profile before launch, so send_message(action='list') should show the same discovered targets. For live messaging truth, use `env -u HERMES_HOME hermes gateway status` and then send_message(action='list')."
-    public static let messagingSetupHint = "Messaging uses Hermes Gateway. Telegram setup is the interactive `hermes gateway setup` flow: choose Telegram, provide TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, and optionally TELEGRAM_HOME_CHANNEL. \(gatewayTruthHint) If the service definition is stale run `hermes gateway start`. Use send_message(action='list') before sending when the destination is unclear. If send_message lists no targets, distinguish configured credentials from connected or discovered targets before saying Telegram is unconfigured. On MTPLXApp for macOS, do not recommend sudo/systemd/system-service setup, and prefer `hermes gateway start` over `hermes gateway install` for this app-owned repair path. Never print token, user id, or channel id values from `.env`; say only configured, missing, connected, not connected, or needs repair unless the user explicitly asks for a redacted diagnostic."
-    public static let systemPrompt = "You are Hermes inside MTPLXApp on macOS. You have terminal, file, web, browser, and messaging tools, including the messaging send_message tool when Hermes Gateway is running. Telegram setup uses the interactive `hermes gateway setup` command where the user chooses Telegram; Telegram configuration lives in TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, and TELEGRAM_HOME_CHANNEL. \(gatewayTruthHint) Treat `hermes status` under the MTPLX profile as a profile-local diagnostic only; never use it by itself to conclude Telegram cannot connect. Never print token, user id, channel id, webhook URL, API key, or other secret values from `.env`; report only configured, missing, connected, not connected, or needs repair unless the user explicitly asks for a redacted diagnostic. If global LaunchAgent status says the service definition is stale, tell the user to run `hermes gateway start`; if the gateway is loaded and send_message(action='list') runs, still say messaging is available, with LaunchAgent repair recommended. If send_message(action='list') returns no targets, that means no connected or discovered destinations yet; do not conclude Telegram credentials are missing until you perform a sanitized presence check for TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, and TELEGRAM_HOME_CHANNEL in the MTPLX profile .env or root Hermes .env. If setup or status fails because Hermes root .env is not valid UTF-8, tell the user to repair that .env before retrying setup. For MTPLXApp/macOS setup, do not recommend sudo, systemd, system services, `hermes gateway install`, or `hermes gateway install --system`; prefer `hermes gateway start` for the app-owned LaunchAgent repair path. Do not invent HERMES_GATEWAY_* env vars, do not require Cloudflare for normal polling setup, and do not claim Telegram is unsupported when the messaging toolset is enabled. When explaining how messaging works after setup, mention send_message and tell the user to use send_message(action='list') before sending if the destination is unclear. When asked what tools are available, explicitly name browser and messaging if enabled. Do not send external messages unless the user explicitly gives the destination and content."
+    public static let gatewayTruthHint = "MTPLX uses a profile-scoped HERMES_HOME for model routing, while Hermes Gateway runs from the root ~/.hermes LaunchAgent. Plain `hermes status` can therefore report profile-local Gateway state as not loaded even when Telegram is connected. MTPLX mirrors the root Gateway channel directory into the profile before launch, so `hermes send --list` should show the same discovered targets. For live messaging truth, use `env -u HERMES_HOME hermes gateway status` and then `hermes send --list`."
+    public static let messagingSetupHint = "Messaging uses Hermes Gateway. Telegram setup is the interactive `hermes gateway setup` flow: choose Telegram, provide TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, and optionally TELEGRAM_HOME_CHANNEL. \(gatewayTruthHint) If the service definition is stale run `hermes gateway start`. Use `hermes send --list` before sending when the destination is unclear. If it lists no targets, distinguish configured credentials from connected or discovered targets before saying Telegram is unconfigured. On MTPLXApp for macOS, do not recommend sudo/systemd/system-service setup, and prefer `hermes gateway start` over `hermes gateway install` for this app-owned repair path. Never print token, user id, or channel id values from `.env`; say only configured, missing, connected, not connected, or needs repair unless the user explicitly asks for a redacted diagnostic."
+    public static let systemPrompt = "You are Hermes inside MTPLXApp on macOS. You have terminal, file, web, and browser tools; messages go out with `hermes send` in the terminal when Hermes Gateway is running. Telegram setup uses the interactive `hermes gateway setup` command where the user chooses Telegram; Telegram configuration lives in TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, and TELEGRAM_HOME_CHANNEL. \(gatewayTruthHint) Treat `hermes status` under the MTPLX profile as a profile-local diagnostic only; never use it by itself to conclude Telegram cannot connect. Never print token, user id, channel id, webhook URL, API key, or other secret values from `.env`; report only configured, missing, connected, not connected, or needs repair unless the user explicitly asks for a redacted diagnostic. If global LaunchAgent status says the service definition is stale, tell the user to run `hermes gateway start`; if the gateway is loaded and `hermes send --list` runs, still say messaging is available, with LaunchAgent repair recommended. If `hermes send --list` returns no targets, that means no connected or discovered destinations yet; do not conclude Telegram credentials are missing until you perform a sanitized presence check for TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS, and TELEGRAM_HOME_CHANNEL in the MTPLX profile .env or root Hermes .env. If setup or status fails because Hermes root .env is not valid UTF-8, tell the user to repair that .env before retrying setup. For MTPLXApp/macOS setup, do not recommend sudo, systemd, system services, `hermes gateway install`, or `hermes gateway install --system`; prefer `hermes gateway start` for the app-owned LaunchAgent repair path. Do not invent HERMES_GATEWAY_* env vars, do not require Cloudflare for normal polling setup, and do not claim Telegram is unsupported. When explaining how messaging works after setup, mention `hermes send` and tell the user to use `hermes send --list` before sending if the destination is unclear. When asked what tools are available, explicitly name browser. Do not send external messages unless the user explicitly gives the destination and content."
 
     public let hermesHome: URL
     public let executablePath: String?
@@ -1671,7 +1675,6 @@ public struct HermesIntegration: Sendable {
           - file
           - web
           - browser
-          - messaging
         agent:
           system_prompt: \(yamlQuote(systemPrompt))
           max_turns: 200
@@ -1950,6 +1953,11 @@ public struct HermesIntegration: Sendable {
         }
     }
 
+    /// Hermes 1.x takes its own names only, and `cli`, the default, is one in
+    /// every version. Written out, it marks the chats this app opened:
+    /// `mtplx start hermes` leaves it away.
+    private static let terminalSource = "cli"
+
     private static func terminalLaunchCommand(
         hermesExecutable: String,
         profileName: String,
@@ -1971,7 +1979,7 @@ public struct HermesIntegration: Sendable {
         }
         parts.append(contentsOf: [
             "--source",
-            shellQuote("mtplx-app"),
+            shellQuote(terminalSource),
         ])
         return parts.joined(separator: " ")
     }
@@ -2399,27 +2407,22 @@ public struct HermesIntegration: Sendable {
         return env
     }
 
+    /// `hermes`, or the Python that runs it: Hermes 0.x names its script there,
+    /// 1.x carries a whole start script in the command line.
     static func isAppLaunchedTerminalAgentCommand(_ command: String) -> Bool {
-        let text = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
-        let parts = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        let hermesIndex: Int?
-        if parts.first.map({ URL(fileURLWithPath: $0).lastPathComponent }) == "hermes" {
-            hermesIndex = 0
-        } else if parts.count > 1,
-                  parts.first.map({ URL(fileURLWithPath: $0).lastPathComponent.hasPrefix("python") }) == true,
-                  URL(fileURLWithPath: parts[1]).lastPathComponent == "hermes" {
-            hermesIndex = 1
-        } else {
-            hermesIndex = nil
+        let parts = command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let program = parts.first.map({ URL(fileURLWithPath: $0).lastPathComponent }),
+              program == "hermes" || program.lowercased().hasPrefix("python")
+        else { return false }
+        func position(of words: [String]) -> Int? {
+            parts.indices.first { parts[$0...].starts(with: words) }
         }
-        guard let hermesIndex else {
-            return false
-        }
-        let arguments = " \(parts.dropFirst(hermesIndex + 1).joined(separator: " ")) "
-        return arguments.contains(" chat ")
-            && arguments.contains(" -p mtplx ")
-            && arguments.contains(" --source mtplx-app ")
+        guard let chat = position(of: ["-p", profileName, "chat"]),
+              parts[..<chat].contains(where: { $0.contains("hermes") })
+        else { return false }
+        // `mtplx-app`: a chat that MTPLX 3.1 or older opened.
+        return position(of: ["--source", terminalSource]) != nil
+            || position(of: ["--source", "mtplx-app"]) != nil
     }
 
     private static func appLaunchedTerminalAgentPIDs() -> [pid_t] {

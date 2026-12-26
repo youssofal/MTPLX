@@ -2146,11 +2146,10 @@ def test_start_hermes_dry_run_json_matches_native_agent_lane(
         "file",
         "web",
         "browser",
-        "messaging",
     ]
     assert payload["hermes"]["launch_command"] == (
         "hermes -p mtplx chat --model example "
-        "--toolsets terminal,file,web,browser,messaging --yolo --source mtplx-cli"
+        "--toolsets terminal,file,web,browser --yolo"
     )
     command = payload["hermes"]["server_command"]
     assert "--scheduler-mode serial" in command
@@ -2232,7 +2231,7 @@ def test_start_hermes_live_path_writes_profile_and_handoff(
     assert serve_args.prefill_chunk_tokens is None
     assert serve_args.ssd_session_cache == "on"
     assert "OPENAI_API_KEY" not in serve_args.hermes_launch_command
-    assert "--source mtplx-cli" in serve_args.hermes_launch_command
+    assert "--source" not in serve_args.hermes_launch_command
     profile_dir = tmp_path / ".hermes" / "profiles" / "mtplx"
     config_text = (profile_dir / "config.yaml").read_text(encoding="utf-8")
     env_text = (profile_dir / ".env").read_text(encoding="utf-8")
