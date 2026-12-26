@@ -47,6 +47,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mtplx import nax_detect
+from mtplx.kernels import prompt_mixer
 
 __all__ = [
     "ENV_SWITCH",
@@ -1195,6 +1196,70 @@ def supported(
     return True
 
 
+def _down_quant_before(normed: mx.array, dw: mx.array, ds: mx.array, db: mx.array, *, hc: int, hidden: int, bits: int, group_size: int) -> mx.array:
+    rows, rank, dtype = int(normed.shape[0]), int(dw.shape[0]), normed.dtype
+    down_bm, down_bn = _select_quant_down_tile(rows, rank)
+    down_sm = 16 if down_bm == 16 else 32
+    down_threads = (down_bm // down_sm) * (down_bn // 32) * 32
+    (small,) = _down_silu_quant_kernel()(
+        inputs=[normed, dw, ds, db],
+        template=[
+            ("T", dtype),
+            ("HC", hc),
+            ("H", hidden),
+            ("R", rank),
+            ("BM", down_bm),
+            ("BN", down_bn),
+            ("BITS", bits),
+            ("GS", group_size),
+        ],
+        grid=(
+            ((rank + down_bn - 1) // down_bn) * down_threads,
+            (rows + down_bm - 1) // down_bm,
+            1,
+        ),
+        threadgroup=(down_threads, 1, 1),
+        output_shapes=[(rows, rank)],
+        output_dtypes=[dtype],
+    )
+    return small
+
+
+def _up_quant_before(small, uw, us, ub, normed, inj_partials, *, hc: int, hidden: int, bits: int, group_size: int, inject: bool):
+    rows, rank, dtype = int(small.shape[0]), int(small.shape[1]), small.dtype
+    up_bm = _select_quant_up_bm(rows)
+    up_sm = 16 if up_bm == 16 else 32
+    up_threads = (up_bm // up_sm) * 32
+    return _up_tail_quant_kernel()(
+        inputs=[small, uw, us, ub, normed, inj_partials],
+        template=[
+            ("T", dtype),
+            ("HC", hc),
+            ("H", hidden),
+            ("R", rank),
+            ("BM", up_bm),
+            ("BITS", bits),
+            ("GS", group_size),
+            ("HAS_INJECT", inject),
+        ],
+        grid=(
+            (hidden // 16) * up_threads,
+            (rows + up_bm - 1) // up_bm,
+            1,
+        ),
+        threadgroup=(up_threads, 1, 1),
+        output_shapes=[
+            (rows, hidden),
+            (rows, hc) if inject else (1,),
+        ],
+        output_dtypes=[dtype, dtype],
+    )
+
+
+#: The two products over quantized weights. Same bits either way.
+_down_quant, _up_quant = prompt_mixer.down, prompt_mixer.up
+
+
 def hc_prefill_nax(
     hyper_input: mx.array,
     norm_weight: mx.array,
@@ -1329,30 +1394,7 @@ def hc_prefill_nax(
             output_dtypes=[dtype],
         )
     else:
-        down_bm, down_bn = _select_quant_down_tile(rows, rank)
-        down_sm = 16 if down_bm == 16 else 32
-        down_threads = (down_bm // down_sm) * (down_bn // 32) * 32
-        (small,) = _down_silu_quant_kernel()(
-            inputs=[normed, dw, ds, db],
-            template=[
-                ("T", dtype),
-                ("HC", hc),
-                ("H", hidden),
-                ("R", rank),
-                ("BM", down_bm),
-                ("BN", down_bn),
-                ("BITS", d_bits),
-                ("GS", d_gs),
-            ],
-            grid=(
-                ((rank + down_bn - 1) // down_bn) * down_threads,
-                (rows + down_bm - 1) // down_bm,
-                1,
-            ),
-            threadgroup=(down_threads, 1, 1),
-            output_shapes=[(rows, rank)],
-            output_dtypes=[dtype],
-        )
+        small = _down_quant(normed, dw, ds, db, hc=hc, hidden=hidden, bits=d_bits, group_size=d_gs)
 
     # --- Launch 3: up_tail (NEVER materializes [L, HC*H] up to DRAM!) ---------
     if u_bits == 0:
@@ -1378,33 +1420,7 @@ def hc_prefill_nax(
             output_dtypes=[dtype, dtype],
         )
     else:
-        up_bm = _select_quant_up_bm(rows)
-        up_sm = 16 if up_bm == 16 else 32
-        up_threads = (up_bm // up_sm) * 32
-        mixed_2d, inject_2d = _up_tail_quant_kernel()(
-            inputs=[small, uw, us, ub, normed, inj_partials],
-            template=[
-                ("T", dtype),
-                ("HC", hc),
-                ("H", hidden),
-                ("R", rank),
-                ("BM", up_bm),
-                ("BITS", u_bits),
-                ("GS", u_gs),
-                ("HAS_INJECT", has_inject),
-            ],
-            grid=(
-                (hidden // 16) * up_threads,
-                (rows + up_bm - 1) // up_bm,
-                1,
-            ),
-            threadgroup=(up_threads, 1, 1),
-            output_shapes=[
-                (rows, hidden),
-                (rows, hc) if has_inject else (1,),
-            ],
-            output_dtypes=[dtype, dtype],
-        )
+        mixed_2d, inject_2d = _up_quant(small, uw, us, ub, normed, inj_partials, hc=hc, hidden=hidden, bits=u_bits, group_size=u_gs, inject=has_inject)
 
     _bump("nax_calls")
     if d_bits != 0 or u_bits != 0 or i_bits != 0:
