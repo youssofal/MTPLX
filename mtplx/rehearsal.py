@@ -142,7 +142,8 @@ def rehearsing(context: int = 0, seconds: float | None = None) -> Iterator[Rehea
 
 @dataclass(frozen=True)
 class Step:
-    """A lane's own rehearsal. ``run(state, should_stop)`` returns True once all it wants is live.
+    """A lane's own rehearsal. ``run(state, should_stop)`` returns True once all it wants is live. The idle plan
+    takes the ones with an ``order`` under 10 before the sizes a chat creeps up through, the others after them.
     ``before_ready(state)`` runs once on the model's thread before the server takes its first request."""
 
     name: str

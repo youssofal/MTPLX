@@ -49,6 +49,8 @@ def test_a_fresh_groups_first_choice_comes_before_the_depths_it_may_move_to() ->
                                   for chat, recent in ((131_072, False), (262_144, False), (262_144, True)))
     picks = [s for s in plan if s.drafts == first[s.agents]]
     assert plan[:len(picks)] == picks and picks[-24:] == [s for s in long if s in picks]  # nobody gets that far in the first minutes
+    # The first agents after a start: two to five, about as long as a coding client's prompt.
+    assert [s[:2] for s in picks[:6]] == [(16_384, n) for n in (2, 4, 1, 3, 5)] + [(2_048, 2)]
 
 
 @pytest.fixture
@@ -142,6 +144,17 @@ def test_the_idle_server_proves_every_step_and_goes_on_where_a_request_stopped_i
     assert {(pages, rows) for pages, rows, *_ in fake_engine} == {
         (64, 16_172), (64, 300), (128, 32_556), (256, 65_324), (512, 130_860), (1_024, 261_932)}
     assert driver._active_cache is None and not driver._live_slots
+
+
+def test_the_first_agents_steps_are_a_short_step_of_the_plan_of_their_own(fake_engine) -> None:
+    state, driver = _server(_build_mini_qwen4_lm())
+    assert gr.run_opening(state, lambda: False) is True
+    assert {(rows, n) for _, rows, n, _ in fake_engine} == {(16_172, n) for n in (1, 2, 3, 4, 5)}
+    left = list(driver._batch_mtp_runner.unproved)
+    assert gr.run_opening(state, lambda: False) is True and driver._batch_mtp_runner.unproved == left
+    ran = len(fake_engine)
+    assert gr.run(state, lambda: False) is True and not driver._batch_mtp_runner.unproved
+    assert not set(fake_engine[:ran]) & set(fake_engine[ran:])  # and the rest does none of it again
 
 
 def test_no_step_finds_the_memory_the_one_before_it_used(fake_engine, monkeypatch) -> None:

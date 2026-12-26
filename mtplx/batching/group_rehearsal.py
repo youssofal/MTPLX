@@ -38,6 +38,9 @@ from .mtp_group_planner import PLAIN_FROM_STREAMS, most_drafts
 _LOG = logging.getLogger(__name__)
 
 NAME, ORDER = "several agents", 20
+#: A step of the idle plan that comes before the sizes a lone chat creeps up through: coding clients send out their
+#: first agents seconds after the start, up to five of them and about as long as the first of ``CHATS``.
+OPENING_NAME, OPENING_ORDER, OPENING_AGENTS = "a first group", 5, 5
 #: Tokens of the longest chat a step serves, in the order people meet them: up to 2,048 the whole
 #: chat is read, then the page table doubles (``qwen4_exp._bucket_max_pages``).
 CHATS = (16_384, 2_048, 32_768, 65_536, 131_072, 262_144)
@@ -154,16 +157,20 @@ def _check_experts(state: Any, rows: int, should_stop: Callable[[], bool]) -> bo
     return not (report or {}).get("stopped")
 
 
+def _opening(step: Step) -> bool:
+    return step.chat == CHATS[0] and step.agents <= OPENING_AGENTS
+
+
 def steps(planner: Any, drafts: int) -> list[Step]:
-    """What to prove: what a fresh group picks, the depths it may move to, wide groups, then the first
-    picks once more with drafts from the whole vocabulary."""
+    """What to prove: what the first agents pick, what any fresh group picks, the depths it may move to, wide
+    groups, then the first picks once more with drafts from the whole vocabulary."""
 
     most = {n: min(drafts, most_drafts(n)) for n in AGENTS}
     first = {n: planner.choose_depth(n, most[n], min_depth=1, mode_key="sampled") for n in AGENTS}
     # Alone, an agent also writes without a draft: the last word its limit allows.
     plan = [Step(chat, n, d, recent=recent) for chat in CHATS for recent in (False, True)[: 1 + (chat > 2 * LONG)]
             for n in AGENTS for d in range(min(1, n - 1), most[n] + 1) if chat <= LONG or d in (0, first[n])]
-    plan.sort(key=lambda s: (s.drafts != first[s.agents], s.chat > LONG, s.agents > 4))
+    plan.sort(key=lambda s: (s.drafts != first[s.agents], not _opening(s), s.chat > LONG, s.agents > 4))
     return plan + [Step(CHATS[0], n, 0) for n in PLAIN] + [Step(CHATS[0], n, first[n], all_words=True) for n in AGENTS]
 
 
@@ -224,7 +231,13 @@ def _build_kernels(runner: Any, group: tuple, drafts: int, should_stop: Callable
     return True
 
 
-def run(state: Any, should_stop: Callable[[], bool]) -> bool:
+def run_opening(state: Any, should_stop: Callable[[], bool]) -> bool:
+    """The idle step for the first agents after a start: ``run`` goes on with the rest."""
+
+    return run(state, should_stop, opening=True)
+
+
+def run(state: Any, should_stop: Callable[[], bool], *, opening: bool = False) -> bool:
     """The server's idle step. True once every step is proved, or when there is nothing to prove here."""
 
     lane = _lane(state)
@@ -237,7 +250,7 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
             s for s in plan
             if s.agents <= lanes and s.chat < 2 * window and (runner.short_head is not None or not s.all_words)]
     agent = None
-    while runner.unproved:
+    while runner.unproved and (not opening or _opening(runner.unproved[0])):
         step = runner.unproved[0]
         if not _check_experts(state, step.agents * (1 + step.drafts), should_stop) or should_stop():
             return False
@@ -256,6 +269,8 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
         if not proved:
             _LOG.warning("Rounds of %d agents with %d drafts each, chats up to %d tokens: not proved ahead",
                          step.agents, step.drafts, step.chat)
+    if opening:
+        return True
     if agent is not None:
         del agent
         engine_runtime.release_idle_temporaries()  # room for 32 agents, more than anybody here needs

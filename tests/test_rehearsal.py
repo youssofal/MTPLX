@@ -210,7 +210,7 @@ def test_the_first_message_after_ready_meets_no_rehearsal(sizes, ladder, waits, 
     scheduler.drain()
     assert bool(deferred) == waits and bool(ran) != waits
     if waits:
-        assert 2.0 < deferred[0] <= warming._idle_grace_s("rehearsal")
+        assert 0.8 < deferred[0] <= warming._idle_grace_s("rehearsal") <= 1.0
         warming._ready_at -= 5.0
         warming.submit(0)
         scheduler.drain()
@@ -358,7 +358,7 @@ def test_a_long_chat_finds_a_dozen_sizes_ahead_before_the_prompt_ladder_runs(his
 def test_the_next_sizes_of_a_chat_come_before_a_group_that_may_never_come(his_mac, monkeypatch):
     mac, _, state = his_mac
     mac.available_bytes = 1 << 40
-    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step("a group", 1, lambda state, stop: False)])
+    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step("a group", 20, lambda state, stop: False)])
     monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
     warming = server._BackgroundWarmup(state, {}, [1])
     for step in warming.steps:
@@ -370,6 +370,25 @@ def test_the_next_sizes_of_a_chat_come_before_a_group_that_may_never_come(his_ma
     warming.follow(70_000)  # the two sizes it needs next, then what waited, then the other eleven
     rows = [s.get("rows") for s in warming.steps]
     assert rows[:8] == [2048, 16384, 32768, 81920, 98304, 49152, 65536, None] and rows[8:10] == [114688, 131072]
+
+
+def test_the_first_agents_come_before_the_sizes_a_lone_chat_creeps_up_through(monkeypatch):
+    """Five agents came 8 s after a start: 38 steps of groups of five to two were learned inside their answers."""
+
+    from mtplx.block_draft.serve_loop import bank_rows
+
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 16384, 32768, 8192, 4096)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    for name, order in (("several agents", 20), ("a first group", 5)):
+        rehearsal.add(name, order, lambda state, stop: True)
+    state = make_state(FakeScheduler())
+    plan = lambda: [s.get("rows") or s["name"] for s in server._BackgroundWarmup(state, {}, [1]).steps]
+    assert plan() == [2048, 16384, 32768, "a first group", 8192, 4096, "several agents"]
+    # The chats used last keep their place, whatever size they are.
+    state.runtime.model_path = "the pack"
+    state.session_bank_cold_tier = SimpleNamespace(last_lengths=lambda *, model_path: [40_000, 6_000])
+    assert plan() == [2048, 49152, 8192, 16384, 32768, "a first group", 4096, "several agents"]
 
 
 def test_a_size_the_mac_had_no_room_for_is_asked_again(his_mac):
@@ -413,7 +432,7 @@ def test_the_idle_server_goes_on_to_long_chats_where_memory_is_plentiful(monkeyp
     monkeypatch.setattr(server, "_release_allocator_pool", lambda: released.append(ran[-1]))
     monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 32768, 4096)))
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
-    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step("a group", 1, lambda state, stop: True)])
+    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step("a group", 20, lambda state, stop: True)])
 
     def generate(state, prompt_ids, **kwargs):
         now = rehearsal.active()

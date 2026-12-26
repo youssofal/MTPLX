@@ -46443,6 +46443,7 @@ def _build_qwen4_concurrent_coordinator(
             free_slot_state_fn=driver.free_slot_state_fn,
         )
         # The idle server proves a group's steps before there is a group.
+        _rehearsal.add(group_rehearsal.OPENING_NAME, group_rehearsal.OPENING_ORDER, group_rehearsal.run_opening)
         _rehearsal.add(group_rehearsal.NAME, group_rehearsal.ORDER, group_rehearsal.run, group_rehearsal.before_ready)
         return coord, driver
     except Exception:
@@ -60393,6 +60394,7 @@ class _BackgroundWarmup:
         self.steps: list[dict[str, Any]] = []
         self._rows_of: Callable[[int], int] | None = None
         longer: list[int] = []
+        opening = 0  # steps for the sizes people open a chat on
         if (rehearsed := _rehearsal_sizes(state)) is not None:
             self._rows_of, sizes = rehearsed
             rows = max(sizes)
@@ -60401,15 +60403,20 @@ class _BackgroundWarmup:
             # After a fresh chat, the ones last used before this start: each opens on its own size.
             kept = getattr(getattr(state, "session_bank_cold_tier", None), "last_lengths", None)
             lengths = kept(model_path=str(state.runtime.model_path)) if kept is not None else ()
+            opened_on = sizes[: sizes.index(max(sizes)) + 1]  # the rest is met on the way there
             sizes = dict.fromkeys((sizes[0], *map(self._rows_of, lengths), *sizes[1:]))
             self.steps += _rehearsal_steps(state, sizes)
+            opening = max((i + 1 for i, step in enumerate(self.steps) if step["rows"] in opened_on), default=0)
             if self.steps and _server_vision_spec(state) is not None and not _proves_itself(state):
                 # Its rounds run the same programs. What is new to it is the picture tower.
                 self.steps.append({**self.steps[0], "kind": "picture"})
-        self.steps += [
+        lanes = [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
         ]
+        early = sum(s.order < 10 for s in _rehearsal.STEPS)
+        self.steps[opening:opening] = lanes[:early]
+        self.steps += lanes[early:]
         # Few chats open this long, and each size takes gigabytes for a moment: after all the rest.
         self.steps += _rehearsal_steps(state, [rows for rows in longer if rows not in sizes])
         for ctx in _warmup_ladder_contexts(state):
@@ -60460,9 +60467,10 @@ class _BackgroundWarmup:
     # the model; the deferral is a timer, never model work, and does not
     # consume the resubmit budget.
     IDLE_GRACE_S = 90.0
-    #: A rehearsal is a second of work, done once, and stops within a round. It waits out
-    #: the pauses in which a coding agent runs its tools, not those in which a person reads.
-    REHEARSAL_GRACE_S = 3.0
+    #: A rehearsal is a second of work, done once, and stops within a round. It waits out the pauses in
+    #: which a coding agent runs its tools, nearly all of them shorter than this. Waiting for three
+    #: seconds kept the plan from its first step when agents came right after a start.
+    REHEARSAL_GRACE_S = 1.0
 
     @classmethod
     def _idle_grace_s(cls, kind: str = "ladder") -> float:
