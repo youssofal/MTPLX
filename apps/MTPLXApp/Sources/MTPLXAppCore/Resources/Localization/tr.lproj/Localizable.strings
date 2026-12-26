@@ -1995,7 +1995,7 @@
 "Not measured yet" = "Henüz ölçülmedi";
 "and %lld more" = "ve %lld tane daha";
 "Other models" = "Diğer modeller";
-"The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time." = "Yan yana modlarda birlikte çalışan en fazla istek sayısı. Diğerleri sırasını bekler. Flash-Next her zaman tek tek yanıtlar.";
+"The most requests that run together in the side-by-side modes. The rest wait their turn." = "Yan yana modlarda birlikte çalışan en fazla istek sayısı. Diğerleri sırasını bekler.";
 "Download faster drafter" = "Daha hızlı taslakçıyı indir";
 "Downloads only the drafter (%@). The model itself is not downloaded again." = "Yalnızca taslakçıyı indirir (%@). Modelin kendisi yeniden indirilmez.";
 "Downloads only the drafter. The model itself is not downloaded again." = "Yalnızca taslakçıyı indirir. Modelin kendisi yeniden indirilmez.";

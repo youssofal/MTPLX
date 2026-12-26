@@ -1995,7 +1995,7 @@
 "Not measured yet" = "Belum diukur";
 "and %lld more" = "dan %lld lainnya";
 "Other models" = "Model lainnya";
-"The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time." = "Jumlah permintaan terbanyak yang berjalan bersama dalam mode berdampingan. Sisanya menunggu giliran. Flash-Next selalu menjawab satu per satu.";
+"The most requests that run together in the side-by-side modes. The rest wait their turn." = "Jumlah permintaan terbanyak yang berjalan bersama dalam mode berdampingan. Sisanya menunggu giliran.";
 "Download faster drafter" = "Unduh drafter lebih cepat";
 "Downloads only the drafter (%@). The model itself is not downloaded again." = "Hanya mengunduh drafter (%@). Modelnya sendiri tidak diunduh lagi.";
 "Downloads only the drafter. The model itself is not downloaded again." = "Hanya mengunduh drafter. Modelnya sendiri tidak diunduh lagi.";

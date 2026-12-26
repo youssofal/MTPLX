@@ -1995,7 +1995,7 @@
 "Not measured yet" = "Pas encore mesuré";
 "and %lld more" = "et %lld de plus";
 "Other models" = "Autres modèles";
-"The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time." = "Le nombre maximal de requêtes qui tournent ensemble dans les modes côte à côte. Les autres attendent leur tour. Flash-Next répond toujours à une seule à la fois.";
+"The most requests that run together in the side-by-side modes. The rest wait their turn." = "Le nombre maximal de requêtes qui tournent ensemble dans les modes côte à côte. Les autres attendent leur tour.";
 "Download faster drafter" = "Télécharger l'ébaucheur plus rapide";
 "Downloads only the drafter (%@). The model itself is not downloaded again." = "Télécharge uniquement l'ébaucheur (%@). Le modèle lui-même n'est pas téléchargé à nouveau.";
 "Downloads only the drafter. The model itself is not downloaded again." = "Télécharge uniquement l'ébaucheur. Le modèle lui-même n'est pas téléchargé à nouveau.";

@@ -267,9 +267,9 @@ These environment variables are read by the daemon at start (`mtplx start`,
 |---|---|---|
 | `MTPLX_SESSION_BANK_IDLE_TTL_S` | `3600` | Seconds a warm entry and its session may sit untouched before the idle sweep drops them. `0` disables the sweep: entries live until the byte budgets, real memory pressure or a restart take them (the SSD tier keeps its copy either way). |
 | `MTPLX_SESSION_BANK_ACTIVE_PIN_TTL_S` | `600` | Sessions that touched the cache within this many seconds are evicted last when the cache is over budget. `0` turns the preference off. |
-| `MTPLX_SESSION_BANK_MAX_BYTES` | `auto` | Total warm-cache budget. `auto` is half of the RAM left after the model weights, floored at 1 GiB and capped at 48 GiB. Sizes such as `24G` are accepted. |
+| `MTPLX_SESSION_BANK_MAX_BYTES` | `auto` | Total warm-cache budget. `auto` is what the memory plan leaves beside the model, at least 1 GiB and at most 48 GiB; it gives room back while chats need it. Sizes such as `24G` are accepted. |
 | `MTPLX_SESSION_BANK_PER_SESSION_BYTES` | `auto` | Budget for one conversation's warm state: two thirds of the total budget, held under what the machine can restore (half of the engine budget left after the weights and 3 GiB of transients, since a restore holds the snapshot next to its banked copy). 64 GB Mac with the 27B: 13.2 GiB; 128 GB with the 27B: 32 GiB; 128 GB with Flash-Next: 10.5 GiB. Sizes such as `12G` are accepted. |
-| `MTPLX_SESSION_BANK_MAX_ENTRIES` | `24` (`48` on Macs with 96 GB or more) | Maximum number of warm entries across all conversations. |
+| `MTPLX_SESSION_BANK_MAX_ENTRIES` | `64`, or three for each answer that may run at once if that is more | Maximum number of warm entries across all conversations. |
 
 A long conversation that starts over after a pause is a cache *miss*, not an
 expiry: open `/health` right after the slow turn and read

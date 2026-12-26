@@ -1995,7 +1995,7 @@
 "Not measured yet" = "لم يُقَس بعد";
 "and %lld more" = "و%lld أخرى";
 "Other models" = "نماذج أخرى";
-"The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time." = "أقصى عدد من الطلبات التي تعمل معاً في أوضاع التشغيل جنباً إلى جنب. ينتظر الباقي دوره. يجيب Flash-Next دائماً على طلب واحد في كل مرة.";
+"The most requests that run together in the side-by-side modes. The rest wait their turn." = "أقصى عدد من الطلبات التي تعمل معاً في أوضاع التشغيل جنباً إلى جنب. ينتظر الباقي دوره.";
 "Download faster drafter" = "تنزيل المُصيغ الأسرع";
 "Downloads only the drafter (%@). The model itself is not downloaded again." = "ينزّل المُصيغ فقط (%@). لا يُعاد تنزيل النموذج نفسه.";
 "Downloads only the drafter. The model itself is not downloaded again." = "ينزّل المُصيغ فقط. لا يُعاد تنزيل النموذج نفسه.";

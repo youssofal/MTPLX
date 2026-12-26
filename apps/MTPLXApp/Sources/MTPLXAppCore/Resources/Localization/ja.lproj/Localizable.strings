@@ -1995,7 +1995,7 @@
 "Not measured yet" = "未計測";
 "and %lld more" = "ほか%lld件";
 "Other models" = "その他のモデル";
-"The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time." = "並行処理のモードで同時に実行するリクエストの上限です。残りは順番を待ちます。Flash-Nextは常に1件ずつ処理します。";
+"The most requests that run together in the side-by-side modes. The rest wait their turn." = "並行処理のモードで同時に実行するリクエストの上限です。残りは順番を待ちます。";
 "Download faster drafter" = "高速ドラフターをダウンロード";
 "Downloads only the drafter (%@). The model itself is not downloaded again." = "ドラフターのみをダウンロードします（%@）。モデル本体は再ダウンロードされません。";
 "Downloads only the drafter. The model itself is not downloaded again." = "ドラフターのみをダウンロードします。モデル本体は再ダウンロードされません。";

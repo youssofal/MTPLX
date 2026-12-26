@@ -1995,7 +1995,7 @@
 "Not measured yet" = "Not measured yet";
 "and %lld more" = "and %lld more";
 "Other models" = "Other models";
-"The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time." = "The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time.";
+"The most requests that run together in the side-by-side modes. The rest wait their turn." = "The most requests that run together in the side-by-side modes. The rest wait their turn.";
 "Download faster drafter" = "Download faster drafter";
 "Downloads only the drafter (%@). The model itself is not downloaded again." = "Downloads only the drafter (%@). The model itself is not downloaded again.";
 "Downloads only the drafter. The model itself is not downloaded again." = "Downloads only the drafter. The model itself is not downloaded again.";

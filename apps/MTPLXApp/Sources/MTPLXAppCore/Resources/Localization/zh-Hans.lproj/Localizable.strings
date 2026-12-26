@@ -1995,7 +1995,7 @@
 "Not measured yet" = "尚未测量";
 "and %lld more" = "另有 %lld 项";
 "Other models" = "其他模型";
-"The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time." = "并行模式下一起运行的最大请求数，其余请求排队等候。Flash-Next 始终一次只回答一个。";
+"The most requests that run together in the side-by-side modes. The rest wait their turn." = "并行模式下一起运行的最大请求数，其余请求排队等候。";
 "Download faster drafter" = "下载更快的起草器";
 "Downloads only the drafter (%@). The model itself is not downloaded again." = "仅下载起草器（%@）。模型本身不会重新下载。";
 "Downloads only the drafter. The model itself is not downloaded again." = "仅下载起草器。模型本身不会重新下载。";

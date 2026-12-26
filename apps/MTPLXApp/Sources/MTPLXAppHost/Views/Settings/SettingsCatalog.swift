@@ -305,7 +305,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .modelFolders: return tr("Downloads and Forge write to the primary folder. Additional folders are searched in order.")
         case .downloadMirror: return tr("Hugging Face endpoint for model downloads. Your HF token is never sent to a mirror.")
         case .schedulingMode: return tr("Auto picks a mode for each app. Choose one to use it everywhere.")
-        case .concurrencyCap: return tr("The most requests that run together in the side-by-side modes. The rest wait their turn. Flash-Next always answers one at a time.")
+        case .concurrencyCap: return tr("The most requests that run together in the side-by-side modes. The rest wait their turn.")
         case .decodeBatchMax: return tr("How many answers share each GPU step when several requests run together. More serves more clients in total, each a little slower. Same modes as above; not used by Flash-Next.")
         case .admissionWindow: return tr("How long a new request waits for others so they can start together. 0 starts at once; any wait adds to that request's first token. Same modes as above; not used by Flash-Next.")
         case .mtpCohorts: return tr("A switch for a feature still in testing. In this version it changes nothing on any model; leave it off.")
