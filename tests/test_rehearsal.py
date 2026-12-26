@@ -735,6 +735,28 @@ def test_the_next_sizes_of_a_chat_come_before_a_group_that_may_never_come(his_ma
     assert rows[:8] == [2048, 16384, 32768, 81920, 98304, 49152, 65536, None] and rows[8:10] == [114688, 131072]
 
 
+@pytest.mark.parametrize("tokens, first", [(20_000, []), (33_000, [49152, 65536]), (50_000, [65536, 81920]), (70_000, [81920, 98304])])
+def test_a_long_chat_does_not_wait_until_the_whole_plan_has_run(his_mac, monkeypatch, tokens, first):
+    """The plan proves long sizes last, because few chats open there. One that was there got its own after everything else."""
+
+    mac, _, state = his_mac
+    mac.available_bytes = 1 << 40
+    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step("a group", 20, lambda state, stop: False)])
+    warming = server._BackgroundWarmup(state, {}, [1])
+    name = lambda s: (s.get("rows", s.get("name")), s.get("wide"), s.get("sampler"))  # noqa: E731
+    warming.steps[0]["state"], warming.steps[1]["state"] = "ok", "yielded"  # a request stopped the second one
+    plan = [name(s) for s in warming.steps]
+    assert plan[0][0] == 2048 and [rows for rows, *_ in plan[-6:]] == [49152, 65536, 81920, 98304, 114688, 131072]
+    warming.follow(tokens)
+    now = [name(s) for s in warming.steps]
+    assert now[1 : 1 + len(first)] == [(rows, None, None) for rows in first]
+    before = [step for step in plan if step not in now[1 : 1 + len(first)]]
+    assert [step for step in now if step in before] == before  # everything else in its old order
+    assert len(set(now)) == len(now)  # and nothing twice
+    warming.follow(tokens)
+    assert [name(s) for s in warming.steps] == now
+
+
 def test_the_first_agents_come_before_the_sizes_a_lone_chat_creeps_up_through(monkeypatch):
     """Five agents came 8 s after a start: 38 steps of groups of five to two were learned inside their answers."""
 

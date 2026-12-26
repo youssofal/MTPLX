@@ -61126,6 +61126,10 @@ class _BackgroundWarmup:
             at == ladder < len(self.steps) and self.steps[at]["state"] != "pending")
         self.steps[ladder:ladder] = steps[near:]  # the prompt ladder waits for a much longer pause
         self.steps[at:at] = steps[:near]  # this chat is here: before a group that may never come
+        if sizes[0] > 32768:  # few chats open this long, so the plan may hold these two already, behind all the rest
+            here = lambda s: s["kind"] == kind and s.get("sampler") == own and s["rows"] in sizes[:2]  # noqa: E731
+            rest = slice(at, self._next("ladder"))
+            self.steps[rest] = sorted(self.steps[rest], key=lambda s: s["rows"] if here(s) and not s.get("wide") else math.inf)
         if own is None and copied >= self.MANY_COPIED:
             here = lambda s: s["kind"] == kind and "sampler" not in s and s["rows"] in sizes[:2]  # noqa: E731
             rest = slice(at + near, self._next("ladder"))  # nothing in it has run yet
