@@ -481,6 +481,46 @@ def test_a_width_that_looked_dear_on_a_busy_mac_is_tried_again():
     assert all(copied[80:])  # looked at again, quick again, and it stays
 
 
+def test_one_stall_does_not_end_copying():
+    """The Mac did something else for a second in one round, also in the first one after a copy ended."""
+    chat = list(range(100, 4100))
+    for stalled in ("never", "after a copy", "copied"):
+        lane = lane_of((8,), control=5000)
+        lane.read(chat)
+        settle(lane)
+        write(lane, chat[:40])
+        at, copied, before = 40, 0, ""
+        for number in range(200):
+            draft = lane.propose(8)
+            now = "copied" if draft else "after a copy" if before == "copied" else "ordinary"
+            ms = {"copied": 9.0, "after a copy": 11.0, "ordinary": 10.0}[now] + (1000.0 if now == stalled else 0.0)
+            stalled = "" if now == stalled else stalled
+            words = [4500 + number] if number % 10 == 9 else chat[at : at + (8 if draft else 3)]  # now and then another word
+            at, copied, before = at + len(words), copied + bool(draft), now
+            lane.wrote(words)
+            lane.result(8, len(words) - 1, ms) if draft else lane.ordinary(len(words), ms)
+        assert stalled in ("", "never") and copied > 140, (stalled, copied)
+
+
+def test_a_table_is_copied_up_to_its_values():
+    """Every row begins like the row above it and has values of its own: after a few rows no copy starts at a value."""
+    rng, lane = random.Random(3), lane_of(control=5000)
+    settle(lane)
+    values = iter([rng.randrange(1000, 4000) for _ in range(120)])
+    words = [word for _ in range(60) for word in (1, 2, 3, 4, 5, 6, next(values), 7, 8, 9, 10, 11, next(values))]
+    at, wrong, kept_words = 0, 0, 0
+    while at < len(words):
+        draft = lane.propose(8)
+        kept = next((k for k, word in enumerate(draft.tokens) if words[at + k : at + k + 1] != [word]), len(draft)) if draft else 0
+        step = words[at : at + (kept + 1 if draft else 3)]
+        if at > 10 * 13:
+            wrong, kept_words = wrong + (draft is not None and not kept), kept_words + kept
+        at += len(step)
+        lane.wrote(step)
+        lane.result(draft.rows, kept, 9.0 if draft.rows == 8 else 7.0) if draft else lane.ordinary(len(step), 10.0)
+    assert wrong <= 2 and kept_words > 200, (wrong, kept_words)
+
+
 def test_the_draft_as_the_check_reads_it():
     chat = list(range(100, 1100))
     lane = lane_of((8,), control=5000)
