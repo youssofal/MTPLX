@@ -481,6 +481,18 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         }
     }
 
+    /// Whether everything the server imports loads. The probe above, made to
+    /// be quick, stops at MLX, MTPLX and the compiled engine.
+    private func serverLoads(runtimeDir: URL) -> Bool {
+        (try? run(
+            executable: runtimeDir.appendingPathComponent("bin").appendingPathComponent("python"),
+            arguments: Self.isolatedPythonOptions(environment: environment)
+                + ["-c", "import uvicorn, mtplx.server.openai"],
+            displayCommand: "runtime python server check",
+            timeout: 300
+        )) != nil
+    }
+
     /// Reuse gate for an already-installed app-managed venv: fast-path on
     /// the recorded health marker (one stat per launch), probe on first
     /// adoption of a wheel or when a daemon death requested a recheck.
@@ -522,6 +534,9 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
                   Self.recordedEngineUnavailable(fingerprint: fingerprint, runtimeDir: runtimeDir) != nil
             else { return false }
         }
+        // The last engine died before it was ready, and MLX is not why: one
+        // of the server's own packages may be broken.
+        if recheckRequested, !serverLoads(runtimeDir: runtimeDir) { return false }
         if let fingerprint {
             Self.recordImportHealth(fingerprint: fingerprint, runtimeDir: runtimeDir)
         }
@@ -798,13 +813,7 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             // The packages an owner has stay in use when engine and server
             // load with them; the next update renews them.
             guard runtimeImportProbe(runtimeDir: runtimeDir, wheel: wheel) == .healthy,
-                  (try? run(
-                      executable: venvPython,
-                      arguments: Self.isolatedPythonOptions(environment: environment)
-                          + ["-c", "import uvicorn, mtplx.server.openai"],
-                      displayCommand: "runtime python server check",
-                      timeout: 300
-                  )) != nil
+                  serverLoads(runtimeDir: runtimeDir)
             else { throw failure }
         }
 

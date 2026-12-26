@@ -81,6 +81,10 @@ final class AppUpgradeHardeningTests: XCTestCase {
         /// scratch clears it: a foreign pip that moved a dependency.
         var engineBroken: URL { runtimeDir.appendingPathComponent("engine-broken") }
 
+        /// While it exists, a package of the server does not load in the
+        /// current venv; MLX, MTPLX and the engine do.
+        var serverBroken: URL { runtimeDir.appendingPathComponent("server-broken") }
+
         /// Shell lines `pip` runs first, for a network that is slow, broken or not there.
         var pipRule: URL { home.appendingPathComponent("pip-rule") }
     }
@@ -137,6 +141,7 @@ final class AppUpgradeHardeningTests: XCTestCase {
           elif [ -f "$here/../engine-broken" ]; then
             reason="$here/../engine-broken"
           fi
+          case "$*" in *uvicorn*) [ ! -f "$here/../server-broken" ]; exit;; esac
           if [ -n "$reason" ]; then
             echo "Traceback (most recent call last):" >&2
             last="\(MTPLXRuntimeBootstrapper.engineUnavailableMarker)$(cat "$reason")"
@@ -351,6 +356,18 @@ final class AppUpgradeHardeningTests: XCTestCase {
         _ = try bootstrapper.installOrUpdate()
 
         XCTAssertEqual(clearRebuilds(fixture), 1)
+    }
+
+    func testAnEngineThatDiedOfABrokenServerPackageIsRepaired() throws {
+        let fixture = try makeRuntimeFixture()
+        _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
+        try Data().write(to: fixture.serverBroken)
+        MTPLXRuntimeBootstrapper.requestRuntimeImportRecheck(environment: fixture.environment)
+
+        _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
+
+        XCTAssertEqual(clearRebuilds(fixture), 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.serverBroken.path))
     }
 
     // MARK: - A quit ends an install, whatever step it is in
