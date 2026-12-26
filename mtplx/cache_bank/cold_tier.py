@@ -501,7 +501,7 @@ def _token_array(token_ids: Sequence[int]) -> array | tuple[int, ...]:
         # tuple subclass id by id: 7 ms at 160K tokens, three times a turn.
         numbers = token_numbers(token_ids)
         if len(numbers) and not 0 <= numbers.min() <= numbers.max() < 1 << 32:
-            raise OverflowError
+            return token_ids[:]  # a chat with pictures: a plain tuple, copied in C
         return array("I", numbers.astype("uint32").tobytes())
     except OverflowError:
         return tuple(int(token) for token in token_ids)
