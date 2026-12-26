@@ -44,7 +44,8 @@ public enum ChatConversationTitle {
 
     /// The title a conversation takes from its first message: the first
     /// few words, or the placeholder when the text has no words. The marks
-    /// a pasted heading, list or quote begins with are not words.
+    /// a pasted heading, list or quote begins with are not words, and a
+    /// comma that led on to the sixth word is no end.
     public static func derived(from text: String) -> String {
         let words = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -52,7 +53,10 @@ public enum ChatConversationTitle {
             .drop(while: { $0.allSatisfy("#>*-`".contains) })
             .prefix(derivedWordLimit)
             .map { String($0) }
-        let joined = words.joined(separator: " ")
+        var joined = words.joined(separator: " ")
+        while let last = joined.last, last.isWhitespace || ",;:-\u{2013}\u{2014}،؛、，；：".contains(last) {
+            joined.removeLast()
+        }
         return joined.isEmpty ? placeholder : joined
     }
 }

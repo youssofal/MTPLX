@@ -78,6 +78,21 @@ final class LocalizedAutoTitleTests: XCTestCase {
         XCTAssertTrue(ChatConversationTitle.isPlaceholder(ChatConversationTitle.derived(from: "---")))
     }
 
+    /// "Explain how ocean tides work," stood in the sidebar and in the question before deleting.
+    func testDerivedTitleDoesNotEndInAComma() {
+        XCTAssertEqual(
+            ChatConversationTitle.derived(from: "Explain how ocean tides work, then compare the two coasts."),
+            "Explain how ocean tides work"
+        )
+        XCTAssertEqual(ChatConversationTitle.derived(from: "Two things to fix here: the menu"), "Two things to fix here")
+        XCTAssertEqual(ChatConversationTitle.derived(from: "Compare Rust and Go \u{2014} speed first"), "Compare Rust and Go")
+        XCTAssertEqual(ChatConversationTitle.derived(from: "اشرح كيف تعمل أمواج المحيط، ثم"), "اشرح كيف تعمل أمواج المحيط")
+        // Marks that belong to the words stay.
+        XCTAssertEqual(ChatConversationTitle.derived(from: "Hello, how are you today? Fine"), "Hello, how are you today?")
+        XCTAssertEqual(ChatConversationTitle.derived(from: "Port this to C++"), "Port this to C++")
+        XCTAssertTrue(ChatConversationTitle.isPlaceholder(ChatConversationTitle.derived(from: ", ;")))
+    }
+
     // MARK: Titling under a non-English language
 
     @MainActor
