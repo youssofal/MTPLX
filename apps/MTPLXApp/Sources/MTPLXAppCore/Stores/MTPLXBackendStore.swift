@@ -849,6 +849,14 @@ public final class MTPLXBackendStore: ObservableObject {
         }
     }
 
+    /// What the banner says. A model that was running and is gone did not
+    /// fail to start.
+    public var failureBannerText: String? {
+        visibleStartupFailureMessage.map {
+            lastStartupFailureMessage == nil ? $0 : tr("Model failed to start: %@", $0)
+        }
+    }
+
     private func clearStartupFailureTracking() {
         lastStartupFailureMessage = nil
         startupFailureBannerDismissed = false
@@ -4513,8 +4521,8 @@ public final class MTPLXBackendStore: ObservableObject {
                     cleanupTerminalDaemonSessionIfNeeded(
                         lifecycleEpoch: snapshot.lifecycleEpoch,
                         terminalState: .crashed(status),
-                        terminalStartupPhase: .failed("MTPLX crashed and is no longer running."),
-                        terminalConnectionState: .failed("MTPLX crashed and is no longer running.")
+                        terminalStartupPhase: .failed(tr("MTPLX crashed and is no longer running.")),
+                        terminalConnectionState: .failed(tr("MTPLX crashed and is no longer running."))
                     )
                 }
             case .starting, .warming, .running, .degraded, .stopping:

@@ -2112,6 +2112,7 @@
 "Optional instructions for built-in Chat…" = "Instrucciones opcionales para el Chat integrado…";
 "View Logs" = "Ver registros";
 "Model failed to start: %@" = "No se pudo iniciar el modelo: %@";
+"MTPLX crashed and is no longer running." = "MTPLX se cerró por un error y ya no está en ejecución.";
 "MTPLX couldn't load this model. Open Logs for details or pick another model." = "MTPLX no pudo cargar este modelo. Abre los registros para ver los detalles o elige otro modelo.";
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "La verificación de integridad del modelo falló en un archivo solo local (%@). Corrige o elimina el archivo local manualmente, o vuelve a descargar el paquete del modelo.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "Max está guardado, pero MTPLX no puede mantener los ventiladores ahora: falta su ayudante de ventiladores o perdió su permiso. El modelo funciona y macOS controla los ventiladores.";

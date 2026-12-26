@@ -68,7 +68,7 @@ private struct ContentViewBackendSnapshot: Equatable {
         packIntegrityReports = backend.packIntegrityReports
         settingsRecoveryNotice = backend.settingsRecoveryNotice
         configurationChangeFailure = backend.configurationChangeFailure
-        startupFailureMessage = backend.visibleStartupFailureMessage
+        startupFailureMessage = backend.failureBannerText
         fanNotice = backend.fanModeApplyNotice
         settingUpFanControl = backend.settingUpFanControl
     }
@@ -648,12 +648,12 @@ private struct StartupFailureBanner: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.callout)
                 .foregroundStyle(Brand.danger)
-            Text(message)
+            Text(reason)
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(Brand.textHighlight)
                 .lineLimit(2)
                 .truncationMode(.tail)
-                .help(message)
+                .help(reason)
             Spacer(minLength: 8)
             Button(tr("View Logs"), action: onViewLogs)
                 .buttonStyle(.bordered)
@@ -663,10 +663,6 @@ private struct StartupFailureBanner: View {
                 .controlSize(.small)
         }
         .windowNoticeSurface(Brand.danger)
-    }
-
-    private var message: String {
-        tr("Model failed to start: %@", reason)
     }
 }
 

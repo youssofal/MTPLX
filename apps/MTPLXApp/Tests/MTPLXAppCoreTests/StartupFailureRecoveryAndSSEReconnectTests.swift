@@ -511,6 +511,7 @@ final class StartupFailureRecoveryAndSSEReconnectTests: XCTestCase {
         XCTAssertEqual(store.startupPhase, .failed(expectedFailureA))
         XCTAssertEqual(store.lastStartupFailureMessage, expectedFailureA)
         XCTAssertEqual(store.visibleStartupFailureMessage, expectedFailureA)
+        XCTAssertEqual(store.failureBannerText, "Model failed to start: \(expectedFailureA)")
         XCTAssertFalse(
             store.hasActiveLateHealthRecoveryForTesting,
             "Dead process must never schedule late health recovery"
@@ -557,6 +558,10 @@ final class StartupFailureRecoveryAndSSEReconnectTests: XCTestCase {
         XCTAssertNil(store.lastStartupFailureMessage)
         XCTAssertNil(store.visibleStartupFailureMessage)
         XCTAssertEqual(store.health?.modelPath, fixture.goodModelB.path)
+
+        // 5. This one did start: when it is gone later, the banner says that and nothing about a start.
+        store.setDaemonStateForTesting(.degraded("MTPLX crashed and is no longer running."))
+        XCTAssertEqual(store.failureBannerText, "MTPLX crashed and is no longer running.")
     }
 
     @MainActor

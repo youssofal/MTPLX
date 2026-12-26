@@ -2112,6 +2112,7 @@
 "Optional instructions for built-in Chat…" = "تعليمات اختيارية للدردشة المدمجة…";
 "View Logs" = "عرض السجلات";
 "Model failed to start: %@" = "فشل تشغيل النموذج: %@";
+"MTPLX crashed and is no longer running." = "تعطّل MTPLX ولم يعد يعمل.";
 "MTPLX couldn't load this model. Open Logs for details or pick another model." = "تعذر على MTPLX تحميل هذا النموذج. افتح السجلات للتفاصيل أو اختر نموذجاً آخر.";
 "Model integrity verification failed on a local-only file (%@). Fix or remove the local file manually, or re-download the model pack." = "فشل التحقق من سلامة النموذج بسبب ملف محلي فقط (%@). أصلح الملف المحلي أو احذفه يدوياً، أو أعد تنزيل حزمة النموذج.";
 "Max is saved, but MTPLX cannot hold the fans right now: its fan helper is missing or has lost its permission. The model runs, and macOS runs the fans." = "تم حفظ Max، لكن MTPLX لا يستطيع التحكم في المراوح الآن: مساعد المراوح مفقود أو فقد إذنه. النموذج يعمل، و macOS يدير المراوح.";
