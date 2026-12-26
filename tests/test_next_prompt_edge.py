@@ -357,8 +357,10 @@ def test_a_place_is_remembered_only_where_it_saves_something(monkeypatch):
     place = len(rules) - session_bank.PARTING_MARGIN
     assert bank.learn_parting_place(prompt(3), place - 511) == ()  # too little to gain
     assert bank.learn_parting_place(prompt(2) + _words(9, 9), len(prompt(2)) - 3) == ()  # the same conversation goes on
+    assert bank.learn_parting_place(prompt(2), 1024) == ()  # the same first message again: the opened answer has a point
     assert bank.learn_parting_place(prompt(3), 1024) == (place,)
     assert bank.learn_parting_place(prompt(4), 1024) == (place,) and len(bank._parting_places) == 1
+    assert SessionBank().learn_parting_place(prompt(3), 0, [prompt(4)]) == (place,)  # nothing saved, but somebody waits
     assert bank.parting_places(prompt(5)) == (place,) and bank.parting_places(_words(4000, 7)) == ()
     # A chat with more checkpoints than its budget holds keeps the one there.
     long = prompt(3, question=80_000)

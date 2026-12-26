@@ -44979,15 +44979,16 @@ class _Qwen4BatchedExecutionDriver:
             leaves = slot_state.extra["_next_prompt_leaves_at"] = int(leaves or 0)
         return leaves
 
-    @staticmethod
-    def _parting_places(slot_state: Any, slot: Any) -> tuple[int, ...]:
-        """Where other conversations left this prompt (``SessionBank.learn_parting_place``)."""
+    def _parting_places(self, slot_state: Any, slot: Any) -> tuple[int, ...]:
+        """Where other conversations left this prompt, or will (``SessionBank.learn_parting_place``)."""
         places = slot_state.extra.get("_parting_places")
         if places is None:
-            learn = getattr(slot_state.extra.get("session_bank"), "learn_parting_place", None)
-            restored = int(getattr(slot, "prefix_restored_tokens", 0) or 0)
-            known = callable(learn) and slot_state.extra.get("vision") is None
-            places = slot_state.extra["_parting_places"] = learn(slot.prompt_ids, restored) if known else ()
+            places, learn = (), getattr(slot_state.extra.get("session_bank"), "learn_parting_place", None)
+            if callable(learn) and slot_state.extra.get("vision") is None:
+                scheduler = getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
+                others = scheduler.prompts_unread(slot) if hasattr(scheduler, "prompts_unread") else ()
+                places = learn(slot.prompt_ids, int(getattr(slot, "prefix_restored_tokens", 0) or 0), others)
+            slot_state.extra["_parting_places"] = places
         return places
 
     def _record_inside(self, slot_state: Any, slot: Any, start: int, end: int, vision: Any | None) -> tuple[int, ...]:

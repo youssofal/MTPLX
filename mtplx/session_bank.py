@@ -5662,20 +5662,25 @@ class SessionBank:
                 best = matched
         return best
 
-    def learn_parting_place(self, token_ids: list[int] | tuple[int, ...], restored: int) -> tuple[int, ...]:
-        """``parting_places`` of a prompt that goes on from token ``restored``.
+    def learn_parting_place(
+        self, token_ids: list[int] | tuple[int, ...], restored: int, others: Sequence[Sequence[int]] = ()
+    ) -> tuple[int, ...]:
+        """``parting_places`` of a prompt that goes on from token ``restored``. ``others``: prompts that wait to be read.
 
         A new session in another folder, or an agent of another kind, has the same rules and tools as a saved chat up to a
         place inside its system prompt. No checkpoint stands there, so everything after an earlier one is read again: up to
         5,839 tokens for each OpenCode, 4,611 for each Hermes. This prompt is the first one that shows the place; its read
-        records a checkpoint there, and every chat with that beginning keeps it, so the next one goes on from it.
+        records a checkpoint there, and every chat with that beginning keeps it, so the next one goes on from it. The end of
+        the system prompt and the opened answer have one of their own.
         """
         head = first_answer_start(token_ids)
         if head is not None and head - restored > PARTING_MIN_TOKENS:
             tokens = as_token_tuple(token_ids)
-            shared = max((shared_prefix_len(tokens, prefix) for prefix in list(self._entries)), default=0)
-            place = min(shared, head) - PARTING_MARGIN
-            if place - restored >= PARTING_MIN_TOKENS and place not in self.parting_places(tokens, last=PARTING_PLACES_KEPT):
+            shared = max((shared_prefix_len(tokens, other) for other in (*list(self._entries), *others)), default=0)
+            system = system_segment_end(tokens) or 0
+            kept, place = max(restored, system if system <= shared else 0), shared - PARTING_MARGIN
+            new = place not in self.parting_places(tokens, last=PARTING_PLACES_KEPT)
+            if new and shared < head and place - kept >= PARTING_MIN_TOKENS:
                 self._parting_places = (*self._parting_places, token_numbers(tokens)[:place].copy())[-PARTING_PLACES_KEPT:]
         return self.parting_places(token_ids)
 

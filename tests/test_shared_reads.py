@@ -285,6 +285,11 @@ def test_agents_in_other_folders_read_only_their_own_part(machine, monkeypatch):
     m.finish(*[m.ask(f"a{i}", agent(i), keep=True) for i in (3, 4, 5)])
     own = size - (len(rules) - 64)
     assert m.forwards == [size, size, own, 3 * own]
+    # From nothing and all at once: the first one learns the place from those that wait.
+    m = machine(width=2048)
+    m.bank.checkpoint_budget_bytes = None
+    m.finish(*[m.ask(f"a{i}", agent(i), keep=True) for i in range(4)])
+    assert sum(m.forwards) == size + 3 * own
 
 
 def test_the_group_knows_the_end_of_two_system_turns_before_any_single_chat(model, monkeypatch):

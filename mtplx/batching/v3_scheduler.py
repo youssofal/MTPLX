@@ -4266,6 +4266,12 @@ class V3ContinuousScheduler:
                 return 0
             return self._read_width_locked(unread=unread, writers=True)
 
+    def prompts_unread(self, but: V3Slot) -> tuple[Sequence[int], ...]:
+        """The prompts nobody has begun to read, except ``but``'s."""
+        with self._lock:
+            slots = (*self._waiting, *self._prefix_waiting.values(), *self._prefill)
+            return tuple(s.prompt_ids for s in slots if s is not but and not s.prefill_chunks_run and not s.has_image_history)
+
     def has_waiting_read(self) -> bool:
         """Whether a prompt in the group could read now."""
         with self._lock:
