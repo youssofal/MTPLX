@@ -1272,7 +1272,7 @@ private struct SettingsTabContent: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
-                .frame(width: 220)
+                .fixedSize()
             }
             // The picker says what the next launch will use; this says
             // what the daemon in front of you actually launched with.
@@ -1352,7 +1352,7 @@ private struct SettingsTabContent: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
-                .frame(width: 180)
+                .fixedSize()
             }
 
             if draftConfig.ramSessionCachePolicy == "minimal" {
@@ -1412,7 +1412,7 @@ private struct SettingsTabContent: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
-                .frame(width: 180)
+                .fixedSize()
             }
 
             if effectiveSSDSessionCache != "off" {
@@ -1447,7 +1447,7 @@ private struct SettingsTabContent: View {
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
-                    .frame(width: 140)
+                    .fixedSize()
                 }
                 SettingsRow(item: .ssdMinPrompt) {
                     Stepper(
