@@ -42,8 +42,8 @@ def test_interrupted_growth_returns_the_prompt_lease(tiny, lane, error):
     _same_turn(retry, uninterrupted)
 
 
-def _copy_turn(session, *, failure=None, max_tokens=100):
-    """Force real copied rounds across a dense bank's capacity boundary.
+def _copy_turn(session, *, failure=None, stop=()):
+    """Force real copied rounds across a dense bank's capacity boundary, 100 words or up to a ``stop`` word.
 
     ``failure``: "refusal", the memory plan has no more room from the first copy on, for no round; "wide refusal",
     it has none for the copies alone; "allocation", macOS refuses one growth halfway.
@@ -55,7 +55,7 @@ def _copy_turn(session, *, failure=None, max_tokens=100):
         real_generate = generation.generate_mtpk
 
         def stream(*args, **kwargs):
-            kwargs["token_callback"] = lambda tokens: streamed.extend(tokens)
+            kwargs.update(token_callback=lambda tokens: streamed.extend(tokens), stop_token_ids=set(stop))
             return real_generate(*args, **kwargs)
 
         def reserve(bank, cache, **kwargs):
@@ -77,9 +77,9 @@ def _copy_turn(session, *, failure=None, max_tokens=100):
         patch.setattr(generation, "generate_mtpk", stream)
         patch.setattr(graphbank.CompiledVerifyBank, "reserve_fixed_m4_window", reserve)
 
-    result = session.turn(_walk()[45:50], max_tokens=max_tokens, patches=[force_copy])
+    result = session.turn(_walk()[45:50], max_tokens=100, patches=[force_copy])
     assert copied[0] and reservations, "must exercise actual copy forwards and reservations"
-    assert result.tokens == streamed
+    assert [word for word in result.tokens if word not in stop] == streamed
     if failure == "allocation":
         assert len(allocations) >= 2
     return result
@@ -128,7 +128,10 @@ def test_an_answer_that_memory_ends_commits_the_same_prefix_as_a_normal_stop(tin
     for session in (refused, reference):
         session.turn(_walk()[:-2], max_tokens=8)
     ended = _copy_turn(refused, failure="refusal")
-    normal = _copy_turn(reference, failure="wide refusal", max_tokens=len(ended.tokens))
+    *before, last = ended.tokens
+    assert ended.stats.memory_stop is not None and last not in before
+    # A stop word, not a limit: before a limit the last rounds get smaller, and are other rounds.
+    normal = _copy_turn(reference, failure="wide refusal", stop=[last])
     assert normal.stats.memory_stop is None
     _same_turn(ended, normal)
     _same_turn(refused.turn([9, 10, 11, 12]), reference.turn([9, 10, 11, 12]))
