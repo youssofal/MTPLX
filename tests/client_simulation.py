@@ -188,6 +188,7 @@ def _stand_in(swap, script):
     import mtplx.kernels.gdn_recurrence_wide as wide
     from mtplx.batching.layer_slices import LayerCosts
     from mtplx.block_draft.runtime import FastBlockDrafterRuntime
+    from mtplx.kernels import sampler_law
     from mtplx.models import qwen4_exp as q4
     from mtplx.server import openai as oa
 
@@ -212,10 +213,10 @@ def _stand_in(swap, script):
     swap(q4.Attention, "__call__", only_writes)
     swap(LayerCosts, "learn", lambda _: lambda self, *_a: None)  # reads stay as wide as on the real model
 
-    # A single chat: its first word, its drafts, and what the check says to them.
-    def first_word(*_a, **_k):
-        script.at = 1
-        return script.word(script.own, 0)
+    # A single chat: the word a row of scores gives, its drafts, and what the check says to them.
+    def next_word(*_a, **_k):
+        script.at += 1
+        return script.word(script.own, script.at - 1)
 
     def verdict(drafts, *_a):
         kept = 0
@@ -240,10 +241,9 @@ def _stand_in(swap, script):
 
         return run
 
-    for name, ours in {"_sample_single_row": first_word, "_draw_word": first_word, "_accept_verify_step": verdict, "_accept_greedy": verdict,
-                       "_accept_rows": lambda block, *_a: verdict(block[1:])}.items():  # the last one with a bias, as in Codex's compaction
-        if hasattr(loop, name):  # the second and fourth are their names once the samplers are part of the round
-            swap(loop, name, lambda _, ours=ours: ours)
+    swap(sampler_law, "draw_word", lambda _: next_word)
+    swap(loop, "_accept_greedy", lambda _: verdict)
+    swap(loop, "_accept_rows", lambda _: lambda block, *_a: verdict(block[1:]))  # a round with a bias, as in Codex's compaction
     swap(FastBlockDrafterRuntime, "propose_chain", lambda _: drafts)
     swap(oa, "_run_generation_steps", with_its_words)
 
@@ -301,6 +301,7 @@ class Judge:
 
     def __init__(self):
         self.seen, self.rows, self.lock = {}, {}, threading.Lock()
+        self.strays = []  # answers that were not written as the script has them: then nothing here means anything
 
     def arrive(self, entry, prompt):
         prompt = np.asarray(prompt, np.int32)
@@ -471,7 +472,10 @@ class Server:
             def run(rt, prompt_ids, **kwargs):
                 if script.entry in rows:
                     rows[script.entry].update(reached=int(kwargs.get("restored_length") or 0), lane="single")
-                return generate(rt, prompt_ids, **kwargs)
+                out = generate(rt, prompt_ids, **kwargs)
+                if [int(t) for t in out.tokens] != [script.word(script.own, i) for i in range(len(out.tokens))]:
+                    self.judge.strays.append(script.entry)
+                return out
 
             return run
 
@@ -523,6 +527,7 @@ class Server:
                 step(thread)
         asked, came = sum(len(client.asks) for client in clients), len(self.judge.rows) - before
         assert not failed and came == asked, f"{asked - came} of {asked} requests refused; {failed[:3]}"
+        assert not self.judge.strays, f"the engine wrote other words than it was given: {self.judge.strays[:5]}"
         return list(self.judge.rows.values())
 
     def tokens_in_memory(self, peak=False):
