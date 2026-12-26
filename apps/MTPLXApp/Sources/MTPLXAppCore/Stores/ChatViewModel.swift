@@ -202,6 +202,7 @@ public final class ChatViewModel: ObservableObject {
 
     // Internals
     private let container: ModelContainer
+    private let defaults: UserDefaults
     private let chatClientProvider: @MainActor () -> MTPLXChatClient
     private let toolFactory: MTPLXChatToolFactory
     private let modelName: () -> String?
@@ -288,9 +289,11 @@ public final class ChatViewModel: ObservableObject {
         performanceLock: Bool = false,
         performanceLockPublisher: AnyPublisher<Bool, Never>? = nil,
         systemPromptProvider: @escaping @MainActor () -> String? = { nil },
-        contextWindow: @escaping @MainActor () -> Int? = { nil }
+        contextWindow: @escaping @MainActor () -> Int? = { nil },
+        defaults: UserDefaults = .standard
     ) {
         self.container = container
+        self.defaults = defaults
         self.chatClientProvider = chatClientProvider
         self.toolFactory = toolFactory
         self.modelName = modelName
@@ -393,6 +396,7 @@ public final class ChatViewModel: ObservableObject {
             current = nil
             visibleMessages = []
         }
+        deletedChats.append(conversation.id.uuidString)
         context.delete(conversation)
         saveContext()
         refreshConversations()
@@ -401,6 +405,27 @@ public final class ChatViewModel: ObservableObject {
         } else {
             syncLiveDecodeObservable()
         }
+        // What is left of it on the disk (#802): its text in the chat store, and the engine's states.
+        if let store = container.configurations.first, !store.isStoredInMemoryOnly {
+            let url = store.url
+            await Task.detached(priority: .utility) { ChatStore.eraseDeletedText(at: url) }.value
+        }
+        await tellEngineOfDeletedChats()
+    }
+
+    /// Makes the engine forget the chats deleted here. One that is not running hears of them with
+    /// the next message, also after the app was started again.
+    private func tellEngineOfDeletedChats() async {
+        for chat in deletedChats {
+            guard (try? await chatClientProvider().apiClient.clearSession(sessionId: chat)) != nil else { return }
+            deletedChats.removeAll { $0 == chat }
+        }
+    }
+
+    static let deletedChatsKey = "chat.deletedChatsForTheEngine"
+    private var deletedChats: [String] {
+        get { defaults.stringArray(forKey: Self.deletedChatsKey) ?? [] }
+        set { defaults.set(newValue, forKey: Self.deletedChatsKey) }
     }
 
     // MARK: - Attachments
@@ -749,6 +774,7 @@ public final class ChatViewModel: ObservableObject {
         let model = modelName()
 
         let client = chatClientProvider()
+        Task { await tellEngineOfDeletedChats() }
         stream.task = Task { [weak self] in
             guard let self else { return }
             await self.toolFactory.beginTurn()

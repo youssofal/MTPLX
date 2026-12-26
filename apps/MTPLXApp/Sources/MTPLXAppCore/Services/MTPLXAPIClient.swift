@@ -184,12 +184,16 @@ public struct MTPLXAPIClient: Sendable {
         try await post("/v1/mtplx/cancel/\(requestId.urlPathComponentEscaped)", body: EmptyBody())
     }
 
+    /// Makes the engine forget one chat, in memory and on the disk.
+    @discardableResult
     public func clearSession(sessionId: String) async throws -> DynamicObject {
         try await post("/admin/sessions/\(sessionId.urlPathComponentEscaped)/clear", body: EmptyBody())
     }
 
-    public func clearCache() async throws -> DynamicObject {
-        try await post("/admin/cache/clear", body: EmptyBody())
+    /// Clears every saved prompt cache: in memory, then on the disk.
+    public func clearCache() async throws {
+        let _: DynamicObject = try await post("/admin/cache/clear", body: EmptyBody())
+        let _: DynamicObject = try await post("/admin/cache/ssd/clear", body: EmptyBody())
     }
 
     public func setFanMode(

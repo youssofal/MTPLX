@@ -4318,7 +4318,7 @@ public final class MTPLXBackendStore: ObservableObject {
     }
 
     public func clearCache() async throws {
-        _ = try await apiClient.clearCache()
+        try await apiClient.clearCache()
         self.sessions = try await apiClient.sessions()
     }
 

@@ -175,6 +175,7 @@ struct MTPLXApp: App {
         // Opened from a shell inside another coding agent, the app would
         // start its engine and every client inside that agent's session.
         ClientOpenings.leaveAgentSession()
+        AppWebCache.keepNothing()
         // Existing users skip onboarding, so the legacy terminal symlink is
         // migrated on every app launch, before a terminal can run the
         // bundled Python through it without the signature-safe bytecode
@@ -183,6 +184,7 @@ struct MTPLXApp: App {
         // thread instead of ahead of the first frame.
         Task.detached(priority: .utility) {
             _ = try? RuntimeSetupService.migrateLegacyTerminalShimIfNeeded()
+            AppWebCache.deleteLeftovers()
             // The cream wordmark is re-toned from the shipped raster one
             // pixel at a time, once. Doing it here keeps that pass off the
             // first light-mode frame.
