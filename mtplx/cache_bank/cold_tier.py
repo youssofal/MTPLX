@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover
 
 from mtplx.cache_state import CacheSnapshot
 from mtplx.checkpoint_anchors import system_prompt_checkpoint_enabled
-from mtplx.token_ids import token_id_bytes
+from mtplx.token_ids import TokenTuple, token_id_bytes, token_numbers
 from mtplx.token_prefix import common_prefix_len
 
 from .blob_io import StagingBuffer, read_into_many, write_file
@@ -495,7 +495,14 @@ def _token_array(token_ids: Sequence[int]) -> array | tuple[int, ...]:
     if isinstance(token_ids, array) and token_ids.typecode == "I":
         return token_ids
     try:
-        return array("I", token_ids)
+        if type(token_ids) is not TokenTuple:
+            return array("I", token_ids)
+        # A request's own ids, which carry their numbers already. ``array`` reads a
+        # tuple subclass id by id: 7 ms at 160K tokens, three times a turn.
+        numbers = token_numbers(token_ids)
+        if len(numbers) and not 0 <= numbers.min() <= numbers.max() < 1 << 32:
+            raise OverflowError
+        return array("I", numbers.astype("uint32").tobytes())
     except OverflowError:
         return tuple(int(token) for token in token_ids)
     except TypeError:

@@ -19,6 +19,7 @@ from mtplx.cache_bank.cold_tier import (
     block_aligned_prefix_len,
     common_prefix_len,
 )
+from mtplx.token_ids import as_token_tuple
 
 BLOCK = 16
 GAP = 8
@@ -266,6 +267,21 @@ def test_memo_holds_compact_arrays(tier):
 def test_token_array_falls_back_to_a_tuple_for_ids_that_do_not_fit():
     assert cold_tier_module._token_array([1, 2**40]) == (1, 2**40)
     assert cold_tier_module._token_array([-1]) == (-1,)
+
+
+@pytest.mark.parametrize("ids", [[], [0, 5, 2**32 - 1], [1, 2**32], [3, -1], [2**70, 1]])
+def test_a_requests_own_ids_come_out_as_any_others(ids):
+    held = as_token_tuple(ids)
+    got, as_ever = cold_tier_module._token_array(held), cold_tier_module._token_array(list(ids))
+    assert got == as_ever and type(got) is type(as_ever)
+    assert getattr(got, "typecode", None) == getattr(as_ever, "typecode", None)
+
+
+def test_a_request_is_turned_into_numbers_once():
+    """Each of a turn's three looks into the index read the whole chat id by id, 7 ms at 160K tokens."""
+    held = as_token_tuple([1, 2, 3])
+    held._array = cold_tier_module.array("q", [4, 5, 6])  # the numbers it carries are what is taken
+    assert cold_tier_module._token_array(held).tolist() == [4, 5, 6]
 
 
 @pytest.mark.parametrize(
