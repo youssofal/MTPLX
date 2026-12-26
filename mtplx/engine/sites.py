@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import threading
 import weakref
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from . import buffer_limits as _buffer_limits
 from . import runtime as _runtime
@@ -113,6 +115,58 @@ def reset_prefill_steps() -> None:
     global _PREFILL_STEPS, _WARMUP_STEPS
     with _PREFILL_STEPS_LOCK:
         _PREFILL_STEPS, _WARMUP_STEPS = _PrefillSteps(), _PrefillSteps()
+
+
+#: What a site's report says of the rounds it ran. The rest of it is about its programs.
+_ROUND_COUNTS = ("calls", "native", "native_calls", "compiled_calls", "eager_calls", "resting_calls")
+
+
+def _rounds_since(now: Mapping[str, Any], then: Mapping[str, Any]) -> dict[str, Any]:
+    before = then.get("fallback") or {}
+    fallback = {why: n - before.get(why, 0) for why, n in (now.get("fallback") or {}).items()}
+    return {
+        **{key: int(now.get(key) or 0) - int(then.get(key) or 0) for key in _ROUND_COUNTS},
+        "fallback": {why: n for why, n in fallback.items() if n > 0},
+    }
+
+
+class _Rehearsed:
+    """Keeps the rounds of warm-ups and rehearsals apart from those of answers, as /health does for
+    prompts: the engine learns a step in them so that no answer has to wait for it."""
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.rounds: Mapping[ReplaySite, dict[str, Any]] = {}  # of all that have ended
+        self.answers: Mapping[ReplaySite, dict[str, Any]] | None = None  # as they stood when this one began
+
+    def answers_of(self, site: ReplaySite, report: Mapping[str, Any]) -> dict[str, Any]:
+        """The part of a site's rounds that answers ran. A rehearsal has the model's thread to itself."""
+
+        if self.answers is not None:
+            return self.answers.get(site) or _rounds_since(report, report)
+        return _rounds_since(report, self.rounds.get(site) or {})
+
+
+_REHEARSED = _Rehearsed()
+
+
+@contextmanager
+def rehearsed() -> Iterator[None]:
+    """The rounds inside are a warm-up's or a rehearsal's (``mtplx/rehearsal.py``)."""
+
+    apart = _REHEARSED
+    if apart.depth == 0:
+        apart.answers = weakref.WeakKeyDictionary({s: apart.answers_of(s, s.report()) for s in list(SITES)})
+    apart.depth += 1
+    try:
+        yield
+    finally:
+        apart.depth -= 1
+        if apart.depth == 0:
+            apart.rounds = weakref.WeakKeyDictionary(
+                {s: _rounds_since(s.report(), apart.answers.get(s) or {}) for s in list(SITES)}
+            )
+            apart.answers = None
 
 
 def module_weights(module: Any) -> list:
@@ -557,6 +611,9 @@ def _merge_site_reports(name: str, group: list[dict[str, Any]]) -> dict[str, Any
                 if inc > 0:
                     cut_dispatches[str(cut)] = cut_dispatches.get(str(cut), 0) + inc
     merged["fallback"] = dict(sorted(fallback.items()))
+    answers = [rep["answers"] for rep in group]
+    merged["answers"] = {key: sum(part[key] for part in answers) for key in _ROUND_COUNTS}
+    merged["answers"]["fallback"] = dict(sum((Counter(part["fallback"]) for part in answers), Counter()))
     if cut_dispatches:
         merged["cut_dispatches"] = dict(sorted(cut_dispatches.items()))
 
@@ -610,7 +667,9 @@ def _collect_site_reports(
 ) -> dict[str, dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for site in list(SITES if sites_iter is None else sites_iter):
-        grouped.setdefault(site.name, []).append(site.report())
+        report = site.report()
+        report["answers"] = _REHEARSED.answers_of(site, report)
+        grouped.setdefault(site.name, []).append(report)
     return {name: _merge_site_reports(name, reps) for name, reps in grouped.items()}
 
 
@@ -620,7 +679,9 @@ def aggregate_stage_counts(
     prefill_native_steps: int | None = None,
     prefill_total_steps: int | None = None,
 ) -> dict[str, Any]:
-    """Aggregate honest per-stage native/total counters and decline reasons across sites."""
+    """Aggregate honest per-stage native/total counters and decline reasons across sites.
+
+    A live report splits off the rounds that ``answers`` ran: those are counted, not the warm-ups'."""
     live_lookup = site_reports is None
     reports = _collect_site_reports() if live_lookup else site_reports
     prefill_native = prefill_total = 0
@@ -633,8 +694,9 @@ def aggregate_stage_counts(
     for name, rep in reports.items():
         if not isinstance(rep, Mapping):
             continue
-        calls = max(0, int(rep.get("calls") or 0))
-        native = max(0, int(rep.get("native") or 0))
+        rounds = rep.get("answers") or rep
+        calls = max(0, int(rounds.get("calls") or 0))
+        native = max(0, int(rounds.get("native") or 0))
         stage = _classify_site_stage(name)
         if stage == "prefill":
             prefill_native += native
@@ -652,7 +714,7 @@ def aggregate_stage_counts(
         elif stage == "verify":
             verify_native += native
             verify_total += calls
-        raw_fb = rep.get("fallback")
+        raw_fb = rounds.get("fallback")
         if isinstance(raw_fb, Mapping):
             for reason, count in raw_fb.items():
                 inc = max(0, int(count or 0))
@@ -809,6 +871,7 @@ __all__ = [
     "prefill_step_totals",
     "process_report",
     "record_prefill_steps",
+    "rehearsed",
     "reset_prefill_steps",
     "site_for",
 ]

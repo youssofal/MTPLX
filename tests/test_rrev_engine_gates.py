@@ -491,6 +491,63 @@ def test_process_report_aggregates_duplicate_live_site_names(
     assert rep_missing_draft["native_round_pct"] is None
 
 
+def test_health_counts_the_rounds_of_answers_not_those_of_warm_ups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine learns its steps in rehearsals. The app showed those as the user's fallbacks: 202 of
+    them and 91 percent native, when the answers had 8 in 1,700 rounds."""
+
+    from mtplx import rehearsal
+    from mtplx.server import openai as server
+
+    monkeypatch.setenv(engine_runtime.SWITCH_ENV, "0")
+    draft, verify = ReplaySite("qwen4.draft"), ReplaySite("qwen4.verify")
+    monkeypatch.setattr(sites, "SITES", weakref.WeakSet([draft, verify]))
+    monkeypatch.setattr(sites, "_REHEARSED", sites._Rehearsed())
+
+    def rounds(native: int, recording: int, *of: ReplaySite) -> None:
+        for site in of:
+            for key, n in (("calls", native + recording), ("native", native), ("native_calls", native),
+                           ("compiled_calls", recording)):
+                site.counters[key] += n
+            if recording:
+                site.counters["fallback"]["recording"] = site.counters["fallback"].get("recording", 0) + recording
+
+    def answers() -> tuple:
+        report = sites.process_report()
+        health = server._compute_stage_native_metrics(report)
+        assert health["decline_counters"] == report["decline_counters"]
+        assert health["draft_native_pct"] == pytest.approx(report["draft_native_pct"])
+        return (health["native_rounds"], health["total_rounds"], health["native_round_pct"],
+                health["decline_counters"])
+
+    def body(state, prompt_ids, *, request_observability=None):
+        rounds(4, 6, draft, verify)
+        assert answers()[1] == (0 if request_observability else 10)  # while it runs too
+        yield from ()
+        return {}
+
+    monkeypatch.setattr(server, "_run_generation_steps", body)
+    with rehearsal.rehearsing():
+        late = ReplaySite("qwen4.verify")  # a step the first rehearsal builds
+        sites.SITES.add(late)
+        rounds(1, 20, late)
+        server._run_generation(None, [], request_observability={"warmup": True})
+    server._run_generation(None, [], request_observability={"warmup": True})  # a lane without rehearsals
+    assert answers() == (0, 0, None, {})
+
+    server._run_generation(None, [])
+    rounds(90, 0, draft, verify)
+    assert answers() == (94, 100, pytest.approx(94.0), {"recording": 12})
+    with rehearsal.rehearsing():
+        rounds(5, 5, draft, late)
+        assert answers()[:2] == (94, 100)
+    assert answers()[:2] == (94, 100)
+
+    # Nothing is lost: each step still says all it ran.
+    raw = sites.process_report()["sites"]
+    assert (raw["qwen4.draft"]["calls"], raw["qwen4.draft"]["fallback"]) == (130, {"recording": 23})
+    assert (raw["qwen4.verify"]["calls"], raw["qwen4.verify"]["fallback"]) == (151, {"recording": 43})
+
+
 # ---------------------------------------------------------------------------
 # 8. mtplx/engine/contracts.py: MTP native_round_pct & 192B ABI round-trip
 # ---------------------------------------------------------------------------

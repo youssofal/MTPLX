@@ -36307,14 +36307,15 @@ def _compute_stage_native_metrics(
             for site_name, site_data in sites.items():
                 if not isinstance(site_data, dict):
                     continue
+                rounds = site_data.get("answers") or site_data  # nobody waited for the others
                 n_cnt = int(
-                    site_data.get("native_calls")
-                    if site_data.get("native_calls") is not None
-                    else (site_data.get("native") or 0)
+                    rounds.get("native_calls")
+                    if rounds.get("native_calls") is not None
+                    else (rounds.get("native") or 0)
                 )
                 n_cnt = max(0, n_cnt)
                 fb_total = 0
-                for reason, cnt in (site_data.get("fallback") or {}).items():
+                for reason, cnt in (rounds.get("fallback") or {}).items():
                     c = max(0, int(cnt or 0))
                     if c > 0:
                         fb_total += c
@@ -36322,8 +36323,8 @@ def _compute_stage_native_metrics(
                 # Prefer explicit monotonic non-native counts if published by site.py.
                 extra_non_native = 0
                 for key_m in ("compiled_calls", "eager_calls", "resting_calls"):
-                    if site_data.get(key_m) is not None:
-                        extra_non_native += max(0, int(site_data.get(key_m) or 0))
+                    if rounds.get(key_m) is not None:
+                        extra_non_native += max(0, int(rounds.get(key_m) or 0))
                 s_total = n_cnt + max(fb_total, extra_non_native)
                 compile_count += max(
                     0,
@@ -58124,7 +58125,13 @@ def _run_generation(state: ServerState, prompt_ids: list[int], **kwargs: Any) ->
     The body is ``_run_generation_steps``. Outside the stream route it never yields; a body that does (a stream
     driven here, by an owner-thread caller that cannot wait for the hub) has its rounds run here, alone."""
 
-    return _drive_generation_steps(state, _run_generation_steps(state, prompt_ids, **kwargs))
+    steps = _run_generation_steps(state, prompt_ids, **kwargs)
+    if not (kwargs.get("request_observability") or {}).get("warmup"):
+        return _drive_generation_steps(state, steps)
+    from mtplx.engine.sites import rehearsed
+
+    with rehearsed():
+        return _drive_generation_steps(state, steps)
 
 
 def _drive_generation_steps(state: Any, steps: Any) -> dict[str, Any]:
@@ -59958,27 +59965,21 @@ def _prewarm_qwen4_draft_for_state(
     )
     caps = getattr(state, "metal_memory_caps", None)
     mem_budget = int(caps.get("memory_limit_bytes") or 0) if isinstance(caps, Mapping) else None
+    from mtplx.engine.sites import rehearsed
     from mtplx.generation import prewarm_qwen4_draft_programs
 
     lock = getattr(state, "lock", None)
-    if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
-        with lock:
-            return prewarm_qwen4_draft_programs(
-                runtime,
-                sampler=sampler,
-                depth=depth,
-                context_window=int(getattr(state, "context_window", 0) or 0) or None,
-                memory_budget_bytes=mem_budget,
-                cancel_event=cancel_event,
-            )
-    return prewarm_qwen4_draft_programs(
-        runtime,
-        sampler=sampler,
-        depth=depth,
-        context_window=int(getattr(state, "context_window", 0) or 0) or None,
-        memory_budget_bytes=mem_budget,
-        cancel_event=cancel_event,
-    )
+    if not (hasattr(lock, "__enter__") and hasattr(lock, "__exit__")):
+        lock = nullcontext()
+    with lock, rehearsed():
+        return prewarm_qwen4_draft_programs(
+            runtime,
+            sampler=sampler,
+            depth=depth,
+            context_window=int(getattr(state, "context_window", 0) or 0) or None,
+            memory_budget_bytes=mem_budget,
+            cancel_event=cancel_event,
+        )
 
 
 def _idle_generation(

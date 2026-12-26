@@ -125,12 +125,15 @@ def spare(holder: Any) -> None:
 
 @contextmanager
 def rehearsing(context: int = 0, seconds: float | None = None) -> Iterator[Rehearsal]:
+    from .engine.sites import rehearsed
+
     rehearsal = Rehearsal(int(context), seconds=seconds)
     spared, token = list(_SPARED), _ACTIVE.set(rehearsal)
     try:
         for holder in spared:
             holder.rehearse(True)
-        yield rehearsal
+        with rehearsed():
+            yield rehearsal
     finally:
         for holder in spared:
             holder.rehearse(False)
