@@ -313,6 +313,25 @@ def test_three_agents_with_longer_rests_do_not_all_wait_for_the_last_one(machine
     assert m.forwards[1:] == [2 * 500, 500]
 
 
+@pytest.mark.parametrize("late", [False, True])
+def test_agents_that_start_together_read_what_they_have_in_common_once(machine, alone, late):
+    """They meet at the end of the system prompt, here 300 tokens. His five had 3,000 more in common."""
+    m = machine(width=512, restore_s=0.005)
+    m.bank.checkpoint_budget_bytes = 64 << 20
+    rules, notes = prompt(2, 300), prompt(3, 1500)
+    asked = {f"a{i}": rules + notes + prompt(10 + i, 400 + 10 * i) for i in range(4)}
+    asked["other"] = rules + prompt(20, 700)  # the same client, another kind of agent
+    slots = {name: m.ask(name, ids, shared=300, keep=True) for name, ids in list(asked.items())[: 2 if late else None]}
+    if late:  # the others come while the first one reads
+        m.run(lambda: slots["a0"].prompt_tokens_done > 300)
+        slots.update({name: m.ask(name, ids, shared=300, keep=True) for name, ids in list(asked.items())[2:]})
+    m.finish(*slots.values())
+    assert sum(m.forwards) == 1800 + 400 + 410 + 420 + 430 + 700
+    for name, slot in slots.items():
+        assert slot.error is None and slot.emitted_tokens == alone(asked[name]), name
+    assert not m.held()
+
+
 def test_a_few_new_tokens_do_not_wait_for_another_agents_long_read(machine):
     m = machine(width=2048, restore_s=0.005)
     rules, history = prompt(2, 300), prompt(4, 400)

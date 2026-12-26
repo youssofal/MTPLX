@@ -665,8 +665,12 @@ class MtplxPrefixWaiter:
         aux_snapshot: Mapping[str, Any] | None = None,
         visibility_epoch: int = 0,
         defer_coalesce_credit: bool = False,
+        read_key: PrefixWaitKey | None = None,
     ) -> ImmutablePrefixCheckpoint | None:
-        """Publish the completed immutable prefix checkpoint and wake coalesced followers."""
+        """Publish the completed immutable prefix checkpoint and wake coalesced followers.
+
+        ``read_key``: what the leader read, when that is more than the start they met at.
+        """
         if leader_ticket.role != PrefixWaitRole.LEADER:
             raise ValueError(f"expected LEADER ticket, got {leader_ticket.role}")
 
@@ -676,7 +680,7 @@ class MtplxPrefixWaiter:
         # followers without publishing placeholder pages into ``cow_store``.
         if published is None and self.cow_store is not None and page_payloads:
             published = self.cow_store.publish(
-                leader_ticket.key.to_identity(),
+                (read_key or leader_ticket.key).to_identity(),
                 page_payloads,
                 page_size_tokens=page_size_tokens,
                 aux_snapshot=aux_snapshot,

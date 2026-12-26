@@ -44683,6 +44683,8 @@ class _Qwen4BatchedExecutionDriver:
         ):
             end = min(end, shared_boundary)
         sys_end = self._system_end(slot_state, slot)
+        if not sys_end and getattr(slot, "longer_prefix_key", None) is not None:
+            sys_end = slot.prefix_key.prefix_tokens  # Somebody may only share what they met at.
         if sys_end > start and sys_end < end:
             keys_for_sys = vision.keys if (vision is not None and getattr(vision, "keys", None)) else slot.prompt_ids
             if not self._v3_boundary_inside_image(keys_for_sys, sys_end):
@@ -44837,11 +44839,11 @@ class _Qwen4BatchedExecutionDriver:
         if (
             leader_hit_boundary
             and end == shared_boundary
-            and not slot_state.extra.get("_leader_prefix_committed")
+            and slot_state.extra.get("_leader_prefix_committed") != end
             and mid_bank is not None
             and slot_state.extra.get("commit_prompt_prefix", True)
         ):
-            slot_state.extra["_leader_prefix_committed"] = True
+            slot_state.extra["_leader_prefix_committed"] = end
             leader_logits = mx.contiguous(logits[:, -1:, :])
             leader_hidden = (
                 mx.contiguous(widened[:, -1:, :]) if widened is not None else None

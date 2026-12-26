@@ -83,6 +83,7 @@ from ..memory_plan import (
     recommended_max_lanes,
 )
 from ..token_ids import as_token_tuple
+from ..token_prefix import common_prefix_len
 from .admission import (
     QWEN4_SOLO_GROWTH_ROWS,
     Qwen4BatchCapacity,
@@ -95,7 +96,7 @@ from .cow_prefix import (
     CowSlotView,
     compute_token_prefix_hash,
 )
-from .layer_slices import LayerCosts
+from .layer_slices import LayerCosts, WEIGHTS_AS_TOKENS
 from .prefix_waiter import (
     MtplxPrefixWaiter,
     PrefixWaitKey,
@@ -872,6 +873,8 @@ class V3Slot:
     prefix_key: PrefixWaitKey | None = None
     prefix_ticket: PrefixWaitTicket | None = None
     is_prefix_leader: bool = False
+    #: What the reader of a shared start leaves for the others when they have more in common than ``prefix_key``.
+    longer_prefix_key: PrefixWaitKey | None = None
     prefix_published: bool = False
     prefix_matched_tokens: int = 0
     prefix_restored_tokens: int = 0
@@ -3765,6 +3768,7 @@ class V3ContinuousScheduler:
                             self._soft_pressure_retries.pop(slot.request_id, None)
                             slot.prefix_ticket = ticket
                             self._prefix_waiting[slot.request_id] = slot
+                            self._share_more_locked(slot)
                             admitted_this_pass = True
                             admitted_any = True
                             if slot is selected_soft_probe_slot:
@@ -3948,6 +3952,7 @@ class V3ContinuousScheduler:
                             del self._waiting[idx]
                             slot.prefix_ticket = leader_ticket
                             self._prefix_waiting[slot.request_id] = slot
+                            self._share_more_locked(slot)
                             admitted_this_pass = True
                             admitted_any = True
                             continue
@@ -4305,6 +4310,43 @@ class V3ContinuousScheduler:
         ask = getattr(self.hooks, "saved_prefix_tokens", None)
         slot.saved_prefix_tokens = int(ask(slot)) if callable(ask) else 0
         return slot.saved_prefix_tokens < slot.shared_prefix_tokens
+
+    def _share_more_locked(self, follower: V3Slot) -> None:
+        """Let the reader of a shared start go on to where ``follower``'s prompt stops being the same.
+
+        Requests meet at the end of the system prompt, and agents that start together have more in
+        common. The driver compares what the reader leaves with every prompt before it uses it, so
+        somebody with less in common just goes on from the system prompt.
+        """
+        leader = next(
+            (s for s in self._prefill if s.is_prefix_leader and not s.prefix_published and s.prefix_key == follower.prefix_key),
+            None,
+        )
+        if leader is None or not self._driver_manages_cow_cursor():
+            return
+        same = min(
+            common_prefix_len(leader.prompt_ids, follower.prompt_ids), leader.prompt_len - 1, follower.prompt_len - 1
+        )
+        read = self._read_of_locked(leader)
+        key, same = self._resolve_slot_prefix_key(
+            prompt_ids=leader.prompt_ids,
+            shared_prefix_tokens=same,
+            media_fingerprints=leader.media_fingerprints,
+            execution_profile_digest=leader.execution_profile_digest,
+            bank_schema_version=leader.bank_schema_version,
+            compute_mode=leader.compute_mode,
+            kv_layout=leader.kv_layout,
+            image_pad_token_id=_resolve_slot_image_pad_id(leader),
+            has_image_history=leader.has_image_history,
+            metadata=leader.metadata,
+        )
+        if (
+            # One more stop costs the reader all the expert weights once more.
+            same >= follower.shared_prefix_tokens + WEIGHTS_AS_TOKENS
+            and same > leader.prompt_tokens_done + (read.tokens if read is not None else 0)
+            and (leader.longer_prefix_key is None or same < leader.shared_prefix_tokens)
+        ):
+            leader.longer_prefix_key, leader.shared_prefix_tokens = key, same
 
     def _resolve_prefill_hints_locked(self, slot: V3Slot) -> None:
         """Resolve once-at-admission uncached-tail and warm-followup hints from existing metadata."""
@@ -4829,6 +4871,7 @@ class V3ContinuousScheduler:
                 aux_snapshot=aux,
                 visibility_epoch=epoch,
                 defer_coalesce_credit=self._driver_manages_cow_cursor(),
+                read_key=slot.longer_prefix_key,
             )
             if checkpoint is None:
                 continue
