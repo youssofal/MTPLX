@@ -1,7 +1,7 @@
-"""The block drafter keeps drafting under a client's min_p, logit_bias and repetition_penalty.
+"""Drafting goes on under a client's min_p, logit_bias and repetition_penalty, by the block drafter and by a model's own heads.
 
-The proposal is unshaped; each checked row is shaped by the code plain decoding uses
-(``ClientControlledDraw``), so the answers follow the same law as plain decoding.
+The proposal is unshaped; each checked row has the law of plain decoding (``ClientControlledDraw``),
+so the answers follow the same odds.
 """
 
 from __future__ import annotations
@@ -88,26 +88,47 @@ def test_greedy_answers_are_plain_decodings(monkeypatch, name: str) -> None:
         assert list(_draft(monkeypatch, sampler, seed=0, tokens=12, row=row).tokens) == want
 
 
-def test_an_answer_the_block_drafter_declines_is_decoded_plainly(monkeypatch) -> None:
-    # The loop of the model's own heads never reads these controls, so it may not take the request.
-    monkeypatch.setattr(gen, "_maybe_generate_block_draft", lambda *a, **k: None)
-    monkeypatch.setattr(gen, "generate_ar", lambda rt, prompt, **k: ("plain", k["sampler"].min_p, k["seed"]))
+def _own_heads(sampler: SamplerConfig, *, seed: int, tokens: int, drafted: int, strategy: str):
     from tests.tiny_mtpk import tiny_mtpk_runtime
 
-    out = gen.generate_mtpk(
-        tiny_mtpk_runtime()[0], [0, 1], max_tokens=4, sampler=SamplerConfig(**SHAPE, min_p=0.2), speculative_depth=1, seed=3
+    rt, model = tiny_mtpk_runtime(mtp_token=drafted)
+    row = mx.array(_E2E_ROW, dtype=mx.float32)
+    model._logits = lambda n: mx.broadcast_to(row[None, None], (1, n, 4))
+    return gen.generate_mtpk(
+        rt, list(PROMPT), max_tokens=tokens, sampler=sampler, seed=seed, stop_token_ids=set(), speculation_mode="mtp",
+        speculative_depth=3, mtp_history_policy="committed", verify_strategy=strategy,
     )
-    assert out == ("plain", 0.2, 3)
 
 
-def test_the_server_keeps_drafting_when_the_block_drafter_is_loaded() -> None:
+@pytest.mark.parametrize("name, strategy", zip(CASES, ["capture_commit", "batched"] * len(CASES)))
+def test_answers_drafted_by_the_models_own_heads_follow_the_same_law(monkeypatch, name: str, strategy: str) -> None:
+    monkeypatch.setattr(gen, "generate_ar", lambda *a, **k: pytest.fail("decoded word by word"))
+    sampler, n, stood = SamplerConfig(**{**SHAPE, **CASES[name]}), 300, 0
+    counts: Counter = Counter()
+    for seed in range(n):
+        out = _own_heads(sampler, seed=seed, tokens=_T_TOKENS, drafted=seed % 4, strategy=strategy)
+        counts[tuple(out.tokens)] += 1
+        stood += sum(out.stats.accepted_by_depth)
+    assert stood > 0
+    stat, dof = _chi_square(counts, _law(sampler), n)
+    assert stat < 3 * dof, (stat, dof)
+
+    greedy, want = SamplerConfig(**{**SHAPE, **CASES[name], "temperature": 0.0}), []
+    draw = gen.ClientControlledDraw(greedy, PROMPT)
+    for _ in range(12):
+        want.append(draw.draw(mx.array(_E2E_ROW, dtype=mx.float32), np.random.default_rng(0), token_counts=Counter(want)))
+    for drafted in (0, 1):
+        assert _own_heads(greedy, seed=0, tokens=12, drafted=drafted, strategy=strategy).tokens == want
+
+
+def test_the_server_keeps_drafting_with_a_clients_controls_but_on_gemma() -> None:
     from mtplx.server.openai import _controls_need_plain_decoding as plain
 
-    rt = SimpleNamespace(backend_id=None, model=None, config={"model_type": "qwen4_moe"}, model_path=None)
     controls = {"min_p": 0.05}
-    assert plain(SimpleNamespace(runtime=rt, block_drafter_active=False), controls) is True
-    assert plain(SimpleNamespace(runtime=rt, block_drafter_active=True), controls) is False
-    assert plain(SimpleNamespace(runtime=rt, block_drafter_active=False), None) is False
+    for backend, block, needs in ((None, False, False), ("nemochonk", False, False), ("gemma4_assistant", False, True), (None, True, False)):
+        rt = SimpleNamespace(backend_id=backend, model=None, config={"model_type": "qwen4_moe"}, model_path=None)
+        assert plain(SimpleNamespace(runtime=rt, block_drafter_active=block), controls) is needs
+        assert plain(SimpleNamespace(runtime=rt, block_drafter_active=block), None) is False
 
 
 def test_a_server_wide_min_p_holds_for_a_client_that_sends_none(monkeypatch) -> None:

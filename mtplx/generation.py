@@ -15167,19 +15167,19 @@ def _effective_draft_sampler(
     return draft_sampler or sampler
 
 
-def _proposal_sampler(draft_sampler: SamplerConfig) -> SamplerConfig:
-    """The draft sampler without presence/frequency penalties.
+def _proposal_sampler(draft_sampler: SamplerConfig, *, min_p: bool = False) -> SamplerConfig:
+    """The draft sampler without penalties and bias, and without min-p unless the drafter reads it.
 
-    The proposal q never needs the count penalties: the probability-ratio
-    accept and the residual use the penalized target p per position (the
-    accept loop rebuilds the counts from the completion plus the in-block
-    drafts before each row), so an unpenalized q only moves acceptance, never
-    the output law. The eager reader already drew without counts. Without the
-    penalties the device draft chains and the fused round accept the sampler.
+    The proposal q never needs them: the probability-ratio accept and the
+    residual use the target's own law at each position, so another q only
+    moves acceptance, never the output law. Without them the device draft
+    chains and the fused round accept the sampler.
     """
-    if draft_sampler.presence_penalty or draft_sampler.frequency_penalty:
-        return replace(draft_sampler, presence_penalty=0.0, frequency_penalty=0.0)
-    return draft_sampler
+    plain = replace(
+        draft_sampler, presence_penalty=0.0, frequency_penalty=0.0, repetition_penalty=1.0, logit_bias=(),
+        min_p=draft_sampler.min_p if min_p else 0.0,
+    )
+    return draft_sampler if plain == draft_sampler else plain
 
 
 def _sample_adapter_ensemble_q(
@@ -18046,12 +18046,11 @@ def _is_nemochonk_runtime(rt: Any) -> bool:
 
 
 def unsupported_draft_client_controls(rt: Any, sampler: Any) -> tuple[str, ...]:
-    """The client's sampling controls that the loop of the model's own draft heads does not apply.
+    """The client's sampling controls that this model's drafted rounds do not apply: such a request is decoded plainly.
 
-    The block drafter's check applies them all, and Mistral 5 Nano's rounds do. Without either such a
-    request is decoded plainly.
+    The shared loop, Mistral 5 Nano's included, and the block drafter's check apply them all; Gemma 4 has a loop of its own.
     """
-    return () if _is_nemochonk_runtime(rt) else client_controls(sampler)
+    return client_controls(sampler) if getattr(rt, "backend_id", None) == "gemma4_assistant" else ()
 
 
 def _default_lossless_block_drafter_family(rt: Any) -> bool:
@@ -22070,8 +22069,12 @@ def generate_mtpk(
     # while the #186 phase-3 grammar clamp expects a grammar-illegal
     # correction to be dropped so the next masked primary resamples it.
     # The stock target_prefix lane below carries that contract.
-    # A logit bias or a repetition penalty gets this far on Nano alone, whose rounds apply them.
-    _penalty_bearing_request = bool(sampler_law.law_row(sampler)[7])
+    # A penalty, a bias or min-p (Nano's own sampler has one) changes the odds of a row in ways the lanes that
+    # decide a round by temperature, top-p and top-k do not know. They step aside, and ``kernels/sampler_law.py``
+    # decides the rounds instead, on the GPU too.
+    _penalty_bearing_request = bool(
+        sampler_law.law_row(sampler)[7] or (client_controls(sampler) and not _nemochonk_verify)
+    )
     # Penalties are host-side sampler state (running token counts) that the
     # compiled device-draft contract does not carry. Steer
     # penalty-bearing requests to the eager host lane up front: letting them
@@ -22097,7 +22100,7 @@ def generate_mtpk(
         penalties=bool(_penalty_bearing_request),
         image_grid_positions=_dense_mrope_request is not None,
     )
-    draft_sampler = _proposal_sampler(_effective_draft_sampler(sampler, draft_sampler))
+    draft_sampler = _proposal_sampler(_effective_draft_sampler(sampler, draft_sampler), min_p=_nemochonk_verify)
     draft_replay.begin(prompt_ids, sampler=sampler, draft_sampler=draft_sampler, depth=speculative_depth)
     _loop_guard_config = loop_guard_config_from_env(
         bool(loop_guard), tokenizer=getattr(rt, "tokenizer", None)
@@ -25027,12 +25030,14 @@ def generate_mtpk(
     _omit_bonus_enabled = _omit_speculative_bonus_enabled()
     _batched_greedy_accept_enabled = _env_enabled_default_on("MTPLX_BATCHED_GREEDY_ACCEPT")
     _v3_verifier_env_enabled = _env_truthy("MTPLX_V3_VERIFIER")
-    # Nano's rounds are decided on the GPU under every setting: temperature, top-p, top-k, min-p, the
-    # penalties and a bias are numbers they read (kernels/sampler_law.py), a grammar's mask and a
-    # guard's steering are in the rows already.
-    _nc_gpu_accept = _nemochonk_verify and not online_correction_cache and not _QWEN4_BLOCK_VERIFY
-    _nc_law = sampler_law.laws([sampler]) if _nc_gpu_accept else None
-    _nc_told = sampler_law.Shape(sampler, prompt_ids, int(logits.shape[-1])) if _nc_gpu_accept else None
+    # Decided on the GPU by the request's whole law (kernels/sampler_law.py): every round of Nano's, and on
+    # the other models those of a request with a penalty, a bias or min-p. A grammar's mask and a guard's
+    # steering are in the rows already.
+    _law_decides = (
+        (_nemochonk_verify or _penalties_active) and not online_correction_cache and not _QWEN4_BLOCK_VERIFY
+    )
+    _law = sampler_law.laws([sampler]) if _law_decides else None
+    _told = sampler_law.Shape(sampler, prompt_ids, int(logits.shape[-1])) if _law_decides else None
 
     def _coins(count: int, setting: SamplerConfig) -> list[float]:
         """One draw each. At temperature 0 there is one word to draw."""
@@ -25042,8 +25047,8 @@ def generate_mtpk(
         """The token one row gives, outside a round."""
         overlay = _steer_overlay(tokens) if _steer_active else None
         _uniform_stream.sync()
-        if _nc_gpu_accept:
-            return sampler_law.draw_word(row, _nc_law, _nc_told.told(tokens), float(rng.random()), overlay)
+        if _law_decides:
+            return sampler_law.draw_word(row, _law, _told.told(tokens), float(rng.random()), overlay)
         token, _ = _sample_from_logits(
             row, sampler, rng, token_counts=Counter(tokens) if _penalties_active else None, penalty_overlay=overlay
         )
@@ -25052,7 +25057,8 @@ def generate_mtpk(
     # Only this verifier can consume raw device rows. The alternate verifier
     # and proposal telemetry still need the host distributions.
     _nc_keep_device_rows = (
-        _nc_gpu_accept
+        _nemochonk_verify
+        and _law_decides
         and _forkev is None
         and not _v3_verifier_env_enabled
         and _resolved_compute_mode != _V3ComputeMode.SMODE_EXTREME
@@ -28254,7 +28260,7 @@ def generate_mtpk(
                 _nc_next_u = _coins(cycle_depth, draft_sampler)
             _nc_accepted, _nc_lead_s, _nc_accept_declined = _nemochonk_draft_prog.accept(
                 _nemochonk_accept_round, verify_logits, verify_hidden, _nc_open, _nc_draws, cache,
-                law=_nc_law, shape=_nc_told.told(tokens), committed=len(tokens), should_stop=abort_check,
+                law=_law, shape=_told.told(tokens), committed=len(tokens), should_stop=abort_check,
                 ahead=_nc_next_u and partial(_nc_rollout, uniforms=_nc_next_u),
             )
             draft_time += _nc_lead_s
@@ -28393,6 +28399,7 @@ def generate_mtpk(
             and sampler.temperature > 0
             and not lazy_target_distributions
             and not _steer_active
+            and not _law_decides
             and (
                 batch_target_arrays or _batch_target_distributions_enabled()
             )
@@ -28523,8 +28530,10 @@ def generate_mtpk(
         accepted_count = 0
         rejection_correction: int | None = None
         started_accept = time.perf_counter()
+        if _penalties_active:
+            target_prefix_tokens = None  # drawn without them
         _nemochonk_full_vocab_accept = (
-            _nc_gpu_accept
+            _law_decides
             and target_prefix_tokens is None
             and len(draft_tokens) > 0
             and int(accept_logits.shape[1]) >= len(draft_tokens)
@@ -28803,7 +28812,7 @@ def generate_mtpk(
                 _nc_draws[:-1],
                 _nc_draws[-1],
                 need_bonus=_nc_need_bonus,
-                shape=_nc_told.told(tokens),
+                shape=_told.told(tokens),
                 done=_nc_accepted,
             )
             for _nc_di, _nc_dt in enumerate(_nc_drafts):
@@ -28848,7 +28857,8 @@ def generate_mtpk(
                     _batched_target_tokens is None
                     and target_distribution_batch is None
                     and target_prefix_tokens is None
-                ), "penalty request reached a batched target path"
+                    and not client_controls(sampler)
+                ), "penalty request reached a batched target path, or a client control the row reader below"
                 # Exact per-position prefix counts: committed completion
                 # (incl. this step's primary, already in `tokens`) + the in-block
                 # draft tokens *before* this position. Rebuilt per position so it

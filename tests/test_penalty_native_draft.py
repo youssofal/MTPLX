@@ -32,10 +32,13 @@ from tests.tiny_mtpk import tiny_mtpk_runtime  # noqa: E402
 PENALIZED = SamplerConfig(temperature=0.7, top_p=0.9, top_k=20, presence_penalty=1.5, frequency_penalty=-0.3)
 
 
-def test_proposal_sampler_strips_only_count_penalties() -> None:
+def test_proposal_sampler_strips_what_only_the_check_needs() -> None:
     q = gen._proposal_sampler(PENALIZED)
     assert q.presence_penalty == 0.0 and q.frequency_penalty == 0.0
     assert (q.temperature, q.top_p, q.top_k) == (0.7, 0.9, 20)
+    shaped = SamplerConfig(temperature=0.7, top_p=0.9, top_k=20, min_p=0.1, repetition_penalty=1.2, logit_bias=((3, 1.0),))
+    assert gen._proposal_sampler(shaped) == SamplerConfig(temperature=0.7, top_p=0.9, top_k=20)
+    assert gen._proposal_sampler(shaped, min_p=True).min_p == 0.1  # a drafter that reads it
     assert PENALIZED.presence_penalty == 1.5  # the target sampler is not changed
     neutral = SamplerConfig(temperature=0.7, top_k=20)
     assert gen._proposal_sampler(neutral) is neutral

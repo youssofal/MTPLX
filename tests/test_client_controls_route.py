@@ -1,9 +1,8 @@
-"""Client controls (logit_bias, min_p, repetition_penalty) route to AR in MTP mode.
+"""Client controls (logit_bias, min_p, repetition_penalty) keep drafting on every model whose drafted rounds apply them.
 
-generate_mtpk's MTP loop never reads them, and the block drafter declines them
-and falls back to that loop. So _run_generation_dispatched must send these
-requests to the AR lane (generate_ar applies them with ClientControlledDraw)
-and stamp mtp_disabled_reason="client_controls". A plain request stays on MTP.
+The block drafter's check, the shared loop of the models' own draft heads and Inkling's loop do. Gemma 4's own loop
+never reads them: _run_generation_dispatched sends those requests to plain decoding, which does, and says so with
+mtp_disabled_reason="client_controls".
 """
 
 from __future__ import annotations
@@ -50,14 +49,16 @@ def _dispatch(monkeypatch, state, **extra):
     ],
     ids=["logit_bias", "repetition_penalty", "min_p"],
 )
-def test_client_controls_force_ar_in_mtp_mode(monkeypatch, sent):
+def test_client_controls_keep_drafting_but_on_gemma(monkeypatch, sent):
     seen = _dispatch(monkeypatch, _serial_mtp_state(), client_controls=parse_client_controls(**sent))
-
-    assert seen["generation_mode"] == "ar"
     lane = seen["request_observability"]
-    assert lane["mtp_disabled_reason"] == "client_controls"
-    assert lane["scheduler_lane"] == "solo_client_controls"
-    assert lane["ar_batch_bypass_reason"] == "client_controls"
+    assert seen["generation_mode"] == "mtp" and "mtp_disabled_reason" not in lane
+    assert lane["scheduler_lane"] == "solo_client_controls" and lane["ar_batch_bypass_reason"] == "client_controls"
+
+    gemma = _serial_mtp_state()
+    gemma.runtime.backend_id = "gemma4_assistant"
+    seen = _dispatch(monkeypatch, gemma, client_controls=parse_client_controls(**sent))
+    assert seen["generation_mode"] == "ar" and seen["request_observability"]["mtp_disabled_reason"] == "client_controls"
 
 
 def test_plain_request_stays_on_mtp(monkeypatch):
