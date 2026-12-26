@@ -414,12 +414,15 @@ def open_opencode(
         # Nobody asked for the app, and only the terminal version is installed.
         opening = client_opening.terminal_for("opencode", None)
     reconcile_opencode_desktop_model(model_id, include_drafts_sqlite=False)
-    # No --model: the config names the model, and OpenCode 2 refuses the flag
-    # here, prints its help and closes.
+    # The config names the model. Version 1 is told with --model as well, which
+    # beats a model the user set for an agent or a project. Version 2 refuses
+    # the flag here, prints its help and closes.
     command = (
         "command -v opencode >/dev/null 2>&1 || { print -r -- "
         + shlex.quote(f"OpenCode for the terminal is not installed: {OPENCODE_CLI_INSTALL_HINT}")
-        + "; exit 127; }\nexec opencode"
+        + '; exit 127; }\ncase "$(opencode --version 2>/dev/null)" in 1.*) exec opencode --model '
+        + shlex.quote(opencode_model_ref(model_id))
+        + " ;; esac\nexec opencode"
     )
     result = client_opening.open_command(
         command, client="opencode", workspace=workspace, opening=opening

@@ -256,6 +256,7 @@ def test_a_client_command_opens_in_the_chosen_terminal(monkeypatch, tmp_path):
 def test_opencode_opens_its_app_or_its_terminal_ui(monkeypatch, tmp_path):
     from mtplx import opencode
 
+    really_run = subprocess.run
     monkeypatch.setattr(co.sys, "platform", "darwin")
     monkeypatch.setattr(co, "installed_terminals", lambda search_dirs=None: list(co.FIXTURE_TERMINALS))
     launched = []
@@ -288,8 +289,14 @@ def test_opencode_opens_its_app_or_its_terminal_ui(monkeypatch, tmp_path):
     assert result["ok"] and result["opened"] == "OpenCode in Warp"
     assert calls[-1][:3] == ["/usr/bin/open", "-a", WARP.path]
     script = Path(calls[-1][3]).read_text()
-    # OpenCode 2 refuses --model here and prints its help instead of opening.
-    assert script.endswith("exec opencode\n")
+    # Version 1 is told the model: the flag beats one the user set for an agent or a project.
+    # Version 2 refuses the flag here and prints its help instead of opening.
+    for version, words in (("1.19.6", ["--model", "mtplx/mtplx-qwen38-27b-optimized-speed"]), ("opencode v2.6.7", [])):
+        fake = tmp_path / "opencode"
+        fake.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{version}" || echo "opened $*"\n')
+        fake.chmod(0o755)
+        shown = really_run(["/bin/sh", calls[-1][3]], env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, capture_output=True, text=True)
+        assert shown.stdout.split() == ["opened", *words]
     assert "command -v opencode" in script
     assert reconciled == [("mtplx-qwen38-27b-optimized-speed", {"include_drafts_sqlite": False})]
 
