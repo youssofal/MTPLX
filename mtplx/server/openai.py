@@ -37547,8 +37547,8 @@ def _qwen4_model_and_lm_for_state(state: Any) -> tuple[Any | None, Any | None]:
 class _Qwen4ConcurrencyGate:
     """Zero-poll ``threading.Condition`` gate separating solo ``B=1`` from concurrent ``B>=2``.
 
-    * A lone request waits at most ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms)
-      and, if no peer arrives, returns ``False`` so it stays on the 100%
+    * A lone request waits until ``MTPLX_QWEN4_COHORT_WAIT_MS`` (default 8 ms) after
+      its arrival and, if no peer arrives, returns ``False`` so it stays on the 100%
       untouched single-stream fast path (``CompiledVerifyBank`` + ``ReplaySite``).
     * When a 2nd..Nth request arrives (or joins mid-flight while a V3 batch is
       already active), ``notify_all()`` wakes waiting peers in <0.1 ms and routes
@@ -37651,6 +37651,11 @@ class _Qwen4ConcurrencyGate:
                 return True
             self.waiting += 1
             try:
+                clock = request_spans.clock_from_observability(obs)
+                if clock is not None and not _has_peer():
+                    # The window runs from the request's arrival: whoever came while this one
+                    # was read and tokenized (20 ms in a long chat) would be counted by now.
+                    wait_s -= time.perf_counter() - clock.origin_s
                 if wait_s > 0.0:
                     self._cond.wait(timeout=wait_s)
                 if _has_peer():
