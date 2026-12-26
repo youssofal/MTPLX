@@ -195,6 +195,9 @@ def test_health_answers_while_a_generation_final_commit_holds_the_model_lock(mon
         },
     )
     client = TestClient(create_app(state))
+    # The first call of a new app builds what later ones reuse (0.6 s on a busy
+    # Mac): the clock below is for the lock, not for that.
+    assert client.get("/health").status_code == 200
     outcome: dict = {}
 
     def commit() -> None:
@@ -219,6 +222,7 @@ def test_health_answers_while_a_generation_final_commit_holds_the_model_lock(mon
         started = time.perf_counter()
         response = client.get("/health")
         elapsed = time.perf_counter() - started
+        assert state.lock.locked(), "the answer came while the commit still held the lock"
     finally:
         release.set()
         worker.join(10.0)
