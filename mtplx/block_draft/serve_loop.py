@@ -27,6 +27,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from itertools import cycle, islice
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -44,7 +45,7 @@ from ..attention_context import (
     row_stable_verify_required,
 )
 from ..cache_state import snapshot_untrimmable_cache_lazy
-from ..compile_state import compiled_step_body
+from ..compile_state import compiled_step_body, wide_round_body
 from ..decode_timing import decode_rate
 from ..engine import runtime as _engine_runtime
 from ..engine import sites as _engine_sites
@@ -136,7 +137,14 @@ _VERIFY_SITE_ATTR = "_mtplx_block_draft_verify_site"
 _ROUND_SITE_ATTR = "_mtplx_block_draft_round_sites"
 _COMPILED_CACHE_ATTR = "_mtplx_block_draft_compiled_programs"
 _ROUND_PROGRAMS_ATTR = "_mtplx_block_draft_round_programs"
-_MAX_COMPILED_PROGRAMS = 8
+_MAX_COMPILED_PROGRAMS = 16
+#: Copied rounds of more rows than this run on the prompt's kernels: the kernels of a check stop here.
+WIDE_ROUND_FROM = 16
+#: Rows of the rounds that check more copied words than are ever drafted, and what each costs in ordinary rounds until
+#: this Mac has timed one. With matrix units a careful one and a wide one. Without them (M1 to M4) arithmetic soon costs
+#: more than reading the weights: as many rows as the kernels of a check serve.
+WIDE_ROUNDS = {24: 1.9, 104: 4.0}
+WIDE_ROUNDS_PORTABLE = {8: 1.4, 16: 2.0}
 _MAX_ROUND_PROGRAMS = 16
 _DRAFT_LM_HEAD_Q4_ATTR = "_mtplx_block_draft_lm_head_q4"
 _COMPACT_HEAD_ENV = "MTPLX_BLOCK_DRAFTER_COMPACT_HEAD"
@@ -5185,12 +5193,13 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                     eos_id=int(ple_emb.eos_id),
                                 )
                                 installed_ple_hooks.append(ple_emb)
+                    wide = int(width) > WIDE_ROUND_FROM
                     with (
-                        attention_phase("decode_verify"),
+                        attention_phase("prefill" if wide else "decode_verify"),
                         model_forward_kind("target_verify"),
                         exact_verify(exact_flag),
                         row_stable_verify(row_stable_flag),
-                        compiled_step_body(),
+                        wide_round_body() if wide else compiled_step_body(),
                         verify_capture_scope(),
                         compiled_verify_ple_scope(compiled_aux),
                         deferred_ctx,
@@ -7558,6 +7567,31 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         progress_heartbeat.tick()
         return logits_1d, tap_2d
 
+    def wide_rounds_ready(self) -> set[tuple[Any, ...]]:
+        """The chats (``wide_rounds_key``) whose wide rounds a rehearsal has compiled and proven in this process."""
+
+        ready = getattr(self.rt, "_mtplx_wide_rounds_ready", None)  # goes with the model
+        if ready is None:
+            ready = set()
+            object.__setattr__(self.rt, "_mtplx_wide_rounds_ready", ready)
+        return ready
+
+    def wide_rounds_key(self) -> tuple[Any, ...]:
+        """What the programs of this chat's wide rounds depend on beside their rows: a picture in it, and its memory."""
+
+        return self._rope_delta_arr is not None, *(self._cache_capacity_signature(width=w) for w in wide_round_widths(self.rt))
+
+    def most_copied_rows(self, length: int, usual: int) -> int:
+        """The most rows a round of copied words may have in a chat of ``length`` words: ``usual``, or those of a wide
+        one. That waits until the idle server has compiled and proven it for a chat of this size (``start_walk``), and
+        never moves the chat into larger memory: nobody waits for either inside an answer."""
+
+        ready, wide = self.wide_rounds_ready(), wide_round_widths(self.rt)
+        if ready and wide and self._can_compile_verify and self.smode_session is None:
+            if int(length) + max(wide) <= self._cached_min_cap and self.wide_rounds_key() in ready:
+                return max(wide)
+        return usual
+
     def commit(self, keep: int, *, committed_tokens: int) -> None:
         """Commit the first ``keep`` verified rows without redundant blocking syncs."""
 
@@ -8263,9 +8297,11 @@ def _choose_adaptive_round_width(
 
 
 def _copy_lane(
-    rt: Any, adapter: Any, chat: Sequence[int], widths: Sequence[int], *, mode: str, steady: bool
+    rt: Any, adapter: Any, chat: Sequence[int], widths: Sequence[int], *, mode: str, steady: bool,
+    wide: Mapping[int, float] | None = None,
 ) -> tuple[Any, str | None]:
-    """The lane that drafts this answer's copied text, or None and why not. ``widths``: rows of the compiled checks."""
+    """The lane that drafts this answer's copied text, or None and why not. ``widths``: rows of the compiled checks.
+    ``wide``: rows only copied words have, with what they cost in ordinary rounds before one was timed here."""
 
     from .. import copied_text
     from ..generation import _default_lossless_block_drafter_family
@@ -8280,7 +8316,7 @@ def _copy_lane(
         return None, "token_range"
     if not _engine_runtime.enabled() or _engine_runtime.native_module() is None:
         return None, "native_engine_unavailable"  # the engine itself has said so and why
-    return copied_text.lane(rt, chat, widths, control=control, mode=mode, steady=steady), None
+    return copied_text.lane(rt, chat, sorted({*widths, *(wide or ())}), control=control, mode=mode, steady=steady, first=wide), None
 
 
 @dataclass
@@ -9824,6 +9860,7 @@ def generate_block_draft(
                     )
                     if row_rule is not None:
                         depth_ctrl = ema_width_sel = None
+                wide_rounds = wide_round_widths(rt)
                 if (
                     can_gpu_chain_propose
                     and can_fused_obs_propose
@@ -9836,13 +9873,17 @@ def generate_block_draft(
                     # decides anything: rounds of 4 and of 8 rows round their sums differently, and a close call may fall
                     # the other way.
                     one_width = not dynamic_width_on and explicit_draft_width is None
+                    copied_rows = [int(spec.block_size)] if one_width else early_depth_candidates
                     copy_lane, copy_disabled = _copy_lane(
                         rt,
                         adapter,
                         prompt_ids,
-                        [int(spec.block_size)] if one_width else early_depth_candidates,
+                        copied_rows,
                         mode=exactness,
                         steady=seed_explicit or draft_sampler.greedy,
+                        # Nor any at temperature 0 or for a chosen seed that only some of its answers can have: whether
+                        # the idle server has proven the wide rounds by now is a question of time as well.
+                        wide=None if seed_explicit or draft_sampler.greedy else wide_rounds,
                     )
                 nf_prefetched_rng: tuple[int, int, mx.array, mx.array | None, mx.array | None] | None = None
 
@@ -9868,6 +9909,9 @@ def generate_block_draft(
                     pending_next_length = None
                     fn_c()
 
+                rehearsed_copy = False
+                read_whole: set[int] = set()  # copied widths of a rehearsal whose rows the draft head has read
+                rehearsed_in: set[tuple[Any, ...]] = set()
                 try:
                     while len(tokens) < max_tokens and not stopped:
                         if abort_check is not None and abort_check():
@@ -9945,13 +9989,16 @@ def generate_block_draft(
                             opening = walk.opening
                             verify_width, is_depth_probe = walk.next(), False
                             if verify_width is None:
+                                if walk.copied and walk.proved and len(rehearsed_in) == 1:  # all of it in the same memory
+                                    adapter.wide_rounds_ready().update(rehearsed_in)
                                 break
+                            rehearsed_copy, verify_width = verify_width < 0, abs(verify_width)
                             if opening and pending_obs is not None:
                                 _flush_pending_commit()
                                 p_taps, p_pos, p_keep = pending_obs
                                 pending_obs = None
                                 drafter_rt.observe(ring, p_taps[:p_keep], position=p_pos, sync=False)
-                            if row_rule is not None:
+                            if row_rule is not None and not rehearsed_copy:
                                 planned, verify_width = verify_width, row_rule.draft_for(verify_width)
                         prev_verify_width = verify_width
                         if explicit_draft_width is not None:
@@ -9994,7 +10041,11 @@ def generate_block_draft(
                             words_before = len(copy_lane) - len(prompt_ids)
                             copy_lane.wrote(tokens[words_before:])
                             if not is_depth_probe:
-                                copied = copy_lane.propose(max_tokens - len(tokens))
+                                most = adapter.most_copied_rows(cur_ctx_len, max(copied_rows))
+                                copied = copy_lane.propose(min(max_tokens - len(tokens), most))
+                        elif rehearsed_copy:
+                            words = list(islice(cycle(prompt_ids), verify_width - 1))
+                            copied = _engine_runtime.native_module().CopyDraft(words, 2**31 - 1)
                         proposes_native = drafter_rt.propose_native if walk is not None else 0
                         want_anchor_prefetch = bool(adapter._has_ssd_ple)
                         anchor_prefetched = False
@@ -10068,7 +10119,8 @@ def generate_block_draft(
                             extra_draft_tok_nf = None
                             # A copied word is a proposal with certainty: the check reads it like the drafter's own.
                             if draws:
-                                gpu_cand_ids_mx, gpu_q_probs_mx = copied.mass(int(resolved_cand_width or 1))
+                                beside = 1 if verify_width in wide_rounds else int(resolved_cand_width or 1)
+                                gpu_cand_ids_mx, gpu_q_probs_mx = copied.mass(beside)
                             # Keep the seeded draw positions. Never inspect
                             # a draft or acceptance draw to choose a source.
                             if nf_prefetched_rng is None or nf_prefetched_rng[:2] != (propose_width, verify_width):
@@ -10500,9 +10552,16 @@ def generate_block_draft(
                         verify_s += dt_ver
                         if walk is not None:
                             walk.saw(
-                                verify_width,
-                                step.route == "native" and drafter_rt.propose_native > proposes_native,
+                                -verify_width if rehearsed_copy else verify_width,
+                                step.route == "native" and (rehearsed_copy or drafter_rt.propose_native > proposes_native),
                             )
+                            if walk.copied:
+                                rehearsed_in.add(adapter.wide_rounds_key())
+                            if rehearsed_copy and verify_width not in read_whole:
+                                # They hardly ever stand. Once they do, so that the draft head's own steps for a whole
+                                # round are built here and not in an answer.
+                                read_whole.add(verify_width)
+                                outcome = ChainOutcome(len(active_drafts), int(active_drafts[-1]), ())
 
                         keep = outcome.accepted + 1
                         produced = [*active_drafts[: outcome.accepted], int(outcome.next_token)]
@@ -10674,8 +10733,10 @@ def generate_block_draft(
                                     )
                         anchor = int(tokens[-1])
                         if copy_lane is not None:
-                            # A round outside the engine is not what the next one will cost.
-                            round_ms = (time.perf_counter() - t0) * 1e3 if step.route == "native" else None
+                            # A round outside the engine is not what the next one will cost. If it was a wide one the
+                            # lane shall know: it takes narrow ones and tries again later.
+                            counts = step.route == "native" or verify_width in wide_rounds
+                            round_ms = (time.perf_counter() - t0) * 1e3 if counts else None
                             if copied is not None:
                                 copy_lane.result(verify_width, min(acc_int, len(emitted_chunk)), round_ms)
                             else:
@@ -10997,6 +11058,39 @@ __all__ = [
 ]
 
 
+def wide_round_widths(rt: Any) -> dict[int, float]:
+    """Rows only a round of copied words has, for this model on this Mac, and the first price of each. None: no such rounds."""
+
+    from .. import nax_detect
+
+    streams = int(getattr(getattr(_text_model_of(rt), "args", None), "hc_count", 1) or 1)
+    if streams == 1:
+        return {}
+    return WIDE_ROUNDS if nax_detect.nax_available() else WIDE_ROUNDS_PORTABLE
+
+
+def prove_wide_kernels(rt: Any) -> None:
+    """Let the prompt's kernels check themselves on pieces of ``WIDE_ROUNDS`` rows, once a process.
+
+    They compare themselves with the library on their first piece of a kind. The compiled body of a round cannot do
+    that, and a kernel nobody has checked does not serve there.
+    """
+
+    if getattr(rt, "_mtplx_wide_kernels_proven", False):
+        return
+    from ..kernels import wide_experts
+
+    model = _text_model_of(rt)
+    wide_experts.prove(model.model, tuple(WIDE_ROUNDS))
+    cache = _make_prefill_cache(rt, model, 512)
+    for rows in WIDE_ROUNDS:
+        words = mx.array([invented_tokens(rows)]) % int(model.args.vocab_size)
+        with attention_phase("prefill"), wide_round_body(compiled=False):
+            scores = model(words, cache=cache)
+        mx.eval(scores, [entry.state for entry in cache if entry is not None])
+    object.__setattr__(rt, "_mtplx_wide_kernels_proven", True)
+
+
 def bank_rows(
     context: int, reserve: int = 1024, *, step: int = _QSA_CAPACITY_BUCKET, window: int | None = None
 ) -> int:
@@ -11011,10 +11105,13 @@ def start_walk(
     rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal, *, greedy: bool = False, smode: bool = False
 ) -> Walk:
     """Give a rehearsal its walk: the widths ``generate_block_draft`` takes for this model
-    on this Mac, the widest first, as a fresh answer does. The words the first answer copies are spelled from here on too."""
+    on this Mac, the widest first, as a fresh answer does, or the rounds of many copied words (``rehearsal.wide``).
+    The words the first answer copies are spelled from here on too."""
 
     from ..copied_text import speller
+    from ..kernels import gdn_commit
 
+    gdn_commit.prove_any(_text_model_of(rt))  # a check can break after any of its rows
     speller(getattr(rt, "tokenizer", None))
     block_size = int(drafter_rt.spec.block_size)
     chosen = resolve_explicit_draft_width(block_size, warn=False)
@@ -11029,7 +11126,12 @@ def start_walk(
         rows = block_rows(_drafter_family(rt))
         one = len(rows) == 1 and block_size >= rows[0] and not adaptive_width_enabled()
         widths = rows if one else sorted(default_depth_candidates(block_size), reverse=True)
-    return rehearsal.start(widths)
+    if not rehearsal.wide:
+        return rehearsal.start(widths)
+    wide = tuple(wide_round_widths(rt))
+    if max(wide) > WIDE_ROUND_FROM:
+        prove_wide_kernels(rt)
+    return rehearsal.start(widths, wide, block_size)
 
 
 def lay_out_rehearsal(

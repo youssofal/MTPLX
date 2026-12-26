@@ -60469,6 +60469,14 @@ def _prove_inkling(state: Any, rows: int, should_stop: Callable[[], bool]) -> bo
         return prove(state.runtime, rows, should_stop)
 
 
+def _copies_wide(state: Any) -> bool:
+    """Whether this Mac has rounds that check many copied words of the model it serves."""
+
+    from mtplx.block_draft.serve_loop import wide_round_widths
+
+    return bool(state.args.temperature) and _block_drafter_drafts(state, state.runtime) and bool(wide_round_widths(state.runtime))
+
+
 def _idle_generation(
     state: Any, prompt_ids: list[int], *, max_tokens: int | None, chunk: int, seed: int = 0, vision_splice: Any = None,
     sampler: tuple[Any, ...] | None = None,
@@ -60563,9 +60571,12 @@ class _BackgroundWarmup:
         self.steps[opening:opening] = lanes[:early]
         self.steps += lanes[early:]
         if rehearsed is not None and state.args.temperature and not _proves_itself(state) and _settings_are_inputs(state):
+            usual = [step for step in self.steps if step["kind"] == "rehearsal"]
+            if _copies_wide(state):  # what every chat needs is ready by then
+                self.steps += [{**step, "wide": True} for step in self.steps if step["kind"] in ("rehearsal", "picture")]
             # At temperature 0, which coding tools like to send, a check has kernels of its own.
             greedy = 0.0, *self._asked()[1:3]
-            self.steps += [{**step, "sampler": greedy} for step in self.steps if step["kind"] == "rehearsal"]
+            self.steps += [{**step, "sampler": greedy} for step in usual]
         # Few chats open this long, and each size takes gigabytes for a moment: after all the rest.
         self.steps += _rehearsal_steps(state, [rows for rows in longer if rows not in sizes])
         for ctx in _warmup_ladder_contexts(state):
@@ -60868,8 +60879,8 @@ class _BackgroundWarmup:
             if own not in (met := {s.get("sampler") for s in self.steps}) and len(met) > self.SAMPLERS:
                 return
         of = lambda s: (s["rows"], *s.get("bank", ()))  # noqa: E731
-        known = {of(s) for s in self.steps if s["kind"] == kind and s.get("sampler") == own
-                 and s.get("error") != self.NO_ROOM and s.get("asked", asked) == asked}
+        known, wide = ({of(s) for s in self.steps if s["kind"] == kind and s.get("sampler") == own and s.get("wide", False) == many
+                        and s.get("error") != self.NO_ROOM and s.get("asked", asked) == asked} for many in (False, True))
         banks = [(rows,) for rows in sizes]
         if kind == "picture" or (own and not own[0]):  # after the first one, those the next answer of its kind may need
             banks += [of(s) for s in self.steps if s["kind"] == "rehearsal" and "sampler" not in s]
@@ -60877,9 +60888,12 @@ class _BackgroundWarmup:
         steps = [{**step, **more, **({"bank": bank} if bank else {})}
                  for rows, *bank in dict.fromkeys(banks) if (rows, *bank) not in known
                  for step in _rehearsal_steps(self.state, [rows])]
+        near = sum(of(step) in banks[:2] for step in steps)
+        if own is None and _copies_wide(self.state):
+            steps += [{**step, **more, "wide": True} for rows in dict.fromkeys(sizes[:2]) if (rows,) not in wide
+                      for step in _rehearsal_steps(self.state, [rows])]
         if not steps:
             return
-        near = sum(of(step) in banks[:2] for step in steps)
         at, ladder = self._next(), self._next("ladder")
         resting = self.state_label in ("done", "abandoned_busy") or (
             at == ladder < len(self.steps) and self.steps[at]["state"] != "pending")
@@ -60920,7 +60934,7 @@ class _BackgroundWarmup:
         # prompt (280 tokens) and 1,024 of answer still have to fit. Long sizes lie close together.
         spare = max(rows // 8, 1400) if rows <= 32768 else 1400
         context, reserve, past = step.get("bank") or (0 if rows <= 2048 else rows - spare, 0, 0)
-        with _rehearsal.rehearsing(context, reserve=reserve, past=past) as rehearsal:
+        with _rehearsal.rehearsing(context, reserve=reserve, past=past, wide=step.get("wide", False)) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice,
                 sampler=step.get("sampler"),

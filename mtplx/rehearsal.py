@@ -36,14 +36,17 @@ class Walk:
     with the one a fresh answer takes first; the walk proves what that answer needs, then
     the widths a returning chat opens with or an answer ends with. ``copied`` widths check
     text copied from the prompt, without a draft step: ``next`` gives them as negative
-    numbers. ``until`` (``time.perf_counter``) ends it early.
+    numbers. One of up to ``block`` rows takes over what the round before it left open, and
+    leaves its own open: it is another program after each other width, and so is the next one.
+    ``until`` (``time.perf_counter``) ends it early.
     """
 
-    def __init__(self, drafted: Sequence[int], copied: Sequence[int] = (), until: float | None = None) -> None:
-        self.until = until
+    def __init__(self, drafted: Sequence[int], copied: Sequence[int] = (), until: float | None = None, block: int = 0) -> None:
+        self.until, self.copied = until, tuple(-int(w) for w in copied)
         drafted = tuple(dict.fromkeys(int(w) for w in drafted))
         first, *others = drafted
-        pairs = [(None, first), (first, first), *((-int(w), -int(w)) for w in copied)]
+        pairs = [(None, first), (first, first), *((w, w) for w in self.copied)]
+        pairs += [pair for w in self.copied if -w <= block for a in drafted for pair in ((a, w), (w, a))]
         pairs += [*((a, b) for a in drafted for b in drafted), *((None, b) for b in others)]
         self.left: dict[tuple[int | None, int], int] = dict.fromkeys(pairs, PAIR_ROUNDS)
         self.unproved: list[tuple[int | None, int]] = []
@@ -88,6 +91,7 @@ class Rehearsal:
     seconds: float | None = None  # rounds stop after this long, whatever is left to prove
     reserve: int = 0  # rows its bank has free behind them; 0: as many as a new chat's
     past: int = 0  # only rounds that begin behind so many tokens count
+    wide: bool = False  # prove the rounds that check many copied words, not the usual ones
     walk: Walk | None = None  # started by the lane that takes the answer: it knows the widths
     writing: float | None = None  # since its first word
 
@@ -100,9 +104,9 @@ class Rehearsal:
     def wrote(self, _words: Any) -> None:
         self.writing = self.writing or time.perf_counter()
 
-    def start(self, drafted: Sequence[int], copied: Sequence[int] = ()) -> Walk:
+    def start(self, drafted: Sequence[int], copied: Sequence[int] = (), block: int = 0) -> Walk:
         until = None if self.seconds is None else time.perf_counter() + self.seconds
-        self.walk = Walk(drafted, copied, until)
+        self.walk = Walk(drafted, copied, until, block)
         return self.walk
 
 
@@ -126,10 +130,12 @@ def spare(holder: Any) -> None:
 
 
 @contextmanager
-def rehearsing(context: int = 0, seconds: float | None = None, reserve: int = 0, past: int = 0) -> Iterator[Rehearsal]:
+def rehearsing(
+    context: int = 0, seconds: float | None = None, reserve: int = 0, past: int = 0, wide: bool = False
+) -> Iterator[Rehearsal]:
     from .engine.sites import rehearsed
 
-    rehearsal = Rehearsal(int(context), seconds=seconds, reserve=int(reserve), past=int(past))
+    rehearsal = Rehearsal(int(context), seconds=seconds, reserve=int(reserve), past=int(past), wide=wide)
     spared, token = list(_SPARED), _ACTIVE.set(rehearsal)
     try:
         for holder in spared:

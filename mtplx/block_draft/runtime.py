@@ -48,6 +48,9 @@ FUSED_KERNELS_SWITCH = "MTPLX_BLOCK_DRAFTER_FUSED_KERNELS"
 _FALSY = frozenset({"0", "off", "false", "no"})
 _DEFAULT_UNBOUNDED_MIN_CAP = 256
 _UNBOUNDED_STEP_CAP = 65536
+#: The most rows a round of copied words checks, and the pieces the draft head reads such a round in.
+MAX_COPIED_ROWS = 128
+_COPIED_PIECES = (64, 32, 16)
 
 _LAYOUT_MISMATCH_REASONS = frozenset(
     {
@@ -1343,6 +1346,17 @@ class FastBlockDrafterRuntime:
         n_rows = int(taps_3d.shape[1])
         if n_rows == 0:
             return
+        compiled = n_rows <= self.spec.block_size or (ring.initialized and n_rows in _COPIED_PIECES)
+        if self._compiled_enabled and ring.initialized and not compiled and n_rows <= MAX_COPIED_ROWS:
+            # A round of many copied words: in pieces whose steps are compiled once.
+            at = 0
+            for size in (*_COPIED_PIECES, self.spec.block_size):
+                while n_rows - at >= size:
+                    self.observe(ring, taps_3d[:, at : at + size], position + at, sync=sync)
+                    at += size
+            if at < n_rows:
+                self.observe(ring, taps_3d[:, at:], position + at, sync=sync)
+            return
         if id(ring) == self._last_native_ring_id:
             self._last_native_ring_id = 0
             self._layout_gen += 1
@@ -1369,7 +1383,7 @@ class FastBlockDrafterRuntime:
         kv_dtype = self._infer_kv_dtype(taps_3d.dtype)
         ring.ensure_dtype(kv_dtype)
 
-        if self._compiled_enabled and n_rows <= self.spec.block_size:
+        if self._compiled_enabled and compiled:
             fn = self._get_observe_fn(n_rows, ring.layer_capacities, ring.dtype, taps_3d.dtype)
             pos_arr = mx.array([pos], dtype=mx.int32)
             flat_kv = [arr for pair in zip(ring.keys, ring.values) for arr in pair]

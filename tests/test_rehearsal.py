@@ -64,6 +64,15 @@ def test_a_walk_proves_copied_rounds_before_the_last_round_of_a_capped_answer():
     assert sum(width == -6 for _, width in order) == 5
 
 
+def test_a_copied_round_that_takes_open_rows_over_is_proven_after_each_width_and_each_width_after_it():
+    """8 copied rows between rounds of 4 are programs of their own on an M1 to M4. 24 rows take nothing over."""
+
+    walk, order = _walk((4,), copied=(8, 24), block=8)
+    assert walk.proved and {(4, -8), (-8, 4), (-8, -8), (-24, -24)} <= set(order)
+    walk, order = _walk((4,), copied=(8, 24))
+    assert walk.proved and (-8, -8) in order and (4, -8) in order and order.count((-8, 4)) <= 1
+
+
 def test_a_walk_gives_up_on_a_round_the_engine_refuses():
     walk, order = _walk((8, 4), compiled_after=99)
     assert not walk.proved and len(walk.unproved) == 6
@@ -364,6 +373,45 @@ def test_temperature_0_finds_its_sizes_ready(model, monkeypatch):
     warming.follow(5000, sampler=(0.7, 0.8, 20))  # an input of their steps, a name of the others'
     scheduler.drain()
     assert ran == ([] if ahead else [(8192, 0.7), (12288, 0.7)])
+
+
+@pytest.mark.parametrize("many_rows", [True, False], ids=["with matrix units", "without"])
+def test_rounds_of_many_copied_words_are_proven_after_what_every_chat_needs(many_rows, monkeypatch):
+    """Each size in a step of its own, before those of temperature 0, which has no such rounds. A chat that grows finds
+    them in the size it is in and the next one."""
+
+    from mtplx.block_draft import serve_loop
+
+    ran, usual = [], [(4096, False), (8192, False), (12288, False)]
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: (tokens // 4096 + 1) * 4096, (4096, 8192, 12288)))
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: True)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    monkeypatch.setattr(serve_loop, "wide_round_widths", lambda rt: serve_loop.WIDE_ROUNDS if many_rows else {})
+    rehearsal.add("several agents", 20, lambda state, stop: ran.append("agents") or True)
+
+    def generate(state, prompt_ids, **kwargs):
+        idle = rehearsal.active()
+        ran.append((idle.context // 4096 * 4096 + 4096, idle.wide) if kwargs["temperature"] else "at temperature 0")
+        idle.walk, idle.held = SimpleNamespace(proved=True), idle.context
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    warming = server._BackgroundWarmup(make_state(scheduler), {}, [1])
+    warming.submit(0)
+    scheduler.drain()
+    wide = [(rows, True) for rows, _ in usual] if many_rows else []
+    assert ran == [*usual, "agents", *wide, *["at temperature 0"] * 3]
+    ran.clear()
+    for _ in range(2):
+        warming.follow(13000)
+        scheduler.drain()
+    assert ran == [(16384, False), (20480, False), *([(16384, True), (20480, True)] if many_rows else [])]
+    ran.clear()
+    warming.follow(13000, sampler=(0, 1.0, 0))
+    scheduler.drain()
+    assert set(ran) == {"at temperature 0"}
 
 
 def test_a_clients_own_sampler_finds_its_rounds_ready_after_the_first_answer(monkeypatch):
