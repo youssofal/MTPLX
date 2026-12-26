@@ -184,9 +184,6 @@ struct AssistantBubbleView: View {
                         )
                     Spacer(minLength: 60)
                 }
-                if isInterruptedReply {
-                    interruptedReplyLine
-                }
             } else if failure != nil {
                 // The daemon failed before any answer text: the failure
                 // IS the reply, so the transcript says so instead of
@@ -195,8 +192,11 @@ struct AssistantBubbleView: View {
                     failureNotice ?? Self.interruptedReplyTitle(failure: nil),
                     tint: Brand.warning
                 )
-            } else if !hasReasoning && !hasTrace && !hasToolCalls {
+            } else if !hasReasoning && !hasTrace && !hasToolCalls && !isInterruptedReply {
                 noticeBubble(tr("No visible answer generated."), tint: Brand.typeSecondary)
+            }
+            if isInterruptedReply && (hasVisibleAnswer || failure == nil) {
+                interruptedReplyLine
             }
             // Where the turn's web sources live - one quiet pill row,
             // not a card per fetched page.
@@ -294,9 +294,10 @@ struct AssistantBubbleView: View {
         }
     }
 
-    /// Under a partial reply, which stays on screen as it was: the
-    /// daemon's own message when it failed, else one short word. Quiet,
-    /// three lines at most, selectable so it can go into a report.
+    /// Under a partial reply, which stays on screen as it was, or under
+    /// the thinking when no answer had begun: the daemon's own message when
+    /// it failed, else one short word. Quiet, three lines at most,
+    /// selectable so it can go into a report.
     private var interruptedReplyLine: some View {
         let status = Self.interruptedReplyStatus(finishReason: message.finishReason, failure: failure)
         let text = failureNotice ?? status.label

@@ -68,6 +68,24 @@ final class AssistantBubbleFailureLabelTests: XCTestCase {
         XCTAssertLessThan(stopped, finished + 40)
     }
 
+    /// Stopped, or cut by a quit or a lost server, while the model was still
+    /// thinking: the chat showed "Thought" and not a word about the end.
+    @MainActor
+    func testAnAnswerStoppedWhileItThinksSaysSoToo() {
+        func height(_ finishReason: String, thought: String?) -> CGFloat {
+            let message = ChatMessage(
+                role: .assistant, visibleContent: "", reasoningContent: thought, finishReason: finishReason
+            )
+            return NSHostingView(rootView: AssistantBubbleView(message: message).frame(width: 800)).fittingSize.height
+        }
+        let finished = height("stop", thought: "The Moon pulls")
+        for reason in ["cancelled", ChatViewModel.streamLostFinishReason] {
+            XCTAssertGreaterThan(height(reason, thought: "The Moon pulls"), finished + 10, reason)
+        }
+        // Before the first word there was a box: "No visible answer generated."
+        XCTAssertLessThan(height("cancelled", thought: nil), height("stop", thought: nil))
+    }
+
     func testStreamLostTurnsReadAsInterruptedAndCompletionsDoNot() {
         // A reply the daemon never finished (bytes stopped without a
         // terminal chunk) is an interrupted reply, without a server message.
