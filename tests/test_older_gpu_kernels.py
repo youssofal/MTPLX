@@ -260,13 +260,14 @@ def test_an_m1_or_m2_keeps_the_faster_expert_read(monkeypatch):
     from mtplx.kernels import moe_grouped_verify as moe
 
     monkeypatch.setattr(rotated_rows, "_FASTER", {1: True})
+    monkeypatch.setattr(rotated_rows.nax_detect, "nax_available", lambda: False)  # an M5 serves its groups without a race
     monkeypatch.setattr(moe, "packing_of", lambda block: SimpleNamespace(routed_h32=True))
     monkeypatch.setattr(moe, "geometry_of", lambda block: SimpleNamespace(hidden=64))
     monkeypatch.setattr(moe, "_stream_dtype_of", lambda block: mx.float16)
     monkeypatch.setattr(one_read_rows, "library_repeats_reads", lambda: False)
     with mx.stream(mx.cpu):
         rotated_rows.race([object()], (1, 2, 4), Clock())
-        assert not any(rotated_rows.serves(rows) for rows in (1, 2, 4, 8))  # an M3 or newer never asks
+        assert not any(rotated_rows.serves(rows) for rows in (1, 2, 4, 8))  # an M3 or M4 never asks
         monkeypatch.setattr(one_read_rows, "library_repeats_reads", lambda: True)
         rotated_rows.race([object()], (1, 2, 3, 4, 8), Clock())
     assert [rotated_rows.serves(rows) for rows in (1, 2, 3, 4, 8)] == [False, False, False, True, True]

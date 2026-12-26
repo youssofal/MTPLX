@@ -5683,9 +5683,10 @@ def _grouped_routed_glu_kernel(
     sp_tag = "_sp" if sp else ""
     st_tag = "_st" if sh else ""
     name = f"mtplx_moe_grouped_glu_{tag}_m{m}_h{h}_i{ni}_k{tk}_b{b}g{gs}{mode_tag}{sh_tag}{sp_tag}{st_tag}{ig_tag}" + kernel_suffix(dtype)
+    rotated = use_signs and fast and rotated_rows.serves(m)
     if ig:
-        _engine_builder.register_indirect_grid(name, grid_slot, (128, 1, 1))
-    kernel = (rotated_rows.kernel if use_h32 and rotated_rows.serves(m) else mx.fast.metal_kernel)(
+        _engine_builder.register_indirect_grid(name + "_rotated" * rotated, grid_slot, (128, 1, 1))
+    kernel = (rotated_rows.kernel if rotated else mx.fast.metal_kernel)(
         name=name,
         input_names=input_names,
         output_names=output_names,
@@ -7522,9 +7523,10 @@ def _grouped_routed_down_kernel(
     mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     st_tag = "_st" if bool(stream_hint) else ""
     name = f"mtplx_moe_grouped_down_{tag}_h{h}_i{ni}_b{b}_g{gs}{mode_tag}{st_tag}{ig_tag}" + kernel_suffix(dtype)
+    rotated = use_signs and fast and rotated_rows.serves(_CHUNK)  # one kernel for every row count, used by groups only
     if ig:
-        _engine_builder.register_indirect_grid(name, grid_slot, (64, 1, 1))
-    return mx.fast.metal_kernel(
+        _engine_builder.register_indirect_grid(name + "_rotated" * rotated, grid_slot, (64, 1, 1))
+    return (rotated_rows.kernel if rotated else mx.fast.metal_kernel)(
         name=name,
         input_names=input_names,
         output_names=["down_buf"],

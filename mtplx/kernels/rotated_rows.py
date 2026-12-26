@@ -1,10 +1,10 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Experts stored as 16-level codes, on M1 and M2: rotate each row once, read two codes at a time.
+"""Experts stored as 16-level codes: rotate each row once, read two codes at a time.
 
 These experts take each input row through a 32-point Hadamard rotation.  The
 kernels of ``moe_grouped_verify`` rotate inside the read, so one row is rotated
-again for every expert and every pair of outputs, and each 4-bit code is looked
+again for every expert and every few outputs, and each 4-bit code is looked
 up on its own.  On an M1 at four rows that read runs 1,650 instructions a loop
 where the weights ask for 256; it runs out of registers and spills them to
 memory.  An M1 Ultra owner lost 6 ms a check to it against plain 4-bit codes.
@@ -14,11 +14,15 @@ returns two codes.  The additions and multiplications that reach a result are
 the same ones in the same order, on the same 32-bit values, so every bit is
 the one the kernel gave before.
 
-Fewer instructions help only where arithmetic sets the pace.  On an M5 memory
-does, and the two forms take the same time (149 and 150 microseconds a layer at
-four rows, 23 Dec 2026), so an M3 or newer keeps its kernels.  An M1 or M2
+Fewer instructions are fewer joules, and a hot Mac is paced by its joules.  On
+an M5 Max with five agents writing (Bare-Speed, 15 rows, Moderate pressure, 26
+Dec 2026) the expert step of a check takes 222 instead of 334 mJ of the GPU,
+879 instead of 1,101 mJ of the whole chip, and 26 instead of 37 ms.  So an M5
+always serves its groups this way.  A clock alone does not show it: cool, at
+four rows, memory sets the pace and both forms take the same time.  An M1 or M2
 decides for itself: ``race`` times both forms on the model's own layers when it
-loads, and a width serves the new form only if that Mac runs it faster.
+loads, and a width serves the new form only if that Mac runs it faster.  An M3
+or M4 has not been measured and keeps its kernels.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from typing import Any
 
 import mlx.core as mx
 
+from mtplx import nax_detect
 from mtplx.kernels import launch_cuts, one_read_rows
 
 log = logging.getLogger(__name__)
@@ -52,9 +57,9 @@ def _family(rows: int) -> int:
 
 
 def serves(rows: int) -> bool:
-    """True where ``race`` found the rotated form faster on this Mac."""
+    """True for a group on an M5, and where ``race`` found the rotated form faster on this Mac."""
 
-    return _FASTER.get(_family(rows), False)
+    return _FASTER.get(_family(rows), rows >= 4 and nax_detect.nax_available())
 
 
 _ROTATE = """
@@ -79,8 +84,8 @@ _ROTATE = """
 """
 
 
-@lru_cache(maxsize=1)
-def _helpers() -> str:
+@lru_cache(maxsize=None)
+def _helpers(prefix: str) -> str:
     """The read helpers of ``moe_grouped_verify`` under the same names, for rows that arrive signed and rotated."""
 
     from mtplx.kernels.moe_grouped_verify import LM4_MAG_EXACT
@@ -97,25 +102,25 @@ def _helpers() -> str:
 
     def outputs(name: str, these: str) -> str:
         parameters = ", ".join(f"uint2 w{o}, float s{o}, thread float& r{o}" for o in these)
-        sums = " ".join(f"r{o} = fma(s{o}, r_lm4_dot16(w{o}, xt, my_mag), r{o});" for o in these)
+        sums = " ".join(f"r{o} = fma(s{o}, {prefix}lm4_dot16(w{o}, xt, my_mag), r{o});" for o in these)
         return f"""
-    inline void {name}(const device float* row, const device int8_t* sg, uint lane, ushort my_mag, {parameters}) {{
+    inline void {prefix}{name}(const device float* row, const device int8_t* sg, uint lane, ushort my_mag, {parameters}) {{
         float xt[16];
-        r_load_x(row, sg, lane, xt);
+        {prefix}load_x(row, sg, lane, xt);
         {sums}
     }}"""
 
     return f"""
     constant half kLm4Mag[8] = {{{", ".join(levels[:8])}}};
     constant half2 kLm4Pair[256] = {{{pairs}}};
-    inline void r_load_x(const device float* row, const device int8_t*, uint, thread float* xt) {{
+    inline void {prefix}load_x(const device float* row, const device int8_t*, uint, thread float* xt) {{
         #pragma clang loop unroll(full)
         for (uint i = 0u; i < 16u; ++i) xt[i] = row[i];
     }}
-    inline float r_lm4_dot16(uint2 w, const thread float* xt, ushort) {{
+    inline float {prefix}lm4_dot16(uint2 w, const thread float* xt, ushort) {{
         float x = 0.0f, y = 0.0f;{reads}
         return x + y;
-    }}{outputs("r_qdot_pair", "ab")}{outputs("r_qdot_quad", "abcd")}
+    }}{outputs("qdot_pair", "ab")}{outputs("qdot_quad", "abcd")}
     """
 
 
@@ -153,14 +158,17 @@ def kernel(*, name: str, input_names: list[str], header: str, source: str, **bui
     from mtplx.kernels import moe_grouped_verify as stock
 
     signs = _ROTATED_INPUTS.get(input_names[0])
-    text = stock._stream_lut4_helpers(True, h32=True, has_signs=True, prefix="r_")
-    inline = next((t for t in (stock.specialize(text, d) for d in (mx.float16, mx.bfloat16)) if t in header), None)
+    texts = (
+        (prefix, stock.specialize(stock._stream_lut4_helpers(True, h32=True, has_signs=True, prefix=prefix), dtype))
+        for prefix in ("r_", "") for dtype in (mx.float16, mx.bfloat16)
+    )
+    prefix, inline = next(((prefix, text) for prefix, text in texts if text in header), ("", None))
     if signs not in input_names or inline is None or not _ROW_POINTER.search(source):
         return mx.fast.metal_kernel(name=name, input_names=input_names, header=header, source=source, **build)
     launch = mx.fast.metal_kernel(
         name=name + "_rotated",
         input_names=[*input_names, "rotated"],
-        header=header.replace(inline, _helpers()),
+        header=header.replace(inline, _helpers(prefix)),
         source=_ROW_POINTER.sub(r"const device float* \1 = rotated + (size_t)", source),
         **build,
     )
