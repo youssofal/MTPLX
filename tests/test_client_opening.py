@@ -288,7 +288,8 @@ def test_opencode_opens_its_app_or_its_terminal_ui(monkeypatch, tmp_path):
     assert result["ok"] and result["opened"] == "OpenCode in Warp"
     assert calls[-1][:3] == ["/usr/bin/open", "-a", WARP.path]
     script = Path(calls[-1][3]).read_text()
-    assert script.endswith("exec opencode --model mtplx/mtplx-qwen38-27b-optimized-speed\n")
+    # OpenCode 2 refuses --model here and prints its help instead of opening.
+    assert script.endswith("exec opencode\n")
     assert "command -v opencode" in script
     assert reconciled == [("mtplx-qwen38-27b-optimized-speed", {"include_drafts_sqlite": False})]
 

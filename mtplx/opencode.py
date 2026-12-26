@@ -406,11 +406,12 @@ def open_opencode(
     if opening.surface == client_opening.OWN_APP:
         return {**launch_opencode_app(model_id=model_id), "opened": "OpenCode Desktop"}
     reconcile_opencode_desktop_model(model_id, include_drafts_sqlite=False)
+    # No --model: the config names the model, and OpenCode 2 refuses the flag
+    # here, prints its help and closes.
     command = (
         "command -v opencode >/dev/null 2>&1 || { print -r -- "
         + shlex.quote(f"OpenCode for the terminal is not installed: {OPENCODE_CLI_INSTALL_HINT}")
-        + "; exit 127; }\nexec opencode --model "
-        + shlex.quote(opencode_model_ref(model_id))
+        + "; exit 127; }\nexec opencode"
     )
     result = client_opening.open_command(
         command, client="opencode", workspace=workspace, opening=opening

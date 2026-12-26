@@ -2161,14 +2161,15 @@ public struct OpenCodeIntegration: Sendable {
             servedModelID: servedModelID,
             includeDraftsSQLite: false
         )
-        let reference = "mtplx/\(servedModelID)"
+        // No --model: the config names the model, and OpenCode 2 refuses the
+        // flag here, prints its help and closes.
         let script = [
             "#!/bin/zsh",
             "cd \(quote(PiIntegration.resolvedWorkspacePath(configuration: configuration))) || exit 1",
             "command -v opencode >/dev/null 2>&1 || { print -r -- "
                 + quote("OpenCode for the terminal is not installed: npm install -g @opencode/cli")
                 + "; exit 127; }",
-            "exec opencode --model \(quote(reference))",
+            "exec opencode",
         ].joined(separator: "\n") + "\n"
         let scriptURL = handoffDirectory
             .appendingPathComponent("open-opencode-\(UUID().uuidString.lowercased()).command")
