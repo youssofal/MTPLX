@@ -7210,46 +7210,12 @@ final class MTPLXAppCoreTests: XCTestCase {
     @MainActor
     func testStopLeavesTheFansAloneAfterThisCopysServerRanWithDefaultFans() async throws {
         for (fanMode, restores) in [(MTPLXFanMode.default, false), (.smart, true), (.max, true)] {
-            let root = temporaryDirectory()
-            let modelDir = root.appendingPathComponent("complete-model", isDirectory: true)
-            try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
-            for file in ["config.json", "tokenizer.json", "mtplx_runtime.json"] {
-                try "{}".data(using: .utf8)!.write(to: modelDir.appendingPathComponent(file))
-            }
-            try Data([0]).write(to: modelDir.appendingPathComponent("mtp.safetensors"))
-            try Data([0]).write(to: modelDir.appendingPathComponent("model.safetensors"))
-            let fake = try makeExecutable(
-                named: "mtplx-slow-start-\(fanMode.rawValue)",
-                body: """
-                #!/bin/sh
-                echo "This is the long step; MTPLX is mapping the model into MLX."
-                while true; do sleep 1; done
-                """
-            )
             let probe = FanFallbackProbe()
-            let backend = MTPLXBackendStore(
-                configuration: MTPLXAppConfiguration(
-                    executablePath: fake.path,
-                    model: modelDir.path,
-                    port: try freeTCPPort(),
-                    fanMode: fanMode.rawValue,
-                    pinFansAtMaxOnStart: fanMode == .max,
-                    customModels: [
-                        MTPLXModelOption(
-                            id: "complete-model",
-                            displayName: "Complete Model",
-                            shortName: "Complete",
-                            detail: "Fixture model",
-                            hfModelID: "Example/CompleteModel",
-                            localCandidates: [modelDir.path]
-                        )
-                    ]
-                ),
-                settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json")),
-                localFanRestorer: {
-                    await probe.restore()
-                }
-            )
+            let backend = try fanTestBackend(fanMode: fanMode, probe: probe, engine: """
+            #!/bin/sh
+            echo "This is the long step; MTPLX is mapping the model into MLX."
+            while true; do sleep 1; done
+            """)
 
             let startTask = Task { @MainActor in
                 await backend.startDaemon(target: .chat)
@@ -7271,6 +7237,62 @@ final class MTPLXAppCoreTests: XCTestCase {
                 XCTAssertEqual(calls, 0, "fan mode \(fanMode): Stop touched fans this copy never set")
             }
         }
+    }
+
+    /// The same when the engine ends by itself before it was ready.
+    @MainActor
+    func testAFailedStartWithDefaultFansLeavesTheFansAlone() async throws {
+        for (fanMode, restores) in [(MTPLXFanMode.default, false), (.smart, true), (.max, true)] {
+            let probe = FanFallbackProbe()
+            let backend = try fanTestBackend(fanMode: fanMode, probe: probe, engine: "#!/bin/sh\nsleep 0.2\nexit 1\n")
+            await backend.startDaemon(target: .chat)
+            // The app hears of the exit a moment after the start has failed.
+            try await Task.sleep(nanoseconds: 300_000_000)
+            await backend.awaitDaemonTeardown()
+
+            let calls = await probe.count()
+            XCTAssertEqual(calls > 0, restores, "fan mode \(fanMode): \(calls) fan resets after a failed start")
+        }
+    }
+
+    /// A store with a complete fixture model and `engine` in place of MTPLX.
+    @MainActor
+    private func fanTestBackend(fanMode: MTPLXFanMode, probe: FanFallbackProbe, engine: String) throws -> MTPLXBackendStore {
+        let root = temporaryDirectory()
+        let modelDir = root.appendingPathComponent("complete-model", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+        for file in ["config.json", "tokenizer.json", "mtplx_runtime.json"] {
+            try "{}".data(using: .utf8)!.write(to: modelDir.appendingPathComponent(file))
+        }
+        try Data([0]).write(to: modelDir.appendingPathComponent("mtp.safetensors"))
+        try Data([0]).write(to: modelDir.appendingPathComponent("model.safetensors"))
+        let fake = try makeExecutable(
+            named: "mtplx-slow-start-\(fanMode.rawValue)",
+            body: engine
+        )
+        return MTPLXBackendStore(
+            configuration: MTPLXAppConfiguration(
+                executablePath: fake.path,
+                model: modelDir.path,
+                port: try freeTCPPort(),
+                fanMode: fanMode.rawValue,
+                pinFansAtMaxOnStart: fanMode == .max,
+                customModels: [
+                    MTPLXModelOption(
+                        id: "complete-model",
+                        displayName: "Complete Model",
+                        shortName: "Complete",
+                        detail: "Fixture model",
+                        hfModelID: "Example/CompleteModel",
+                        localCandidates: [modelDir.path]
+                    )
+                ]
+            ),
+            settingsStore: MTPLXSettingsStore(settingsURL: root.appendingPathComponent("settings.json")),
+            localFanRestorer: {
+                await probe.restore()
+            }
+        )
     }
 
     /// After its own server's fans are restored, a later Stop (or the Quit

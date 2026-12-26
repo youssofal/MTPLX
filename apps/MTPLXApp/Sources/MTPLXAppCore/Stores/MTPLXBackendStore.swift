@@ -5989,7 +5989,9 @@ public final class MTPLXBackendStore: ObservableObject {
     private func shouldRestoreFansAfterTerminalExit() -> Bool {
         // A server started outside the app keeps the fans its owner set.
         if attachedToOutsideServer { return false }
-        if fanRestoreRequiredOnStop || modeRequiresFanRestore(currentFanMode) {
+        // Until the server has named its fan mode, the one it was started with
+        // counts: an unknown mode reads as Smart, also after a Default start.
+        if fanRestoreRequiredOnStop || modeRequiresFanRestore(currentFanMode ?? fanMode(for: configuration).rawValue) {
             return true
         }
         if health?.thermal?.actualRampVerified == true {
