@@ -1436,7 +1436,7 @@ def test_moe_grouped_verify_install_rejects_stock_mismatch_even_if_unsorted_matc
     monkeypatch.setattr(moe_grouped_verify, "forward", _cand_forward)
 
     # Mixed 16 + wide rows: only M=16 may pass; M=17..64 MUST be declined with diagnostic note.
-    blk = SimpleNamespace()
+    blk = SimpleNamespace(switch_mlp=None)
     layer = SimpleNamespace(mlp=blk)
     rep = moe_grouped_verify.install([layer], rows=(16, 17, 24, 32, 48, 64), down_mode="grouped")
     assert rep["bound"] == 1
@@ -1451,7 +1451,7 @@ def test_moe_grouped_verify_install_rejects_stock_mismatch_even_if_unsorted_matc
         ), f"Missing diagnostic failure for M={m}: {pdecl}"
 
     # Pure M > 16 rows where stock fails and unsorted matches: bound MUST be 0!
-    blk2 = SimpleNamespace()
+    blk2 = SimpleNamespace(switch_mlp=None)
     layer2 = SimpleNamespace(mlp=blk2)
     rep2 = moe_grouped_verify.install([layer2], rows=(17, 24, 32, 48, 64), down_mode="grouped")
     assert rep2["bound"] == 0

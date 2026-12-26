@@ -781,7 +781,7 @@ def test_moe_grouped_verify_install_binds_passing_row_subset_on_partial_mismatch
         lambda _ctx, fn, a, b, c: fn(a, b, c),
     )
 
-    layer = SimpleNamespace(mlp=SimpleNamespace(), mlp_hyper_connection=None)
+    layer = SimpleNamespace(mlp=SimpleNamespace(switch_mlp=None), mlp_hyper_connection=None)
     report = mgv.install([layer], rows=tuple(range(1, 17)), down_mode="auto")
 
     assert report["bound"] == 1
@@ -802,7 +802,7 @@ def test_moe_grouped_verify_install_binds_passing_row_subset_on_partial_mismatch
         "forward",
         lambda block, a, b, c, **kw: a + mx.array(1.0, dtype=mx.bfloat16),
     )
-    bad_layer = SimpleNamespace(mlp=SimpleNamespace(), mlp_hyper_connection=None)
+    bad_layer = SimpleNamespace(mlp=SimpleNamespace(switch_mlp=None), mlp_hyper_connection=None)
     bad_report = mgv.install([bad_layer], rows=(1, 4), down_mode="auto")
     assert bad_report["bound"] == 0
     assert getattr(bad_layer.mlp, mgv._ATTR) is None
