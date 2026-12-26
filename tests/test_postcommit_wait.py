@@ -140,7 +140,7 @@ def test_wait_does_not_acquire_session_lock_so_no_foreground_deadlock() -> None:
     """
     session = _new_session()
     # Hold the lock from another thread to simulate a same-session
-    # concurrent request that has already entered in_flight_generation().
+    # concurrent request that already holds the session's generation slot.
     with session._lock:
         future: Future = Future()
         session.set_pending_postcommit(future)
@@ -225,25 +225,22 @@ def test_postcommit_wait_timeout_env_negative_disables(
     assert _postcommit_wait_timeout_s() == 0.0
 
 
-def test_in_flight_generation_does_not_implicitly_wait_on_postcommit() -> None:
+def test_taking_the_slot_does_not_wait_on_the_postcommit() -> None:
     """The wait is the chat handler's responsibility, not the session lock.
 
-    The OLD PR #34 implementation wove the wait into the in_flight_generation
-    context manager. That coupling is fragile because in_flight_generation is
-    also used by code paths that legitimately do not have a session-bound
-    postcommit (e.g. tests). We keep the wait at the call site and verify
-    here that EngineSession's lock acquisition is independent.
+    The OLD PR #34 implementation wove the wait into taking the slot. We
+    keep it at the call site and verify here that the two are independent.
     """
     session = _new_session()
     future: Future = Future()  # never resolves
     session.set_pending_postcommit(future)
 
-    # Entering in_flight_generation must not block on the future.
+    # Taking the slot must not block on the future.
     started = time.monotonic()
-    with session.in_flight_generation():
-        elapsed = time.monotonic() - started
-        assert elapsed < 0.1
-        assert session.in_flight is True
+    assert session.try_begin_generation()
+    assert time.monotonic() - started < 0.1
+    assert session.in_flight is True
+    session.end_generation()
     assert session.in_flight is False
     # The future is still pending on the session for the next caller to
     # observe via wait_for_pending_postcommit().
@@ -268,9 +265,10 @@ def test_wait_then_lock_then_wait_again_simulates_two_turn_sequence() -> None:
     pre_lock = session.wait_for_pending_postcommit(timeout_s=2.0)
     assert pre_lock["outcome"] == "completed"
 
-    # Now turn 2 enters in_flight_generation and runs.
-    with session.in_flight_generation():
-        assert session.in_flight is True
+    # Now turn 2 takes the slot and runs.
+    assert session.try_begin_generation()
+    assert session.in_flight is True
+    session.end_generation()
 
     # Turn 2 schedules its own postcommit at the end.
     turn2_future: Future = Future()

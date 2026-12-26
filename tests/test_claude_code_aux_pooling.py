@@ -21,7 +21,6 @@ from mtplx import engine_session
 from mtplx.engine_session import (
     _CLAUDE_CODE_AUX_POOL_MIN_TOKENS,
     _COMMON_PREFIX_REUSE_MIN_TOKENS,
-    EngineSessionBusy,
     EngineSessionManager,
 )
 
@@ -479,12 +478,11 @@ def test_busy_pooled_aux_slot_forks_for_parallel_calls_and_waits_when_cancelled(
     holder_cancel = threading.Event()
     holder_cancel.set()
     assert aux.try_begin_generation(cancel_event=holder_cancel)
+    waited: dict = {}
     try:
-        with (
-            pytest.raises(EngineSessionBusy, match="did not stop"),
-            manager.generation_slot(aux, source=AUX_SOURCE),
-        ):
-            pass
+        with manager.generation_slot(aux, source=AUX_SOURCE, handoff_out=waited) as acquired:
+            assert acquired is not aux
+        assert waited["outcome"] == "timeout"
     finally:
         aux.end_generation()
 

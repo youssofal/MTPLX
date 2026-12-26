@@ -20,7 +20,6 @@ import pytest
 from mtplx.cache_bank import SessionBankColdTier
 from mtplx.cache_state import CacheSnapshot
 from mtplx.engine_session import (
-    EngineSessionBusy,
     EngineSessionManager,
     _MAX_BANKLESS_ANON_SESSIONS,
 )
@@ -206,12 +205,11 @@ def test_generation_slot_guards_evicted_and_racing_get_or_create_ownership():
         assert held is stale_ref
         # Re-attached canonically while in flight so a second caller cannot double-own.
         assert manager.peek("anon-evicted-before-slot") is stale_ref
-        with pytest.raises(EngineSessionBusy):
-            with manager.generation_slot(
-                manager.get_or_create("anon-evicted-before-slot"),
-                source="header.x-mtplx-session-id",
-            ):
-                pass
+        with manager.generation_slot(
+            manager.get_or_create("anon-evicted-before-slot"),
+            source="header.x-mtplx-session-id",
+        ) as second:
+            assert second is not stale_ref and second.session_id != stale_ref.session_id
 
     # Case 2: session evicted AND recreated by another live owner before first thread enters slot.
     detached = manager.get_or_create("anon-replaced-before-slot")
@@ -222,9 +220,8 @@ def test_generation_slot_guards_evicted_and_racing_get_or_create_ownership():
     canonical = manager.get_or_create("anon-replaced-before-slot")
     assert canonical is not detached
     with manager.generation_slot(canonical, source="header.x-mtplx-session-id"):
-        with pytest.raises(EngineSessionBusy):
-            with manager.generation_slot(detached, source="header.x-mtplx-session-id"):
-                pass
+        with manager.generation_slot(detached, source="header.x-mtplx-session-id") as second:
+            assert second not in (detached, canonical)
 
 
 def test_concurrent_get_or_create_and_generation_slot_never_orphans_owner():

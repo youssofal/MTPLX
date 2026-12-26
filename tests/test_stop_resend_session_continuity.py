@@ -28,7 +28,8 @@ Stop (Swift, ``ChatViewModel.cancelTurn``; its test is
 can now arrive while the cancelled generation still holds the session (the
 engine notices a cancel at its next decode round or prefill chunk boundary),
 and a named session that is busy used to be refused with "already in flight".
-A holder that has already been cancelled is now waited for instead.
+A holder that has already been cancelled is now waited for instead, and one
+that is still wanted is run beside.
 
 Everything here runs on the fake streaming session state: no model, CPU only.
 """
@@ -50,7 +51,6 @@ from fastapi.testclient import TestClient
 
 from mtplx.engine_session import (
     EngineSession,
-    EngineSessionBusy,
     EngineSessionManager,
 )
 from mtplx.server import openai
@@ -481,25 +481,24 @@ def test_a_cancelled_holder_hands_a_named_session_over():
     assert session.to_admin_dict()["last_cancel_handoff"]["outcome"] == "handed_off"
 
 
-def test_a_holder_that_was_not_cancelled_is_still_a_collision():
+def test_a_holder_that_was_not_cancelled_is_run_beside_not_waited_for():
     manager = EngineSessionManager()
     session = _held(manager, cancel_event=Event())
     receipt: dict = {}
     started = time.monotonic()
     try:
-        with pytest.raises(EngineSessionBusy, match="already in flight"):
-            with manager.generation_slot(
-                session, source=HEADER_SOURCE, cancel_event=Event(), handoff_out=receipt
-            ):
-                pass
+        with manager.generation_slot(
+            session, source=HEADER_SOURCE, cancel_event=Event(), handoff_out=receipt
+        ) as beside:
+            assert beside is not session
+            assert time.monotonic() - started < 1.0, "no wait for a generation that is wanted"
     finally:
         session.end_generation()
-    assert time.monotonic() - started < 1.0, "no wait for a generation that is wanted"
     assert receipt == {}
     assert session.last_cancel_handoff is None
 
 
-def test_a_cancelled_holder_that_never_stops_is_refused_at_the_bound(monkeypatch):
+def test_a_cancelled_holder_that_never_stops_is_run_beside_at_the_bound(monkeypatch):
     monkeypatch.setenv("MTPLX_SESSION_CANCEL_HANDOFF_WAIT_S", "0.2")
     manager = EngineSessionManager()
     holder_cancel = Event()
@@ -508,11 +507,10 @@ def test_a_cancelled_holder_that_never_stops_is_refused_at_the_bound(monkeypatch
     receipt: dict = {}
     started = time.monotonic()
     try:
-        with pytest.raises(EngineSessionBusy, match="did not stop within 0.2s"):
-            with manager.generation_slot(
-                session, source=HEADER_SOURCE, cancel_event=Event(), handoff_out=receipt
-            ):
-                pass
+        with manager.generation_slot(
+            session, source=HEADER_SOURCE, cancel_event=Event(), handoff_out=receipt
+        ) as beside:
+            assert beside is not session
     finally:
         session.end_generation()
     assert 0.2 <= time.monotonic() - started < 5.0
@@ -527,11 +525,10 @@ def test_the_wait_can_be_switched_off(monkeypatch):
     holder_cancel.set()
     started = time.monotonic()
     try:
-        with pytest.raises(EngineSessionBusy):
-            with manager.generation_slot(
-                session, source=HEADER_SOURCE, cancel_event=Event()
-            ):
-                pass
+        with manager.generation_slot(
+            session, source=HEADER_SOURCE, cancel_event=Event()
+        ) as beside:
+            assert beside is not session
     finally:
         session.end_generation()
     assert time.monotonic() - started < 1.0
@@ -547,14 +544,14 @@ def test_a_second_stop_ends_the_wait():
     receipt: dict = {}
     started = time.monotonic()
     try:
-        with pytest.raises(EngineSessionBusy):
-            with manager.generation_slot(
-                session,
-                source=HEADER_SOURCE,
-                cancel_event=waiter_cancel,
-                handoff_out=receipt,
-            ):
-                pass
+        with manager.generation_slot(
+            session,
+            source=HEADER_SOURCE,
+            cancel_event=waiter_cancel,
+            handoff_out=receipt,
+        ) as beside:
+            # Its own generation ends at the first look at the same signal.
+            assert beside is not session
     finally:
         session.end_generation()
     assert time.monotonic() - started < 5.0
@@ -575,14 +572,10 @@ def test_a_third_request_that_took_the_slot_is_not_waited_for():
 
     threading.Timer(0.1, hand_to_a_live_generation).start()
     started = time.monotonic()
-    won = False
-    try:
-        with manager.generation_slot(
-            session, source=HEADER_SOURCE, cancel_event=Event()
-        ):
-            won = True
-    except EngineSessionBusy:
-        pass
+    with manager.generation_slot(
+        session, source=HEADER_SOURCE, cancel_event=Event()
+    ) as acquired:
+        won = acquired is session
     assert time.monotonic() - started < 5.0
     if not won:
         assert session.in_flight, "the live generation still holds the session"

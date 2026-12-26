@@ -6,7 +6,6 @@ import time
 import pytest
 
 from mtplx.engine_session import (
-    EngineSessionBusy,
     EngineSessionManager,
     _new_anon_session_id,
 )
@@ -82,14 +81,14 @@ def test_busy_pending_postcommit_source_also_forks():
         shared.end_generation()
 
 
-def test_busy_explicit_session_still_raises():
+def test_a_busy_named_session_forks_too():
     manager = EngineSessionManager()
     named = manager.get_or_create("user-42")
     assert named.try_begin_generation()
     try:
-        with pytest.raises(EngineSessionBusy):
-            with manager.generation_slot(named, source="header.x-mtplx-session-id"):
-                pass
+        with manager.generation_slot(named, source="header.x-mtplx-session-id") as acquired:
+            assert acquired.session_id != "user-42" and acquired.in_flight
+        assert not acquired.in_flight
     finally:
         named.end_generation()
 
@@ -129,7 +128,7 @@ def test_parallel_prefix_matched_generations_all_complete():
     for thread in threads:
         thread.join(timeout=10)
 
-    # The pre-fix behavior failed three of four with EngineSessionBusy.
+    # The pre-fix behavior refused three of four.
     assert errors == []
     assert len(acquired_ids) == 4
     assert not shared.in_flight

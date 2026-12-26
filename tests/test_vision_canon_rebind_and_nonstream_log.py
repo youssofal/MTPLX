@@ -587,7 +587,7 @@ def test_ephemeral_claude_code_side_request_skips_prompt_commit_and_live_ref(
     obs = kw["request_observability"]
     assert obs["request_commit_prompt_prefix"] is False
     assert obs["request_session_keep_live_ref"] is False
-    assert obs["request_session_keep_live_ref_reason"] == "claude_code_ephemeral_side_request"
+    assert obs["request_session_keep_live_ref_reason"] == "ephemeral_side_request"
 
 
 def test_ephemeral_2048_token_side_request_leaves_zero_entries_through_block_draft(

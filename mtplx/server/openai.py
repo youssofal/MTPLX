@@ -28,6 +28,7 @@ import argparse
 import base64
 import asyncio
 import inspect
+import itertools
 import traceback
 import builtins
 import contextvars
@@ -375,10 +376,10 @@ try:
         thinking_guard_config_from_env,
     )
     from mtplx.engine_session import (
-        EngineSessionBusy,
         EngineSessionManager,
         hash_text,
         is_background_request,
+        sessions_named_in,
         system_prompt_hash,
     )
     from mtplx.runtime import load
@@ -413,9 +414,6 @@ except Exception as exc:
 
     def native_mlp_stats() -> dict[str, Any]:
         return {"available": False, "error": repr(_RUNTIME_IMPORT_ERROR)}
-
-    class EngineSessionBusy(RuntimeError):
-        pass
 
     class EngineSessionManager:
         def __init__(self) -> None:
@@ -4445,17 +4443,8 @@ def _qwen4_early_session_id(
     metadata: Mapping[str, Any],
     request: Any,
 ) -> str | None:
-    for hkey in (
-        "x-mtplx-session-id",
-        "x-session-affinity",
-        "x-session-id",
-        "x-claude-code-session-id",
-        "x-openwebui-chat-id",
-        "x-openwebui-user-id",
-    ):
-        val = headers.get(hkey)
-        if val and str(val).strip():
-            return str(val).strip()
+    for session_id, _header in sessions_named_in(headers):
+        return session_id
     for mkey in ("session_id", "mtplx_session_id", "chat_id", "conversation_id"):
         val = metadata.get(mkey)
         if val and str(val).strip():
@@ -23729,6 +23718,12 @@ _OPENCODE_TITLE_SYSTEM_MARKERS = (
 )
 # MTPLX's OpenCode plugin passes OpenCode 2.x's own request kind.
 _OPENCODE_REQUEST_KIND_HEADER = "x-mtplx-request-kind"
+# How OpenCode 2.x asks for a summary, as the last message of the conversation's own history (2.4.0 to
+# 2.6.7 checked): the first one of a session, and the ones after it.
+_OPENCODE_SUMMARY_OPENINGS = (
+    "You MUST summarize the conversation above into a structured summary that will be given to another agent",
+    "Update the existing checkpoint in the conversation above into one consolidated summary.",
+)
 # The 1.x prompt is matched on its own, as before 2.12.3. The 2.x phrase is
 # short enough for another client's custom title prompt to share it (an Open
 # WebUI title prompt asking for JSON, for example), so it and the kind header
@@ -23769,6 +23764,18 @@ def _is_opencode_title_request(
         _OPENCODE_TITLE_SYSTEM_MARKERS if opencode else _OPENCODE_TITLE_SYSTEM_MARKERS_ANY_CLIENT
     )
     return any(all(phrase in system_text for phrase in phrases) for phrases in markers)
+
+
+def _is_opencode_summary_request(request: ChatCompletionRequest, headers: Mapping[str, str]) -> bool:
+    """Whether OpenCode asks for a summary without saying so in the kind header, which MTPLX's plugin adds.
+
+    A reply that skips the template is asked for once more, in a second message behind the first."""
+    if headers.get(_OPENCODE_REQUEST_KIND_HEADER) or not _is_opencode_client(
+        headers=headers, metadata=_request_metadata(request)
+    ):
+        return False
+    asked = itertools.takewhile(lambda message: message.role == "user", reversed(request.messages))
+    return any(_content_to_text(message.content).startswith(_OPENCODE_SUMMARY_OPENINGS) for message in asked)
 
 
 def _opencode_title_subject(text: str) -> str:
@@ -68873,6 +68880,8 @@ def create_app(state: ServerState) -> FastAPI:
                 created=created,
                 request_max_tokens=request_max_tokens,
             )
+        if _is_opencode_summary_request(request, headers):
+            headers[_OPENCODE_REQUEST_KIND_HEADER] = "compaction"
         cache_bypass = headers.get("x-mtplx-cache-mode", "").lower() in {
             "bypass",
             "stateless",
@@ -69823,19 +69832,17 @@ def create_app(state: ServerState) -> FastAPI:
                 request_observability["request_session_keep_live_ref_reason"] = (
                     "opencode_tool_snapshot_only"
                 )
-        _claude_side_diag = resolved_session_diagnostic.get("claude_code_side_request")
-        ephemeral_claude_side_request = bool(
-            isinstance(_claude_side_diag, Mapping)
-            and _claude_side_diag.get("ephemeral") is True
+        ephemeral_side_request = any(
+            side.get("ephemeral") is True for side in _side_request_diag_snapshot().values()
         )
-        if ephemeral_claude_side_request:
+        if ephemeral_side_request:
             session_keep_live_ref = False
             if session_restore_mode == "reference_lease":
                 session_restore_mode = "clone"
                 if session is not None:
                     session.last_restore_mode = session_restore_mode
             request_observability["request_session_keep_live_ref_reason"] = (
-                "claude_code_ephemeral_side_request"
+                "ephemeral_side_request"
             )
         request_observability["request_session_keep_live_ref"] = bool(
             session_keep_live_ref
@@ -69898,15 +69905,15 @@ def create_app(state: ServerState) -> FastAPI:
             # will not echo it on the next turn, so caching it as a session
             # prefix turns a real follow-up into a low-boundary cache hit.
             commit_prompt_prefix = False
-        if ephemeral_claude_side_request:
-            # Throwaway <4K side requests (titles, command-prefix checks) must
-            # not pollute session_bank or pin live RAM leases.
+        if ephemeral_side_request:
+            # Throwaway side requests (titles, command-prefix checks, OpenCode's
+            # summaries) must not pollute session_bank or pin live RAM leases.
             commit_prompt_prefix = False
         store_prefix_snapshot_override: bool | None = (
-            False if ephemeral_claude_side_request else None
+            False if ephemeral_side_request else None
         )
         capture_final_state_override: bool | None = (
-            False if ephemeral_claude_side_request else None
+            False if ephemeral_side_request else None
         )
         request_observability["request_commit_prompt_prefix"] = bool(
             commit_prompt_prefix
@@ -70062,7 +70069,7 @@ def create_app(state: ServerState) -> FastAPI:
             if (
                 session is None
                 or session_id is None
-                or ephemeral_claude_side_request
+                or ephemeral_side_request
                 or session_bank_for_generation is None
             ):
                 return
@@ -70525,12 +70532,12 @@ def create_app(state: ServerState) -> FastAPI:
 
         def run_generation_for_response() -> dict[str, Any]:
             defer_nonstream_pass1_bank = bool(
-                not ephemeral_claude_side_request
+                not ephemeral_side_request
                 and session_bank_for_generation is not None
                 and _reasoning_repair_potentially_eligible()
             )
             pass1_commit_final = bool(
-                not ephemeral_claude_side_request and not defer_nonstream_pass1_bank
+                not ephemeral_side_request and not defer_nonstream_pass1_bank
             )
             pass1_capture_final = (
                 True
@@ -70680,10 +70687,10 @@ def create_app(state: ServerState) -> FastAPI:
         ) -> None:
             if session is None:
                 return
-            if ephemeral_claude_side_request:
+            if ephemeral_side_request:
                 generated.setdefault("stats", {})["session_postcommit_snapshot"] = {
                     "stored": False,
-                    "reason": "claude_code_ephemeral_side_request",
+                    "reason": "ephemeral_side_request",
                 }
                 return
             if vision_splice is not None and not _vision_session_cache_enabled():
@@ -71949,7 +71956,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 session_draft_head_identity=state.draft_head_identity,
                                 session_policy_fingerprint=session_restore_policy_fingerprint,
                                 background_request=background,
-                                commit_final_state_to_bank=not ephemeral_claude_side_request,
+                                commit_final_state_to_bank=not ephemeral_side_request,
                                 commit_prompt_prefix_to_bank=commit_prompt_prefix,
                                 session_keep_live_ref=session_keep_live_ref,
                                 store_prefix_snapshot=store_prefix_snapshot_override,
@@ -72018,10 +72025,10 @@ def create_app(state: ServerState) -> FastAPI:
                                 queue.put(("done", generated))
                                 commit_event.wait()
                                 if commit_state["commit"]:
-                                    if ephemeral_claude_side_request:
+                                    if ephemeral_side_request:
                                         postcommit = {
                                             "stored": False,
-                                            "reason": "claude_code_ephemeral_side_request",
+                                            "reason": "ephemeral_side_request",
                                         }
                                         generated["stats"][
                                             "session_postcommit_snapshot"
@@ -72190,10 +72197,6 @@ def create_app(state: ServerState) -> FastAPI:
                                 return
                     except _StreamCancelled as exc:
                         queue.put(_stream_cancelled_queue_item(exc))
-                    except EngineSessionBusy as exc:
-                        queue.put(
-                            ("error", HTTPException(status_code=409, detail=str(exc)))
-                        )
                     except BaseException as exc:
                         # The stream asks for the commit only once it holds
                         # the finished answer, so from then on a failure is
@@ -74501,8 +74504,6 @@ def create_app(state: ServerState) -> FastAPI:
         )
         try:
             generated = await asyncio.to_thread(run_nonstream_generation)
-        except EngineSessionBusy as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except _StopSequenceHit:
             # A client stop string matched mid-generation: this is a normal
             # completion that ends at the stop boundary, not a cancellation.

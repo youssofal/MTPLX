@@ -619,7 +619,7 @@ class TestManagerRelease:
 
     def test_a_busy_generation_still_reads_busy(self):
         """Only a release makes a request wait: a generation holding the slot
-        is refused (named) or forked (implicit) as before."""
+        is run beside."""
 
         manager = self._manager()
         session = manager.get_or_create("named")

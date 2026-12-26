@@ -544,10 +544,6 @@ class EngineSessionCommit:
     prefix_len: int
 
 
-class EngineSessionBusy(RuntimeError):
-    """Raised when a foreground request tries to mutate an in-flight session."""
-
-
 def token_hash_short(token_ids: list[int] | tuple[int, ...]) -> str:
     return hashlib.sha256(token_id_bytes(token_ids)).hexdigest()[:16]
 
@@ -560,15 +556,6 @@ IMPLICIT_SESSION_SOURCES = frozenset(
     {"longest_prefix", "pending_postcommit_near_prefix", "common_prefix_reuse", "vision_bank_prefix"}
 )
 
-# Claude Code stamps its parent session id on every request, including the
-# side requests it runs next to the main turn, and large auxiliary calls pool
-# onto `<sid>::aux`. A busy session named this way forks like an inferred one
-# instead of answering 409, unless its holder was cancelled (then it is the
-# same conversation coming back, and it waits).
-FORK_WHEN_BUSY_SESSION_SOURCES = frozenset(
-    {"header.x-claude-code-session-id", "claude_code_auxiliary"}
-)
-
 
 # x-claude-code-request-class values that are the conversation itself (see
 # EngineSessionManager._claude_code_side_request).
@@ -577,10 +564,40 @@ _CLAUDE_CODE_CONVERSATION_REQUEST_CLASSES = frozenset(
 )
 
 
-# OpenCode 2.x request kinds, passed by MTPLX's plugin as
-# x-mtplx-request-kind (see EngineSessionManager._opencode_side_request).
-# Every other kind (primary, compaction) is the conversation.
-_OPENCODE_SIDE_REQUEST_KINDS = frozenset({"title"})
+# The headers a client names its conversation in, the most exact one first.
+SESSION_HEADERS = (
+    "x-mtplx-session-id",
+    # OpenCode since 2.1: the session's own id. The affinity headers below carry the parent's for a
+    # subagent and the source's for a fork, so that they share a provider's prompt cache.
+    "x-opencode-session-id",
+    # OpenCode's V1 request path stamps both of these with its own session id on every request
+    # (session/llm/request.ts). Trusting the client's stable id beats prompt-prefix inference when the
+    # client rewrites history mid-loop (2026-08-01 live session: on-wire prompt shrank at r4/r8/r9 and
+    # prefix identity churned).
+    "x-session-affinity",
+    "x-session-id",
+    # Claude Code (CLI and Agent SDK) stamps every /v1/messages request with its session id; without it a
+    # Claude Code agent is found by prompt inference only, which loses the session when the agent compacts
+    # its history.
+    "x-claude-code-session-id",
+    "x-openwebui-chat-id",
+    "x-openwebui-user-id",
+)
+# How a request was found that reads a conversation and does not continue it: it waits for the
+# conversation's last commit, restores its thinking and its saved state, and then runs on a session of its
+# own, so the conversation keeps its session whichever of the two comes first.
+READS_ALONG_SOURCE = "opencode_side_request"
+
+
+# OpenCode 2.x stamps the conversation's id on every request of a session. These kinds, passed by MTPLX's
+# plugin as x-mtplx-request-kind, do not continue it. A title is sent beside each turn: on 3 Nov it took
+# the conversation's session first, and the user's 18,348-token turn was refused and re-read 9,465 tokens.
+# A summary ("compaction") is written in the background while the agent goes on, since 2.4 by default, and
+# "generate" answers a plugin's question about the conversation: both read its history and leave it as it
+# is. Only OpenCode's own word counts. An agent with a short system prompt has generated reasoning inside
+# its first 4,096 committed tokens, which the resent history does not carry, so a comparison of prompts
+# would move a real follow-up off its own session.
+_OPENCODE_SIDE_REQUEST_KINDS = frozenset({"title", "compaction", "generate"})
 
 
 def _is_opencode_request(lowered_headers: Mapping[str, Any]) -> bool:
@@ -598,11 +615,32 @@ def _claude_code_session_id(session_id: str, lowered_headers: Mapping[str, Any])
     Subagent requests carry the parent's x-claude-code-session-id plus their
     own x-claude-code-agent-id (claude-cli 2.1.287); the parent's requests
     carry no agent id. A subagent is a separate conversation, so sharing the
-    parent's session would answer 409 to parallel subagents and move the
-    parent's cached frontier to the subagent's history.
+    parent's session would move the parent's cached frontier to the
+    subagent's history.
     """
     agent_id = str(lowered_headers.get("x-claude-code-agent-id") or "").strip()
     return f"{session_id}{AGENT_SESSION}{agent_id}" if agent_id else session_id
+
+
+def _opencode_session_id(session_id: str, lowered_headers: Mapping[str, Any]) -> str:
+    """An OpenCode subagent's session, named with the chat it works for."""
+    parent = str(
+        lowered_headers.get("x-opencode-parent-session-id") or lowered_headers.get("x-parent-session-id") or ""
+    ).strip()
+    return f"{parent}{AGENT_SESSION}{session_id}" if parent not in ("", session_id) else session_id
+
+
+def sessions_named_in(lowered_headers: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    """The conversations these headers name, each with its header."""
+    for key in SESSION_HEADERS:
+        session_id = str(lowered_headers.get(key) or "").strip()
+        if not session_id:
+            continue
+        if key == "x-claude-code-session-id":
+            session_id = _claude_code_session_id(session_id, lowered_headers)
+        elif _is_opencode_request(lowered_headers):
+            session_id = _opencode_session_id(session_id, lowered_headers)
+        yield session_id, key
 
 # common_prefix_reuse thresholds: adopt an existing session's identity when
 # no exact prefix matches but a session shares at least this much committed
@@ -845,19 +883,19 @@ _RELEASE_HOLD_WAIT_S = 5.0
 def _cancelled_holder_handoff_wait_s() -> float:
     """MTPLX_SESSION_CANCEL_HANDOFF_WAIT_S: how long a request for an
     explicitly named session waits for a generation that has ALREADY been
-    cancelled to let go of that session. Default 30 s; ``0`` restores the
-    immediate "already in flight" refusal.
+    cancelled to let go of that session. Default 30 s; past it, or with
+    ``0``, the request runs on a fresh session.
 
     Stop, then send again, is one client talking to one conversation: the
     engine notices the cancel at its next decode round or prefill chunk
-    boundary, so for that long the old generation still holds the session
-    and a follow-up under the same id was refused. The native app used to
+    boundary, so for that long the old generation still holds the session.
+    The native app used to
     sidestep the question by giving the conversation a new session id after
     every Stop, and a new id is a session with no committed stream and no
     restore (2026-09-20: a 26,294 token prompt prefilled again, 24.5 s to
     the first token). It now keeps the conversation's id, so the follow-up
-    can arrive inside that window and must be handed the session instead of
-    an error. The bound is one prefill chunk at long context with margin; a
+    can arrive inside that window and must be handed the session, not a new
+    one. The bound is one prefill chunk at long context with margin; a
     holder that has not been cancelled is never waited for.
     """
     raw = os.environ.get("MTPLX_SESSION_CANCEL_HANDOFF_WAIT_S")
@@ -1232,7 +1270,7 @@ class EngineSession:
         # Any to avoid pulling concurrent.futures into hot import paths.
         self._pending_postcommit: PendingPostcommit | None = None
         # Per-session lock guarding `pending_postcommit` reads/writes. This is
-        # SEPARATE from `_lock` (which guards `in_flight_generation`) so that
+        # SEPARATE from `_lock` (the generation slot) so that
         # `wait_for_pending_postcommit` can serialize access to the future
         # field without ever contending with the foreground/in-flight lock,
         # preserving the no-deadlock ordering callers rely on. The lock is
@@ -1468,7 +1506,7 @@ class EngineSession:
         a foreground request that holds the session lock and then waits on
         scheduler-bound work risks priority inversion against other
         same-session commits queued behind it. Callers should invoke this
-        before entering `in_flight_generation()`.
+        before taking the generation slot.
 
         Concurrency contract (the bug fix from PR #37 review):
 
@@ -1831,8 +1869,8 @@ class EngineSession:
             if releasing:
                 # A memory release holds the slot for the milliseconds it
                 # takes to evict this session's RAM entries. Wait for it:
-                # reporting the session busy would refuse a named session
-                # (409) or fork an implicit one because of the release.
+                # reporting the session busy would fork the conversation
+                # because of the release.
                 acquired = self._lock.acquire(timeout=_RELEASE_HOLD_WAIT_S)
         if not acquired:
             return False
@@ -1872,8 +1910,8 @@ class EngineSession:
         Returns a receipt; ``acquired`` says whether the caller now holds the
         slot. Waits only while the CURRENT holder's cancel signal is set: a
         holder that was never cancelled, or a third request that took the
-        slot in between, ends the wait at once and the caller refuses as
-        before. The caller's own cancel ends it too (the user pressed Stop a
+        slot in between, ends the wait at once and the caller runs beside
+        it. The caller's own cancel ends it too (the user pressed Stop a
         second time while waiting).
         """
         budget_s = (
@@ -1951,15 +1989,6 @@ class EngineSession:
         self.in_flight_started_s = None
         self.touch()
         self._lock.release()
-
-    @contextmanager
-    def in_flight_generation(self) -> Iterator["EngineSession"]:
-        if not self.try_begin_generation():
-            raise EngineSessionBusy(f"session {self.session_id} is already in flight")
-        try:
-            yield self
-        finally:
-            self.end_generation()
 
     def commit(
         self,
@@ -2460,73 +2489,54 @@ class EngineSessionManager:
             str(key).lower(): value
             for key, value in headers.items()
         }
-        for key in (
-            "x-mtplx-session-id",
-            # OpenCode's V1 request path stamps both of these with its own
-            # session id on every request (session/llm/request.ts). Trusting
-            # the client's stable id beats prompt-prefix inference when the
-            # client rewrites history mid-loop (2026-08-01 live session:
-            # on-wire prompt shrank at r4/r8/r9 and prefix identity churned).
-            "x-session-affinity",
-            "x-session-id",
-            # Claude Code (CLI and Agent SDK) stamps every /v1/messages
-            # request with its session id; without it a Claude Code agent is
-            # found by prompt inference only, which loses the session when
-            # the agent compacts its history.
-            "x-claude-code-session-id",
-            "x-openwebui-chat-id",
-            "x-openwebui-user-id",
-        ):
-            value = lowered_headers.get(key)
-            if str(value or "").strip():
-                session_id = str(value).strip()
-                if key == "x-claude-code-session-id":
-                    session_id = _claude_code_session_id(session_id, lowered_headers)
-                    side_reason = self._claude_code_side_request(
-                        session_id,
-                        prompt_ids,
-                        lowered_headers,
-                        tools_active=tools_active,
-                        stream=stream,
-                    )
-                    if side_reason is not None:
-                        prompt_len = len(prompt_ids) if prompt_ids is not None else 0
-                        pooled_aux = (
-                            prompt_len >= _CLAUDE_CODE_AUX_POOL_MIN_TOKENS
-                            and (
-                                tools_active is False
-                                or side_reason == "request_class_auxiliary"
-                            )
+        for session_id, key in sessions_named_in(lowered_headers):
+            if key == "x-claude-code-session-id":
+                side_reason = self._claude_code_side_request(
+                    session_id,
+                    prompt_ids,
+                    lowered_headers,
+                    tools_active=tools_active,
+                    stream=stream,
+                )
+                if side_reason is not None:
+                    prompt_len = len(prompt_ids) if prompt_ids is not None else 0
+                    pooled_aux = (
+                        prompt_len >= _CLAUDE_CODE_AUX_POOL_MIN_TOKENS
+                        and (
+                            tools_active is False
+                            or side_reason == "request_class_auxiliary"
                         )
-                        side_diag: dict[str, Any] = {
-                            "named_session_id": session_id,
-                            "reason": side_reason,
-                            "ephemeral": prompt_len < _CLAUDE_CODE_AUX_POOL_MIN_TOKENS,
-                        }
-                        if pooled_aux:
-                            side_diag["pooled_auxiliary"] = True
-                        if diagnostic_out is not None:
-                            diagnostic_out["claude_code_side_request"] = side_diag
-                        if pooled_aux:
-                            return f"{session_id}::aux", "claude_code_auxiliary"
-                        continue
-                elif _is_opencode_request(lowered_headers):
-                    side_reason = self._opencode_side_request(
-                        session_id, prompt_ids, lowered_headers
                     )
-                    if side_reason is not None:
-                        if diagnostic_out is not None:
-                            diagnostic_out["opencode_side_request"] = {
-                                "named_session_id": session_id,
-                                "header": key,
-                                "reason": side_reason,
-                            }
-                        # OpenCode stamps the same id under several of these
-                        # headers (x-session-affinity, X-Session-Id and the
-                        # plugin's x-mtplx-session-id): a side request leaves
-                        # the header lookup instead of falling to an alias.
-                        break
-                return session_id, f"header.{key}"
+                    side_diag: dict[str, Any] = {
+                        "named_session_id": session_id,
+                        "reason": side_reason,
+                        "ephemeral": prompt_len < _CLAUDE_CODE_AUX_POOL_MIN_TOKENS,
+                    }
+                    if pooled_aux:
+                        side_diag["pooled_auxiliary"] = True
+                    if diagnostic_out is not None:
+                        diagnostic_out["claude_code_side_request"] = side_diag
+                    if pooled_aux:
+                        return f"{session_id}::aux", "claude_code_auxiliary"
+                    continue
+            elif _is_opencode_request(lowered_headers):
+                kind = str(lowered_headers.get("x-mtplx-request-kind") or "").strip().lower()
+                if kind in _OPENCODE_SIDE_REQUEST_KINDS:
+                    if diagnostic_out is not None:
+                        diagnostic_out["opencode_side_request"] = {
+                            "named_session_id": session_id,
+                            "header": key,
+                            "reason": f"request_kind_{kind}",
+                            "ephemeral": kind != "title",
+                        }
+                    if kind != "title":
+                        return session_id, READS_ALONG_SOURCE
+                    # OpenCode stamps the same id under several of these
+                    # headers (x-session-affinity, X-Session-Id and the
+                    # plugin's x-mtplx-session-id): a title leaves the
+                    # header lookup instead of falling to an alias.
+                    break
+            return session_id, f"header.{key}"
         for key in ("session_id", "mtplx_session_id", "chat_id", "conversation_id"):
             value = metadata.get(key)
             if value:
@@ -3000,36 +3010,6 @@ class EngineSessionManager:
             return False
         return True
 
-    def _opencode_side_request(
-        self,
-        session_id: str,
-        prompt_ids: list[int] | tuple[int, ...] | None,
-        lowered_headers: Mapping[str, Any],
-    ) -> str | None:
-        """Why an OpenCode request named into a conversation is not that
-        conversation, or None when it is.
-
-        OpenCode 2.x stamps the conversation's id (x-session-affinity,
-        X-Session-Id, x-opencode-session) on every request of a session,
-        including the title request it sends beside each turn. On 3 Nov the
-        title won the race to the named session: the user's 18,348-token
-        turn got HTTP 409 and the title replaced the conversation's live
-        cache, so the retry re-read 9,465 tokens (7 s to first token). The
-        server answers recognised title prompts without the model before
-        this point. Here only OpenCode's own word counts: MTPLX's plugin
-        passes the request kind, and ``title`` is a side request. A prompt
-        comparison is not used for OpenCode: an agent with a short system
-        prompt has generated reasoning inside the conversation's first
-        4,096 committed tokens, which the client's resent history does not
-        carry until the session's canonicalization restores it, so the
-        comparison would move a real follow-up off its own session.
-        """
-        del session_id, prompt_ids
-        kind = str(lowered_headers.get("x-mtplx-request-kind") or "").strip().lower()
-        if kind in _OPENCODE_SIDE_REQUEST_KINDS:
-            return f"request_kind_{kind}"
-        return None
-
     def _begin_on_fresh_anon_session(self, cancel_event: Any | None) -> EngineSession:
         while True:
             session_id = _new_anon_session_id()
@@ -3093,19 +3073,22 @@ class EngineSessionManager:
         cancel_event: Any | None = None,
         handoff_out: dict[str, Any] | None = None,
     ) -> Iterator[EngineSession]:
-        """Hold ``session`` for one generation.
+        """Hold ``session`` for one generation. No request is refused.
 
-        A busy session forks to a fresh anonymous one when the id was only
-        inferred from the prompt (#94: parallel clients without session ids).
-        A busy session the client NAMED is refused, with one exception: when
-        the generation holding it has already been cancelled, the request is
-        the same conversation coming back after a Stop, so it waits (bounded,
+        Two requests that find one session at the same moment both run, the
+        second on a fresh anonymous session: parallel clients without session
+        ids (#94), Claude Code's side requests, a chat asked twice. A session
+        the client NAMED is waited for in one case: when the generation
+        holding it has already been cancelled, the request is the same
+        conversation coming back after a Stop, so it waits (bounded,
         ``_cancelled_holder_handoff_wait_s``) for the old generation to let
         go. ``cancel_event`` is this request's own cancel signal; the receipt
         of a wait lands in ``handoff_out``.
         """
         target = session
         acquired: EngineSession | None = None
+        if source == READS_ALONG_SOURCE:
+            acquired = self._begin_on_fresh_anon_session(cancel_event)
         while acquired is None:
             target, got_slot, releasing = self._try_acquire_registered(
                 target, cancel_event
@@ -3136,21 +3119,7 @@ class EngineSessionManager:
                         break
                     target = candidate
                     continue
-                if (
-                    str(source or "") in FORK_WHEN_BUSY_SESSION_SOURCES
-                    and handoff.get("outcome") == "holder_not_cancelled"
-                ):
-                    acquired = self._begin_on_fresh_anon_session(cancel_event)
-                else:
-                    detail = f"session {target.session_id} is already in flight"
-                    if handoff.get("outcome") == "timeout":
-                        detail += (
-                            " (its cancelled generation did not stop within "
-                            f"{float(handoff.get('timeout_s') or 0.0):g}s)"
-                        )
-                    raise EngineSessionBusy(detail)
-            else:
-                acquired = self._begin_on_fresh_anon_session(cancel_event)
+            acquired = self._begin_on_fresh_anon_session(cancel_event)
         try:
             yield acquired
         finally:
@@ -3342,9 +3311,9 @@ class EngineSessionManager:
     def in_flight_session_ids(self) -> set[str]:
         """Sessions whose generation slot is held right now.
 
-        Read without taking any slot: taking one here would turn a request
-        that arrives during a release into a 409 (named session) or a forked
-        session (implicit one). The slot's own flag and lock are the truth.
+        Read without taking any slot: taking one here would fork a request
+        that arrives during a release. The slot's own flag and lock are the
+        truth.
         """
 
         return {

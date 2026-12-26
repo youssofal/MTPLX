@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from mtplx import engine_session
-from mtplx.engine_session import EngineSessionBusy, EngineSessionManager
+from mtplx.engine_session import EngineSessionManager
 from mtplx.server import openai
 
 CLAUDE_CODE_SESSION = "e2617d79-cf1b-42df-b4fe-b8fa4d9d6168"
@@ -130,25 +130,24 @@ def test_a_cancelled_claude_code_holder_is_waited_for_not_forked(monkeypatch):
     holder_cancel = threading.Event()
     holder_cancel.set()
     assert named.try_begin_generation(cancel_event=holder_cancel)
+    waited: dict = {}
     try:
-        with (
-            pytest.raises(EngineSessionBusy, match="did not stop"),
-            manager.generation_slot(named, source="header.x-claude-code-session-id"),
-        ):
-            pass
+        with manager.generation_slot(
+            named, source="header.x-claude-code-session-id", handoff_out=waited
+        ) as acquired:
+            # It did not stop within the bound: the request runs beside it.
+            assert acquired is not named
+        assert waited["outcome"] == "timeout"
     finally:
         named.end_generation()
 
 
-def test_other_named_sessions_still_refuse_when_busy():
+def test_any_other_named_session_forks_when_busy():
     manager = EngineSessionManager()
     named = manager.get_or_create("chosen-by-client")
     assert named.try_begin_generation()
     try:
-        with (
-            pytest.raises(EngineSessionBusy),
-            manager.generation_slot(named, source="header.x-mtplx-session-id"),
-        ):
-            pass
+        with manager.generation_slot(named, source="header.x-mtplx-session-id") as acquired:
+            assert acquired is not named and acquired.in_flight
     finally:
         named.end_generation()

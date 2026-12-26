@@ -16,7 +16,7 @@ import pytest
 
 from mtplx.engine_session import (
     _COMMON_PREFIX_REUSE_MIN_TOKENS,
-    EngineSessionBusy,
+    READS_ALONG_SOURCE,
     EngineSessionManager,
 )
 
@@ -127,9 +127,10 @@ def test_a_short_prompt_agent_keeps_its_session_when_reasoning_is_stripped():
     )
 
 
-def test_a_named_session_still_refuses_a_second_copy_of_the_conversation():
-    """The rule only moves requests that are not the conversation: the same
-    conversation sent twice at once is still refused, as before."""
+def test_a_second_copy_of_the_conversation_runs_on_a_session_of_its_own():
+    """The kind only moves requests that are not the conversation: the same
+    conversation sent twice at once keeps its name, and the second copy runs
+    beside the first."""
     manager = EngineSessionManager()
     _turn(manager, BARE_HEADERS, CONVERSATION, [7, 8, 9])
     turn = [*CONVERSATION, 7, 8, 9, 4242]
@@ -138,9 +139,10 @@ def test_a_named_session_still_refuses_a_second_copy_of_the_conversation():
     with manager.generation_slot(session, source=source):
         again_id, again_source = manager.resolve_session_id(headers=BARE_HEADERS, prompt_ids=turn)
         assert again_id == OPENCODE_SESSION
-        with pytest.raises(EngineSessionBusy):
-            with manager.generation_slot(manager.get_or_create(again_id), source=again_source):
-                pass
+        with manager.generation_slot(
+            manager.get_or_create(again_id), source=again_source
+        ) as beside:
+            assert beside is not session
 
 
 def test_the_plugins_title_kind_is_a_side_request_on_a_new_session():
@@ -176,9 +178,10 @@ def test_a_compacted_conversation_keeps_its_session():
         headers = dict(BARE_HEADERS)
         if kind:
             headers["x-mtplx-request-kind"] = kind
+        # The summary reads the conversation; it does not take its place.
         assert manager.resolve_session_id(headers=headers, prompt_ids=compacted) == (
             OPENCODE_SESSION,
-            "header.x-session-affinity",
+            READS_ALONG_SOURCE if kind else "header.x-session-affinity",
         )
 
 

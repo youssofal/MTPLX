@@ -10,11 +10,9 @@ def _engine_session():
     (``os.environ.get`` inside the function bodies), so the old
     ``importlib.reload`` here was pure ritual. It was also a process-global
     leak: reload re-executes the module body in place, replacing the
-    ``EngineSession*``/``EngineSessionBusy`` class objects, so any file
-    that bound them at collection time stopped matching what product code
-    raises afterwards (test_engine_session_concurrency's
-    ``pytest.raises(EngineSessionBusy)`` no longer caught the busy error
-    when this file ran first). A plain import keeps this file hermetic in
+    ``EngineSession*`` class objects, so any file that bound them at
+    collection time stopped matching what product code uses afterwards. A
+    plain import keeps this file hermetic in
     any run order — and pins call-time env semantics: these tests now fail
     honestly if env parsing ever regresses to import-time caching.
     """

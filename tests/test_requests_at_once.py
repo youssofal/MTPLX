@@ -1,0 +1,204 @@
+"""Two requests that name one session at the same moment are both served.
+
+OpenCode 2.4 writes the summary for its next compaction in the background, under the conversation's
+own session id, while the agent goes on. One of the two got "session ... is already in flight" (HTTP
+409), and OpenCode asked again for up to 84 seconds: real OpenCode 2.4.0 and 2.6.7 against this server
+had one refusal in every compaction cycle. Its subagents had the same fault without MTPLX's plugin:
+since 2.1 they carry their parent's id in x-session-affinity.
+
+The conversation keeps its session whichever of the two comes first, because its next turn is found
+there. Everything runs on the fake streaming state: no model, CPU only. The headers and the summary's
+first words are the ones OpenCode 2.4.0 sends.
+"""
+
+from __future__ import annotations
+
+import threading
+from threading import Event
+
+import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient
+
+from mtplx.server import openai
+
+from test_server_openai import _fake_final_state, _fake_streaming_session_state, _stream_payloads
+
+CHAT = "ses_2b9a1c7e4f0d"
+BARE = {
+    "x-opencode-session-id": CHAT,
+    "x-session-affinity": CHAT,
+    "X-Session-Id": CHAT,
+    "x-opencode-session": CHAT,
+    "User-Agent": "opencode/2.4.0/cli",
+}
+PLUGIN = {**BARE, "x-mtplx-client": "opencode", "x-mtplx-session-id": CHAT}
+HISTORY = [
+    {"role": "system", "content": "You are a coding agent."},
+    {"role": "user", "content": "Read the files."},
+    {"role": "assistant", "content": "Read one."},
+]
+FIRST_SUMMARY = (
+    "You MUST summarize the conversation above into a structured summary that will be given to another "
+    "agent to resume the work."
+)
+NEXT_SUMMARY = "Update the existing checkpoint in the conversation above into one consolidated summary."
+AGENT, SUMMARY = 1, 2
+
+
+class _Engine:
+    """Answers at once. The request with the seed ``hold`` goes on writing until the gate opens."""
+
+    def __init__(self, hold: int | None = None) -> None:
+        self.hold, self.calls = hold, {}
+        self.writing, self.gate = Event(), Event()
+
+    def __call__(self, _state, prompt_ids, *, seed=None, token_callback=None, **kwargs):
+        self.calls[seed] = kwargs
+        if seed == self.hold:
+            self.writing.set()
+            assert self.gate.wait(10.0), "the test never let the first request finish"
+        tokens = [ord("O"), ord("K")]
+        if token_callback is not None:
+            token_callback(tokens)
+        return {
+            "text": "OK",
+            "tokens": tokens,
+            "stats": {**kwargs["request_observability"], "completion_tokens": 2},
+            "prompt_tokens": len(prompt_ids),
+            "completion_tokens": 2,
+            "finish_reason": "stop",
+            "_final_state": _fake_final_state(tokens),
+        }
+
+
+@pytest.fixture
+def serve(monkeypatch):
+    """Send ``first``, and ``second`` while the first is still being written. Returns both answers."""
+
+    def start(first: dict, second: dict, *, path: str = "/v1/chat/completions"):
+        engine, state = _Engine(hold=first["json"]["seed"]), _fake_streaming_session_state()
+        monkeypatch.setattr(openai, "_run_generation_dispatched", engine)
+        monkeypatch.setattr(
+            openai,
+            "_store_generation_final_history_snapshot",
+            lambda *_a, **_k: {"stored": True, "mode": "generation_final_exact", "reason": "compatible", "nbytes": 1},
+        )
+        answers: dict[str, object] = {}
+        with TestClient(openai.create_app(state)) as client:
+            ask = lambda name, request: answers.__setitem__(name, client.post(path, **request))  # noqa: E731
+            running = threading.Thread(target=ask, args=("first", first))
+            running.start()
+            try:
+                assert engine.writing.wait(10.0)
+                ask("second", second)
+                assert running.is_alive(), "the second request waited for the first"
+            finally:
+                engine.gate.set()
+                running.join(10.0)
+            for session in state.sessions._sessions_snapshot():
+                session.wait_for_response_tail(5.0)
+        return engine, state, answers["first"], answers["second"]
+
+    return start
+
+
+def _ask(seed: int, messages: list[dict], headers: dict, *, stream: bool = True, **more) -> dict:
+    body = {"messages": messages, "enable_thinking": False, "stream": stream, "max_tokens": 4, "seed": seed, **more}
+    return {"headers": headers, "json": body}
+
+
+def _served(answer, *, stream: bool = True) -> bool:
+    assert "already in flight" not in answer.text
+    if answer.status_code != 200 or any("error" in p for p in _stream_payloads(answer.text)):
+        return False
+    return not stream or answer.text.rstrip().endswith("data: [DONE]")
+
+
+def _turn_and_summary(headers: dict, opening: str = FIRST_SUMMARY) -> tuple[dict, dict]:
+    says = {"x-mtplx-request-kind": "compaction"} if headers is PLUGIN else {}
+    turn = _ask(AGENT, [*HISTORY, {"role": "user", "content": "Read the next one."}], headers)
+    summary = _ask(SUMMARY, [*HISTORY, {"role": "user", "content": f"{opening}\n\nUse this format."}], {**headers, **says})
+    return turn, summary
+
+
+@pytest.mark.parametrize("headers", [PLUGIN, BARE], ids=["plugin", "typed by hand"])
+@pytest.mark.parametrize("opening", [FIRST_SUMMARY, NEXT_SUMMARY], ids=["first summary", "next summary"])
+@pytest.mark.parametrize("agent_first", [True, False], ids=["agent first", "summary first"])
+def test_opencodes_background_summary_and_the_agent_are_both_served(serve, headers, opening, agent_first):
+    turn, summary = _turn_and_summary(headers, opening)
+    engine, state, *answers = serve(*((turn, summary) if agent_first else (summary, turn)))
+
+    assert all(_served(answer) for answer in answers)
+    assert engine.calls[AGENT]["session_id"] == CHAT
+    assert engine.calls[SUMMARY]["session_id"] != CHAT
+    # The next turn finds the conversation, not the summary.
+    committed = "".join(map(chr, state.sessions.peek(CHAT).committed_token_ids))
+    assert "Read the next one." in committed and "structured summary" not in committed
+
+
+def test_a_summary_leaves_nothing_in_the_saved_chats(serve):
+    turn, summary = _turn_and_summary(PLUGIN)
+    engine, _state, *_answers = serve(turn, summary)
+
+    asked = engine.calls[SUMMARY]
+    assert not asked["session_keep_live_ref"] and not asked["commit_prompt_prefix_to_bank"]
+    assert asked["store_prefix_snapshot"] is False and asked["capture_final_state"] is False
+    assert engine.calls[AGENT]["capture_final_state"] is not False
+
+
+@pytest.mark.parametrize("kind", ["primary", "generate"])
+def test_what_opencode_calls_the_request_decides_who_keeps_the_session(serve, kind):
+    """``generate`` is a plugin's question about the conversation; it does not continue it."""
+
+    turn, _ = _turn_and_summary(PLUGIN)
+    aside = _ask(3, HISTORY, {**PLUGIN, "x-mtplx-request-kind": kind})
+    engine, _state, *answers = serve(aside, turn)
+
+    assert all(_served(answer) for answer in answers)
+    assert (engine.calls[3]["session_id"] == CHAT) is (kind == "primary")
+    assert (engine.calls[AGENT]["session_id"] == CHAT) is (kind != "primary")
+
+
+def test_a_person_who_asks_for_a_summary_stays_in_the_chat(serve):
+    """The same words from another client, or as a question of its own, are no compaction."""
+
+    asked = [*HISTORY, {"role": "user", "content": f"{FIRST_SUMMARY}\n\nUse this format."}]
+    other = _ask(AGENT, asked, {"x-mtplx-session-id": CHAT})
+    engine, *_ = serve(other, _ask(9, HISTORY, {"x-mtplx-session-id": "elsewhere"}))
+    assert engine.calls[AGENT]["session_id"] == CHAT
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole answer"])
+@pytest.mark.parametrize(
+    "headers, more",
+    [
+        ({"x-mtplx-session-id": CHAT}, {}),
+        ({"x-session-affinity": CHAT}, {}),
+        ({}, {"metadata": {"session_id": CHAT}}),
+        ({}, {"user": CHAT}),
+    ],
+    ids=["header", "affinity", "metadata", "user"],
+)
+def test_the_same_chat_asked_twice_at_once_is_answered_twice(serve, headers, more, stream):
+    one = _ask(1, HISTORY, headers, stream=stream, **more)
+    two = _ask(2, [*HISTORY, {"role": "user", "content": "And now?"}], headers, stream=stream, **more)
+    engine, _state, *answers = serve(one, two)
+
+    assert all(_served(answer, stream=stream) for answer in answers)
+    assert engine.calls[1]["session_id"] == CHAT
+    assert engine.calls[2]["session_id"] != CHAT
+
+
+def test_opencodes_agents_have_a_session_each(serve):
+    """They carry the parent's id where a session's id was; their own is beside it."""
+
+    def agent(seed: int, name: str) -> dict:
+        return _ask(seed, HISTORY, {**BARE, "x-opencode-session-id": name, "x-opencode-parent-session-id": CHAT})
+
+    engine, _state, *answers = serve(agent(1, "ses_reader"), agent(2, "ses_writer"))
+
+    assert all(_served(answer) for answer in answers)
+    assert engine.calls[1]["session_id"] == f"{CHAT}:agent:ses_reader"
+    assert engine.calls[2]["session_id"] == f"{CHAT}:agent:ses_writer"
