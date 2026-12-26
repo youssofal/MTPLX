@@ -195,6 +195,7 @@ from .sampling import (
 from .session_bank import (
     SessionBank as _SessionBankClass,
     _boundary_true_restore_enabled,
+    _collect_mlx_arrays,
     _concrete_cache_entry_offset,
     _has_valid_boundary_logits,
     shared_prefix_len,
@@ -7250,23 +7251,8 @@ def _has_undemoted_fixed_bank_adapter(cache: Any) -> bool:
 
 
 def _eval_snapshot_leaves(snapshot: Any) -> None:
-    if snapshot is None:
-        return
     leaves: list[mx.array] = []
-
-    def _collect(val: Any) -> None:
-        if isinstance(val, mx.array):
-            leaves.append(val)
-        elif isinstance(val, (list, tuple)):
-            for item in val:
-                _collect(item)
-        elif isinstance(val, dict):
-            for item in val.values():
-                _collect(item)
-
-    for state in getattr(snapshot, "states", ()) or ():
-        if state is not None:
-            _collect(state)
+    _collect_mlx_arrays(getattr(snapshot, "states", None), leaves)
     if leaves:
         mx.eval(*leaves)
 
@@ -19577,18 +19563,7 @@ def _maybe_generate_block_draft(
         # (prevents Round-1 ``state_shared`` refusals on fresh requests).
         snap = snapshot_untrimmable_cache(cache_obj)
         leaves: list[mx.array] = []
-
-        def _collect(node: Any) -> None:
-            if isinstance(node, mx.array):
-                leaves.append(node)
-            elif isinstance(node, (list, tuple)):
-                for item in node:
-                    _collect(item)
-            elif isinstance(node, dict):
-                for item in node.values():
-                    _collect(item)
-
-        _collect(getattr(snap, "states", None))
+        _collect_mlx_arrays(getattr(snap, "states", None), leaves)
         if prompt_boundary_logits is not None:
             leaves.append(prompt_boundary_logits)
         if leaves:
@@ -23890,7 +23865,7 @@ def generate_mtpk(
                 if target_cache is mtp_history_cache:
                     mtp_history_live_appended += res.rows
                 return time.perf_counter() - t0
-        return append_mtp_history(
+        return commit_mtp_history(
             target_cache, pending.hidden, list(pending.tokens), after_decode=after_decode
         )
 
@@ -23911,15 +23886,30 @@ def generate_mtpk(
         the check that kept these tokens: Nano's next rollout adds them itself.
         """
 
-        nonlocal mtp_history_tokens_since_materialize, mtp_history_materialize_events
-        nonlocal trace_mtp_history_append_nbytes, trace_accounting_time_s
-        nonlocal mtp_history_live_appended, _pending_mtp_advance
         flushed = (
             flush_pending_mtp_advance(mtp_cache, after_decode=after_decode)
             if (mtp_cache is mtp_history_cache and _pending_mtp_advance is not None)
             else 0.0
         )
-        settled = flushed + settle_before_history_commit(mtp_cache, after_decode=after_decode)
+        return flushed + commit_mtp_history(
+            mtp_cache, hidden_states, token_ids, after_decode=after_decode, checked_rows=checked_rows
+        )
+
+    def commit_mtp_history(
+        mtp_cache,
+        hidden_states: mx.array,
+        token_ids: list[int],
+        *,
+        after_decode: bool,
+        checked_rows: mx.array | None = None,
+    ) -> float:
+        """``append_mtp_history`` once nothing is pending. The flush calls this one: two nested functions that call
+        each other keep all they captured, the chat's draft history among it, until Python's collector comes by."""
+
+        nonlocal mtp_history_tokens_since_materialize, mtp_history_materialize_events
+        nonlocal trace_mtp_history_append_nbytes, trace_accounting_time_s
+        nonlocal mtp_history_live_appended, _pending_mtp_advance
+        settled = settle_before_history_commit(mtp_cache, after_decode=after_decode)
         if (
             checked_rows is not None
             and _nemochonk_draft_prog is not None

@@ -826,6 +826,9 @@ def auto_max_entries(
 
 
 def _collect_mlx_arrays(node: Any, out: list[Any]) -> None:
+    """The arrays of ``node``, for whoever has to evaluate them. A module's function and not a nested one: one that
+    calls itself through its own closure keeps ``out``, arrays and all, until Python's collector comes by."""
+
     if isinstance(node, mx.array):
         out.append(node)
     elif isinstance(node, (list, tuple)):

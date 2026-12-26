@@ -4505,6 +4505,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 _cache_has_recurrent_entries,
                 _physical_trimmable_cache_offset,
             )
+            from ..session_bank import _collect_mlx_arrays
 
             pre_offsets_ok, pre_phys_offset = _physical_trimmable_cache_offset(demoted)
             pre_has_recurrent = _cache_has_recurrent_entries(demoted)
@@ -4512,20 +4513,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             if pre_has_recurrent:
                 pre_rec_snap = snapshot_untrimmable_cache(demoted)
                 rec_leaves: list[mx.array] = []
-
-                def _collect_mx(val: Any) -> None:
-                    if isinstance(val, mx.array):
-                        rec_leaves.append(val)
-                    elif isinstance(val, (list, tuple)):
-                        for item in val:
-                            _collect_mx(item)
-                    elif isinstance(val, dict):
-                        for item in val.values():
-                            _collect_mx(item)
-
-                for st in pre_rec_snap.states:
-                    if st is not None:
-                        _collect_mx(st)
+                _collect_mlx_arrays(pre_rec_snap.states, rec_leaves)
                 if rec_leaves:
                     mx.eval(*rec_leaves)
             pre_stop_out["length"] = int(self.length)

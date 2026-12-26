@@ -39,26 +39,27 @@ def _nbytes(tree: Any) -> int:
     return int(getattr(tree, "nbytes", 0) or 0)
 
 
+def _copy(node: Any, copies: list[HostTensor]) -> Any:
+    if isinstance(node, mx.array):
+        bits = mx.view(node, _BITS[node.dtype.size])
+        copies.append(HostTensor(str(node.dtype).removeprefix("mlx.core."), bits + mx.zeros((), bits.dtype)))
+        return copies[-1]
+    if hasattr(type(node), "state_for_writing"):  # a layer in its group's pages, or one that had to leave them
+        return _copy((node.copy_out() if hasattr(node, "copy_out") else node).state, copies)
+    if isinstance(node, dict):
+        return {key: _copy(item, copies) for key, item in node.items()}
+    if isinstance(node, (list, tuple)):
+        items = [_copy(item, copies) for item in node]
+        return items if isinstance(node, list) else tuple(items)
+    return node
+
+
 def in_host_memory(tree: Any) -> Any:
-    """``tree`` with every tensor copied into host memory of its own, in one wait for the GPU."""
+    """``tree`` with every tensor copied into host memory of its own, in one wait for the GPU. A copy is gone with its
+    last reader: nothing here may hold on to it until Python's collector comes by."""
 
     copies: list[HostTensor] = []
-
-    def copy(node: Any) -> Any:
-        if isinstance(node, mx.array):
-            bits = mx.view(node, _BITS[node.dtype.size])
-            copies.append(HostTensor(str(node.dtype).removeprefix("mlx.core."), bits + mx.zeros((), bits.dtype)))
-            return copies[-1]
-        if hasattr(type(node), "state_for_writing"):  # a layer in its group's pages, or one that had to leave them
-            return copy((node.copy_out() if hasattr(node, "copy_out") else node).state)
-        if isinstance(node, dict):
-            return {key: copy(item) for key, item in node.items()}
-        if isinstance(node, (list, tuple)):
-            items = [copy(item) for item in node]
-            return items if isinstance(node, list) else tuple(items)
-        return node
-
-    copied = copy(tree)
+    copied = _copy(tree, copies)
     mx.eval([tensor.bits for tensor in copies])
     for tensor in copies:
         tensor.bits = np.asarray(tensor.bits, order="C")

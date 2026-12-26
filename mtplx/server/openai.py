@@ -62543,22 +62543,11 @@ def _eval_cache_mlx_leaves(cache: Any) -> None:
         import mlx.core as mx
     except Exception:
         return
+    from mtplx.session_bank import _collect_mlx_arrays
+
     leaves: list[Any] = []
-
-    def _collect(val: Any) -> None:
-        if isinstance(val, mx.array):
-            leaves.append(val)
-        elif isinstance(val, (list, tuple)):
-            for item in val:
-                _collect(item)
-        elif isinstance(val, dict):
-            for item in val.values():
-                _collect(item)
-
     for layer in cache:
-        if layer is None:
-            continue
-        _collect(getattr(layer, "state", None))
+        _collect_mlx_arrays(getattr(layer, "state", None), leaves)
     if leaves:
         mx.eval(*leaves)
 
