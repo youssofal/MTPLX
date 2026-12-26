@@ -79,25 +79,21 @@ or fp16 rows, K and N multiples of 64, and calls of at least :func:`min_rows`
 routed rows.  It never looks at what a row holds, so text rows, image rows
 and a short last chunk take the same path.
 
-**Without tensor units (M1 to M4)** the same idea runs on MLX's simdgroup
-matrix templates (``_SIMD_SOURCE``).  There the shipped path is MLX's own
-sorted gather, which works in tiles of 16 rows by 32 columns: every 16 rows
-dequantize their expert's weight tile again, a tile that holds rows of two
-experts runs its whole K loop once for each, and the token rows are first
-copied in sorted order (210 MB at a 4,096-row chunk).  Here a tile is one
-expert's rows, 64 to 128 of them, against one dequantized 64-row weight tile,
-with 32 by 32 outputs a simdgroup (16 multiply-accumulates per operand load
-where the 16 by 16 tile has four), and the token rows are read in place
-through the row map.  The arithmetic is MLX's for that path: its block
-multiply-accumulate over 8-wide K fragments in ascending order into float32,
-one rounding at the end; for gate/up the lane that holds a gate value holds
-its up value, and the same epilogue as on tensor units applies MLX's own
-``Sigmoid`` and ``Multiply`` functors, so the full-width gate/up output
-(105 MB at a 4,096-row chunk) is never written there either.  Proven per
-process the same way.
+**Without tensor units (M1 to M4)** a tile is up to 64 rows of one expert by
+32 outputs, and one simdgroup computes it in its own registers
+(``_SIMD_SOURCE``, on the block product of ``prompt_rows``).  The library's
+sorted gather works in tiles of 16 rows there: every 16 rows unpack their
+expert's weights again, a tile that holds rows of two experts runs its whole K
+loop once for each, and the token rows are first copied in sorted order (210 MB
+at a 4,096-row chunk).  Here the weights are unpacked once for all rows of a
+tile, nobody waits for anybody, the token rows are read in place through the
+row map, and only the live blocks of 8 rows are computed: of the 229 experts a
+2,048-token piece of a real prompt uses, half hold 32 rows or fewer.  The sums
+are the library's for that path: its block multiply-accumulate over 8-wide K
+fragments in ascending order into float32, one rounding at the end, and for
+gate/up the same functors as above.  Proven per process the same way.
 
-Switches (unset: both on where the GPU has tensor units, both off on an M1 to
-M4 Mac, see ``_DEFAULT_ON``; ``0`` turns a lever off, ``1`` turns it on):
+Switches (both on when unset; ``0`` turns a lever off):
 
 ``MTPLX_QWEN4_PREFILL_MOE_DOWN_TILES=1``
     the down product on this kernel instead of MLX's sorted gather.
@@ -440,27 +436,13 @@ def stats() -> dict[str, int]:
     return dict(_STATS)
 
 
-#: Levers that are on when their switch is unset, per kernel path.  A switch
-#: set to 0 always turns its lever off (the A/B arm), a switch set to 1 always
-#: turns it on.  The two paths have their own sets: a lever proven on tensor
-#: units is not thereby proven on an M1 to M4 Mac.  On tensor units both
-#: products run on per-expert tiles.  The M1 to M4 set is empty until the tiles
-#: have been through a real-pack boot under the rehearsal switch.
-_DEFAULT_ON: dict[str, frozenset[str]] = {
-    "tensor_units": frozenset(
-        {"MTPLX_QWEN4_PREFILL_MOE_DOWN_TILES", "MTPLX_QWEN4_PREFILL_MOE_GATEUP_TILES"}
-    ),
-    "simd": frozenset(),
-}
+#: Levers that are on when their switch is unset.  A switch set to 0 turns its lever off.
+_DEFAULT_ON = frozenset({ENV_DOWN, ENV_GATE_UP})
 
 
 def _truthy(name: str) -> bool:
     raw = (os.environ.get(name) or "").strip().lower()
-    if raw in {"1", "true", "yes", "on"}:
-        return True
-    if raw or not (_DEFAULT_ON["tensor_units"] or _DEFAULT_ON["simd"]):
-        return False
-    return name in _DEFAULT_ON["tensor_units" if nax_detect.nax_available() else "simd"]
+    return raw in {"1", "true", "yes", "on"} if raw else name in _DEFAULT_ON
 
 
 def down_enabled(*, mode: str = "affine") -> bool:
@@ -1142,51 +1124,44 @@ _SOURCE = r"""
 """
 
 
-# The same tiles without tensor units.  Template constants: T, GS, BITS, KD,
-# ND, OUTC, ED, MAPPED as above; RG (row groups of 32 rows a threadgroup
-# holds: its tile is 32 * RG rows), WN (simdgroups across the staged weight
-# rows: 32 * WN of them) and LT (the threads that dequantize).  A K block is
-# 32 values: every thread copies its share of the tile's token rows into
-# threadgroup memory (neighbouring values of one row, through the row map),
-# the loading threads dequantize the weight block beside it, and each
-# simdgroup multiplies its 32 rows by its 32 columns with MLX's block
-# multiply-accumulate.  PAIR (gate/up with the activation): the staged rows
-# are 16 * WN gate rows and the matching up rows; a simdgroup's column
-# fragments interleave across the staged rows, so its fragment j holds gate
-# columns and fragment j + TN / 2 the up values of the same outputs, and the
-# lane that holds a gate value holds its up value.
+# The same tiles without tensor units, on the block product of ``prompt_rows``: one simdgroup owns up to 64 rows of one
+# expert by 32 weight rows, holds the sums in its registers and never waits.  Only the live blocks of 8 rows are
+# computed, because half of the experts a prompt uses hold 32 rows or fewer.  PAIR (gate/up with the activation): two
+# blocks of gate rows and the two of the matching up rows.  T, GS, BITS, KD, ND, UD, UOFF, OUTC, ED and MAPPED as above.
+_SIMD_ROWS = 64
+_SIMD_COLUMNS = 32
+_SIMD_EXPERTS = r"""
+// Map is a template argument because Metal hands a list of fewer than 8 rows over as constant.
+template <typename T, typename ST, int BITS, int GS, bool LEVELS, bool PAIR, bool MAPPED, int F, int C, typename Map>
+inline void mtplx_expert_rows(
+    const device T* x, Map row_map, int row0, int live, int K, int columns, ushort2 at,
+    mtplx_prompt::Packs<T, ST, C> pack, device T* out) {
+    mtplx_prompt::Rows<T, F> row;
+    #pragma unroll
+    for (int f = 0; f < F; ++f) {
+        const int r = row0 + min(8 * f + int(at.y), live - 1);
+        row.at[f] = x + size_t(MAPPED ? int(row_map[r]) : r) * K + at.x;
+    }
+    mtplx_prompt::frag2 acc[F][C] = {};
+    mtplx_prompt::product<T, ST, BITS, GS, LEVELS, F, C>(K, at, row, pack, kMtplxLm4Pairs, acc);
+    for (int f = 0; f < F; ++f) {
+        const int r = 8 * f + int(at.y);
+        if (r >= live) break;
+        #pragma unroll
+        for (int c = 0; c < (PAIR ? C / 2 : C); ++c) {
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                // Rounded to T as the gather's own store rounds it, then silu(gate) * up with MLX's functors.
+                T v = static_cast<T>(acc[f][c][e]);
+                if (PAIR) v = Multiply()(Multiply()(v, Sigmoid()(v)), static_cast<T>(acc[f][c + C / 2][e]));
+                out[size_t(r) * columns + 8 * c + e] = v;
+            }
+        }
+    }
+}
+"""
 _SIMD_SOURCE = r"""
-    constexpr int BN = 32 * WN;
-    constexpr int BK = 32;
-    constexpr int SM = 32;
-    constexpr int BM = SM * RG;
-    constexpr int PACK = get_pack_factor<BITS, 8>();
-    constexpr int PACK_BYTES = get_bytes_per_pack<BITS>();
-    constexpr int BK_PAD = BK + 16 / sizeof(T);
-    constexpr int ROW_BYTES = KD * PACK_BYTES / PACK;
-    constexpr int ROW_GROUPS = KD / GS;
-    constexpr int K_IT = KD / BK;
-    constexpr int THREADS = RG * WN * 32;
-    constexpr int BKB = BK * PACK_BYTES / PACK;
-    constexpr int PER = BN * BKB / LT;
-    constexpr int GB = GS * PACK_BYTES / PACK;
-    constexpr int CH0 = PER < GB ? PER : GB;
-    constexpr int CH = CH0 < BKB ? CH0 : BKB;
-    constexpr int NCH = PER / CH;
-    constexpr int CH_VALUES = CH * PACK / PACK_BYTES;
-    constexpr int XV = BM * BK / THREADS;
-
-    using mma_t = BlockMMA<T, T, SM, BN, BK, 1, WN, false, true, BK_PAD, BK_PAD>;
-
-    alignas(16) threadgroup T x_tile[BM * BK_PAD];
-    threadgroup T w_tile[BN * BK_PAD];
-    threadgroup half2 lut2[LUT4 ? 256 : 1];
-    static_assert(!LUT4 || THREADS <= 256, "LUT4 SIMD threadgroup must not exceed 256 threads");
-    static_assert(
-        !LUT4 || (sizeof(x_tile) + sizeof(w_tile) + sizeof(lut2)) <= 18432ul,
-        "LUT4 SIMD threadgroup SRAM must not exceed 18 KiB");
-
-    const int ct = int(threadgroup_position_in_grid.x);
+    constexpr int C = 4;
     const int tile = int(threadgroup_position_in_grid.y);
     if (tile >= tile_start[ED]) {
         return;
@@ -1203,237 +1178,61 @@ _SIMD_SOURCE = r"""
             hi = mid - 1;
         }
     }
-    const int expert = lo;
-    const int row0 = row_start[expert] + (tile - tile_start[expert]) * BM;
-    const int tile_rows = min(BM, row_start[expert + 1] - row0);
-
-    const int sg = int(simdgroup_index_in_threadgroup);
-    const int lane = int(thread_index_in_simdgroup);
-    const int rg = sg / WN;
-    const int cg = sg % WN;
-    const short rows = short(clamp(tile_rows - rg * SM, 0, SM));
-    const int slot = sg * 32 + lane;
-
-    // What this thread dequantizes in every K block (MLX's dequantize, one
-    // scale and bias per chunk, or LUT4 TG-256 scale-only decode).
-    if constexpr (LUT4) {
-        for (int li = slot; li < 256; li += THREADS) {
-            const uint lo_q = uint(li) & 0xFu;
-            const uint hi_q = (uint(li) >> 4u) & 0xFu;
-            const ushort lo_m = as_type<ushort>(kMtplxLm4Mag[lo_q & 7u]) | ushort((lo_q & 8u) << 12u);
-            const ushort hi_m = as_type<ushort>(kMtplxLm4Mag[hi_q & 7u]) | ushort((hi_q & 8u) << 12u);
-            lut2[li] = half2(as_type<half>(lo_m), as_type<half>(hi_m));
-        }
-    }
-    const bool loads = slot < LT;
-    const device uint8_t* ld_src[NCH];
-    const device ST* ld_scale[NCH];
-    const device T* ld_bias[NCH];
-    int ld_value[NCH];
-    int ld_dst[NCH];
-    for (short c = 0; c < NCH; c++) {
-        const int f = (loads ? slot : 0) * PER + int(c) * CH;
-        const int r = f / BKB;
-        const int b = f % BKB;
-        const device uint8_t* w_src = (const device uint8_t*)w;
-        const device ST* s_src = scales;
-        const device T* b_src = nullptr;
+    const int row0 = row_start[lo] + (tile - tile_start[lo]) * 64;
+    const int live = min(64, row_start[lo + 1] - row0);
+    const int column0 = int(threadgroup_position_in_grid.x) * (PAIR ? 16 : 32);
+    const ushort2 at = ushort2(mtplx_prompt::Frag::get_coord(ushort(thread_index_in_simdgroup)));
+    mtplx_prompt::Packs<T, ST, C> pack;
+    #pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const bool up = PAIR && c >= C / 2;
+        const size_t n = size_t(lo) * (up ? UD : ND) + size_t((up ? UOFF - 8 * (C / 2) : 0) + column0 + 8 * c);
+        pack.w[c] = reinterpret_cast<const device uint8_t*>(up ? wu : w) + n * (KD * BITS / 8);
+        pack.s[c] = (up ? scales_u : scales) + n * (KD / GS);
         if constexpr (!LUT4) {
-            b_src = biases;
-        }
-        size_t w_row = size_t(expert) * ND + size_t(ct) * BN + size_t(r);
-        if constexpr (PAIR) {
-            const size_t col = size_t(ct) * (BN / 2) + size_t(r % (BN / 2));
-            if (r >= BN / 2) {
-                w_src = (const device uint8_t*)wu;
-                s_src = scales_u;
-                if constexpr (!LUT4) {
-                    b_src = biases_u;
-                }
-                w_row = size_t(expert) * UD + size_t(UOFF) + col;
-            } else {
-                w_row = size_t(expert) * ND + col;
-            }
-        }
-        ld_src[c] = w_src + w_row * ROW_BYTES + b;
-        ld_scale[c] = s_src + w_row * ROW_GROUPS;
-        if constexpr (!LUT4) {
-            ld_bias[c] = b_src + w_row * ROW_GROUPS;
-        } else {
-            ld_bias[c] = nullptr;
-        }
-        ld_value[c] = b * PACK / PACK_BYTES;
-        ld_dst[c] = r * BK_PAD + ld_value[c];
-    }
-
-    // And the token values it stages: XV neighbouring values of one row of
-    // the tile, read where the token lives.  Rows past the tile are zero.
-    const int xr = (slot * XV) / BK;
-    const int xk = (slot * XV) % BK;
-    const bool x_live = xr < tile_rows;
-    int source = 0;
-    if (x_live) {
-        if constexpr (MAPPED) {
-            source = int(row_map[row0 + xr]);
-        } else {
-            source = row0 + xr;
+            pack.b[c] = (up ? biases_u : biases) + n * (KD / GS);
         }
     }
-    const device T* x_src = x + size_t(source) * KD + xk;
-    threadgroup T* x_dst = x_tile + xr * BK_PAD + xk;
-
-    const ushort mma_group = ushort(cg);
-    const ushort mma_lane = ushort(lane);
-    mma_t mma_op(mma_group, mma_lane);
-
-    for (int k = 0; k < K_IT; k++) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (short v = 0; v < XV; v++) {
-            x_dst[v] = x_live ? x_src[k * BK + v] : T(0);
-        }
-        if (loads) {
-            for (short c = 0; c < NCH; c++) {
-                const int group = (k * BK + ld_value[c]) / GS;
-                if constexpr (LUT4) {
-                    mtplx_dequantize_lut4_tg256<T, ST, CH>(
-                        ld_src[c] + size_t(k) * BKB, ld_scale[c][group], lut2, w_tile + ld_dst[c]);
-                } else {
-                    dequantize<T, CH_VALUES, BITS>(
-                        ld_src[c] + size_t(k) * BKB,
-                        static_cast<T>(ld_scale[c][group]),
-                        ld_bias[c][group],
-                        w_tile + ld_dst[c]);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // Ascending 8-wide K fragments into float32: the order of MLX's own
-        // products on this path.  A row group with no rows of the tile waits.
-        if (rows > 0) {
-            mma_op.mma(x_tile + rg * SM * BK_PAD, w_tile);
-        }
-    }
-
-    if constexpr (PAIR && OUT_H32) {
-        static_assert((BN / 2) % 32 == 0, "OUT_H32 requires BN / 2 divisible by 32");
-        constexpr int HALF_BN = BN / 2;
-        constexpr int BPR = HALF_BN / 32;
-        constexpr short TMS = SM / 8;
-        constexpr short TNS = BN / (8 * WN);
-        const int col_base = ct * HALF_BN;
-        device T* out = y + size_t(row0 + rg * SM) * OUTC + size_t(col_base);
-        threadgroup float* h_s = reinterpret_cast<threadgroup float*>(x_tile);
-        const int rg_tid = cg * 32 + lane;
-        const int blk = rg_tid >> 2;
-        const uint sub = uint(rg_tid) & 3u;
-        const bool active_blk = blk < 8 * BPR;
-        const short r_in_slab = short(active_blk ? (blk / BPR) : 0);
-        const int b_in_row = active_blk ? (blk % BPR) : 0;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (short i = 0; i < TMS; i++) {
-            if (rows > 0) {
-                const short row = mma_op.sm + i * 8;
-                if (row < rows) {
-                    for (short j = 0; j < TNS / 2; j++) {
-                        for (short e = 0; e < 2; e++) {
-                            const T gate = static_cast<T>(mma_op.Ctile.frag_at(i, j)[e]);
-                            const T up = static_cast<T>(mma_op.Ctile.frag_at(i, j + TNS / 2)[e]);
-                            const T act = Multiply()(gate, Sigmoid()(gate));
-                            const T ov = Multiply()(act, up);
-                            h_s[(rg * 8 + int(mma_op.sm)) * HALF_BN + int(mma_op.sn) + int(j) * 8 * WN + int(e)] =
-                                float(ov);
-                        }
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const short out_row = i * 8 + r_in_slab;
-            const bool live_row = active_blk && (out_row < rows);
-            float4 v0(0.0f);
-            float4 v1(0.0f);
-            if (live_row) {
-                const int s_off = (rg * 8 + int(r_in_slab)) * HALF_BN + b_in_row * 32 + int(sub) * 4;
-                v0 = *reinterpret_cast<const threadgroup float4*>(h_s + s_off);
-                v1 = *reinterpret_cast<const threadgroup float4*>(h_s + s_off + 16);
-                if constexpr (HAS_OUT_SIGNS) {
-                    const int g_off = col_base + b_in_row * 32 + int(sub) * 4;
-                    v0 *= mtplx_ld_sign4(out_signs + g_off);
-                    v1 *= mtplx_ld_sign4(out_signs + g_off + 16);
-                }
-            }
-            mtplx_fwht32_quad(v0, v1, sub);
-            if (live_row) {
-                const size_t d_off = size_t(out_row) * OUTC + size_t(b_in_row * 32 + int(sub) * 4);
-                *reinterpret_cast<device vec<T, 4>*>(out + d_off) = vec<T, 4>(v0);
-                *reinterpret_cast<device vec<T, 4>*>(out + d_off + 16) = vec<T, 4>(v1);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    } else if (rows > 0) {
-        if constexpr (PAIR) {
-            // Each value rounded to T as the gather's own store rounds it,
-            // then silu(gate) * up with MLX's functors, a rounding after each
-            // op as the stock chain makes.
-            device T* out = y + size_t(row0 + rg * SM) * OUTC + size_t(ct) * (BN / 2);
-            constexpr short TMS = SM / 8;
-            constexpr short TNS = BN / (8 * WN);
-            for (short i = 0; i < TMS; i++) {
-                const short row = mma_op.sm + i * 8;
-                if (row >= rows) {
-                    continue;
-                }
-                for (short j = 0; j < TNS / 2; j++) {
-                    for (short e = 0; e < 2; e++) {
-                        const T gate = static_cast<T>(mma_op.Ctile.frag_at(i, j)[e]);
-                        const T up = static_cast<T>(mma_op.Ctile.frag_at(i, j + TNS / 2)[e]);
-                        const T act = Multiply()(gate, Sigmoid()(gate));
-                        out[size_t(row) * OUTC + size_t(mma_op.sn + j * 8 * WN + e)] = Multiply()(act, up);
-                    }
-                }
-            }
-        } else {
-            device T* out = y + size_t(row0 + rg * SM) * OUTC + size_t(ct) * BN;
-            if (rows == SM) {
-                mma_op.store_result(out, OUTC);
-            } else {
-                mma_op.store_result_safe(out, OUTC, short2(BN, rows));
-            }
-        }
+    device T* out = y + size_t(row0) * OUTC + column0 + at.x;
+    switch ((live + 7) / 8) {
+        case 1: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 1, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
+        case 2: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 2, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
+        case 3: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 3, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
+        case 4: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 4, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
+        case 5:
+        case 6: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 6, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
+        default: mtplx_expert_rows<T, ST, BITS, GS, LUT4, PAIR, MAPPED, 8, C>(x, row_map, row0, live, KD, OUTC, at, pack, out); break;
     }
 """
 
-_SIMD_HEADERS = (
-    "mlx/backend/metal/kernels/steel/gemm/gemm.h",
-    "mlx/backend/metal/kernels/quantized_utils.h",
-    "mlx/backend/metal/kernels/quantized.h",
-)
-_SIMD_WN = 2
+def _level_pairs() -> str:
+    """The two levels a byte of 4-bit codes names, low code first."""
+
+    levels = [f"{sign}{size!r}h" for sign in ("", "-") for size in LM4_MAG_EXACT]
+    pairs = ", ".join(f"half2({levels[byte & 15]}, {levels[byte >> 4]})" for byte in range(256))
+    return f"constant half2 kMtplxLm4Pairs[256] = {{{pairs}}};\n"
 
 
 @lru_cache(maxsize=1)
 def _simd_headers() -> str | None:
-    """The installed MLX's simdgroup-matrix product templates and quantized
-    helpers as one header string (read at first use; None when this install
-    ships no kernel headers)."""
+    """What ``_SIMD_SOURCE`` stands on: the block product of ``prompt_rows``, the
+    installed MLX's activation functors, the 16 levels and the expert rows (read at
+    first use; None when this install ships no kernel headers)."""
 
-    from mtplx.kernels import moe_sorted_gather_nax as shipped
+    from mtplx.kernels import moe_sorted_gather_nax as shipped, prompt_rows
 
     try:
         root = shipped._include_root()
-        if root is None or any(not (root / rel).is_file() for rel in _SIMD_HEADERS):
-            return None
-        seen: set[str] = set()
-        shipped._closure(root, shipped._PREAMBLE_HEADER, seen)  # already in every custom kernel
-        out: list[str] = []
-        for rel in _SIMD_HEADERS:
-            shipped._inline(root, rel, seen, out)
-        sigmoid = shipped._functor(root, "mlx/backend/metal/kernels/unary_ops.h", "Sigmoid")
-        multiply = shipped._functor(root, "mlx/backend/metal/kernels/binary_ops.h", "Multiply")
+        functors = [
+            shipped._functor(root, "mlx/backend/metal/kernels/unary_ops.h", "Sigmoid"),
+            shipped._functor(root, "mlx/backend/metal/kernels/binary_ops.h", "Multiply"),
+        ]
+        block = prompt_rows.header()
     except Exception:  # unreadable or unexpected headers: the stock path runs
         return None
-    if sigmoid is None or multiply is None:
+    if None in functors:
         return None
-    return "\n".join([*out, sigmoid, multiply]) + "\nusing namespace mlx::steel;\n" + _LUT4_HEADER
+    return "\n".join([block, *functors, _level_pairs(), _SIMD_EXPERTS])
 
 
 @lru_cache(maxsize=1)
@@ -1445,28 +1244,13 @@ def _simd_kernel():
         name="mtplx_prefill_moe_tiles_simd",
         input_names=[
             "x", "w", "scales", "biases", "wu", "scales_u", "biases_u",
-            "tile_start", "row_start", "row_map", "out_signs",
+            "tile_start", "row_start", "row_map",
         ],
         output_names=["y"],
         source=_SIMD_SOURCE,
         header=headers,
         ensure_row_contiguous=True,
     )
-
-
-def _simd_row_groups(rows: int, experts: int, *, lut4: bool = False, wn: int = _SIMD_WN) -> int:
-    """Row groups of 32 rows a tile holds on the simdgroup-matrix path."""
-
-    max_rg = max(1, 256 // (32 * int(wn))) if lut4 else 8
-    forced = _forced_plan()
-    if forced is not None:
-        return max(1, min(max_rg, forced.rg))
-    per_expert = rows // max(1, experts)
-    if per_expert < 48:
-        rg = 2
-    else:
-        rg = 3 if per_expert < 112 else 4
-    return min(rg, max_rg)
 
 
 def _launch_simd(
@@ -1479,8 +1263,6 @@ def _launch_simd(
     *,
     group_size,
     bits,
-    rg: int,
-    wn: int = _SIMD_WN,
     paired: bool = False,
     lut4: bool = False,
     up=None,
@@ -1492,8 +1274,8 @@ def _launch_simd(
     expert-sorted rows, ``[rows, 1, N]``; ``paired``: ``w`` is a fused
     ``[gate | up]`` weight (``up`` None, ``[rows, 1, N / 2]``) or the gate
     weight with ``up`` the up projection's ``(weight, scales, biases)``
-    (``[rows, 1, N]``).  ``wn``: simdgroups across a threadgroup's staged
-    weight rows (2 or 4: 64 or 128 of them)."""
+    (``[rows, 1, N]``).  ``out_h32`` rotates the result for the down product in
+    a launch of its own."""
 
     rows = int(idx.shape[0])
     experts = int(w.shape[0]) if _experts_override is None else int(_experts_override)
@@ -1508,30 +1290,17 @@ def _launch_simd(
         wu, su, bu_raw = up
         bu = _no_bias(x.dtype) if lut4 else bu_raw
         up_rows, up_offset, out_cols, cols_n = int(wu.shape[1]), 0, n, 2 * n
-    if cols_n % (32 * wn):
-        wn = _SIMD_WN
-    if lut4:
-        rg = min(int(rg), max(1, 256 // (32 * wn)))
-    bm = 32 * rg
-    threads = 32 * rg * wn
-    loading = 32
-    while loading * 2 <= min(threads, 256):
-        loading *= 2
-    tile_start, row_start = _schedule(idx, experts, bm)
-    tiles = (rows + bm - 1) // bm + experts  # every expert adds at most one partial tile
+    tile_start, row_start = _schedule(idx, experts, _SIMD_ROWS)
+    tiles = (rows + _SIMD_ROWS - 1) // _SIMD_ROWS + experts  # every expert adds at most one partial tile
     mapped = row_map is not None
-    use_out_h32 = bool(paired and out_h32)
-    has_out_signs = bool(use_out_h32 and out_signs is not None)
-    os_in = out_signs if has_out_signs else _no_signs()
     (y,) = _simd_kernel()(
         inputs=[
             x.reshape(-1, k), w, scales, b_buf, wu, su, bu,
-            tile_start, row_start, row_map if mapped else _no_map(), os_in,
+            tile_start, row_start, row_map if mapped else _no_map(),
         ],
         template=[
             ("T", x.dtype),
             ("ST", scales.dtype),
-            ("OST", os_in.dtype),
             ("GS", int(group_size)),
             ("BITS", int(bits)),
             ("KD", k),
@@ -1543,17 +1312,14 @@ def _launch_simd(
             ("MAPPED", bool(mapped)),
             ("PAIR", bool(paired)),
             ("LUT4", bool(lut4)),
-            ("OUT_H32", use_out_h32),
-            ("HAS_OUT_SIGNS", has_out_signs),
-            ("RG", int(rg)),
-            ("WN", int(wn)),
-            ("LT", loading),
         ],
-        grid=((cols_n // (32 * wn)) * threads, tiles, 1),
-        threadgroup=(threads, 1, 1),
+        grid=((cols_n // _SIMD_COLUMNS) * 32, tiles, 1),
+        threadgroup=(32, 1, 1),
         output_shapes=[(rows, out_cols)],
         output_dtypes=[x.dtype],
     )
+    if paired and out_h32:
+        y = _rotate_lut4_input(y, signs=out_signs, hadamard_block=32, sign_mode="pre")
     return y.reshape(rows, 1, out_cols)
 
 
@@ -1756,52 +1522,32 @@ def prefill_moe_tiles_simd_standalone_metal(
     mapped: bool = True,
     paired: bool = True,
     lut4: bool = True,
-    rg: int = 2,
-    wn: int = 2,
-    out_h32: bool = False,
-    has_out_signs: bool = False,
-    out_sign_dtype: Any = mx.int8,
 ) -> str:
     """Emit a standalone compilable Metal 3.1 unit for ``_SIMD_SOURCE``."""
 
     headers = _simd_headers()
     if headers is None:
         raise RuntimeError("MLX SIMD Metal headers unavailable")
-    preamble = _mlx_preamble_text()
     t_str = _metal_type_name(dtype)
     st_str = _metal_type_name(scale_dtype)
-    ost_str = _sign_metal_type_name(out_sign_dtype)
-    use_out_h32 = bool(paired and out_h32)
-    use_out_signs = bool(use_out_h32 and has_out_signs)
-    ud_v = nd if ud is None else int(ud)
-    uoff_v = (nd // 2 if paired else 0) if uoff is None else int(uoff)
-    outc_v = (nd // 2 if paired else nd) if outc is None else int(outc)
-    threads = 32 * int(rg) * int(wn)
-    lt = 32
-    while lt * 2 <= min(threads, 256):
-        lt *= 2
+    sizes = {
+        "GS": group_size,
+        "BITS": bits,
+        "KD": kd,
+        "ND": nd,
+        "UD": nd if ud is None else ud,
+        "UOFF": (nd // 2 if paired else 0) if uoff is None else uoff,
+        "OUTC": (nd // 2 if paired else nd) if outc is None else outc,
+        "ED": ed,
+    }
+    choices = {"MAPPED": mapped, "PAIR": paired, "LUT4": lut4}
     return (
-        f"{preamble}\n{headers}\n"
+        f"{_mlx_preamble_text()}\n{headers}\n"
         f"using T = {t_str};\n"
         f"using ST = {st_str};\n"
-        f"using OST = {ost_str};\n"
-        f"constant constexpr int GS = {int(group_size)};\n"
-        f"constant constexpr int BITS = {int(bits)};\n"
-        f"constant constexpr int KD = {int(kd)};\n"
-        f"constant constexpr int ND = {int(nd)};\n"
-        f"constant constexpr int UD = {ud_v};\n"
-        f"constant constexpr int UOFF = {uoff_v};\n"
-        f"constant constexpr int OUTC = {outc_v};\n"
-        f"constant constexpr int ED = {int(ed)};\n"
-        f"constant constexpr bool MAPPED = {'true' if mapped else 'false'};\n"
-        f"constant constexpr bool PAIR = {'true' if paired else 'false'};\n"
-        f"constant constexpr bool LUT4 = {'true' if lut4 else 'false'};\n"
-        f"constant constexpr bool OUT_H32 = {'true' if use_out_h32 else 'false'};\n"
-        f"constant constexpr bool HAS_OUT_SIGNS = {'true' if use_out_signs else 'false'};\n"
-        f"constant constexpr int RG = {int(rg)};\n"
-        f"constant constexpr int WN = {int(wn)};\n"
-        f"constant constexpr int LT = {lt};\n"
-        f"[[kernel, max_total_threads_per_threadgroup({threads})]]\n"
+        + "".join(f"constant constexpr int {name} = {int(value)};\n" for name, value in sizes.items())
+        + "".join(f"constant constexpr bool {name} = {'true' if value else 'false'};\n" for name, value in choices.items())
+        + "[[kernel, max_total_threads_per_threadgroup(32)]]\n"
         "void mtplx_prefill_moe_tiles_simd_check(\n"
         f"    const device {t_str}* x [[buffer(0)]],\n"
         "    const device uint* w [[buffer(1)]],\n"
@@ -1813,10 +1559,8 @@ def prefill_moe_tiles_simd_standalone_metal(
         "    const device int* tile_start [[buffer(7)]],\n"
         "    const device int* row_start [[buffer(8)]],\n"
         "    const device uint* row_map [[buffer(9)]],\n"
-        f"    const device {ost_str}* out_signs [[buffer(10)]],\n"
-        f"    device {t_str}* y [[buffer(11)]],\n"
+        f"    device {t_str}* y [[buffer(10)]],\n"
         "    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],\n"
-        "    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],\n"
         "    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]\n"
         ") {\n"
         f"{_SIMD_SOURCE}\n"
@@ -2488,8 +2232,7 @@ def warmup_lut4_canary(
             out_sign_bufs[str(osdt)] = vals
     for r_cnt in rows_samples:
         if mode_path == "simd":
-            tg = ("simd", _simd_row_groups(r_cnt, experts, lut4=True))
-            td = ("simd", _simd_row_groups(r_cnt, experts, lut4=True))
+            tg = td = ("simd", _SIMD_ROWS)
         else:
             tg = plan(r_cnt, experts, paired=True, bits=b)
             td = plan(r_cnt, experts, paired=False, bits=b)
@@ -2498,7 +2241,7 @@ def warmup_lut4_canary(
             if mode_path == "simd":
                 fn_g = lambda tg=tg, uh=use_h32, oa=os_arr: _launch_simd(
                     x_h, rm, w_gu, s_gu, None, idx_s, group_size=gs, bits=b,
-                    rg=tg[1], paired=True, lut4=True, out_h32=uh, out_signs=oa,
+                    paired=True, lut4=True, out_h32=uh, out_signs=oa,
                     _experts_override=experts,
                 )
             else:
@@ -2521,7 +2264,7 @@ def warmup_lut4_canary(
             if mode_path == "simd":
                 fn_d = lambda td=td: _launch_simd(
                     x_i, None, w_dn, s_dn, None, idx_s, group_size=gs, bits=b,
-                    rg=td[1], lut4=True, _experts_override=experts,
+                    lut4=True, _experts_override=experts,
                 )
             else:
                 fn_d = lambda td=td: _launch(
@@ -2636,7 +2379,7 @@ def warmup_affine_canary(
 
     def _plan_for(r_cnt: int, *, paired: bool) -> Any:
         if mode_path == "simd":
-            return ("simd", _simd_row_groups(r_cnt, experts, lut4=False))
+            return ("simd", _SIMD_ROWS)
         try:
             return plan(r_cnt, experts, paired=paired, bits=b)
         except TypeError:
@@ -2666,7 +2409,7 @@ def warmup_affine_canary(
                 if mode_path == "simd":
                     ours_g = lambda tg=tg, x_h=x_h, rm=rm, idx_s=idx_s: _launch_simd(
                         x_h, rm, w_gu, s_gu, b_gu, idx_s,
-                        group_size=gs, bits=b, rg=tg[1], paired=True, lut4=False,
+                        group_size=gs, bits=b, paired=True, lut4=False,
                         _experts_override=experts,
                     )
                 else:
@@ -2697,7 +2440,7 @@ def warmup_affine_canary(
                 if mode_path == "simd":
                     ours_d = lambda td=td, x_i=x_i, idx_s=idx_s: _launch_simd(
                         x_i, None, w_dn, s_dn, b_dn, idx_s,
-                        group_size=gs, bits=b, rg=td[1], lut4=False,
+                        group_size=gs, bits=b, lut4=False,
                         _experts_override=experts,
                     )
                 else:
@@ -2909,13 +2652,13 @@ def gate_up(
     rows, experts = int(idx.shape[0]), int(w.shape[0])
     k_dim = int(w.shape[2]) * 32 // int(bits)
     if _path() == "simd":
-        tiling = ("simd", _simd_row_groups(rows, experts, lut4=is_lut4))
+        tiling = ("simd", _SIMD_ROWS)
         use_direct_key = False
 
         def ours():
             return _launch_simd(
                 x_in, row_map, w, scales, biases, idx,
-                group_size=int(group_size), bits=int(bits), rg=tiling[1],
+                group_size=int(group_size), bits=int(bits),
                 paired=True, lut4=is_lut4, up=up,
                 out_h32=use_out_h32, out_signs=valid_out_signs,
             )
@@ -3021,13 +2764,13 @@ def down(
     k_dim = int(w.shape[2]) * 32 // int(bits)
     out_cols = int(w.shape[1])
     if _path() == "simd":
-        tiling = ("simd", _simd_row_groups(rows, experts, lut4=is_lut4))
+        tiling = ("simd", _SIMD_ROWS)
         use_direct_key = False
 
         def ours():
             return _launch_simd(
                 h_in, row_map, w, scales, biases, idx,
-                group_size=int(group_size), bits=int(bits), rg=tiling[1], lut4=is_lut4,
+                group_size=int(group_size), bits=int(bits), lut4=is_lut4,
             )
     else:
         tiling, active_sched, use_direct_key = _resolve_nax_verify(
@@ -3079,6 +2822,13 @@ def _prefill_forward() -> bool:
     from mtplx.compile_state import in_compiled_step_body
 
     return current_attention_phase() == "prefill" and not in_compiled_step_body()
+
+
+def reads_library_experts() -> bool:
+    """True while M1 to M4 read a prompt: the experts of a library ``SwitchGLU`` go on the tiles too
+    (``moe_sorted_gather``)."""
+
+    return _path() == "simd" and gate_up_enabled() and _prefill_forward()
 
 
 def _down_proj_h32_spec(

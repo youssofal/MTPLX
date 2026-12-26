@@ -201,8 +201,6 @@ def test_r2_p0_1_lut4_prefill_constant_dummy_biases_compile_nax_and_simd() -> No
             mapped=True,
             paired=True,
             lut4=True,
-            rg=2,
-            wn=2,
         ),
         "bfloat",
     )
@@ -231,11 +229,12 @@ def test_r2_p0_1_lut4_prefill_constant_dummy_biases_compile_nax_and_simd() -> No
     w2d_tests._compile_metal_offline(nax_src, std="metal4.0", label="r2_p0_1_nax_const")
 
     # Negative check: stripping the if constexpr (!LUT4) guard must fail xcrun metal.
-    guarded = "const device T* b_src = nullptr;\n        if constexpr (!LUT4) {\n            b_src = biases;\n        }"
+    take = "pack.b[c] = (up ? biases_u : biases) + n * (KD / GS);"
+    guarded = f"if constexpr (!LUT4) {{\n            {take}\n        }}"
     assert guarded in simd_src
     with pytest.raises(AssertionError, match=r"cannot initialize.*const device|address space"):
         w2d_tests._compile_metal_offline(
-            simd_src.replace(guarded, "const device T* b_src = biases;", 1),
+            simd_src.replace(guarded, take, 1),
             std="metal3.1",
             label="r2_p0_1_simd_const_negative",
         )

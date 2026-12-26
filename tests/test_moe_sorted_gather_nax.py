@@ -22,7 +22,8 @@ from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
 from mtplx import moe_sorted_gather as msg
 from mtplx import nax_detect
-from mtplx.kernels import moe_sorted_gather_nax as nax_gather
+from mtplx.attention_context import attention_phase
+from mtplx.kernels import moe_sorted_gather_nax as nax_gather, prefill_moe_tiles
 
 needs_tensor_units = pytest.mark.skipif(
     not nax_detect.nax_available() or nax_gather._mlx_headers() is None,
@@ -575,11 +576,22 @@ def test_split_gate_up_bit_identical_to_the_stock_chain(dtype, group_size, bits)
     assert np.array_equal(_bits(ours), _bits(stock))
 
 
+def _our_calls() -> int:
+    """Prompt pieces whose gate and up rows a kernel of ours took: the tensor-unit one, or the tiles of M1 to M4."""
+
+    return nax_gather.stats()["calls"] + prefill_moe_tiles.stats()["gate_up_calls"]
+
+
+def _leave_it_to_mlx(monkeypatch) -> None:
+    for switch in ("MTPLX_MOE_SORTED_GATHER_KERNEL", prefill_moe_tiles.ENV_GATE_UP, prefill_moe_tiles.ENV_DOWN):
+        monkeypatch.setenv(switch, "0")
+
+
 def test_mlx_lm_switch_glu_equals_its_own_call():
     """A quantized mlx-lm SwitchGLU at a 2,100-token chunk, top-8 of 64
     experts (16,800 routed rows, past the threshold under either MLX): the
     row-map route equals the module's own call bit for bit, through the
-    kernel on an M5 and through the original call everywhere else."""
+    kernel of this Mac."""
 
     from mtplx import moe_sorted_gather as entry
 
@@ -590,12 +602,13 @@ def test_mlx_lm_switch_glu_equals_its_own_call():
     inds = inds.astype(mx.uint32).reshape(1, 2100, 8)
     original = _original_switch_glu_call()
     reference = original(glu, x, inds)
-    calls = nax_gather.stats()["calls"]
-    routed = entry.switch_glu_rows(glu, x, inds, original)
+    calls = _our_calls()
+    with attention_phase("prefill"):
+        routed = entry.switch_glu_rows(glu, x, inds, original)
     mx.eval(reference, routed)
     assert tuple(routed.shape) == tuple(reference.shape) == (1, 2100, 8, 256)
     assert np.array_equal(_bits(routed), _bits(reference))
-    assert nax_gather.stats()["calls"] - calls == (1 if nax_gather.available() else 0)
+    assert _our_calls() - calls == (1 if prefill_moe_tiles._path() else 0)
 
 
 def test_switch_glu_other_widths_and_layouts_keep_the_original_call():
@@ -623,22 +636,22 @@ def test_switch_glu_other_widths_and_layouts_keep_the_original_call():
     assert seen == [32, 16800, 16800, 16800]
 
 
-def test_install_switch_glu_rows_is_idempotent_and_off_without_the_kernel(monkeypatch):
+def test_install_switch_glu_rows_is_idempotent_and_off_without_a_kernel(monkeypatch):
     from mlx_lm.models import switch_layers
 
     from mtplx import moe_sorted_gather as entry
+    from mtplx.kernels import prefill_moe_tiles
 
     monkeypatch.setattr(switch_layers.SwitchGLU, "__call__", _original_switch_glu_call())
-    monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
-    assert entry.install_switch_glu_rows() is False
-    assert not hasattr(switch_layers.SwitchGLU.__call__, "__wrapped__")
-    monkeypatch.delenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK")
-    installed = entry.install_switch_glu_rows()
-    assert installed is nax_gather.available()
-    if installed:
-        wrapped = switch_layers.SwitchGLU.__call__
-        assert entry.install_switch_glu_rows() is True
-        assert switch_layers.SwitchGLU.__call__ is wrapped
+    with monkeypatch.context() as no_kernel:
+        no_kernel.setattr(nax_gather, "available", lambda: False)
+        no_kernel.setattr(prefill_moe_tiles, "_path", lambda: None)
+        assert entry.install_switch_glu_rows() is False
+        assert not hasattr(switch_layers.SwitchGLU.__call__, "__wrapped__")
+    assert entry.install_switch_glu_rows() is (prefill_moe_tiles._path() is not None)
+    wrapped = switch_layers.SwitchGLU.__call__
+    entry.install_switch_glu_rows()
+    assert switch_layers.SwitchGLU.__call__ is wrapped
 
 
 @pytest.mark.parametrize("split", [None, "stable-prefix"])
@@ -676,10 +689,10 @@ def test_the_serving_prefill_loop_is_bit_identical_through_the_switch_glu_route(
         return [logits, hidden, *leaves, *mtp_cache[0].state]
 
     routed = cold()
-    calls = nax_gather.stats()["calls"]
-    monkeypatch.setenv("MTPLX_MOE_SORTED_GATHER_KERNEL", "0")
+    calls = _our_calls()
+    _leave_it_to_mlx(monkeypatch)
     stock = cold()
-    assert nax_gather.stats()["calls"] == calls
+    assert _our_calls() == calls
     assert (calls > 0) == installed
     assert_bit_equal(routed, stock)
 
@@ -734,9 +747,9 @@ def test_the_warm_restored_suffix_loop_is_bit_identical_through_the_switch_glu_r
         return [logits, hidden, *leaves]
 
     routed = warm()
-    calls = nax_gather.stats()["calls"]
-    monkeypatch.setenv("MTPLX_MOE_SORTED_GATHER_KERNEL", "0")
+    calls = _our_calls()
+    _leave_it_to_mlx(monkeypatch)
     stock = warm()
-    assert nax_gather.stats()["calls"] == calls
+    assert _our_calls() == calls
     assert (calls > 0) == installed
     assert_bit_equal(routed, stock)

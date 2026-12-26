@@ -133,7 +133,7 @@ def _launch_gate_up(tok, row_map, wq, s, b, idx, plan, group_size=32, bits=4):
 
 
 #: What ships on with the switches unset (the fixture below empties it).
-_SHIPPED_DEFAULTS = dict(tiles._DEFAULT_ON)
+_SHIPPED_DEFAULTS = tiles._DEFAULT_ON
 
 
 @pytest.fixture(autouse=True)
@@ -143,7 +143,7 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(tiles, "_CHECKED", {})
     # These cases drive the levers by their switches; what ships on with the
     # switches unset has its own test.
-    monkeypatch.setattr(tiles, "_DEFAULT_ON", {"tensor_units": frozenset(), "simd": frozenset()})
+    monkeypatch.setattr(tiles, "_DEFAULT_ON", frozenset())
     monkeypatch.setattr(tiles, "_STATS", {key: 0 for key in tiles._STATS})
     monkeypatch.setattr(nax_gather, "_CANARY", {})
 
@@ -541,16 +541,10 @@ def test_the_diagnostic_writes_one_line_per_prefill_call_and_stops(monkeypatch, 
 
 
 def test_a_lever_in_the_default_set_is_on_until_its_switch_says_no(monkeypatch):
-    """How a measured lever ships: named in the set of its kernel path, on with
-    the switch unset, off with the switch at 0; the other path's set does not
-    turn it on."""
+    """How a measured lever ships: named in the set, on with the switch unset, off with the switch at 0."""
 
-    path = "tensor_units" if nax_detect.nax_available() else "simd"
-    other = "simd" if path == "tensor_units" else "tensor_units"
-    monkeypatch.delenv(tiles.ENV_DOWN, raising=False)
-    monkeypatch.delenv(tiles.ENV_GATE_UP, raising=False)
     assert not tiles.down_enabled() and not tiles.gate_up_enabled()
-    monkeypatch.setattr(tiles, "_DEFAULT_ON", {path: frozenset({tiles.ENV_DOWN}), other: frozenset({tiles.ENV_GATE_UP})})
+    monkeypatch.setattr(tiles, "_DEFAULT_ON", frozenset({tiles.ENV_DOWN}))
     assert tiles.down_enabled() and not tiles.gate_up_enabled()
     monkeypatch.setenv(tiles.ENV_DOWN, "0")
     assert not tiles.down_enabled()
@@ -559,17 +553,12 @@ def test_a_lever_in_the_default_set_is_on_until_its_switch_says_no(monkeypatch):
 
 
 def test_what_ships_on_with_the_switches_unset(monkeypatch):
-    """On tensor units both products run on per-expert tiles with no switch
-    set, and a switch at 0 turns its product back to the shipped kernel.  On
-    an M1 to M4 Mac nothing is on yet."""
+    """Both products run on per-expert tiles with no switch set, and a switch at 0 turns its product back to the
+    shipped kernel."""
 
-    assert _SHIPPED_DEFAULTS == {
-        "tensor_units": frozenset({tiles.ENV_DOWN, tiles.ENV_GATE_UP}),
-        "simd": frozenset(),
-    }
+    assert _SHIPPED_DEFAULTS == frozenset({tiles.ENV_DOWN, tiles.ENV_GATE_UP})
     monkeypatch.setattr(tiles, "_DEFAULT_ON", _SHIPPED_DEFAULTS)
-    on = nax_detect.nax_available()
-    assert tiles.down_enabled() == on and tiles.gate_up_enabled() == on
+    assert tiles.down_enabled() and tiles.gate_up_enabled()
     block = _model_block()
     mx.random.seed(43)
     x = (mx.random.normal((1, 700, 256)) * 0.5).astype(mx.bfloat16)
@@ -586,4 +575,4 @@ def test_what_ships_on_with_the_switches_unset(monkeypatch):
     assert np.array_equal(ours, off)
     stats = tiles.stats()
     assert stats["fallbacks"] == 0 and stats["check_failures"] == 0
-    assert (stats["gate_up_calls"], stats["down_calls"]) == ((1, 1) if on else (0, 0))
+    assert (stats["gate_up_calls"], stats["down_calls"]) == (1, 1)

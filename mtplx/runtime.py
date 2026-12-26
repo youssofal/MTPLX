@@ -1362,7 +1362,7 @@ def load(
     _install_one_read_rows()
     _install_prompt_rows()  # and a prompt's packed products run in tiles that never wait
     # Before any model can run a forward: mlx-lm's switch layers get the
-    # sorted-rows guard and, on tensor-unit GPUs, the row-map SwiGLU route
+    # sorted-rows guard and the row-map SwiGLU route
     # (mtplx.moe_sorted_gather; each a no-op where it cannot apply).
     from .moe_sorted_gather import install_switch_glu_rows, install_switch_linear_guard
 

@@ -781,7 +781,7 @@ def test_affine_helpers_refuse_lut4_and_none_biases():
         with pytest.raises(ValueError):
             s3._validate_block_contract(blk, index=0)
 
-        # Verify prefill_moe_tiles forces ON + min_rows=1 for lut4_lm even under M1-M4 fallback.
+        # M1 to M4 take the prompt tiles too: always for lut4_lm, which has no other path, and by default for plain experts.
         old_fb = os.environ.get("MTPLX_FORCE_GPU_FAMILY_FALLBACK")
         old_gu = os.environ.pop(pmt.ENV_GATE_UP, None)
         old_dn = os.environ.pop(pmt.ENV_DOWN, None)
@@ -790,8 +790,8 @@ def test_affine_helpers_refuse_lut4_and_none_biases():
             assert pmt.gate_up_enabled(mode="lut4_lm") is True
             assert pmt.down_enabled(mode="lut4_lm") is True
             assert pmt.min_rows(mode="lut4_lm") == 1
-            assert pmt.gate_up_enabled(mode="affine") is False
-            assert pmt.down_enabled(mode="affine") is False
+            assert pmt.gate_up_enabled(mode="affine") is True
+            assert pmt.down_enabled(mode="affine") is True
         finally:
             if old_fb is None:
                 os.environ.pop("MTPLX_FORCE_GPU_FAMILY_FALLBACK", None)
@@ -1248,20 +1248,20 @@ def test_xcrun_metal_affine_controls_compile_cleanly():
 
 
 @pytest.mark.parametrize(
-    "dtype,scale_dtype,gs,kd,nd,paired,mapped,rg,lut4",
+    "dtype,scale_dtype,gs,kd,nd,paired,mapped,lut4",
     [
-        # Qwen4 gate_up (fused) & down across RG=1,2,3,4 (TG <= 256, SRAM <= 18 KiB)
-        (mx.bfloat16, mx.float16, 32, 2048, 1024, True, True, 2, True),
-        (mx.bfloat16, mx.float16, 64, 2048, 1024, True, True, 4, True),
-        (mx.float16, mx.float16, 32, 512, 2048, False, False, 1, True),
-        (mx.float16, mx.float16, 64, 512, 2048, False, True, 3, True),
-        (mx.bfloat16, mx.bfloat16, 32, 512, 2048, False, False, 4, True),
+        # Qwen4 gate_up (fused) & down
+        (mx.bfloat16, mx.float16, 32, 2048, 1024, True, True, True),
+        (mx.bfloat16, mx.float16, 64, 2048, 1024, True, True, True),
+        (mx.float16, mx.float16, 32, 512, 2048, False, False, True),
+        (mx.float16, mx.float16, 64, 512, 2048, False, True, True),
+        (mx.bfloat16, mx.bfloat16, 32, 512, 2048, False, False, True),
         # Affine 8b/g64 down control (mixed packs)
-        (mx.bfloat16, mx.bfloat16, 64, 512, 2048, False, False, 2, False),
+        (mx.bfloat16, mx.bfloat16, 64, 512, 2048, False, False, False),
     ],
 )
 def test_xcrun_metal_prefill_moe_tiles_simd(
-    dtype, scale_dtype, gs, kd, nd, paired, mapped, rg, lut4
+    dtype, scale_dtype, gs, kd, nd, paired, mapped, lut4
 ):
     bits = 4 if lut4 else 8
     src = pmt.prefill_moe_tiles_simd_standalone_metal(
@@ -1275,14 +1275,11 @@ def test_xcrun_metal_prefill_moe_tiles_simd(
         mapped=mapped,
         paired=paired,
         lut4=lut4,
-        rg=rg,
-        wn=2,
     )
-    assert 32 * rg * 2 <= 256
     _compile_metal_offline(
         src,
         std="metal3.1",
-        label=f"prefill_simd_lut4{int(lut4)}_p{int(paired)}_g{gs}_rg{rg}",
+        label=f"prefill_simd_lut4{int(lut4)}_p{int(paired)}_g{gs}",
     )
 
 
@@ -1301,8 +1298,6 @@ def test_xcrun_metal_prefill_moe_tiles_simd_separate_up():
         mapped=True,
         paired=True,
         lut4=True,
-        rg=2,
-        wn=2,
     )
     _compile_metal_offline(src, std="metal3.1", label="prefill_simd_lut4_sep_up")
 
@@ -1406,8 +1401,6 @@ def test_xcrun_metal_prefill_moe_tiles_constant_dummy_biases_lut4(
         mapped=mapped,
         paired=paired,
         lut4=True,
-        rg=2,
-        wn=2,
     )
     _compile_metal_offline(
         _promote_dummy_biases_to_constant(simd_src, metal_type),

@@ -305,7 +305,7 @@ def test_offline_metal_compilation_all_variants(tmp_path: Path) -> None:
     # 4. Verify SIMD path stayed 100% intact (Metal 3.1)
     simd_src = pmt.prefill_moe_tiles_simd_standalone_metal(
         dtype=mx.float16, scale_dtype=mx.float16, group_size=32, bits=4,
-        kd=2048, nd=1024, ed=256, mapped=True, paired=True, lut4=True, out_h32=True, has_out_signs=True,
+        kd=2048, nd=1024, ed=256, mapped=True, paired=True, lut4=True,
     )
     _compile_metal_offline(
         simd_src, std="metal3.1", work_dir=tmp_path,

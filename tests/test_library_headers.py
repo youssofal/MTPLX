@@ -218,29 +218,25 @@ static_assert(is_same_v<mtplx_metal31_compat::remove_addrspace_t<const device in
             label="sdk_alias_parity",
         )
 
-    # Validate moe_sorted_gather_nax._inline across all 6 FP16 lut4_lm SIMD configs (#770).
-    for rg in (2, 3):
-        for paired, out_h32 in ((True, False), (True, True), (False, False)):
-            kd, nd = (256, 1024) if paired else (512, 256)
-            simd_unit = pmt.prefill_moe_tiles_simd_standalone_metal(
-                dtype=mx.float16,
-                scale_dtype=mx.float16,
-                group_size=32,
-                bits=4,
-                kd=kd,
-                nd=nd,
-                ed=32,
-                mapped=True,
-                paired=paired,
-                lut4=True,
-                rg=rg,
-                wn=2,
-                out_h32=out_h32,
+    # Both FP16 lut4_lm products of the expert tiles on M1 to M4 (#770).
+    for paired in (True, False):
+        kd, nd = (256, 1024) if paired else (512, 256)
+        simd_unit = pmt.prefill_moe_tiles_simd_standalone_metal(
+            dtype=mx.float16,
+            scale_dtype=mx.float16,
+            group_size=32,
+            bits=4,
+            kd=kd,
+            nd=nd,
+            ed=32,
+            mapped=True,
+            paired=paired,
+            lut4=True,
+        )
+        for std, absent in modes:
+            _compile_metal_offline(
+                simd_unit,
+                std=std,
+                absent_remove_addrspace=absent,
+                label=f"prefill_simd_fp16_lut4_p{int(paired)}",
             )
-            for std, absent in modes:
-                _compile_metal_offline(
-                    simd_unit,
-                    std=std,
-                    absent_remove_addrspace=absent,
-                    label=f"prefill_simd_fp16_lut4_p{int(paired)}_h{int(out_h32)}_rg{rg}",
-                )

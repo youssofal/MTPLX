@@ -7,10 +7,11 @@ that path:
     MLX_METAL_GPU_ARCH=applegpu_g16s MTPLX_FORCE_GPU_FAMILY_FALLBACK=1 \
         python -m pytest tests/prefill/test_prefill_moe_tiles_simd.py
 
-Class A against what ships there: MLX's own sorted gather (16-row tiles) for
-both products, and the stock gate/up chain.  Every tile height, packings,
-dtypes, hand-made spreads, the public calls behind their switches, the model's
-own block, a failed first-use check.
+Class A against MLX's own sorted gather (16-row tiles) for both products and the
+stock gate/up chain, and for 16-level codes against MLX's dense product of the
+same weights.  Packings, dtypes, hand-made spreads with every count of live rows,
+the public calls behind their switches, the model's own block, a failed first-use
+check.
 """
 
 from __future__ import annotations
@@ -46,16 +47,15 @@ def _fresh(monkeypatch):
     monkeypatch.setattr(tiles, "_CHECKED", {})
     # These cases drive the levers by their switches; what ships on with the
     # switches unset has its own test.
-    monkeypatch.setattr(tiles, "_DEFAULT_ON", {"tensor_units": frozenset(), "simd": frozenset()})
+    monkeypatch.setattr(tiles, "_DEFAULT_ON", frozenset())
     monkeypatch.setattr(tiles, "_STATS", {key: 0 for key in tiles._STATS})
 
 
-def _simd(x, row_map, wq, s, b, idx, rg, group_size=32, bits=4, **kw):
-    return tiles._launch_simd(x, row_map, wq, s, b, idx, group_size=group_size, bits=bits, rg=rg, **kw)
+def _simd(x, row_map, wq, s, b, idx, group_size=32, bits=4, **kw):
+    return tiles._launch_simd(x, row_map, wq, s, b, idx, group_size=group_size, bits=bits, **kw)
 
 
-@pytest.mark.parametrize("rg", [1, 2, 3, 4, 6])
-def test_both_products_equal_mlx_at_every_tile_height(rg):
+def test_both_products_equal_mlx():
     experts, hidden, inter = 64, 256, 128
     tok, row_map, idx, _ = base._routed(700, experts, 10, hidden, seed=3)
     gu = base._weights(experts, 2 * inter, hidden, 32, 4, seed=4)
@@ -63,16 +63,44 @@ def test_both_products_equal_mlx_at_every_tile_height(rg):
     fused = msg.gather_qmm(
         tok[row_map], *gu, rhs_indices=idx, transpose=True, group_size=32, bits=4, sorted_indices=True
     )
-    assert np.array_equal(base._bits(_simd(tok, row_map, *gu, idx, rg)), base._bits(fused))
+    assert np.array_equal(base._bits(_simd(tok, row_map, *gu, idx)), base._bits(fused))
     gate, up = mx.split(fused, 2, axis=-1)
     h = nn.silu(gate) * up
     mx.eval(h)
-    assert np.array_equal(base._bits(_simd(tok, row_map, *gu, idx, rg, paired=True)), base._bits(h))
-    stock_down = base._bits(base._stock_down(h, *dn, idx, 32, 4))
-    assert np.array_equal(base._bits(_simd(h, None, *dn, idx, rg)), stock_down)
-    # 128 staged weight rows a threadgroup: the same bits
-    assert np.array_equal(base._bits(_simd(h, None, *dn, idx, rg, wn=4)), stock_down)
-    assert np.array_equal(base._bits(_simd(tok, row_map, *gu, idx, rg, wn=4, paired=True)), base._bits(h))
+    assert np.array_equal(base._bits(_simd(tok, row_map, *gu, idx, paired=True)), base._bits(h))
+    assert np.array_equal(base._bits(_simd(h, None, *dn, idx)), base._bits(base._stock_down(h, *dn, idx, 32, 4)))
+
+
+def _in_one_go(rows, weights):
+    """MLX's dense product as one sum over the inputs.  It adds a lone small product in slices of them, and one row in
+    another kernel, but neither for a pair of products with two rows or more."""
+
+    count = rows.shape[0]
+    pair = mx.stack([mx.concatenate([rows, rows])] * 2)
+    return mx.matmul(pair, mx.stack([weights.T, weights.T]))[0, :count]
+
+
+@pytest.mark.parametrize("counts", [[*range(1, 66), 0, 130], [3, 0, 2, 1]], ids=["every_live_count", "six_rows"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("group", [32, 64])
+def test_sixteen_level_codes_equal_the_dense_product_of_their_weights(group, dtype, counts):
+    """The library has no kernel for these codes.  Its dense product of the weights they stand for adds the same
+    terms in the same order, so the bits must be the same for every count of live rows."""
+
+    k, n = 256, 128
+    x, row_map, idx = base._from_counts(counts, 512, k)
+    x = x.astype(dtype)
+    codes = mx.random.randint(0, 16, (len(counts), n, k), key=mx.random.key(21)).astype(mx.uint32)
+    packed = (codes.reshape(len(counts), n, k // 8, 8) << (4 * mx.arange(8, dtype=mx.uint32))).sum(axis=-1).astype(mx.uint32)
+    scales = mx.abs(mx.random.normal((len(counts), n, k // group), key=mx.random.key(22)) * 0.05).astype(mx.float16)
+    levels = mx.array([*tiles.LM4_MAG_EXACT, *(-m for m in tiles.LM4_MAG_EXACT)], dtype=mx.float32)
+    dense = (levels[codes] * mx.repeat(scales.astype(mx.float32), group, axis=-1)).astype(dtype)
+    want = mx.concatenate([
+        _in_one_go(x[mx.array(np.array(row_map)[np.array(idx) == e])].reshape(-1, k), dense[e])
+        for e, count in enumerate(counts) if count
+    ])
+    got = _simd(x, row_map, packed, scales, None, idx, group_size=group, lut4=True)
+    assert np.array_equal(base._bits(got.reshape(-1, n)), base._bits(want))
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
@@ -86,11 +114,8 @@ def test_packings_and_dtypes(bits, group, dtype):
     )
     gate, up = mx.split(stock, 2, axis=-1)
     h = nn.silu(gate) * up
-    for rg in (2, 3):
-        got = _simd(tok, row_map, *wq, idx, rg, group_size=group, bits=bits)
-        assert np.array_equal(base._bits(got), base._bits(stock)), rg
-        paired = _simd(tok, row_map, *wq, idx, rg, group_size=group, bits=bits, paired=True)
-        assert np.array_equal(base._bits(paired), base._bits(h)), rg
+    assert np.array_equal(base._bits(_simd(tok, row_map, *wq, idx, group_size=group, bits=bits)), base._bits(stock))
+    assert np.array_equal(base._bits(_simd(tok, row_map, *wq, idx, group_size=group, bits=bits, paired=True)), base._bits(h))
 
 
 @pytest.mark.parametrize(
@@ -102,8 +127,9 @@ def test_packings_and_dtypes(bits, group, dtype):
         [95, 97, 63, 65, 31, 33, 127, 129, 1, 191, 193],
         [16] * 300,
         [0, 700, 0, 0, 3, 0, 4400, 0],
+        [*range(1, 66)],
     ],
-    ids=["one_expert", "one_row_experts", "exact_tiles", "every_boundary", "one_fragment_experts", "empty_experts"],
+    ids=["one_expert", "one_row_experts", "exact_tiles", "every_boundary", "one_fragment_experts", "empty_experts", "every_live_count"],
 )
 def test_hand_made_spreads(counts):
     k, n = 256, 128
@@ -114,9 +140,8 @@ def test_hand_made_spreads(counts):
     )
     gate, up = mx.split(stock, 2, axis=-1)
     h = nn.silu(gate) * up
-    for rg in (2, 3, 4):
-        assert np.array_equal(base._bits(_simd(x, row_map, *wq, idx, rg)), base._bits(stock)), rg
-        assert np.array_equal(base._bits(_simd(x, row_map, *wq, idx, rg, paired=True)), base._bits(h)), rg
+    assert np.array_equal(base._bits(_simd(x, row_map, *wq, idx)), base._bits(stock))
+    assert np.array_equal(base._bits(_simd(x, row_map, *wq, idx, paired=True)), base._bits(h))
 
 
 def test_the_public_calls_serve_behind_their_switches_and_only_in_prefill(monkeypatch):
@@ -150,6 +175,33 @@ def test_the_public_calls_serve_behind_their_switches_and_only_in_prefill(monkey
         "checks": 2,
         "check_failures": 0,
     }
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_a_library_switch_layer_reads_a_prompt_on_the_tiles(monkeypatch, bits, dtype):
+    """Qwen 3.6 35B and every other family on mlx-lm's ``SwitchGLU``: gate and up are two matrices there."""
+
+    from mlx_lm.models.switch_layers import SwitchGLU
+
+    monkeypatch.setattr(tiles, "_DEFAULT_ON", frozenset({tiles.ENV_DOWN, tiles.ENV_GATE_UP}))
+    original = getattr(SwitchGLU.__call__, "__wrapped__", SwitchGLU.__call__)
+    mx.random.seed(61)
+    glu = SwitchGLU(256, 128, 64)
+    for layer in (glu.gate_proj, glu.up_proj, glu.down_proj):
+        layer.weight = (mx.random.normal(layer.weight.shape) * 0.05).astype(dtype)
+    nn.quantize(glu, group_size=64, bits=bits)
+    glu.eval()
+    x = (mx.random.normal((1, 700, 256)) * 0.5).astype(dtype)
+    chosen = mx.argsort(mx.random.uniform(shape=(1, 700, 64)), axis=-1)[..., :8].astype(mx.uint32)
+    want = original(glu, x, chosen)
+    assert np.array_equal(base._bits(msg.switch_glu_rows(glu, x, chosen, original)), base._bits(want))
+    assert tiles.stats()["checks"] == 0  # outside of a prompt the library serves
+    with attention_phase("prefill"):
+        for served in (1, 2):  # the first use is checked, the second only served
+            assert np.array_equal(base._bits(msg.switch_glu_rows(glu, x, chosen, original)), base._bits(want))
+            said = tiles.stats()
+            assert (said["gate_up_calls"], said["down_calls"], said["checks"], said["fallbacks"]) == (served, served, 2, 0)
 
 
 def test_the_real_reduction_widths(monkeypatch):
@@ -211,9 +263,3 @@ def test_a_failed_first_use_check_falls_back_and_is_counted(monkeypatch, capsys)
     stats = tiles.stats()
     assert stats["checks"] == 1 and stats["check_failures"] == 1 and stats["fallbacks"] == 2 and stats["down_calls"] == 0
 
-
-def test_the_forced_plan_sets_the_tile_height(monkeypatch):
-    assert tiles._simd_row_groups(40960, 512) == 3 and tiles._simd_row_groups(4100, 512) == 2
-    assert tiles._simd_row_groups(81920, 512) == 4
-    monkeypatch.setenv(tiles.ENV_PLAN, "rg=6")
-    assert tiles._simd_row_groups(40960, 512) == 6

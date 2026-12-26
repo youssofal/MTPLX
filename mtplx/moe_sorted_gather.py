@@ -466,29 +466,40 @@ def _glu_projections(module: Any):
 def _rows_route_sorted(module: Any, x: mx.array, indices: mx.array):
     """The row-map route of a quantized SwiGLU ``SwitchGLU`` up to the unsort:
     ``(y_sorted, inv_order)`` with the down projection's ``[routed_rows, 1,
-    hidden]`` output in expert-sorted order, or None where the kernel does not
-    take the call (training, narrow widths, another layout, M1 to M4, a failed
-    check)."""
+    hidden]`` output in expert-sorted order, or None where no kernel takes the
+    call (training, narrow widths, another layout, a failed check).  M1 to M4
+    read a prompt with the tiles of ``prefill_moe_tiles``, both products."""
 
-    from mtplx.kernels import moe_sorted_gather_nax as kernel
+    from mtplx.kernels import moe_sorted_gather_nax as kernel, prefill_moe_tiles as tiles
 
     if getattr(module, "training", False) or int(indices.size) < kernel.min_rows():
         return None
-    projections = _glu_projections(module)
-    if projections is None or not kernel.available():
+    projections, tensor_units = _glu_projections(module), kernel.available()
+    if projections is None or not (tensor_units or tiles.reads_library_experts()):
         return None
     gate, up = projections
     up_weights = (up.weight, up.scales, up.biases)
     tokens, row_map, idx, inv_order = sort_rows(x, indices)
     kw = dict(group_size=int(gate.group_size), bits=int(gate.bits))
-    if not kernel.applies(
+    if not tensor_units:
+
+        def library():
+            rows = tokens[row_map]
+            return module.activation(up(rows, idx, sorted_indices=True), gate(rows, idx, sorted_indices=True))
+
+        h = tiles.gate_up(tokens, row_map, gate.weight, gate.scales, gate.biases, idx, up=up_weights, shipped=library, **kw)
+        y = None if h is None else tiles.switch_down(module.down_proj, h, idx)
+        if y is not None:
+            return y, inv_order
+    elif not kernel.applies(
         tokens, row_map, gate.weight, gate.scales, gate.biases, idx, mode="affine", up=up_weights, **kw
     ):
         return None
-    h = kernel.gather_rows_qmm(
-        tokens, row_map, gate.weight, gate.scales, gate.biases, idx,
-        swiglu=True, up=up_weights, act=module.activation, **kw,
-    )
+    else:
+        h = kernel.gather_rows_qmm(
+            tokens, row_map, gate.weight, gate.scales, gate.biases, idx,
+            swiglu=True, up=up_weights, act=module.activation, **kw,
+        )
     if h is None:
         return None
     return switch_linear(module.down_proj, h, idx, sorted_indices=True), inv_order
@@ -527,11 +538,11 @@ def switch_glu_rows(module: Any, x: mx.array, indices: mx.array, original) -> mx
     """mlx-lm's ``SwitchGLU.__call__`` with its sorted regime on the row-map kernel.
 
     The rows are sorted as mlx-lm sorts them, the gate and up gathers, the row
-    copy and the SwiGLU run as one tensor-unit kernel reading token rows in
-    place (bit-identical to ``activation(up_proj(x), gate_proj(x))``; checked
-    on first use per shape), and the down projection and the unsort are
-    mlx-lm's own calls.  Every other case (training, decode and verify widths,
-    another activation or layout, M1 to M4, a failed check) runs ``original``.
+    copy and the SwiGLU run as one kernel reading token rows in place
+    (bit-identical to ``activation(up_proj(x), gate_proj(x))``; checked on
+    first use per shape), and the unsort is mlx-lm's own call, as is the down
+    projection on tensor units.  Every other case (training, decode and verify
+    widths, another activation or layout, a failed check) runs ``original``.
     """
 
     routed = _rows_route_sorted(module, x, indices)
@@ -545,13 +556,13 @@ def switch_glu_rows(module: Any, x: mx.array, indices: mx.array, original) -> mx
 
 def install_switch_glu_rows() -> bool:
     """Route mlx-lm's quantized ``SwitchGLU`` (Qwen3.5 and 3.6 MoE and every
-    other mlx-lm family built on it) through :func:`switch_glu_rows` on
-    tensor-unit GPUs.  Wraps the class's current ``__call__``; idempotent; a
-    no-op where the kernel cannot run.  Returns whether it is installed."""
+    other mlx-lm family built on it) through :func:`switch_glu_rows`.  Wraps
+    the class's current ``__call__``; idempotent; a no-op where neither kernel
+    can run.  Returns whether it is installed."""
 
-    from mtplx.kernels import moe_sorted_gather_nax as kernel
+    from mtplx.kernels import moe_sorted_gather_nax as kernel, prefill_moe_tiles as tiles
 
-    if not kernel.available():
+    if not kernel.available() and tiles._path() != "simd":
         return False
     from mlx_lm.models import switch_layers
 
