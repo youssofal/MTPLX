@@ -1447,6 +1447,8 @@ class SessionBankColdTier:
         self._incremental_encode = _env_flag(
             "MTPLX_SSD_INCREMENTAL_ENCODE", default=False
         )
+        # Chats deleted by their user: no write of one may land any more (forget).
+        self._forgotten: set[str] = set()
         # session_id -> {content key: full blob descriptor} of the newest
         # completed write; written by the writer thread, read at encode.
         self._block_memos: OrderedDict[str, dict[tuple, dict[str, Any]]] = OrderedDict()
@@ -4154,6 +4156,38 @@ class SessionBankColdTier:
             "active_dir": str(self.base_dir),
         }
 
+    def forget(self, session_id: str | None = None) -> int:
+        """Delete one chat from the disk, or every chat. Returns how many saved states went.
+
+        A row holds its chat as token ids, so a deleted chat could still be read
+        here (#802). A write of the chat that is on its way when this runs is
+        refused when it lands; a new request of the same id saves again
+        (``remember``).
+        """
+
+        if self.mode == "off":
+            return 0
+        which, chat = ("", ()) if session_id is None else (" WHERE session_id = ?", (str(session_id),))
+        with self._base_lock:
+            self._forgotten.update(chat)
+            with self._connect() as conn:
+                rows = conn.execute(f"SELECT entry_id, entry_dir FROM entries{which}", chat).fetchall()
+        blob_hashes: set[str] = set()
+        for row in rows:
+            with self._base_lock:
+                blob_hashes |= self._retire_entry_row(row)
+        # Its user waits: no standing back for running requests, which deleting does not slow.
+        self._delete_unreferenced_blobs(blob_hashes, on_yield=lambda: None)
+        return len(rows)
+
+    def remember(self, session_id: str) -> None:
+        """A forgotten chat's id is in use again: its states may be saved."""
+
+        self._forgotten.discard(str(session_id))
+
+    def _is_forgotten(self, metadata: dict[str, Any]) -> bool:
+        return metadata.get("session_id") in self._forgotten
+
     def close(self, *, flush: bool = False, timeout_s: float = 5.0) -> None:
         hook = getattr(self, "_atexit_hook", None)
         if hook is not None:
@@ -4450,7 +4484,7 @@ class SessionBankColdTier:
                 pending.entry_id,
             )
             return False
-        if self._stop.is_set():
+        if self._stop.is_set() or self._is_forgotten(pending.metadata):
             return False
         # Phase 0 (no lock): make sure one reconciliation snapshot exists so
         # the admission gate below can price orphan bytes without walking the
@@ -5044,6 +5078,10 @@ class SessionBankColdTier:
             self._record_write_failure(entry_id, prefix_len, exc)
             return _INSTALL_FAILED
         with self._base_lock:
+            if self._is_forgotten(metadata):
+                if temp_dir is not None:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                return _INSTALL_FAILED
             if final_dir.exists():
                 if self._entry_in_manifest(entry_id):
                     if temp_dir is not None:
@@ -5553,6 +5591,9 @@ class SessionBankColdTier:
         entry_dir = self.base_dir / str(row["entry_dir"])
         blob_hashes = self._entry_blob_hashes(entry_dir)
         with self._connect() as conn:
+            # The row is the chat as token ids: SQLite would leave it readable
+            # in the pages it frees.
+            conn.execute("PRAGMA secure_delete = ON")
             conn.execute("DELETE FROM entries WHERE entry_id = ?", (entry_id,))
         self._forget_row_tokens(entry_id)
         try:

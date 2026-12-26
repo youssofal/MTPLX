@@ -2613,6 +2613,9 @@ class EngineSessionManager:
                 session = EngineSession(session_id, idle_ttl_s=self.idle_ttl_s)
                 self._sessions[session_id] = session
                 created = True
+                remember = getattr(getattr(self.bank, "cold_tier", None), "remember", None)
+                if callable(remember):
+                    remember(session_id)
             session.touch()
         if created:
             self.prune_bankless_anon_sessions(keep_session_id=session_id)
@@ -3469,10 +3472,24 @@ class EngineSessionManager:
         return len(stale_ids)
 
     def clear_session(self, session_id: str) -> dict[str, Any]:
+        """Forget one chat: its states in memory, the save still to come and its copies on the disk."""
+
         with self._lock:
-            existed = self._sessions.pop(session_id, None) is not None
-        bank_entries = self.bank.clear(session_id=session_id)
-        return {"session_id": session_id, "existed": existed, "bank_entries_cleared": bank_entries}
+            session = self._sessions.pop(session_id, None)
+        if session is not None:
+            session.abort_pending_postcommit("session_cleared")
+        return {
+            "session_id": session_id,
+            "existed": session is not None,
+            "bank_entries_cleared": self.bank.clear(session_id=session_id),
+            "disk_entries_cleared": self.forget_on_disk(session_id),
+        }
+
+    def forget_on_disk(self, session_id: str | None = None) -> int:
+        """Delete what the disk holds of one chat, or of every chat."""
+
+        forget = getattr(getattr(self.bank, "cold_tier", None), "forget", None)
+        return int(forget(session_id)) if callable(forget) else 0
 
     def clear_all(self) -> dict[str, Any]:
         with self._lock:

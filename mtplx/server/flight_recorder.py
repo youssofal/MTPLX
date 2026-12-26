@@ -34,11 +34,13 @@ mutations and snapshots share one lock, mirroring InFlightRegistry.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
 import queue
+import shutil
 import threading
 import time
 import weakref
@@ -424,6 +426,8 @@ class FlightRecorder:
                         os.makedirs(os.path.dirname(dest), exist_ok=True)
                         with open(dest, "w", encoding="utf-8") as sink:
                             sink.write(body)
+                    if kind == "forget":
+                        shutil.rmtree(payload, ignore_errors=True)
                 if not stop and (mem := self._sample_memory_if_due()) is not None:
                     lines.append(mem)
                 if lines:
@@ -734,9 +738,7 @@ class FlightRecorder:
                 event[key] = round(float(value), 3)
         text = "".join(record.text_parts) if record.text_parts else ""
         if text and (self.text_mode == "always" or (self.text_mode == "abnormal" and cancelled)):
-            dest = os.path.join(
-                os.path.dirname(self.path or ""), "gen", f"{request_id}.txt"
-            )
+            dest = os.path.join(self._text_folder(record.session_id), f"{request_id}.txt")
             event["text_path"] = dest
             self._ensure_writer()
             self._queue.put(("text", (dest, text)))
@@ -745,6 +747,22 @@ class FlightRecorder:
             self._recent.appendleft(
                 {k: event[k] for k in event if k not in ("ev",)}
             )
+
+    def _text_folder(self, session_id: str | None) -> str:
+        """A folder for each chat, so that the texts of a deleted chat go with it."""
+        folder = os.path.join(os.path.dirname(self.path or ""), "gen")
+        return os.path.join(folder, hashlib.sha256(session_id.encode()).hexdigest()[:16]) if session_id else folder
+
+    def forget(self, session_id: str) -> None:
+        """Delete the texts of a chat's stopped answers, also of one that is just stopping (#802)."""
+        if not self.enabled:
+            return
+        with self._lock:
+            for record in self._records.values():
+                if record.session_id == session_id:
+                    record.text_parts = None
+        self._ensure_writer()
+        self._queue.put(("forget", self._text_folder(session_id)))
 
     def sweep(self, request_id: str) -> None:
         """Stream teardown safety net: if the receipt sink never fired for this

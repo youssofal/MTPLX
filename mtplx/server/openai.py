@@ -67913,6 +67913,8 @@ def create_app(state: ServerState) -> FastAPI:
 
     @app.post("/admin/sessions/{session_id}/clear")
     def admin_clear_session(session_id: str) -> dict[str, Any]:
+        """Forget one chat, in memory and on the disk. The app calls this when a chat is deleted."""
+        _flight(state).forget(session_id)
         if state.sessions is None:
             return {"session_id": session_id, "existed": False, "bank_entries_cleared": 0}
         return state.sessions.clear_session(session_id)
@@ -67972,6 +67974,11 @@ def create_app(state: ServerState) -> FastAPI:
         if tier is None or not hasattr(tier, "stats"):
             return {"enabled": False}
         return tier.stats()
+
+    @app.post("/admin/cache/ssd/clear")
+    def admin_clear_ssd_cache() -> dict[str, Any]:
+        """Delete every chat saved on the disk. ``/admin/cache/clear`` gives memory back and keeps them."""
+        return {"disk_entries_cleared": 0 if state.sessions is None else state.sessions.forget_on_disk()}
 
     @app.post("/admin/cache/ssd/archive")
     def admin_archive_ssd_cache() -> dict[str, Any]:
