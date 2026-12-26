@@ -242,6 +242,18 @@ _RECHECKS = 8
 # rounds later, and a refusal costs every later round of the key.
 _REST_CALLS = 64
 _RESTS = 3
+# Two recordings of one length can differ for a reason the comparison cannot
+# explain away: a question came between them, an agent joined the group, a
+# finished input's memory was used again in one of the two. The first such pair
+# used to refuse the key. A server for 24 agents then drove its most common step
+# from Python for as long as it ran. So the newer recording is held and the next
+# call is recorded again, ``_REPEATS`` times before the key rests as above. Only
+# two recordings in a row that are one program seal it, and it is bit-checked
+# ``_REPEAT_CHECKS`` times before it goes live. A step that never settles is
+# recorded 17 times, the first and four differences in each of ``_RESTS + 1``
+# rounds, and then refused as before.
+_REPEATS = 3
+_REPEAT_CHECKS = 3
 # Warm calls of a geometry whose family already served a live program in this
 # process (``plan``'s ``family``: the same step at another bank capacity). The
 # warm calls are there to see a key live long before it is recorded; a family
@@ -1777,6 +1789,7 @@ class _Entry:
         "native_runs", "clobbered", "profiled", "digest", "check_blocked", "rechecks",
         "owned_bytes", "rests", "rest_until", "kin", "family", "cut_dispatches",
         "custom_launches", "forward_routes", "checks_left", "raw_launches", "pages",
+        "repeats",
     )
 
     def __init__(self, digest: str) -> None:
@@ -1801,12 +1814,14 @@ class _Entry:
         self.check_blocked = 0
         self.rechecks = 0
         self.owned_bytes = 0
+        self.repeats = 0  # recordings that differed from the one before, nobody can say why (see _REPEATS)
         self.rests = 0  # times the recheck budget was spent and started over
         self.rest_until = 0  # the call count at which the key is recorded again
         self.kin: Any = None  # the step this key is one layout of (``begin``'s ``kin``)
         self.family: Any = None  # caller family registered in ``plan`` for immediate live promotion
-        # Bit checks still to pass before the program goes live: one, or two
-        # for a program settled from recordings that differed by MLX copies.
+        # Bit checks still to pass before the program goes live: one, two for a
+        # program settled from recordings that differed by MLX copies, or
+        # ``_REPEAT_CHECKS`` once two of them differed and nobody can say why.
         self.checks_left = 1
 
 
@@ -3547,8 +3562,8 @@ class ReplaySite:
             self._note_difference(entry, difference, shadow=False)
             return
         if entry.checks_left > 1:
-            # Settled from recordings that differed by MLX copies: the next
-            # call checks it again before it goes live.
+            # Settled from recordings that differed: the next call checks it
+            # again before it goes live.
             entry.checks_left -= 1
             self.counters["copies_settled_rechecked"] += 1
             return
@@ -3637,7 +3652,8 @@ class ReplaySite:
 
     def _one_program(self, entry: _Entry, ir: ProgramIR) -> str:
         """The second recording against the first: "same", "shorter",
-        "shorter_settled", "longer" or "refused" (the key was refused here).
+        "shorter_settled", "longer", "newer" (they differ, nobody can say why)
+        or "refused" (the key was refused here).
 
         MLX writes a state bank in place only when nothing else holds it at
         the moment the write is encoded; otherwise it copies the whole bank
@@ -3723,7 +3739,7 @@ class ReplaySite:
                 if settle_why is None:
                     if not same_layout:
                         self.counters["stability_not_comparable"] += 1
-                    entry.checks_left = 2
+                    entry.checks_left = max(entry.checks_left, 2)
                     self.counters["copies_settled"] += 1
                     moved_note = copy_moved(first, ir) or "transient temp copies"
                     self._say(
@@ -3740,8 +3756,8 @@ class ReplaySite:
             # program has none (the real-pack refusal of 12 November: "launch
             # 546: kernel g1_copybfloat16bfloat16 against" a GDN kernel, after
             # which MLX served 2,377 rounds of that answer). That is the same
-            # transient as a length difference and takes the same patience;
-            # any other difference is the program's own and refuses the key.
+            # transient as a length difference and takes the same patience.
+            # Any other difference takes less, and more checks (``_REPEATS``).
             moved = copy_moved(first, ir)
             if moved is not None:
                 why_suffix = f" [settle declined: {settle_why}]" if settle_why else ""
@@ -3767,7 +3783,7 @@ class ReplaySite:
                     # program. One pair settles it, no rests, bit-checked twice.
                     if not same_layout:
                         self.counters["stability_not_comparable"] += 1
-                    entry.checks_left = 2
+                    entry.checks_left = max(entry.checks_left, 2)
                     self.counters["copies_settled"] += 1
                     self._say("canonical", f"recordings of {entry.digest} differ only by MLX copies "
                                            f"({was} launches, then {now}: {extra}); the shorter, written "
@@ -3776,7 +3792,8 @@ class ReplaySite:
             why_suffix = f" [settle declined: {settle_why}]" if settle_why else ""
             what = f"differ in length ({was} launches, then {now}: {extra}){why_suffix}"
             spent = f"{was} launches against {now} ({extra}){why_suffix}"
-        if difference is None:
+        unexplained = difference is not None
+        if not unexplained:
             entry.rechecks += 1
             if entry.rechecks <= _RECHECKS:
                 self.counters["rechecks"] += 1
@@ -3793,14 +3810,35 @@ class ReplaySite:
                                   f"then it is recorded again", limit=4)
                 return "shorter" if now < was else "longer"
             difference = f"{spent}, after {_RECHECKS} more recordings {_RESTS + 1} times over"
-        # Keep both recordings for whoever reads the refusal (the first was
+        # Keep both recordings for whoever reads the reason (the first was
         # never sealed, so nothing else has written it).
         second = self._dump_path(entry, "second.ir.json")
         if second is not None:
             second.write_text(ir.to_json())
             self._dump_path(entry, "first.ir.json").write_text(first.to_json())
+        if unexplained:
+            if self._record_again(entry, difference):
+                return "newer"
+            difference = f"{difference}, after {_REPEATS} more recordings {_RESTS + 1} times over"
         self._refuse(entry, "signature_unstable", f"second recording: {difference}")
         return "refused"
+
+    def _record_again(self, entry: _Entry, difference: str) -> bool:
+        """Whether a key whose recordings differ is recorded again (``_REPEATS``). False: refuse it."""
+
+        entry.checks_left = _REPEAT_CHECKS
+        entry.repeats += 1
+        rest = entry.repeats > _REPEATS
+        if rest:
+            if entry.rests >= _RESTS:
+                return False
+            entry.rests += 1
+            entry.repeats = 0
+            entry.rest_until = entry.calls + _REST_CALLS
+        self.counters["rests" if rest else "rechecks"] += 1
+        self._say("differ", f"recordings of {entry.digest} differ: {difference}; the newer is held and "
+                            f"{f'after {_REST_CALLS} calls on MLX' if rest else 'the next call'} is recorded again", limit=8)
+        return True
 
     def _take_recording(
         self, engine: Any, ticket: Ticket, entry: _Entry, ir: ProgramIR | None
@@ -3813,7 +3851,9 @@ class ReplaySite:
         and is sealed here. Every later recording is compared with the one
         held: the same program seals it; a shorter one replaces it (and is
         sealed at once when a live program of the step vouches for it); a
-        longer one is this call's own extra launches and changes nothing.
+        longer one is this call's own extra launches and changes nothing. One
+        that differs for no known reason replaces it, and then only the next
+        recording can seal it, no live program of the step.
         Recordings that keep disagreeing refuse the key. The seal falls at the
         end of the recorded call, after its outputs are out, so the call
         after it is the bit check. Dump-only (replay switched off) takes the
@@ -3856,7 +3896,7 @@ class ReplaySite:
             verdict = self._one_program(entry, ir)
             if verdict == "same":
                 self._seal(engine, ticket._key, entry)
-            elif verdict == "shorter":
+            elif verdict in ("shorter", "newer"):
                 self.counters["programs_rerecorded"] += 1
                 self.counters["rerecord_count"] += 1
                 if self._hold_recording(entry, ir) and self._steady_elsewhere(entry, ir):
@@ -3935,6 +3975,8 @@ class ReplaySite:
         different library kernel is not vouched for and is recorded twice.
         """
 
+        if entry.checks_left >= _REPEAT_CHECKS:
+            return False  # its recordings differed, nobody can say why: only its own next one can settle that
         known = self._steady.get(entry.kin)
         if not known:
             return False

@@ -86,6 +86,23 @@ def _site(engine, **kwargs):
     return site
 
 
+def _never_one_program(site, entry, *recordings):
+    """The held recording and ``recordings`` take turns without end: none is taken for the other, no two in a row agree,
+    and the key is refused after its 16th difference. Says what the refusal says."""
+
+    taken, turns = [], [entry.ir, *recordings]
+    for turn in range(1, 40):
+        entry.calls += 1
+        taken.append(site._one_program(entry, turns[turn % len(turns)]))
+        if taken[-1] != "newer":
+            break
+        entry.ir = turns[turn % len(turns)]
+    assert taken == ["newer"] * 15 + ["refused"], taken
+    assert entry.state == "refused" and entry.program is None
+    assert site.report()["programs_refused"] == {"signature_unstable": 1}
+    return site.last_refusal["detail"]
+
+
 def test_a_key_is_warmed_recorded_checked_and_then_replayed():
     engine = FakeEngine(_fn)
     driver = _Driver(_site(engine))
@@ -147,14 +164,114 @@ def test_a_replay_that_differs_in_one_bit_is_refused_and_mlx_keeps_serving():
     assert any("REFUSED (bit_mismatch)" in line for line in driver.site.lines)
 
 
-def test_two_recordings_with_different_signatures_refuse_the_program():
+def test_recordings_whose_signatures_never_agree_refuse_the_program():
     engine = FakeEngine(_fn)
-    engine.unstable_inline = True  # the same launches, other argument bytes
+    engine.unstable_inline = True  # the same launches, other argument bytes each time
     driver = _Driver(_site(engine))
-    for step in range(5):
+    # The first recording and four that differ, a rest of 64 calls, and four more each time: 17 in all.
+    for step in range(1 + 5 + 3 * (64 + 4) + 5):
         driver.call("k", _inputs(step))
+    assert driver.kinds == (
+        ["fallback"] + ["record"] * 5 + (["fallback"] * 64 + ["record"] * 4) * 3 + ["fallback"] * 5
+    )
+    report = driver.site.report()
+    assert engine.recordings == 17 and report["rechecks"] == 12 and report["rests"] == 3
+    assert report["programs_refused"] == {"signature_unstable": 1}
+    assert report["native"] == 0 and engine.runs == 0  # nothing was ever sealed or replayed
+    assert "inline bytes" in driver.site.last_refusal["detail"] and "4 times over" in driver.site.last_refusal["detail"]
+
+
+@pytest.mark.parametrize("order", ["ABB", "ABAA", "ABCC", "ABABB"])
+def test_one_recording_that_differs_costs_a_few_rounds_and_not_the_key(order):
+    """A question came between two recordings, or an agent joined the group: the next one launches something else, and
+    from then on all are alike. The key used to be refused for as long as the server runs."""
+
+    engine = FakeEngine(_fn)
+    engine.kernels_by_build = [["fake_kernel_0", f"kernel_{which}", "fake_kernel_1"] for which in order]
+    driver = _Driver(_site(engine))
+    for step in range(1 + len(order) + 3 + 2):
+        driver.call("k", _inputs(step))
+    # Two in a row that agree seal it, and three bit checks follow, not one.
+    assert driver.kinds == ["fallback"] + ["record"] * len(order) + ["verify"] * 3 + ["native"] * 2
+    report = driver.site.report()
+    assert report["programs_refused"] == {} and report["programs_live"] == 1 and report["rests" if "rests" in report else "native"] == 2
+    assert engine.runs == 3 + 2
+    held = driver.site._entries[next(iter(driver.site._entries))].program["ir"]
+    assert held.steps[1].kernel_name == f"kernel_{order[-1]}"
+    assert any(f"kernel kernel_A against kernel_{order[1]}" in line for line in driver.site.lines)  # the log names it
+
+
+def test_after_a_difference_a_live_program_of_the_step_vouches_for_nothing():
+    """A new capacity whose first recording launches what a live one launches is sealed at once. One that has shown a
+    difference nobody can explain has to show the same program twice in a row itself."""
+
+    steady, odd = ["fake_kernel_0", "kernel_a", "fake_kernel_1"], ["fake_kernel_0", "kernel_b", "fake_kernel_1"]
+    engine = FakeEngine(_fn)
+    engine.kernels_by_build = [steady, steady, odd, steady, steady]
+    lane = _Lane(_site(engine))
+    for step in range(5):
+        lane.call(("step", 512), _inputs(step), family="step", kin="step")
+    assert lane.kinds[-1] == "native"
+    before = len(lane.kinds)
+    for step in range(5, 14):
+        lane.call(("step", 1024), _inputs(step), family="step", kin="step")
+    walked = [kind for kind in lane.kinds[before:] if kind != "mlx"]
+    assert walked[:7] == ["record"] * 3 + ["verify"] * 3 + ["native"]
+
+
+def test_a_copy_that_settles_later_does_not_take_a_check_away():
+    engine = FakeEngine(_fn)
+    engine.kernels_by_build = [["kernel_a", "kernel_c"], ["kernel_b", "kernel_c"], [_COPY, "kernel_b", "kernel_c"]]
+    driver = _Driver(_site(engine, settle_copies=True))
+    for step in range(9):
+        driver.call("k", _inputs(step))
+    # The third differs from the second by one of MLX's copies, which settles a key on two checks. This one owes three.
+    assert driver.kinds == ["fallback"] + ["record"] * 3 + ["verify"] * 3 + ["native"] * 2
+
+
+class _Baking(FakeEngine):
+    """Replays what it recorded: a value the step did not name as an input stays as it was then."""
+
+    def __init__(self, hidden):
+        super().__init__(lambda inputs: [inputs[0] * hidden(), inputs[1] + 1.0])
+        self.hidden = hidden
+
+    def build(self, trace, **how):
+        ir = super().build(trace, **how)
+        next(b for b in ir.buffers if b.role == "const").data = repr(self.hidden()).encode()
+        return ir
+
+    def run(self, program, inputs, **how):
+        self.runs += 1
+        baked = float(next(b for b in program["ir"].buffers if b.role == "const").data)
+        outputs = [inputs[0] * baked, inputs[1] + 1.0]
+        mx.eval(*outputs)
+        return outputs
+
+
+def test_a_constant_that_changes_with_every_call_never_goes_live():
+    calls = []
+    engine = _Baking(lambda: float(len(calls)))
+    driver = _Driver(_site(engine), fn=engine.fn)
+    for step in range(260):
+        calls.append(step)
+        driver.call("k", _inputs(step))
+    assert "native" not in driver.kinds and "verify" not in driver.kinds and driver.kinds.count("record") == 17
     assert driver.site.report()["programs_refused"] == {"signature_unstable": 1}
-    assert driver.kinds[-1] == "fallback" and driver.mlx_calls == 5
+
+
+def test_a_constant_that_changes_once_more_is_caught_by_the_second_and_third_check():
+    """Why there are three. The value changes between the first two recordings and again after the first check: with one
+    check the program would serve by then, with the old value."""
+
+    calls = []
+    engine = _Baking(lambda: 1.0 if len(calls) <= 2 else 2.0 if len(calls) <= 5 else 3.0)
+    driver = _Driver(_site(engine), fn=engine.fn)
+    for step in range(9):
+        calls.append(step)
+        driver.call("k", _inputs(step))
+    assert driver.kinds == ["fallback"] + ["record"] * 3 + ["verify"] * 2 + ["fallback"] * 3
+    assert driver.site.report()["programs_refused"] == {"bit_mismatch": 1}
 
 
 def test_a_first_recording_with_extra_launches_is_replaced_by_the_shorter_one():
@@ -1512,17 +1629,17 @@ def test_recordings_of_one_length_that_keep_moving_a_copy_rest_before_any_refusa
     assert report["rests"] == 1 and report["fallback"]["resting"] == 64
 
 
-def test_recordings_of_one_length_that_differ_in_a_kernel_that_is_no_copy_refuse_the_key():
+def test_recordings_of_one_length_that_go_on_differing_in_a_kernel_that_is_no_copy_refuse_the_key():
     engine = FakeEngine(_fn)
     engine.kernels_by_build = [
         ["fake_kernel_0", _GDN, "fake_kernel_1"],
         ["fake_kernel_0", "fake_kernel_2", "fake_kernel_1"],
-    ]
+    ] * 10
     driver = _Driver(_site(engine))
-    for step in range(5):
+    for step in range(1 + 17 + 3 * 64 + 5):
         driver.call("k", _inputs(step))
     report = driver.site.report()
-    assert report["programs_refused"] == {"signature_unstable": 1}
+    assert report["programs_refused"] == {"signature_unstable": 1} and report["native"] == 0 == engine.runs
     assert "fake_kernel_2" in driver.site.last_refusal["detail"]
 
 
@@ -1811,15 +1928,12 @@ def test_encoder_split_barrier_shift_settles_with_barrier_union_while_grid_diff_
     assert site.report()["programs_refused"] == {}
     assert [s.barrier_before for s in entry.ir.steps] == [False, True, True]
 
-    # Genuine dispatch/grid difference still refuses with an explicit grid diagnostic.
+    # Genuine dispatch/grid difference is never one program and still refuses with an explicit grid diagnostic.
     grid_diff = make_ir(barrier1=True, barrier2=False, grid2=(8, 1, 1))
     entry2 = _Entry("def456")
     entry2.state = "candidate"
     entry2.ir = make_ir(barrier1=True)
-    verdict2 = site._one_program(entry2, grid_diff)
-    assert verdict2 == "refused"
-    assert site.report()["programs_refused"] == {"signature_unstable": 1}
-    assert "grid differs" in site.last_refusal["detail"]
+    assert "grid differs" in _never_one_program(site, entry2, grid_diff)
 
 
 def test_barrier_shift_guards_observable_input_writes_and_non_stride_inline_scalars():
@@ -1861,10 +1975,9 @@ def test_barrier_shift_guards_observable_input_writes_and_non_stride_inline_scal
         entry_a = _Entry(f"obs_{settle}")
         entry_a.state = "candidate"
         entry_a.ir = make_write_ir(write_input_buf=0, barrier1=True, barrier2=False)
-        verdict_a = site_a._one_program(
-            entry_a, make_write_ir(write_input_buf=1, barrier1=False, barrier2=True)
-        )
-        assert verdict_a == "refused", f"settle={settle} unexpectedly accepted mismatched input write"
+        # (never accepted as the same, refused once it goes on)
+        said = _never_one_program(site_a, entry_a, make_write_ir(write_input_buf=1, barrier1=False, barrier2=True))
+        assert "writes into inputs" in said, f"settle={settle}: {said}"
 
     # (b) Changed 4-byte float inline scalar (1.0 -> 2.0) + unused singleton stride + barrier shift
     # on a non-settling site -> REFUSED.
@@ -1890,11 +2003,9 @@ def test_barrier_shift_guards_observable_input_writes_and_non_stride_inline_scal
     entry_b = _Entry("float_guard")
     entry_b.state = "candidate"
     entry_b.ir = make_float_ir(scalar=1.0, stride0=4, barrier1=True, barrier2=False)
-    verdict_b = site_b._one_program(
-        entry_b, make_float_ir(scalar=2.0, stride0=8, barrier1=False, barrier2=True)
+    assert "inline bytes" in _never_one_program(
+        site_b, entry_b, make_float_ir(scalar=2.0, stride0=8, barrier1=False, barrier2=True)
     )
-    assert verdict_b == "refused"
-    assert site_b.report()["programs_refused"] == {"signature_unstable": 1}
 
     # (c) Genuine barrier-only shift (same input write & same float scalar) -> 'same', both barriers retained.
     site_c = _site(FakeEngine(_fn), settle_copies=False)
@@ -1984,11 +2095,10 @@ def test_barrier_shift_permits_dual_dead_input_recycling_and_refuses_unconsumed_
         entry_bad = _Entry(f"unconsumed_{settle}")
         entry_bad.state = "candidate"
         entry_bad.ir = make_dual_recycle_ir(recycled_input=0, barrier1=True, barrier2=False, consumed=False)
-        verdict = site_bad._one_program(
-            entry_bad,
-            make_dual_recycle_ir(recycled_input=1, barrier1=False, barrier2=True, consumed=False),
+        said = _never_one_program(
+            site_bad, entry_bad, make_dual_recycle_ir(recycled_input=1, barrier1=False, barrier2=True, consumed=False)
         )
-        assert verdict == "refused", f"settle={settle} accepted unconsumed input side-effect"
+        assert "writes into inputs" in said, f"settle={settle}: {said}"
 
     # (c) arange start change (4 -> 8) matching an unused singleton stride change -> REFUSED.
     def make_arange_ir(*, start_val: int, stride0: int) -> ProgramIR:
@@ -2017,8 +2127,7 @@ def test_barrier_shift_permits_dual_dead_input_recycling_and_refuses_unconsumed_
     entry_ar = _Entry("arange_guard")
     entry_ar.state = "candidate"
     entry_ar.ir = make_arange_ir(start_val=4, stride0=4)
-    verdict_ar = site_ar._one_program(entry_ar, make_arange_ir(start_val=8, stride0=8))
-    assert verdict_ar == "refused"
+    assert "inline" in _never_one_program(site_ar, entry_ar, make_arange_ir(start_val=8, stride0=8))
 
 
 def test_full_capture_recording_keeps_state_views_but_not_append_banks():
@@ -2068,7 +2177,7 @@ def test_burst_only_runs_after_bitcheck_and_counts_every_dispatch():
     assert site.counters["launches"] == 9 and site.counters["command_buffers"] == 3
 
 
-def test_a_refusal_names_what_differs_behind_a_moved_barrier():
+def test_the_log_names_what_differs_behind_a_moved_barrier():
     """Two steps of the finished 3.2 app were refused with "barrier differs", and a moved barrier alone never refuses
     one: what differed behind it stood nowhere."""
     from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
@@ -2092,5 +2201,6 @@ def test_a_refusal_names_what_differs_behind_a_moved_barrier():
     for other, said in ((dict(reads=1), "launch 2 (k2): slot 0 reads"), (dict(into=1), "launch 1 (k1): writes into inputs")):
         site, entry = _site(FakeEngine(_fn), settle_copies=True), _Entry("abc123")
         entry.state, entry.ir = "candidate", recording(barrier=False)
-        assert site._one_program(entry, recording(barrier=True, **other)) == "refused"
-        assert said in site.last_refusal["detail"] and "barrier" not in site.last_refusal["detail"]
+        detail = _never_one_program(site, entry, recording(barrier=True, **other))
+        assert said in detail and "barrier" not in detail
+        assert said in site.lines[0] and "the newer is held" in site.lines[0]  # and at the first difference already

@@ -206,7 +206,7 @@ def test_recurrent_destination_is_chosen_after_stability_and_checked_before_use(
             # The second allocator reused the post-state for earlier scratch.
             scratch = 3 if self.recordings == 1 else 1
             ir.steps.insert(0, _step("scratch", (0, scratch, 0, "w")))
-            if fault == "signature_unstable" and self.recordings == 2:
+            if fault == "signature_unstable" and self.recordings % 2 == 0:  # no two in a row are one program
                 ir.buffer(2).data = bytes(36)
             return ir
 
@@ -228,7 +228,7 @@ def test_recurrent_destination_is_chosen_after_stability_and_checked_before_use(
             ir.buffers.pop()
 
     site = ReplaySite("verify", engine=engine, transform_recording=transform, settle_copies=True)
-    for i in range(5):
+    for i in range(230 if fault == "signature_unstable" else 5):  # (it gets 17 recordings and three rests)
         inputs = [mx.full((2, 1, 1, 32), float(i))]
         ticket = site.begin("k", inputs)
         ticket.finish(ticket.outputs if ticket.native else engine.fn(inputs))
