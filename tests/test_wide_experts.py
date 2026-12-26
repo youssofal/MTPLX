@@ -96,6 +96,21 @@ def test_a_block_whose_bits_differ_keeps_the_prompts_launches_and_says_so(monkey
     assert launch_cuts.report()[wide_experts.CUT]["declined"]["other bits than the prompt's block"]
 
 
+def test_a_waiting_request_stops_the_proof_between_two_kinds_of_blocks_and_the_next_call_goes_on(monkeypatch):
+    kinds, compared = ["a", "b", "a", "c"], []
+    monkeypatch.setattr(wide_experts, "_refusal", lambda block: None)
+    monkeypatch.setattr(wide_experts.tiles, "_verify_wide_direct_ready", lambda: True)
+    monkeypatch.setattr(mg, "packing_of", lambda block: (block.kind,))
+    monkeypatch.setattr(mg, "geometry_of", lambda block: ())
+    monkeypatch.setattr(mg, "_stream_dtype_of", lambda block: mx.bfloat16)
+    monkeypatch.setattr(wide_experts, "same_bits_as_a_prompt", lambda block, rows: compared.append(block.kind) or True)
+    model = SimpleNamespace(layers=[SimpleNamespace(mlp=SimpleNamespace(kind=kind)) for kind in kinds])
+    waiting = iter([False, True])
+    assert wide_experts.prove(model, (24,), lambda: next(waiting)) is None and compared == ["a"]
+    assert wide_experts.prove(model, (24,), lambda: False) == 0 and compared == ["a", "b", "c"]
+    assert all(getattr(layer.mlp, wide_experts._ATTR) for layer in model.layers)
+
+
 @pytest.mark.parametrize("wide, proven, step", [(True, True, "wide"), (True, False, None), (False, True, "exact")])
 def test_only_a_wide_round_takes_the_step(monkeypatch, wide, proven, step):
     from contextlib import nullcontext

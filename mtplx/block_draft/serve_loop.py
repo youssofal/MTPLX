@@ -11118,11 +11118,12 @@ def wide_round_widths(rt: Any) -> dict[int, float]:
     return WIDE_ROUNDS if nax_detect.nax_available() else WIDE_ROUNDS_PORTABLE
 
 
-def prove_wide_kernels(rt: Any) -> None:
+def prove_wide_kernels(rt: Any, stop: Callable[[], bool] | None = None) -> None:
     """Let the prompt's kernels check themselves on pieces of ``WIDE_ROUNDS`` rows, once a process.
 
     They compare themselves with the library on their first piece of a kind. The compiled body of a round cannot do
-    that, and a kernel nobody has checked does not serve there.
+    that, and a kernel nobody has checked does not serve there. Two seconds in all, so ``stop`` is asked before each
+    step: a request does not wait for the rest, which the next call takes up.
     """
 
     if getattr(rt, "_mtplx_wide_kernels_proven", False):
@@ -11130,9 +11131,12 @@ def prove_wide_kernels(rt: Any) -> None:
     from ..kernels import wide_experts
 
     model = _text_model_of(rt)
-    wide_experts.prove(model.model, tuple(WIDE_ROUNDS))
+    if wide_experts.prove(model.model, tuple(WIDE_ROUNDS), stop) is None:
+        return
     cache = _make_prefill_cache(rt, model, 512)
     for rows in WIDE_ROUNDS:
+        if stop is not None and stop():
+            return
         words = mx.array([invented_tokens(rows)]) % int(model.args.vocab_size)
         with attention_phase("prefill"), wide_round_body(compiled=False):
             scores = model(words, cache=cache)
@@ -11151,7 +11155,8 @@ def bank_rows(
 
 
 def start_walk(
-    rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal, *, greedy: bool = False, smode: bool = False
+    rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal, *, greedy: bool = False, smode: bool = False,
+    stop: Callable[[], bool] | None = None,
 ) -> Walk:
     """Give a rehearsal its walk: the widths ``generate_block_draft`` takes for this model
     on this Mac, the widest first, as a fresh answer does, or the rounds of many copied words (``rehearsal.wide``).
@@ -11181,7 +11186,7 @@ def start_walk(
         return rehearsal.start(widths)
     wide = tuple(wide_round_widths(rt))
     if max(wide) > WIDE_ROUND_FROM:
-        prove_wide_kernels(rt)
+        prove_wide_kernels(rt, stop)
     return rehearsal.start(widths, wide, block_size)
 
 

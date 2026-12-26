@@ -117,10 +117,11 @@ def same_bits_as_a_prompt(block, rows) -> bool:
     return all(launch_cuts.bits_equal(want[:, :m], forward(block, x[:, :m], dense=as_in_a_prompt(piece))) for m in rows)
 
 
-def prove(model, rows) -> int:
+def prove(model, rows, stop=None) -> int | None:
     """Let every kind of expert block of ``model`` take the step if it gives the prompt's bits on rounds of ``rows`` rows.
 
-    The number of blocks left out: they keep the prompt's own launches, and the console says why."""
+    The number of blocks left out: they keep the prompt's own launches, and the console says why. None when ``stop``
+    said so before all kinds were compared: the next call goes on there."""
 
     left_out: dict[str, int] = {}
     for layer in model.layers:
@@ -129,6 +130,8 @@ def prove(model, rows) -> int:
         if why is None:
             key = (*mg.packing_of(block), *mg.geometry_of(block), mg._stream_dtype_of(block))
             if key not in _PROVEN:
+                if stop is not None and stop():
+                    return None
                 _PROVEN[key] = same_bits_as_a_prompt(block, rows)
             why = None if _PROVEN[key] else "other bits than the prompt's block"
         setattr(block, _ATTR, why is None)

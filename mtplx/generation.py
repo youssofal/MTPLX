@@ -19543,7 +19543,7 @@ def _maybe_generate_block_draft(
         effective_stops = frozenset()  # the walk ends the answer, no stop word and no guard does
         _bd_boundary_kwargs = {
             "walk": start_walk(
-                rt, drafter_rt, _rehearsing, greedy=sampler.temperature <= 0, smode=smode_session is not None
+                rt, drafter_rt, _rehearsing, greedy=sampler.temperature <= 0, smode=smode_session is not None, stop=abort_check
             )
         }
     try:
