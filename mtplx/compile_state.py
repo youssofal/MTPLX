@@ -83,7 +83,7 @@ def compile_step(body: Callable[..., Sequence[mx.array]]) -> Callable[..., Seque
 
     def traced(*args: Any) -> Sequence[mx.array]:
         outputs = body(*args)
-        graphs.append(traced_graph(list(outputs)))
+        graphs.append(traced_graph([a for a in outputs if isinstance(a, mx.array)]))
         return outputs
 
     return mx.compile(traced)

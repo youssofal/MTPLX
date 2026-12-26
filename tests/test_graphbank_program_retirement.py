@@ -16,6 +16,7 @@ Pinned here:
   the old program had traced;
 - every trace runs on the calling bank's containers and counts in its stats,
   even when another bank looked the program up after it;
+- a replaced program gives back all it held;
 - replacing programs changes no token: a growing session decodes the same
   tokens whether every lookup replaces the program or none does.
 """
@@ -31,6 +32,8 @@ import pytest
 
 import mtplx.generation as generation
 from mtplx import graphbank
+from mtplx.engine import runtime as engine
+from tests.test_a_dropped_step_gives_its_graph_back import _blocks
 from tests.test_qsa_index_block_writes_evaluated import (  # noqa: F401 - tiny_pack is a fixture
     _same_bits,
     tiny_pack,
@@ -127,6 +130,33 @@ def test_a_program_that_traced_its_limit_is_replaced_and_freed(programs):
     # Two traces per program: the third and the fifth lookups replaced it.
     assert (len(programs), retired) == (3, 2)
     assert [ref() is not None for ref in programs] == [False, False, True]
+
+
+@pytest.mark.skipif(not engine.available(), reason="requires the native module")
+def test_a_replaced_program_leaves_nothing_behind(monkeypatch):
+    """MLX by itself keeps an operation of which one output was not used, and all before it."""
+
+    def forward(input_ids, *, cache, **_):
+        state = cache[0].cache[0]
+        for _ in range(20):
+            state = mx.split(mx.concatenate([state, state * 2], axis=1), 2, axis=1)[0] + 1
+        cache[0].cache[0] = state
+        return state, state, {}
+
+    monkeypatch.setattr(graphbank, "_SHARED_VERIFY_STEPS", {})
+    monkeypatch.setenv("MTPLX_COMPILED_VERIFY_TRACES_PER_PROGRAM", "1")
+    runtime, state = Runtime(), mx.zeros((1, 8))
+
+    def turns(count):
+        for _ in range(count):
+            bank = _bank(runtime)
+            bank._runtime_forward = forward
+            mx.eval(bank._shared_or_new_verify_step(_KEY, 4, None)(_IDS, state))
+
+    turns(3)
+    start = _blocks()
+    turns(10)
+    assert _blocks() - start < 1_000  # plain ``mx.compile`` leaves over 5,000
 
 
 def test_banks_on_a_replaced_program_finish_on_it_and_the_next_bank_traces_fresh(programs):

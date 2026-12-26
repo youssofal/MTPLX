@@ -23,7 +23,7 @@ from typing import Any, Callable, Iterator, Literal, Sequence
 import mlx.core as mx
 
 from .attention_context import attention_phase, compiled_dispatch
-from .compile_state import compiled_step_body
+from .compile_state import compile_step, compiled_step_body
 from .demotions import note as _note_demotion, note_bank_fallback as _note_bank_fallback
 from .errors import is_allocation_failure
 from .gdn_capture import resolve_gdn_capture_backend
@@ -2565,12 +2565,8 @@ def clear_shared_verify_steps(runtime: Any | None = None) -> int:
 # the same depth, measured), and a program shared for the life of the process
 # grew host memory without bound (#546). 16 traces keep a recurring shape
 # (a retry, a benchmark ladder, several sessions at once) warm and bound one
-# program at about 140 MiB on that graph. Replacing a program erases its
-# traces from MLX's compile cache, but MLX 0.32.2 does not return all of a
-# trace's host memory then: about 60% of its graph objects stay allocated
-# (about 5 MiB of the 8.6 MiB on that graph), outside this process's Python
-# objects and compile caches, so the bound slows the growth rather than
-# ending it.
+# program at about 140 MiB on that graph. A replaced program gives all of it
+# back (``compile_state.compile_step``).
 _SHARED_VERIFY_TRACES_PER_PROGRAM = 16
 
 
@@ -8520,7 +8516,7 @@ class CompiledVerifyBank:
         if not _env_enabled("MTPLX_COMPILED_VERIFY_SHARED_TRACES", default=True):
             host = {"bank_ref": weakref.ref(self), "traces": 0}
             self._program_hosts[key] = host
-            return mx.compile(self._make_verify_step(
+            return compile_step(self._make_verify_step(
                 length, hidden_variant, trace_host=host, rope_delta_input=rope_delta_input, read_plan=read_plan,
                 view_rows=view_rows, causal_plan=causal_plan, deferred_gdn=deferred_gdn,
             ))
@@ -8546,7 +8542,7 @@ class CompiledVerifyBank:
         # shadow KV and traced state alive after the request/session is gone.
         # The dispatch owns the bank; the process cache owns only the program.
         host = {"bank_ref": weakref.ref(self), "traces": 0}
-        fn = mx.compile(
+        fn = compile_step(
             self._make_verify_step(
                 length,
                 hidden_variant,
