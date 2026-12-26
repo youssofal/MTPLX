@@ -215,6 +215,32 @@ def test_a_check_of_eight_rows_does_not_shut_the_way_back_to_four():
     assert taken == [4, 4, 8, 4, 4, 4, 8, 4]
 
 
+def test_a_size_the_engine_never_takes_is_left_out():
+    """Otherwise words that are sure would ask for it again and again, and all those rounds would run outside the engine."""
+
+    chooser, sure, taken = CheckRows(LARGE, Learned()), [0.99] * 7, []
+    for _ in range(40):
+        chooser.only((4,), 8)
+        taken.append(chooser.choose(sure, sure, room=99))
+        chooser.observe(taken[-1], taken[-1] - 1, words=taken[-1], ms=None if taken[-1] == 8 else 12.0)
+    assert taken == [8] * 16 + [4] * 24
+    # Four rounds record a check, and there is one behind each size. An answer that grows into new memory again and again
+    # does it each time, and each time the engine takes the size in the end.
+    chooser = CheckRows(LARGE, Learned())
+    for ms in ([None] * 12 + [16.0]) * 5:
+        chooser.only((4,), 8)
+        assert chooser.choose(sure, sure, room=99) == 8
+        chooser.observe(8, 7, words=8, ms=ms)
+    # Without the engine every round runs outside it. Then all sizes stay, or the one the rule likes least would be left.
+    chooser = CheckRows(LARGE, Learned())
+    for _ in range(60):
+        chooser.only(tuple(LARGE), 8)
+        rows = chooser.choose(sure, sure, room=99)
+        chooser.observe(rows, rows - 1, words=rows)
+    chooser.only(tuple(LARGE), 8)
+    assert chooser.open == tuple(LARGE) and rows == 8
+
+
 def _after(stands, rounds=400, seed=3):
     """A pack that has written: each drafted word stood with the chance ``stands``, whatever the drafter thought of it."""
 

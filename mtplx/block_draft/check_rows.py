@@ -37,6 +37,9 @@ FIRST_PACE, FIRST_CHANCE = 2.3, 0.64
 PRICE_KEEP, PRICE_GUESS = 0.99, 40.0
 #: A measured price stays this near to the first guess: a busy Mac makes single rounds slow for its own reasons.
 PRICE_BOUND = 1.25
+#: Rounds in a row a size may run outside the engine before it is left out. Recording its checks takes twelve at most: four for
+#: each size there can be before it.
+PATIENCE = 16
 #: Memory of the mean of kept words, and from which mean on every word is drafted (``CheckRows.draft``).
 KEPT_KEEP, MANY = 0.75, 1.5
 
@@ -97,6 +100,7 @@ class CheckRows:
         # A short draft has to be able to show that a long one would be kept.
         self.drafts = tuple(n for n in self.sizes[-2:] if n - 1 > MANY) if drafts is None else tuple(drafts)
         self.open = self.sizes  # the ones that may be taken now (``only``)
+        self._outside: dict[int, int] = {}  # by size: rounds outside the engine since it last took one
         self.steady = learned is None
         self.learned = learned if learned is not None else Learned()
         self._words = self._cost = 0.0  # this answer's
@@ -110,11 +114,13 @@ class CheckRows:
         into memory the idle server has not got to yet, it records one alone, of what is ``drafted`` at most. From then on
         four rows and eight are both open, whatever is still missing between them. With the proved ones only, a check of eight
         rows shut the way back until "four behind eight" was recorded too, which then never happened: a plain answer behind
-        one with code checked eight rows to its end and was 20% slower.
+        one with code checked eight rows to its end and was 20% slower. A size whose check cannot be recorded, or that the
+        engine turns down each time, is left out after sixteen rounds, while another one is left.
         """
 
         if proved:
-            self.open = tuple(n for n in self.sizes if n in proved or n in self.drafts)
+            fit = tuple(n for n in self.sizes if n in proved or n in self.drafts)
+            self.open = tuple(n for n in fit if self._outside.get(n, 0) < PATIENCE) or fit
         elif len(self.open) > 1:
             self.open = (self._alone(drafted),)
 
@@ -186,9 +192,10 @@ class CheckRows:
     def observe(self, rows: int, stood: int, *, words: int, ms: float | None = None) -> None:
         """A round is over: ``stood`` of the ``rows - 1`` words it checked stood, ``words`` were written.
 
-        ``ms``: what it took, None when it says nothing about the next one.
+        ``ms``: what it took, None for a round outside the engine, which says nothing about the next one.
         """
 
+        self._outside[rows] = 0 if ms is not None else self._outside.get(rows, 0) + 1
         self._kept = KEPT_KEEP * self._kept + (1.0 - KEPT_KEEP) * stood
         with self.learned.lock:
             learned, price = self.learned, self._price().get(rows)
