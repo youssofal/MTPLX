@@ -2288,6 +2288,11 @@ class V3ContinuousScheduler:
 
     # -------------------------------------------------------- Budget & Submit
 
+    def let_in(self) -> list[V3Slot]:
+        """Everybody who has memory set aside: who writes, who reads, and who waits for a turn to read."""
+        with self._lock:
+            return [slot for slot in self._active.values() if not slot.is_terminal]
+
     def remaining_budget_bytes(self) -> int | None:
         """Remaining dynamic physical bytes available for new slot admission."""
         with self._lock:

@@ -165,16 +165,17 @@ def test_the_pool_moves_once_for_all_the_agents_that_were_let_in(driver, cost) -
     assert sizes == [(192, 0), (192, 0), (192, 0)]
     for at, sid in enumerate((1, 2, 3, 4)):
         assert _same(driver._active_cache[0].extract_slot(at), _bank(9000, 10 * sid))
-    # A very long prompt is not paid for long before it is there: at most 128 pages early.
+    # A very long prompt is not paid for long before it is there: at most 512 pages early.
     driver.arrive(5, 14_000)
     driver.arrive(6, 200_000)
     driver._sync_active_cohort((1, 2, 3, 4, 5))
-    assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(4 * 36 + 55 + 128) == 384
-    # And not at all early once nobody has set that memory aside.
-    free[0] = 127
-    driver.arrive(7, 50_000)
-    driver._sync_active_cohort((1, 2, 3, 4, 5, 7))
-    assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(4 * 36 + 55 + 196) == 448
+    assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(4 * 36 + 55 + 512) == 768
+    # And only as many as nobody has set aside for something else.
+    for sid, rows, left, pages in ((7, 160_000, 100, 4 * 36 + 55 + 626 + 100), (8, 50_000, 0, 4 * 36 + 55 + 626 + 196)):
+        free[0] = left
+        driver.arrive(sid, rows)
+        driver._sync_active_cohort((*driver._active_slot_ids, sid))
+        assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(pages)
 
 
 def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_pool(driver, cost) -> None:

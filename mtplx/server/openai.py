@@ -39205,8 +39205,8 @@ class _Qwen4BatchedExecutionDriver:
             asked, writing = self._pages_asked, len(self._active_slot_ids) + len(self._beside[2])
             spare = [pool for pool in self._pools() if pool.spare_pages(tight=asked)]
             if not asked:
-                # Somebody who still reads his prompt will want pages, and a pool that is half in use is no waste.
-                spare = [p for p in spare if 2 * p.compacted_pool_cap <= p.pool_cap and len(self._live_slots) <= writing]
+                # Somebody whose prompt is not read yet will want pages, and a pool that is half in use is no waste.
+                spare = [p for p in spare if 2 * p.compacted_pool_cap <= p.pool_cap and len(self._let_in()) <= writing]
             now = time.monotonic()
             self._spare_since = (self._spare_since or now) if spare else None
             if spare and not (asked or idle or now - self._spare_since >= self.SPARE_PAGES_WAIT_S):
@@ -41663,7 +41663,7 @@ class _Qwen4BatchedExecutionDriver:
 
         rows, paged = [self._slot_single_mtp_caches.pop(sid) for sid in ids], self._active_cache_is_paged()
         pools, self._resting_drafts = self._wake(self._resting_drafts, rows[0]), ()
-        room = dict(limits, pages_ahead=self._pool_pages_ahead()[1]) if paged else limits
+        room = limits | self._pool_pages_ahead()[1] if paged else limits
         [head] = regroup_by_layer(
             lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **room), pools, *rows,
         )
@@ -41806,9 +41806,9 @@ class _Qwen4BatchedExecutionDriver:
         made: list[list[Any]] = []
 
         def change(layer: list[Any], *new: list[Any]) -> list[Any]:
-            pages_ahead = ahead[0] if len(made) < contexts else ahead[1]
+            room = ahead[0] if len(made) < contexts else ahead[1]
             made.append(append_qwen4_slot_caches(
-                layer, new, agents=len(ids), seats=seats, paged=True, pages_ahead=pages_ahead, **limits))
+                layer, new, agents=len(ids), seats=seats, paged=True, **room, **limits))
             return made[-1]
 
         failed, here = None, (*ids, *joining)
@@ -41939,20 +41939,26 @@ class _Qwen4BatchedExecutionDriver:
         """The scheduler lets one stream write at a time because the group has no room to grow."""
         return getattr(self._scheduler_obj(), "_draining", None) is not None
 
-    def _pool_pages_ahead(self) -> tuple[int, int]:
-        """Pages everybody admitted will need in this group's pool and in its draft head's, those that still
-        read their prompts included. None when that would take memory nobody has set aside."""
+    def _let_in(self) -> list[Any]:
+        """Everybody who writes, who reads, and who waits for a turn to read. Prompts are read one after the other,
+        so most of a client's agents have nothing here yet."""
+        waiting = getattr(self._scheduler_obj(), "let_in", list)()
+        return list({id(slot): slot for slot in (*self._live_slots.values(), *waiting)}.values())
+
+    def _pool_pages_ahead(self) -> tuple[dict[str, int], dict[str, int]]:
+        """How many pages this group's pool and its draft head's take when they have to grow: what everybody let in
+        will need, so that they are moved once and not for each of them, as far as the memory for it is free."""
         from mtplx.models.qwen4_exp import _POOL_AHEAD_PAGES
 
-        sched, slots = self._scheduler_obj(), list(self._live_slots.values())
+        sched, slots = self._scheduler_obj(), self._let_in()
         capacity = getattr(sched, "qwen4_capacity", None)
         if len(slots) < 2 or not hasattr(capacity, "pool_needs"):
-            return 0, 0
+            return {}, {}
         free = sched.remaining_budget_bytes()
-        if free is not None and free < _POOL_AHEAD_PAGES * capacity.pool_page_bytes:
-            return 0, 0
+        early = _POOL_AHEAD_PAGES if free is None else min(_POOL_AHEAD_PAGES, free // capacity.pool_page_bytes)
         group, beside, drafts = capacity.pool_needs(slots)
-        return (beside, 0) if self._on_beside else (group, drafts)
+        here, theirs = (beside, 0) if self._on_beside else (group, drafts)
+        return {"pages_ahead": here, "pages_early": early}, {"pages_ahead": theirs, "pages_early": early}
 
     def _sync_active_cohort(self, req_ids: tuple[int, ...]) -> None:
         from mtplx.batching.qwen4_mtp import ar_batch_bucket
@@ -41980,7 +41986,7 @@ class _Qwen4BatchedExecutionDriver:
         # (``group_rehearsal``). Only a long chat with nobody around is not worth the copy.
         rows = [self._slot_single_caches.get(sid) or () for sid in req_ids]
         paged = (
-            max(len(req_ids), len(self._live_slots)) >= 2
+            max(len(req_ids), len(self._let_in())) >= 2
             or any(isinstance(entry, HeldQSACache) for row in rows for entry in row)
             or any(0 < (self._cache_offset(row) or 0) <= self.SHORT_CHAT_TOKENS for row in rows)
         )
@@ -42051,7 +42057,7 @@ class _Qwen4BatchedExecutionDriver:
             self._attach_leader_published_cow_pages(sid)
         singles = [self._slot_single_caches.pop(sid) for sid in req_ids]
         pools, self._resting_pools = self._wake(self._resting_pools, singles[0]), ()
-        room = dict(limits, pages_ahead=self._pool_pages_ahead()[0]) if paged else limits
+        room = limits | self._pool_pages_ahead()[0] if paged else limits
         [self._active_cache] = regroup_by_layer(
             lambda pool, *rows: merge_qwen4_caches(rows, paged=paged, pools=pool, **room), pools, *singles,
         )

@@ -25,7 +25,7 @@ from mtplx.batching.v3_scheduler import (
     V3SchedulerConfig,
 )
 from mtplx.kernels import gdn_recurrence_wide
-from mtplx.models.qwen4_exp import QSACache, TextArgs, TextModel
+from mtplx.models.qwen4_exp import PagedBatchedQSACache, QSACache, TextArgs, TextModel
 from mtplx.server import openai as server
 from mtplx.session_bank import SessionBank
 
@@ -444,6 +444,24 @@ def test_two_newcomers_with_different_prompts_read_one_after_the_other_beside_a_
     assert short < long
     assert short <= 2.0 * short_alone and long <= 2.0 * long_alone
     assert max(gaps(written)) <= 0.100
+
+
+def test_the_groups_pages_move_once_for_all_agents_that_were_let_in(machine, monkeypatch):
+    """Their prompts are read one after the other, and the pool only counted those that had begun: it was allocated
+    anew and copied for every other agent that joined, 220 to 440 ms in which everybody waited."""
+    grow, moved = PagedBatchedQSACache._grow_pool, []
+
+    def growing(pool, pages, **kw):
+        before = pool._pool_cap
+        grow(pool, pages, **kw)
+        if before and pool._pool_cap != before:
+            moved.append((before, pool._pool_cap))
+
+    monkeypatch.setattr(PagedBatchedQSACache, "_grow_pool", growing)
+    m = machine(width=2048)
+    slots = [m.ask(f"a{i}", prompt(10 + i, 5_000), out=400) for i in range(5)]
+    m.run(lambda: all(slot.tokens_generated for slot in slots))
+    assert m.sched.stats.peak_active_lanes == 5 and not moved
 
 
 # ------------------------------------------------------------- A cancelled agent stays away
