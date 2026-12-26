@@ -339,10 +339,11 @@ public struct MTPLXCommandBuilder: Sendable {
         // with default limits (issue #140). The app-daemon contract
         // must be explicit so it can never drift with CLI defaults.
         arguments.append(contentsOf: ["--ssd-session-cache", resolved.ssdSessionCache])
+        // The folder with "off" too: a chat that is deleted then may still have a copy in it (#802).
+        if let ssdSessionCacheDir = configuration.ssdSessionCacheDir, !ssdSessionCacheDir.isEmpty {
+            arguments.append(contentsOf: ["--ssd-session-cache-dir", ssdSessionCacheDir])
+        }
         if resolved.ssdSessionCache != "off" {
-            if let ssdSessionCacheDir = configuration.ssdSessionCacheDir, !ssdSessionCacheDir.isEmpty {
-                arguments.append(contentsOf: ["--ssd-session-cache-dir", ssdSessionCacheDir])
-            }
             let ssdMaxSize = resolved.ssdSessionCacheMaxSize
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             arguments.append(contentsOf: [

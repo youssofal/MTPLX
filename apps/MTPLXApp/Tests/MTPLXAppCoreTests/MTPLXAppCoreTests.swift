@@ -4791,22 +4791,26 @@ final class MTPLXAppCoreTests: XCTestCase {
     func testCommandBuilderEmitsSSDSessionCacheRuntimeSettings() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
-        let command = try builder.buildServeCommand(
-            configuration: MTPLXAppConfiguration(
-                executablePath: fake.path,
-                model: "/models/qwen",
-                profile: "sustained",
-                ssdSessionCache: "on",
-                ssdSessionCacheDir: "/tmp/mtplx-session-bank",
-                ssdSessionCacheMaxSize: "100GB",
-                ssdSessionCacheMinPrefixTokens: 512
-            )
+        var configuration = MTPLXAppConfiguration(
+            executablePath: fake.path,
+            model: "/models/qwen",
+            profile: "sustained",
+            ssdSessionCache: "on",
+            ssdSessionCacheDir: "/tmp/mtplx-session-bank",
+            ssdSessionCacheMaxSize: "100GB",
+            ssdSessionCacheMinPrefixTokens: 512
         )
+        let command = try builder.buildServeCommand(configuration: configuration)
 
         XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache", "on"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-dir", "/tmp/mtplx-session-bank"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-max-size", "100GB"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-min-prefix-tokens", "512"]))
+
+        // Chats deleted while the cache is off leave a folder of the user's own as well (#802).
+        configuration.ssdSessionCache = "off"
+        let off = try builder.buildServeCommand(configuration: configuration)
+        XCTAssertTrue(off.arguments.containsInOrder(["--ssd-session-cache", "off", "--ssd-session-cache-dir", "/tmp/mtplx-session-bank"]))
     }
 
     // MARK: - Issue #398: the Performance mode must survive a model restart
