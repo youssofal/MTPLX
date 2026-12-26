@@ -54,11 +54,13 @@ class _Engine:
         self.hold, self.calls = hold, {}
         self.writing, self.gate = Event(), Event()
 
-    def __call__(self, _state, prompt_ids, *, seed=None, token_callback=None, **kwargs):
+    def __call__(self, state, prompt_ids, *, seed=None, token_callback=None, **kwargs):
         self.calls[seed] = kwargs
         if seed == self.hold:
+            state.begin_foreground()
             self.writing.set()
             assert self.gate.wait(10.0), "the test never let the first request finish"
+            state.end_foreground()
         tokens = [ord("O"), ord("K")]
         if token_callback is not None:
             token_callback(tokens)
@@ -202,3 +204,16 @@ def test_opencodes_agents_have_a_session_each(serve):
     assert all(_served(answer) for answer in answers)
     assert engine.calls[1]["session_id"] == f"{CHAT}:agent:ses_reader"
     assert engine.calls[2]["session_id"] == f"{CHAT}:agent:ses_writer"
+
+
+@pytest.mark.parametrize("header, status", [({}, 200), ({"x-openwebui-task": "title"}, 503)], ids=["question", "marked as a task"])
+def test_a_short_question_is_answered_while_a_chat_writes(serve, header, status):
+    """Its own system prompt and 16 tokens of room made it a background task, and those are refused beside a chat.
+
+    Only the client knows whether nobody waits for the answer. Its own mark still says so.
+    """
+
+    chat = _ask(1, HISTORY, {}, max_tokens=4000)
+    words = [{"role": "system", "content": "Answer with one word."}, {"role": "user", "content": "Is it safe?"}]
+    *_, answer = serve(chat, _ask(2, words, header, stream=False, max_tokens=16))
+    assert answer.status_code == status

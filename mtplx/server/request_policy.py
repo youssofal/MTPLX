@@ -737,22 +737,26 @@ def resolve_request_policy(
             else None
         )
     )
-    background = bool(
-        chat
-        and srv.is_background_request(
+
+    def is_background(main_system_hash: str | None) -> bool:
+        return srv.is_background_request(
             messages=messages_for_generation,
             max_tokens=srv._request_max_tokens(request),
             headers=headers,
             metadata=metadata,
-            main_system_hash=state.main_system_prompt_hash,
+            main_system_hash=main_system_hash,
         )
-    )
+
+    background = bool(chat and is_background(state.main_system_prompt_hash))
     if background and (
         state.has_foreground()
         or state.lock.locked()
         or srv._foreground_model_work_pending(state)
     ):
-        raise BackgroundBusyBypass()
+        if is_background(None):
+            raise BackgroundBusyBypass()
+        # Only its system prompt made it look like one. Another program's short question is served beside the others.
+        background = False
     thinking_enabled = srv._thinking_enabled_for_request(
         state,
         request,
