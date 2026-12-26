@@ -113,10 +113,10 @@ PY
 }
 
 # Bundled Python runtime, same pin as the release script.
-PBS_RELEASE="${MTPLX_PBS_RELEASE:-20260602}"
-PBS_PYTHON_VERSION="${MTPLX_PBS_PYTHON_VERSION:-3.14.5}"
+PBS_RELEASE="${MTPLX_PBS_RELEASE:-20261215}"
+PBS_PYTHON_VERSION="${MTPLX_PBS_PYTHON_VERSION:-3.14.11}"
 PBS_ARTIFACT="cpython-$PBS_PYTHON_VERSION+$PBS_RELEASE-aarch64-apple-darwin-install_only_stripped.tar.gz"
-PBS_SHA256="${MTPLX_PBS_SHA256:-3a0373cc39fefd494754ef555267f245c720cddbaaabf63a7c9a4269f1e56532}"
+PBS_SHA256="${MTPLX_PBS_SHA256:-31560ea435133f1f81691492e56a84471e618ce242a835eb87e24c79c57c993c}"
 PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_RELEASE/$PBS_ARTIFACT"
 PBS_CACHE_DIR="${MTPLX_PBS_CACHE_DIR:-$HOME/.mtplx/build-cache/python-build-standalone}"
 PBS_TARBALL="$PBS_CACHE_DIR/$PBS_ARTIFACT"
