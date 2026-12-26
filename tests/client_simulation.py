@@ -365,8 +365,11 @@ class Server:
                 patch.setattr(module, name, value)
         self.tok, self.judge = Words(), Judge()
         self.script = Script(self.tok.eos_token_id)
+        # Requests on their way to a lane, how many of them their own chat's running answer holds back, how many never came.
+        self.coming, self.held, self.late, self.moved = set(), 0, 0, threading.Condition()
         self._on_the_processor(patch)
         _stand_in(swap, self.script)
+        self._reads_take_time(swap, oa)
         model = self._tiny_model(q4)
         drafter = _make_drafter(
             "pairwise", seed=3, vocab_size=VOCAB, hidden_size=16, intermediate_size=16, num_heads=1, num_kv_heads=1, head_dim=16,
@@ -427,6 +430,69 @@ class Server:
         while not self.web.started:
             time.sleep(0.01)
 
+    def _reads_take_time(self, swap, oa):
+        """A Mac needs half a second and more for a piece of a prompt, and a request 15 ms to its queue: agents that start
+        together stand there before the first of them has read that piece. The stand-in reads it in no time. On a Mac with
+        a fast processor the first agent had read all they share before the second one stood there, and 2,700 tokens more
+        were read again than on a slower one. So a read ends when whoever is on the way has come."""
+
+        from mtplx.engine_session import EngineSession
+
+        def until_all_are_here(read):
+            def run(*args, **kwargs):
+                out = read(*args, **kwargs)
+                self._wait_for_who_is_coming()
+                return out
+
+            return run
+
+        def between_two_pieces(step):
+            def run(state, **kwargs):
+                if kwargs.get("prefill_remaining"):
+                    self._wait_for_who_is_coming()
+                return step(state, **kwargs)
+
+            return run
+
+        def at_its_chats_door(waits):
+            def door(wait):
+                def run(session, *args, **kwargs):
+                    held = int(waits(session))
+                    self._hold(held)
+                    try:
+                        return wait(session, *args, **kwargs)
+                    finally:
+                        self._hold(-held)
+
+                return run
+
+            return door
+
+        swap(oa._Qwen4BatchedExecutionDriver, "prefill_fn", until_all_are_here)
+        swap(oa._Qwen4BatchedExecutionDriver, "prefill_packed_fn", until_all_are_here)
+        swap(oa, "_maybe_yield_serial_to_v3_step", between_two_pieces)  # the lane of a single chat
+        for name, waits in (  # a request that its own chat holds back is not on its way: this read may be what the chat waits for
+            ("wait_for_running_turn", lambda s: not s._no_turn_runs.is_set()), ("wait_for_response_tail", lambda s: s._response_tail is not None),
+            ("wait_for_pending_postcommit", lambda s: s._pending_postcommit is not None), ("wait_for_cancelled_holder", lambda s: s.in_flight),
+        ):
+            swap(EngineSession, name, at_its_chats_door(waits))
+
+    def _wait_for_who_is_coming(self):
+        with self.moved:
+            if not self.moved.wait_for(lambda: len(self.coming) <= self.held, timeout=10):
+                self.late += len(self.coming) - self.held
+                self.coming.clear()  # they wait for something else, maybe for this read
+
+    def _hold(self, change):
+        with self.moved:
+            self.held += change
+            self.moved.notify_all()
+
+    def _has_come(self, entry):
+        with self.moved:
+            self.coming.discard(entry)
+            self.moved.notify_all()
+
     @staticmethod
     def _on_the_processor(patch):
         """No Metal, in this thread and in every one the server starts: MLX keeps the default device by thread."""
@@ -470,16 +536,25 @@ class Server:
     def _listen_in(self, swap, oa, block_draft, loop):
         """Tell the judge what each request asks and what it found, also when its answer is stopped."""
 
-        rows, script = self.judge.rows, self.script
+        rows, script, asking = self.judge.rows, self.script, threading.local()
 
         def dispatched(send):
             def keep(state, prompt_ids, **kwargs):
                 if entry := (kwargs.get("request_observability") or {}).get("request_client_entry_id"):
                     self.judge.arrive(entry, prompt_ids)
+                asking.entry = entry
                 kwargs["constraint_spec"] = None  # a forced call runs in a lane the stand-in does not have
                 return send(state, prompt_ids, **kwargs)
 
             return keep
+
+        def queued(submit):
+            def run(*args, **kwargs):
+                out = submit(*args, **kwargs)
+                self._has_come(getattr(asking, "entry", None))
+                return out
+
+            return run
 
         def alone(generate):
             def run(rt, prompt_ids, **kwargs):
@@ -511,6 +586,8 @@ class Server:
             return keep
 
         swap(oa, "_run_generation_dispatched", dispatched)
+        swap(self.state.model_scheduler, "submit_foreground", queued)
+        swap(self.state.v3_scheduler, "submit_request", queued)
         swap(block_draft, "generate_block_draft", alone)
         swap(loop, "generate_block_draft", alone)
         swap(oa._Qwen4BatchedExecutionDriver, "_prepare_slot_for_prefill", in_the_group)
@@ -521,9 +598,19 @@ class Server:
 
         failed, threads, before = [], [], len(self.judge.rows)
         for client in clients:
-            ended = [threading.Event() for _ in client.asks]
+            ended, before_it = [threading.Event() for _ in client.asks], [set(ask["after"]) for ask in client.asks]
+            if client.begin.is_set():
+                self.coming |= {f"{client.name}.{k}" for k, others in enumerate(before_it) if not others}
 
-            def run(client=client, k=0, ended=ended):
+            def end(k, client=client, ended=ended, before_it=before_it):
+                with self.moved:
+                    self.coming |= {f"{client.name}.{j}" for j, others in enumerate(before_it) if others == {k}}
+                    for others in before_it:
+                        others.discard(k)
+                self._has_come(f"{client.name}.{k}")
+                ended[k].set()
+
+            def run(client=client, k=0, ended=ended, end=end):
                 try:
                     if client.begin.wait(PATIENCE) and all(ended[j].wait(PATIENCE) for j in client.asks[k]["after"]):
                         self._ask(client.asks[k], f"{client.name}.{k}")
@@ -532,7 +619,7 @@ class Server:
                 except Exception as error:  # noqa: BLE001
                     failed.append(f"{client.name}.{k}: {type(error).__name__} {error}")
                 finally:
-                    ended[k].set()
+                    end(k)
 
             threads += [threading.Thread(target=run, kwargs={"k": k}, daemon=True) for k in range(len(client.asks))]
         for step in (threading.Thread.start, threading.Thread.join):
@@ -613,7 +700,7 @@ def main(name, count=1):
 
     import pytest
 
-    with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory() as folder:
+    with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         server, began = Server(patch, folder), time.time()
         try:
             rows = server.play([Client(name, k) for k in range(int(count))])
