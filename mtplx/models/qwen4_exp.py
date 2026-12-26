@@ -8836,26 +8836,24 @@ class PagedBatchedQSACache(BatchedQSACache):
             )
 
         slot_pages: list[int] = []
-        for idx_p in range(n_shared):
-            pg_obj = shared_raw[idx_p]
-            self._shared_key_to_page.setdefault(pg_obj.key, pg_obj)
-            existing_pid = self._shared_key_to_pid.get(pg_obj.key)
-            if existing_pid is not None:
-                self._page_refcounts[existing_pid] += 1
-                slot_pages.append(existing_pid)
+        unknown: list[tuple[int, PagedQSAPage]] = []  # shared pages this pool does not have yet
+        self._free_pages.sort(reverse=True)
+        for page in shared_raw[:n_shared]:
+            self._shared_key_to_page.setdefault(page.key, page)
+            pid = self._shared_key_to_pid.get(page.key)
+            if pid is not None:
+                self._page_refcounts[pid] += 1
             else:
-                pid = self._alloc_page(immutable=True, shared_key=pg_obj.key)
-                self._ensure_buffer_shapes(
-                    k_sample=pg_obj.keys,
-                    v_sample=pg_obj.values,
-                    raw_sample=pg_obj.raw_keys,
-                    pooled_sample=pg_obj.pooled,
-                )
-                self.k_pages[pid] = pg_obj.keys
-                self.v_pages[pid] = pg_obj.values
-                self.raw_pages[pid] = pg_obj.raw_keys
-                self.pooled_pages[pid] = pg_obj.pooled
-                slot_pages.append(pid)
+                pid = self._alloc_page(immutable=True, shared_key=page.key)
+                unknown.append((pid, page))
+            slot_pages.append(pid)
+        # Neighbours in one write. Page by page every write waits for the one before it, 2,320 of them for a start of 15,000 tokens.
+        for at, pid, n in _page_runs([pid for pid, _ in unknown]):
+            pages = [page for _, page in unknown[at : at + n]]
+            self.k_pages[pid : pid + n] = mx.stack([page.keys for page in pages])
+            self.v_pages[pid : pid + n] = mx.stack([page.values for page in pages])
+            self.raw_pages[pid : pid + n] = mx.stack([page.raw_keys for page in pages])
+            self.pooled_pages[pid : pid + n] = mx.stack([page.pooled for page in pages])
 
         # Rows ahead of the private pages: a parked slot holds only what follows its shared prefix.
         tail_only = bool(getattr(src, "_cow_parked_tail_only", False))

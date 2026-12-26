@@ -48,6 +48,19 @@ def _context(rows: int, seed: int) -> list:
     return [_bank(rows, 10 * seed), _recurrent(seed), _bank(rows, 10 * seed + 1)]
 
 
+def _share_start(driver, sids, rows: int = 512) -> None:
+    """The first ``rows`` tokens of these chats are the same text, read once."""
+
+    for layer in (0, 2):
+        prefix = _bank(rows + 88, 500 + layer)
+        pages = q4.pack_qsa_cow_pages(prefix, checkpoint_id=9, prefix_tokens=rows)
+        for sid in sids:
+            mine = driver._slot_single_caches[sid][layer]
+            mine.kv.keys[:, :, :rows], mine.kv.values[:, :, :rows] = prefix.kv.keys[:, :, :rows], prefix.kv.values[:, :, :rows]
+            mine.raw_keys[:, :rows], mine.pooled[:, : rows // 4] = prefix.raw_keys[:, :rows], prefix.pooled[:, : rows // 4]
+            mine._cow_prefix_pages = pages
+
+
 def _rows(cache: q4.QSACache) -> list[mx.array]:
     n = int(cache.offset)
     return [cache.kv.keys[:, :, :n], cache.kv.values[:, :, :n], cache.raw_keys[:, :n], cache.pooled[:, : n // 4]]
@@ -690,14 +703,8 @@ def test_chats_that_are_let_go_make_the_pool_smaller(driver) -> None:
 def test_a_newcomer_the_pool_grows_for_keeps_every_row(driver, start) -> None:
     for sid, rows in ((1, 3000), (2, 3000), (3, 14_000)):
         driver.arrive(sid, rows)
-    for layer in (0, 2) if start != "its own" else ():
-        prefix = _bank(600, 500 + layer)
-        pages = q4.pack_qsa_cow_pages(prefix, checkpoint_id=9, prefix_tokens=512)
-        for sid in (1, 2, 3):
-            mine = driver._slot_single_caches[sid][layer]
-            mine.kv.keys[:, :, :512], mine.kv.values[:, :, :512] = prefix.kv.keys[:, :, :512], prefix.kv.values[:, :, :512]
-            mine.raw_keys[:, :512], mine.pooled[:, :128] = prefix.raw_keys[:, :512], prefix.pooled[:, :128]
-            mine._cow_prefix_pages = pages
+    if start != "its own":
+        _share_start(driver, (1, 2, 3))
     chats = {sid: (*driver._slot_single_caches[sid][::2], *driver._slot_single_mtp_caches[sid]) for sid in (1, 2, 3)}
     want = {sid: [[a + 0 for a in _rows(layer)] for layer in chat] for sid, chat in chats.items()}
     if start.endswith("memory"):
@@ -711,6 +718,23 @@ def test_a_newcomer_the_pool_grows_for_keeps_every_row(driver, start) -> None:
             assert all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(pool.extract_slot(at)), rows, strict=True))
     shared = 0 if start == "its own" else 2
     assert [pool.total_live_pages for pool in driver._active_cache[::2]] == [shared + 2 * (12 - shared) + 55 - shared] * 2
+
+
+def test_a_shared_start_goes_into_a_new_pool_in_one_write_a_buffer(driver, monkeypatch) -> None:
+    for sid in (1, 2):
+        driver.arrive(sid, 5200)
+    _share_start(driver, (1, 2), 5120)
+    want = {sid: [[a + 0 for a in _rows(layer)] for layer in driver._slot_single_caches[sid][::2]] for sid in (1, 2)}
+    writes, write = [], mx.array.__setitem__
+    monkeypatch.setattr(mx.array, "__setitem__", lambda array, at, new: (writes.append(at), write(array, at, new))[1])
+    driver._sync_active_cohort((1, 2))
+    # Two layers and four buffers: the 20 pages of the start, and what follows them in either chat. Then the draft
+    # history of both, whole pages and the rest. Each write waits for the one before it.
+    assert len(writes) == 2 * 4 * (1 + 2) + 4 * 2 * 2
+    for at, sid in enumerate((1, 2)):
+        for pool, rows in zip(driver._active_cache[::2], want[sid], strict=True):
+            assert pool.total_live_pages == 20 + 2
+            assert all(bool(mx.array_equal(a, b)) for a, b in zip(_rows(pool.extract_slot(at)), rows, strict=True))
 
 
 def test_saved_chats_give_their_memory_back_whoever_has_written_since(driver) -> None:
@@ -744,14 +768,7 @@ def test_saved_chats_give_their_memory_back_whoever_has_written_since(driver) ->
 def test_shared_pages_stay_shared_while_a_chat_is_away_and_when_it_comes_back(driver) -> None:
     for sid in (1, 2, 3):
         driver.arrive(sid, 1000)
-    for layer in (0, 2):
-        prefix = _bank(600, 500 + layer)
-        pages = q4.pack_qsa_cow_pages(prefix, checkpoint_id=9, prefix_tokens=512)
-        for sid in (1, 2, 3):
-            mine = driver._slot_single_caches[sid][layer]
-            mine.kv.keys[:, :, :512], mine.kv.values[:, :, :512] = prefix.kv.keys[:, :, :512], prefix.kv.values[:, :, :512]
-            mine.raw_keys[:, :512], mine.pooled[:, :128] = prefix.raw_keys[:, :512], prefix.pooled[:, :128]
-            mine._cow_prefix_pages = pages
+    _share_start(driver, (1, 2, 3))
     whole = [a + 0 for a in _rows(driver._slot_single_caches[3][0])]
     driver._sync_active_cohort((1, 2, 3))
     group = driver._active_cache[0]
