@@ -434,7 +434,7 @@ Metal memory cap.
 
 ## What MTPLX is not
 
-- Not a lossy-by-default speed hack. Full-precision KV cache and attention stay the default; S-Mode is strictly opt-in.
+- Not a lossy-by-default speed hack. MTPLX adds no rounding of its own to the KV cache or the attention; S-Mode is strictly opt-in.
 - Not a greedy-argmax trick. Both native MTP and DFlash2 block drafting verify against the full target weights through exact rejection sampling at any temperature.
 - Not a CUDA project. MTPLX is Apple Silicon first, built in custom C++, Metal and MLX. For Linux, use vLLM.
 
