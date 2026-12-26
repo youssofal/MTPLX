@@ -12,8 +12,8 @@ import pytest
 
 from mtplx.engine.site import load_early
 from mtplx.kernels import nemochonk_draft_vocab as vocab
+from mtplx.kernels import sampler_law
 from mtplx.nemochonk_draft_program import (
-    NATIVE_SAMPLER,
     Behind,
     DeviceProposals,
     NemoChonkDraftProgram,
@@ -23,20 +23,17 @@ from mtplx.sampling import SamplerConfig
 from tests.test_v33_n11_nemochonk_cell4_fixes import _make_random_nano, _tiny_nano_args
 
 load_early()
-SAMPLER = SamplerConfig(*(NATIVE_SAMPLER[0], NATIVE_SAMPLER[1], NATIVE_SAMPLER[3]), min_p=NATIVE_SAMPLER[2])
+SAMPLER = SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)  # Nano's own
+GREEDY = SamplerConfig(temperature=0.0)
+CLIENTS = SamplerConfig(temperature=0.7, top_p=0.9, top_k=40, min_p=0.02)
+SHAPED = SamplerConfig(temperature=0.9, top_p=0.95, top_k=0, presence_penalty=0.6, frequency_penalty=0.2,
+                       repetition_penalty=1.1, logit_bias=((7, 2.0), (9, -100.0)))
+SHAPED_GREEDY = SamplerConfig(temperature=0.0, repetition_penalty=1.2, presence_penalty=0.3)
 
 
 @pytest.fixture
-def on_cpu(monkeypatch):
-    """The processor alone. A custom kernel runs on the GPU here too, so the one a round calls is worked out instead."""
-    from mtplx import nemochonk_draft_program as ndp
-
-    def proposal64(tokens, ids, probs):
-        rows = probs.astype(mx.float64)
-        rows = (rows / mx.sum(rows, axis=-1, keepdims=True)).astype(mx.float32)
-        return rows, mx.sum(mx.where(ids == tokens[:, None], rows, 0.0), axis=-1)
-
-    monkeypatch.setattr(ndp, "proposal64", proposal64)
+def on_cpu():
+    """The processor alone."""
     before = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield
@@ -44,7 +41,7 @@ def on_cpu(monkeypatch):
 
 
 @pytest.mark.parametrize("kept", [0, 1, 2])
-@pytest.mark.parametrize("sampler", [SAMPLER, SamplerConfig(temperature=0.0)])
+@pytest.mark.parametrize("sampler", [SAMPLER, GREEDY, CLIENTS])
 def test_a_rollout_that_adds_the_kept_rows_matches_one_after_an_append(on_cpu, kept, sampler):
     """Also when the kept count and the token come as arrays, before the host knows them."""
     args = _tiny_nano_args(pattern="M-*E", mtp_layers=1)
@@ -104,11 +101,14 @@ class _LiveSite:
     snapshot = report = lambda self, **kw: {}
 
 
-@pytest.mark.parametrize("seed, tokens, stop, traced", [(5, 60, (), True), (6, 300, (9,), False), (7, 1100, (), False)])
-def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, tokens, stop, traced):
+@pytest.mark.parametrize("sampler, seed, tokens, stop, traced", [
+    (SAMPLER, 5, 60, (), True), (SAMPLER, 6, 300, (9,), False), (SAMPLER, 7, 1100, (), False),
+    (GREEDY, 5, 60, (), True), (CLIENTS, 5, 60, (), False), (SHAPED, 5, 60, (), True), (SHAPED_GREEDY, 5, 60, (), False),
+])
+def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, sampler, seed, tokens, stop, traced):
     """Same tokens and the same caches left behind, over a stop token and a draft cache that has to grow.
 
-    A traced answer drafts ahead as well, and its events hold every round's drafts."""
+    A traced answer drafts ahead as well, and its events hold every round's drafts. Whatever the setting."""
     from mtplx import generation, nemochonk_draft_program as ndp
     from mtplx.models.nemochonk import NemoChonkDSACache, nemochonk_reference_mode
     from mtplx.runtime import MTPContract, MTPLXRuntime
@@ -150,7 +150,7 @@ def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, to
         monkeypatch.setenv("MTPLX_DROP_EVENTS", str(int(not traced)))
         with nemochonk_reference_mode():
             return generation.generate_mtpk(
-                rt, [3, 9, 1, 5], max_tokens=tokens, sampler=SAMPLER, draft_sampler=SAMPLER, speculative_depth=2,
+                rt, [3, 9, 1, 5], max_tokens=tokens, sampler=sampler, draft_sampler=sampler, speculative_depth=2,
                 seed=seed, stop_token_ids=set(stop), verify_strategy="capture_commit", mtp_cache_policy="persistent",
                 mtp_history_policy="committed", mtp_hidden_variant="post_norm", capture_final_state=True,
             )
@@ -165,8 +165,12 @@ def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, seed, to
     assert live.stats.accepted_by_depth == plain.stats.accepted_by_depth
     for a, b in zip(kept_rows(plain.final_state), kept_rows(live.final_state), strict=True):
         np.testing.assert_array_equal(a, b)
-    # Nearly every round took over drafts the round before had started.
-    assert {0, 1, 2} <= set(claimed) and claimed.count(None) <= 7
+    # Nearly every round took over drafts the round before had started: all but the first three and those that begin
+    # within six tokens of the end. At temperature 0 this untrained model keeps no draft, so that is six rounds.
+    if sampler.temperature > 0:
+        assert {0, 1, 2} <= set(claimed) and claimed.count(None) <= 7
+    else:
+        assert set(claimed) > {None} and claimed.count(None) <= 9
     # The two acceptances the library ran are named, and no early drafts follow them.
     assert live.stats.v3_runtime_receipt["decline_counters"]["native_site:accept:recording"] == 2
     if traced:
@@ -346,11 +350,13 @@ def test_acceptance_rewinds_the_recurrent_layers_to_the_rows_it_kept():
         cache.conv_history = mx.random.normal((1, 6, 16), key=mx.random.key(9)).astype(mx.bfloat16)
         cache.last_step_tokens = cache.offset = 3
         want = gdp_rollback_o1(cache.ssm_snapshots, wanted + 1, conv_history=cache.conv_history, conv_state_len=3)
-        drafted = OpenRollout(None, DeviceProposals(mx.array(tokens, dtype=mx.int32), ids, probs), None, None, "")
+        window = mx.array([[1, *tokens]], dtype=mx.int32)
+        drafted = OpenRollout(window, DeviceProposals(window[0, 1:], ids, probs), None, None, "")
         out, _, declined = program.accept(
             _nemochonk_accept_round, logits, None, drafted, [0.5, 0.5, 0.5], [None, cache], committed=100,
+            law=sampler_law.laws([SAMPLER]), shape=sampler_law.Shape(SAMPLER, [], vocab_size).told([1]),
         )
-        assert len(out) == 5 and int(out[0]) == wanted and int(out[1]) == targets[wanted]
+        assert len(out) == 4 and int(out[0]) == wanted and int(out[1]) == targets[wanted] and int(out[3]) == 1
         assert declined == "compiled"
         state = cache.rewound[2]
         cache.trim(2 - wanted)

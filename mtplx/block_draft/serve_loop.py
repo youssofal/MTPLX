@@ -2608,7 +2608,7 @@ def _draw_in_step(
     """A round's decision for any sampler: ``[2]`` how many drafts stand and the next word, ``[1]`` 0 on a
     row without finite scores."""
 
-    decision, sound = sampler_law.accept(
+    decision, sound, _ = sampler_law.accept(
         logits, block_ids, q_ids[None], q_probs[None], law, shape, u_accept[None], u_sample[None]
     )
     return decision.reshape(2), sound
@@ -8035,25 +8035,6 @@ def _uniforms(rng: np.random.Generator, count: int) -> mx.array:
     return mx.array(rng.random(count).astype(np.float32))
 
 
-def _draw_word(
-    row: mx.array, law: mx.array, shape: mx.array, rng: np.random.Generator,
-    overlay: Mapping[int, float] | None = None,
-) -> int:
-    """The word one row of scores gives, by the request's own law. ``overlay`` is taken off the scores first."""
-
-    row = row.reshape(1, -1)
-    if overlay:
-        ids = mx.array([int(t) for t in overlay], dtype=mx.int32)
-        row = row.astype(mx.float32).at[0, ids].add(-mx.array([float(v) for v in overlay.values()]))
-    decision, sound = sampler_law.accept(
-        row, mx.zeros((1, 1), mx.int32), None, None, law, shape, None, _uniforms(rng, 1)[None]
-    )
-    mx.eval(decision, sound)
-    if not int(sound.item()):
-        raise non_finite_logits_error(np.asarray(row.astype(mx.float32)), "block_draft.row")
-    return int(decision[1, 0].item())
-
-
 def _accept_greedy(drafts: Sequence[int], step: VerifyStepResult) -> ChainOutcome:
     """Temperature 0 without penalties: the drafts that are each row's best word, and the best word after them."""
 
@@ -8075,7 +8056,7 @@ def _accept_rows(
     """Decide a round whose step did not: the same draw, outside it."""
 
     rows, drafts = logits.reshape(-1, logits.shape[-1]), len(block) - 1
-    decision, sound = sampler_law.accept(
+    decision, sound, _ = sampler_law.accept(
         rows, mx.array([[int(t) for t in block]], dtype=mx.int32),
         q_ids[None] if drafts else None, q_probs[None] if drafts else None, law, shape,
         _uniforms(rng, drafts)[None] if drafts else None, _uniforms(rng, 1)[None],
@@ -8914,7 +8895,7 @@ def generate_block_draft(
         _emit_prefill_cancelled()
         raise
     told = sampler_law.Shape(sampler, prompt_ids, int(last_logits.shape[-1]))  # the words its penalties fall on
-    first_token = _draw_word(last_logits, law, told.told(()), rng)
+    first_token = sampler_law.draw_word(last_logits, law, told.told(()), float(rng.random()))
     prefill_s = time.perf_counter() - prefill_started
     ttft_s = time.perf_counter() - started_all
     if prefill_callback is not None:
@@ -9300,7 +9281,7 @@ def generate_block_draft(
             if ring is not None and row_tap is not None:
                 drafter_rt.observe(ring, row_tap, position=pos_now, sync=False)
             overlay = guard.overlay_for(tokens) if guard is not None else None
-            tok_int = _draw_word(row_logits, law, told.told(tokens), rng, overlay)
+            tok_int = sampler_law.draw_word(row_logits, law, told.told(tokens), float(rng.random()), overlay)
             tokens.append(tok_int)
             if tree_active:
                 history_tail.append(tok_int)

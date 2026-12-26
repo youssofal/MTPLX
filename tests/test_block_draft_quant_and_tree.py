@@ -1080,7 +1080,7 @@ def test_one_compiled_step_serves_every_sampler_setting(monkeypatch) -> None:
         )
 
     def outside(ids, q_ids, q_probs, logits, d):
-        decision, sound = sampler_law.accept(
+        decision, sound, _ = sampler_law.accept(
             logits.reshape(-1, vocab), ids, q_ids[None], q_probs[None], d["law"], d["shape"],
             d["u_accept"][None], d["u_sample"][None])
         assert sound.tolist() == [1]

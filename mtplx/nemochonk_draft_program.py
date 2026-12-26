@@ -17,7 +17,6 @@ on CPU or during cold recording/verification calls).
 from __future__ import annotations
 
 from collections import OrderedDict
-from functools import lru_cache
 import os
 from typing import Any, Callable, NamedTuple, Sequence
 
@@ -29,6 +28,7 @@ from .engine import runtime as _engine_runtime
 from .engine import sites as _engine_sites
 from .engine.site import ReplaySite, StateWindow, private_copy
 from .graphbank import sparse_rows
+from .kernels import sampler_law
 from .models.nemochonk import NemoChonkDSACache
 
 SITE_NAME = "nemochonk.draft"
@@ -37,13 +37,11 @@ _ACCEPT_ATTR = "_mtplx_native_nemochonk_accept_site"
 _COMPILED_ATTR = "_mtplx_nemochonk_draft_programs"
 _MAX_COMPILED = 16
 _FALSY = frozenset({"0", "off", "false", "no"})
-NATIVE_SAMPLER = (1.0, 1.0, 0.005, 0)  # temperature, top_p, min_p, top_k
-# The launcher's family draft inherits temperature/top-p/top-k only.
-_PICK64_SAMPLERS = (NATIVE_SAMPLER, (1.0, 1.0, 0.0, 0))
+SUPPORT = 64  # the words a draft is drawn from: what the short head finds
 
 
 class DeviceProposals(NamedTuple):
-    """Evaluated Nano rollout outputs, borrowed until this round's accept."""
+    """A rollout's drafts and what each was drawn from, still on the GPU: ``[drafts]`` and twice ``[drafts, SUPPORT]``."""
 
     tokens: mx.array
     ids: mx.array
@@ -86,148 +84,17 @@ def copied_drafts(primary: int, tokens: Sequence[int], vocab_size: int) -> OpenR
     """Drafts taken from the text, as the check and the acceptance expect a rollout's.
 
     Each token was proposed with certainty: all of its mass on itself, and the other
-    63 candidate places on neighbours with none.
+    candidate places on neighbours with none.
     """
     import numpy as np
 
     drafts = np.array(tokens, dtype=np.int32)
-    ids = (drafts[:, None] + np.arange(64, dtype=np.int32)) % vocab_size
+    ids = (drafts[:, None] + np.arange(SUPPORT, dtype=np.int32)) % vocab_size
     probs = np.zeros(ids.shape, dtype=np.float32)
     probs[:, 0] = 1.0
     proposals = DeviceProposals(mx.array(drafts), mx.array(ids), mx.array(probs))
     window = mx.array(np.array([[primary, *tokens]], dtype=np.int32))
     return OpenRollout(window, proposals, lambda: (list(tokens), proposals, None), lambda kept: None, "")
-
-
-def native_min_p_probs(logits: mx.array) -> mx.array:
-    """Nano's FP32 filter for compiled draft and verify graphs.
-
-    The maximum always passes min_p <= 1, so there is no argmax or ID mask
-    to build. Keep the original softmax and reductions, including the FP32
-    probability-space cutoff. Invalid rows still reach the mass checks.
-    """
-    raw = mx.softmax(logits - mx.max(logits, axis=-1, keepdims=True), axis=-1)
-    cutoff = mx.max(raw, axis=-1, keepdims=True) * NATIVE_SAMPLER[2]
-    kept = mx.where(raw < cutoff, 0.0, raw)
-    return kept / mx.maximum(mx.sum(kept, axis=-1, keepdims=True), 1e-30)
-
-
-@lru_cache(maxsize=1)
-def _pick64_kernel():
-    return mx.fast.metal_kernel(
-        name="mtplx_nc_pick64",
-        input_names=["ids", "probs", "cdf", "uniforms"],
-        output_names=["token"],
-        source="""
-            // First positive hit wins. If u rounds up to the end of the
-            // CDF, reverse ranks 64..127 select the last positive entry.
-            const uint lane = thread_index_in_simdgroup;
-            uint rank = 128u;
-            bool exact = true;
-            for (uint i = lane; i < 64u; i += 32u) {
-                // For an unfiltered draft, smaller tails can change NumPy's
-                // FP64 sum. Keep the host reference for those rounds.
-                const uint bits = as_type<uint>(probs[i]);
-                exact &= bits == 0u || (bits >= as_type<uint>(0x1p-29f)
-                                     && bits <= as_type<uint>(1.0f));
-                if (probs[i] > 0.0f)
-                    rank = min(rank, cdf[i] > uniforms[STEP] ? i : 127u - i);
-            }
-            const uint best = simd_min(rank);
-            const bool ok = simd_all(exact) && best < 128u;
-            if (lane == 0u) {
-                const int pick = ids[best < 64u ? best : (best < 128u ? 127u - best : 0u)];
-                // A failed shortlist returns -1. Complementing it directly
-                // would mark token zero as validated.
-                const int safe = max(pick, 0);
-                token[0] = safe;
-                token[1] = ok && pick >= 0 ? pick : ~safe;
-            }
-        """,
-    )
-
-
-def _pick64(
-    ids: mx.array, probs: mx.array, uniforms: mx.array, step: int, *, checked: bool = False
-) -> mx.array:
-    """Optionally return both the embedding ID and a sign-tagged ID for the verifier."""
-    # Keep MLX's normalization and prefix sum order even at a CDF boundary.
-    cdf = mx.cumsum(probs / mx.maximum(mx.sum(probs), 1e-30), axis=0)
-    (token,) = _pick64_kernel()(
-        inputs=[ids, probs, cdf, uniforms],
-        template=[("STEP", step)],
-        grid=(32, 1, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(2,)],
-        output_dtypes=[mx.int32],
-    )
-    return token if checked else token[0]
-
-
-@lru_cache(maxsize=1)
-def _proposal64_kernel():
-    return mx.fast.metal_kernel(
-        name="mtplx_nc_proposal64",
-        input_names=["tokens", "ids", "probs"],
-        output_names=["normalized", "selected"],
-        source="""
-            const uint row = threadgroup_position_in_grid.x;
-            const uint lane = thread_index_in_simdgroup;
-            const uint base = row * 64u + lane;
-            // pick64 checked that each FP32 weight is an integer multiple
-            // of 2^-52. Sum two 26-bit limbs without losing a bit.
-            const ulong pair = ulong(probs[base] * 0x1p52f)
-                             + ulong(probs[base + 32u] * 0x1p52f);
-            const long total = (long(simd_sum(uint(pair >> 26))) << 26)
-                             + simd_sum(uint(pair & 0x3ffffffu));
-            const long delta = (1l << 52) - total;
-            float picked = 0.0f;
-            for (uint i = base; i < base + 64u; i += 32u) {
-                float q = probs[i];
-                if (q > 0.0f && delta != 0) {
-                    // Divide by the near-unit sum as p + p*(1-s)/s. Only
-                    // the small correction needs a product. Half-ulp units
-                    // also cover values that cross a power of two.
-                    const uint bits = as_type<uint>(q);
-                    const long sig = long((bits & 0x7fffffu) | 0x800000u) << 1;
-                    const long correction = sig * delta;
-                    const long step = correction / total;
-                    long whole = sig + step;
-                    long rem = correction - step * total;
-                    if (rem < 0) { --whole; rem += total; }
-                    const uint shift = uint(whole >= (1l << 24)) + uint(whole >= (1l << 25));
-                    const long m = whole >> shift;
-                    const long denom = total << shift;
-                    const long twice_rem = (rem + (whole - (m << shift)) * total) << 1;
-                    // FP64 has 29 extra bits. Within half an FP64 ulp of the
-                    // FP32 midpoint, the first rounding makes this an even tie.
-                    const long band = denom >> 29;
-                    const bool up = twice_rem > denom + band
-                                 || (twice_rem >= denom - band && (m & 1l));
-                    const uint exponent = (bits >> 23) + shift - 2u;
-                    q = as_type<float>((exponent << 23) + uint(m) + uint(up));
-                }
-                normalized[i] = q;
-                if (ids[i] == tokens[row]) picked += q;
-            }
-            const float mass = simd_sum(picked);
-            if (lane == 0u) selected[row] = mass;
-        """,
-    )
-
-
-def proposal64(tokens: mx.array, ids: mx.array, probs: mx.array) -> tuple[mx.array, mx.array]:
-    """Normalize and gather q(token) together inside the compiled acceptance graph."""
-    if ids.shape != probs.shape or probs.shape != (tokens.size, 64):
-        raise ValueError("Expected one 64-candidate proposal row per token")
-    normalized, selected = _proposal64_kernel()(
-        inputs=[tokens, ids, probs],
-        grid=(32 * tokens.size, 1, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[probs.shape, tokens.shape],
-        output_dtypes=[mx.float32, mx.float32],
-    )
-    return normalized, selected
 
 
 def _env_enabled(name: str, *, default: bool = True) -> bool:
@@ -847,8 +714,6 @@ class NemoChonkDraftProgram:
         depth: int,
         use_shortlist: bool,
         *,
-        sampled: bool,
-        sampler_sig: tuple[float, float, float, int],
         vocab_size: int,
     ) -> tuple[Callable[..., tuple[mx.array, ...]], dict[str, Any]]:
         cap_sig = tuple(
@@ -861,8 +726,6 @@ class NemoChonkDraftProgram:
             cap_sig,
             str(hidden_dtype),
             bool(use_shortlist),
-            bool(sampled),
-            sampler_sig if sampled else (),
             int(vocab_size),
         )
         cached = self._compiled_programs.get(key)
@@ -876,43 +739,26 @@ class NemoChonkDraftProgram:
             "shadow": [_make_shadow_twin(e) for e in entries],
             "leaf_counts": leaf_counts,
         }
-        temp, top_p, min_p, top_k = sampler_sig
-        shortlist_r = min(64, max(1, int(vocab_size)))
 
         def draft_rollout(
             rows_3d: mx.array,
             checked: mx.array,
             kept: mx.array,
             primary: mx.array,
-            *rest: mx.array,
+            law: mx.array,
+            coins: mx.array,
+            *state_in: mx.array,
         ) -> tuple[mx.array, ...]:
-            if sampled:
-                u_arr = rest[0]
-                state_in = rest[1:]
-            else:
-                u_arr = None
-                state_in = rest
             shadow: list[NemoChonkDSACache] = host["shadow"]
             pos = 0
             for twin, n_leaves in zip(shadow, leaf_counts):
                 twin.set_state_leaves(state_in[pos : pos + n_leaves])
                 pos += n_leaves
 
-            if sampled:
-                from .block_draft.serve_loop import (
-                    _mlx_sample_full_vocab_row,
-                    _nemochonk_sampling_fns,
-                )
-
-                apply_fn, _ = _nemochonk_sampling_fns()
-
             cur_h = mx.take(rows_3d, kept, axis=1)[:, None, :]
             cur_tok = primary.reshape(1, 1)
-            tok_out_list: list[mx.array] = []
             fed: list[mx.array] = [cur_tok]
-            cids_list: list[mx.array] = []
-            cprobs_list: list[mx.array] = []
-            bad_list: list[mx.array] = []
+            drawn: list[tuple[mx.array, ...]] = []
             shortlist = getattr(text_model, "_draft_shortlist_head", None) if use_shortlist else None
 
             with attention_phase("ar_decode"), compiled_step_body():
@@ -934,71 +780,24 @@ class NemoChonkDraftProgram:
                             text_model.model.embed_tokens,
                             cache=shadow,
                         )
-                        c_ids, c_logits = shortlist.draft_top_candidates(next_h)
-                        c_ids_1d = c_ids.reshape(-1).astype(mx.int32)
-                        c_logits_1d = c_logits.reshape(-1).astype(mx.float32)
+                        words, scores = shortlist.draft_top_candidates(next_h)
                     else:
-                        step_logits, next_h = text_model.mtp_forward(
+                        scores, next_h = text_model.mtp_forward(
                             cur_h,
                             cur_tok,
                             mtp_cache=shadow,
                             return_hidden=True,
                         )
-                        row_l = step_logits.reshape(-1).astype(mx.float32)
-                        if sampled:
-                            if vocab_size <= shortlist_r:
-                                c_ids_1d = mx.arange(vocab_size, dtype=mx.int32)
-                                c_logits_1d = row_l
-                            else:
-                                c_ids_1d = mx.argpartition(
-                                    -row_l, kth=shortlist_r - 1
-                                )[:shortlist_r].astype(mx.int32)
-                                c_logits_1d = row_l[c_ids_1d]
-                        else:
-                            c_ids_1d = None
-                            c_logits_1d = row_l
-
-                    checked_tok = None
-                    if sampled:
-                        assert u_arr is not None and c_ids_1d is not None
-                        if sampler_sig == NATIVE_SAMPLER:
-                            probs_1d = native_min_p_probs(c_logits_1d[None, :])[0]
-                        else:
-                            probs_1d = apply_fn(
-                                c_logits_1d[None, :],
-                                temperature=temp,
-                                top_p=top_p,
-                                min_p=min_p,
-                                top_k=top_k,
-                            )[0]
-                        if (
-                            sampler_sig in _PICK64_SAMPLERS
-                            and probs_1d.size == 64
-                            and mx.default_device() == mx.gpu
-                        ):
-                            pick = _pick64(c_ids_1d, probs_1d, u_arr, step_i, checked=True)
-                            tok_i, checked_tok = pick[0], pick[1]
-                        else:
-                            pick_local = _mlx_sample_full_vocab_row(probs_1d, u_arr[step_i])
-                            tok_i = c_ids_1d[pick_local].astype(mx.int32)
-                        cids_list.append(c_ids_1d)
-                        cprobs_list.append(probs_1d)
-                    else:
-                        step_bad = (
-                            mx.any(mx.isnan(c_logits_1d))
-                            | mx.any(c_logits_1d == float("inf"))
-                            | mx.isneginf(mx.max(c_logits_1d))
-                        )
-                        bad_list.append(step_bad)
-                        if c_ids_1d is not None:
-                            pick_local = mx.argmax(c_logits_1d, axis=-1).astype(mx.int32)
-                            tok_i = c_ids_1d[pick_local].astype(mx.int32)
-                        else:
-                            tok_i = mx.argmax(c_logits_1d, axis=-1).astype(mx.int32)
-
-                    tok_out_list.append(tok_i if checked_tok is None else checked_tok)
+                        words = None
+                    word, near, chance, sound = sampler_law.propose(
+                        scores.reshape(1, -1), law, coins[step_i : step_i + 1], SUPPORT
+                    )
+                    if words is not None:
+                        words = words.reshape(-1).astype(mx.int32)
+                        word, near = words[word], mx.where(near >= 0, words[mx.maximum(near, 0)], -1)
+                    drawn.append((word, near, chance, sound))
                     cur_h = next_h[:, -1:, :]
-                    cur_tok = tok_i.reshape(1, 1)
+                    cur_tok = word.reshape(1, 1)
                     fed.append(cur_tok)
 
             state_out: list[mx.array] = []
@@ -1007,14 +806,8 @@ class NemoChonkDraftProgram:
                 # state; the next rollout writes over the drafts' rows.
                 twin._offset_arr = start + kept + 1
                 state_out.extend(twin.state_leaves)
-            toks_1d = mx.stack(tok_out_list, axis=0)
-            window = mx.concatenate(fed, axis=1)
-            if sampled:
-                cids_2d = mx.stack(cids_list, axis=0)
-                cprobs_2d = mx.stack(cprobs_list, axis=0)
-                return (toks_1d, cids_2d, cprobs_2d, cur_h, window, *state_out)
-            bad_1d = mx.stack(bad_list, axis=0)
-            return (toks_1d, bad_1d, cur_h, window, *state_out)
+            proposals = (mx.concatenate(part, axis=0) for part in zip(*drawn))
+            return (*proposals, cur_h, mx.concatenate(fed, axis=1), *state_out)
 
         compiled_fn = mx.compile(draft_rollout)
         while len(self._compiled_programs) >= _MAX_COMPILED:
@@ -1047,9 +840,13 @@ class NemoChonkDraftProgram:
         proposals for the verifier. Only the native verifier can consume raw
         device rows. All other callers retain the SparseDistribution contract.
 
-        With ``lead`` a sampled rollout returns an :class:`OpenRollout`. A live
-        program returns it as soon as its launches are committed, and the
-        check is encoded while it runs.
+        ``draft_sampler`` is an input, so every setting runs the same program;
+        ``uniforms`` are one draw a draft, none at temperature 0. Penalties
+        and a logit bias are left to the check.
+
+        With ``lead`` it returns an :class:`OpenRollout`. A live program
+        returns it as soon as its launches are committed, and the check is
+        encoded while it runs.
 
         ``resume`` is ``(rows, tokens)`` of the last check, ``depth + 1`` hidden
         rows and the tokens it kept: the rollout adds them to the draft history
@@ -1126,26 +923,17 @@ class NemoChonkDraftProgram:
         if vocab_size <= 0:
             return None
 
-        draft_temp = float(getattr(draft_sampler, "temperature", 0.0) or 0.0) if draft_sampler is not None else 0.0
-        sampled = draft_temp > 0.0
-        if sampled:
-            if uniforms is None or len(uniforms) < n_depth:
-                return None
-            sampler_sig = (
-                round(draft_temp, 6),
-                round(float(getattr(draft_sampler, "top_p", 1.0) or 1.0), 6),
-                round(float(getattr(draft_sampler, "min_p", 0.0) or 0.0), 6),
-                int(getattr(draft_sampler, "top_k", 0) or 0),
-            )
-            u_arr = mx.array([float(uniforms[i]) for i in range(n_depth)], dtype=mx.float32)
-            inputs = [*start, u_arr, *state_in]
-            in_pos = 5
-            out_pos = 5
-        else:
-            sampler_sig = (0.0, 1.0, 0.0, 0)
-            inputs = [*start, *state_in]
-            in_pos = 4
-            out_pos = 4
+        if float(getattr(draft_sampler, "temperature", 0.0) or 0.0) <= 0.0:
+            uniforms = [0.0] * n_depth  # top-k 1: one word to draw
+        elif uniforms is None or len(uniforms) < n_depth:
+            return None
+        inputs = [
+            *start,
+            mx.array([sampler_law.proposal_row(draft_sampler, SUPPORT)], dtype=mx.float32),
+            mx.array([float(u) for u in uniforms[:n_depth]], dtype=mx.float32),
+            *state_in,
+        ]
+        in_pos = out_pos = 6
         del state_in
 
         fn, host = self._get_rollout_program(
@@ -1153,8 +941,6 @@ class NemoChonkDraftProgram:
             start.rows.dtype,
             n_depth,
             use_shortlist,
-            sampled=sampled,
-            sampler_sig=sampler_sig,
             vocab_size=vocab_size,
         )
 
@@ -1168,8 +954,6 @@ class NemoChonkDraftProgram:
             len(entries),
             str(start.rows.dtype),
             bool(use_shortlist),
-            bool(sampled),
-            sampler_sig if sampled else (),
         )
         geometry = (*family, cap_sig)
 
@@ -1226,11 +1010,8 @@ class NemoChonkDraftProgram:
             self.compiled_steps += 1
 
         del inputs
-        toks_1d = outputs[0]
-        cids_2d, cprobs_2d = (outputs[1], outputs[2]) if sampled else (None, None)
-        bad_1d = None if sampled else outputs[1]
-        state_out = list(outputs[5 if sampled else 4 :])
-        last_hidden, window = outputs[3 if sampled else 2], outputs[4 if sampled else 3]
+        proposals, sound, last_hidden, window = DeviceProposals(*outputs[:3]), *outputs[3:6]
+        state_out = list(outputs[6:])
 
         def settle(n_kept: int) -> None:
             for e, n_leaves in zip(entries, leaf_counts):
@@ -1255,104 +1036,28 @@ class NemoChonkDraftProgram:
                 counter("draft_mtp_calls")
 
         def read() -> tuple[list[int], list[Any] | DeviceProposals, mx.array]:
-            return NemoChonkDraftProgram._read_rollout(
-                toks_1d, cids_2d, cprobs_2d, bad_1d, last_hidden, vocab_size,
-                return_distributions=return_distributions,
-                device_proposals=device_proposals and sampler_sig in _PICK64_SAMPLERS,
-            )
+            tokens, broken = proposals.tokens.tolist(), [not ok for ok in sound.tolist()]
+            if any(broken):
+                from .sampling import NonFiniteLogitsError
 
-        if unseen or (lead and sampled):
-            return OpenRollout(window, DeviceProposals(toks_1d, cids_2d, cprobs_2d), read, settle, declined)
-        return read()
+                raise NonFiniteLogitsError(
+                    f"non-finite logits in nemochonk_draft_program.rollout[step={broken.index(True)}]",
+                    vocab_size=vocab_size,
+                )
+            if device_proposals:
+                return tokens, proposals, last_hidden
+            return tokens, self._distributions(proposals, vocab_size) if return_distributions else [None] * n_depth, last_hidden
+
+        return OpenRollout(window, proposals, read, settle, declined) if unseen or lead else read()
 
     @staticmethod
-    def _read_rollout(
-        toks_1d: mx.array,
-        cids_2d: mx.array | None,
-        cprobs_2d: mx.array | None,
-        bad_1d: mx.array | None,
-        last_hidden: mx.array,
-        vocab_size: int,
-        *,
-        return_distributions: bool,
-        device_proposals: bool,
-    ) -> tuple[list[int], list[Any] | DeviceProposals, mx.array]:
-        """The drafts and what each was drawn from, checked."""
-        toks_list = toks_1d.tolist()
-        n_depth = len(toks_list)
-        sampled = cids_2d is not None
-        if (
-            device_proposals
-            and return_distributions
-            and mx.default_device() == mx.gpu
-            and cids_2d is not None
-            and cprobs_2d is not None
-            and cprobs_2d.shape == (n_depth, 64)
-            and min(toks_list) >= 0
-        ):
-            return toks_list, DeviceProposals(toks_1d, cids_2d, cprobs_2d), last_hidden
-
+    def _distributions(proposals: DeviceProposals, vocab_size: int) -> list[Any]:
+        """What each draft was drawn from, for a check that runs on the host."""
         import numpy as _np
-        from .sampling import (
-            NonFiniteLogitsError,
-            SparseDistribution,
-            non_finite_logits_error,
-        )
+        from .sampling import SparseDistribution
 
-        dists: list[Any] = []
-        if sampled and cids_2d is not None and cprobs_2d is not None:
-            cids_np = _np.asarray(cids_2d, dtype=_np.int64)
-            cprobs_np = _np.asarray(cprobs_2d, dtype=_np.float64)
-            for i in range(n_depth):
-                if toks_list[i] < 0:  # pick64 requested the original FP64 path.
-                    toks_list[i] = ~toks_list[i]
-                row_ids = cids_np[i]
-                row_p = cprobs_np[i]
-                if not _np.all(_np.isfinite(row_p)):
-                    raise non_finite_logits_error(
-                        row_p, f"nemochonk_draft_program.rollout[step={i}]"
-                    )
-                pos_mask = row_p > 0.0
-                if not _np.any(pos_mask):
-                    raise NonFiniteLogitsError(
-                        f"non-finite or empty compact proposal mass in nemochonk_draft_program.rollout[step={i}]",
-                        nan_count=int(_np.isnan(row_p).sum()),
-                        inf_count=int(_np.isinf(row_p).sum()),
-                        vocab_size=vocab_size,
-                    )
-                if return_distributions:
-                    # SparseDistribution already checks and normalizes the sum.
-                    dists.append(
-                        SparseDistribution(
-                            token_ids=row_ids[pos_mask],
-                            probs=row_p[pos_mask],
-                            vocab_size=vocab_size,
-                        )
-                    )
-            if not return_distributions:
-                dists = [None] * n_depth
-        else:
-            if bad_1d is not None:
-                bad_np = _np.asarray(bad_1d, dtype=_np.bool_)
-                if bool(_np.any(bad_np)):
-                    bad_step = int(_np.flatnonzero(bad_np)[0])
-                    raise NonFiniteLogitsError(
-                        f"non-finite logits in nemochonk_draft_program.rollout[step={bad_step}]",
-                        vocab_size=vocab_size,
-                    )
-            if return_distributions:
-                for tok_v in toks_list:
-                    dists.append(
-                        SparseDistribution(
-                            token_ids=_np.array([tok_v], dtype=_np.int64),
-                            probs=_np.array([1.0], dtype=_np.float64),
-                            vocab_size=vocab_size,
-                        )
-                    )
-            else:
-                dists = [None] * n_depth
-        return toks_list, dists, last_hidden
-
+        ids, probs = _np.asarray(proposals.ids, dtype=_np.int64), _np.asarray(proposals.probs, dtype=_np.float64)
+        return [SparseDistribution(token_ids=i[q > 0], probs=q[q > 0], vocab_size=vocab_size) for i, q in zip(ids, probs)]
 
     def accept(
         self,
@@ -1363,6 +1068,8 @@ class NemoChonkDraftProgram:
         uniforms: Sequence[float],
         cache: Sequence[Any],
         *,
+        law: mx.array,
+        shape: mx.array,
         committed: int,
         should_stop: Callable[[], bool] | None = None,
         ahead: Callable[..., OpenRollout | None] | None = None,
@@ -1370,9 +1077,11 @@ class NemoChonkDraftProgram:
         """Acceptance and the residual or bonus draw behind the check, as a replay.
 
         ``logits`` and the hidden ``rows`` are the check's. Returns
-        ``compiled``'s five results, the GPU seconds of the drafts, and why
+        ``compiled``'s four results, the GPU seconds of the drafts, and why
         MLX ran the acceptance ("" for a live program).
-        ``uniforms`` holds one draw per draft and the last draw. The recurrent
+        ``uniforms`` holds one draw per draft and the last draw, ``law`` and
+        ``shape`` the request's sampler (``kernels/sampler_law.py``): inputs,
+        so one program serves every setting. The recurrent
         layers of ``cache`` are rewound to the kept rows on the way.
 
         ``ahead(resume=...)`` is ``rollout`` for the next round. It starts from
@@ -1380,7 +1089,7 @@ class NemoChonkDraftProgram:
         while the host reads this round, and ``claim`` hands the drafts over.
         """
         rewinds = [entry for entry in cache if getattr(entry, "rewinds_natively", False)]
-        inputs = [logits, *drafts.proposals, mx.array(list(uniforms), dtype=mx.float32)]
+        inputs = [logits, drafts.window, *drafts.proposals[1:], mx.array(list(uniforms), dtype=mx.float32), law, shape]
         for entry in rewinds:
             inputs += [entry.ssm_snapshots, entry.conv_history]
         key = (tuple(logits.shape), str(logits.dtype), len(rewinds))
@@ -1410,8 +1119,8 @@ class NemoChonkDraftProgram:
         if rollout is not None:
             self._ahead = (rollout, (kept, token))
         for i, entry in enumerate(rewinds):
-            entry.rewound = (entry.ssm_snapshots, kept + 1, *outputs[5 + 2 * i : 7 + 2 * i])
-        return tuple(outputs[:5]), drafted_s, declined
+            entry.rewound = (entry.ssm_snapshots, kept + 1, *outputs[4 + 2 * i : 6 + 2 * i])
+        return tuple(outputs[:4]), drafted_s, declined
 
     def claim(self, kept: int, token: int) -> OpenRollout | None:
         """The drafts ``accept`` started, if they began where this round does."""

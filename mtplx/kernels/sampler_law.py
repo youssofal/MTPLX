@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import math
 from functools import lru_cache
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -295,6 +295,7 @@ _ACCEPT = """
     if (sg == 0u) {
         uint n = 0u;
         uint fault = rows[first_row * ROW + 4u];
+        for (uint i = 0u; lane == 0u && i + 1u < max(uint(WIDTH), 2u); ++i) odds[who * (max(uint(WIDTH), 2u) - 1u) + i] = 0.0f;
         for (; n + 1u < WIDTH; ++n) {
             const uint word = uint(block[n + 1u]);
             float q = 0.0f;
@@ -306,6 +307,7 @@ _ACCEPT = """
                 ? law_mass(logits + (first_row + n) * VOCAB, word, rows + (first_row + n) * ROW, mine, told, block, n, VOCAB)
                 : 0.0f;
             const float chance = q > 0.0f ? min(1.0f, p / q) : (p > 0.0f ? 1.0f : 0.0f);
+            if (lane == 0u) odds[who * (WIDTH - 1u) + n] = chance;
             if (!(u_accept[who * (WIDTH - 1u) + n] < chance)) break;
             fault |= rows[(first_row + n + 1u) * ROW + 4u];
         }
@@ -488,7 +490,7 @@ def _kernel(name: str):
         "law": (["logits", "stats", "law", "shape", "ids"], ["rows"], _LAW),
         "propose": (["logits", "stats", "rows", "law", "shape", "ids", "u"], ["token", "near", "chance"], _PROPOSE),
         "accept": (["logits", "stats", "rows", "law", "shape", "ids", "q_ids", "q_probs", "u_accept", "u_sample"],
-                   ["decision", "sound"], _ACCEPT),
+                   ["decision", "sound", "odds"], _ACCEPT),
     }[name]
     return mx.fast.metal_kernel(
         name=f"mtplx_sampler_{name}", input_names=inputs, output_names=outputs, header=_HEADER, source=source)
@@ -554,11 +556,14 @@ def _read(logits: mx.array, law: mx.array, shape: mx.array, ids: mx.array) -> tu
     return stats, found, team
 
 
-def propose(logits: mx.array, law: mx.array, u: mx.array, support: int) -> tuple[mx.array, mx.array, mx.array]:
-    """Draw one draft a row, lazily: ``(word [rows], near [rows, support], chance [rows, support])``.
+def propose(
+    logits: mx.array, law: mx.array, u: mx.array, support: int
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Draw one draft a row, lazily: ``(word [rows], near [rows, support], chance [rows, support], sound [rows])``.
 
     ``law [rows, LAW]`` are ``proposal_row``s for this ``support``. ``near`` and ``chance`` say what the word was
-    drawn from, -1 and 0 where fewer words were kept: what ``accept`` takes as ``q_ids`` and ``q_probs``.
+    drawn from, -1 and 0 where fewer words were kept: what ``accept`` takes as ``q_ids`` and ``q_probs``. ``sound``
+    is false for a row without finite scores: word 0 is proposed there as a certain one.
     """
 
     rows, vocab, support = int(logits.shape[0]), int(logits.shape[1]), int(support)
@@ -574,19 +579,29 @@ def propose(logits: mx.array, law: mx.array, u: mx.array, support: int) -> tuple
         run = mx.cumsum(chance, axis=-1)
         last = mx.maximum(mx.sum(chance > 0, axis=-1) - 1, 0)
         at = mx.minimum(mx.sum(run <= u[:, None] * run[:, -1:], axis=-1), last)[:, None]
-        return mx.take_along_axis(near, at, axis=-1)[:, 0], near, chance
+        sound = _finite(logits)
+        near = mx.where(sound[:, None], near, mx.minimum(mx.arange(support, dtype=mx.int32), 1) * -1)
+        chance = mx.where(sound[:, None], chance, (near == 0).astype(mx.float32))
+        return mx.where(sound, mx.take_along_axis(near, at, axis=-1)[:, 0], 0), near, chance, sound
     blank = mx.zeros((1,), mx.float32)
     stats, found, team = _read(logits, law, blank, ids)
-    return tuple(_kernel("propose")(
+    word, near, chance = _kernel("propose")(
         inputs=[logits, stats, found, law, blank, ids, u], template=[*team, ("SUPPORT", support)],
         grid=(rows * _THREADS, 1, 1), threadgroup=(_THREADS, 1, 1),
-        output_shapes=[(rows,), (rows, support), (rows, support)], output_dtypes=[mx.int32, mx.int32, mx.float32]))
+        output_shapes=[(rows,), (rows, support), (rows, support)], output_dtypes=[mx.int32, mx.int32, mx.float32])
+    return word, near, chance, found[:, 4] == 0
+
+
+def _finite(logits: mx.array) -> mx.array:
+    """Which rows have a best score and no NaN. Forbidden words (-inf) are no fault."""
+
+    return mx.isfinite(mx.max(logits.astype(mx.float32), axis=-1)) & ~mx.any(mx.isnan(logits), axis=-1)
 
 
 def accept(
     logits: mx.array, ids: mx.array, q_ids: mx.array | None, q_probs: mx.array | None,
     law: mx.array, shape: mx.array | None, u_accept: mx.array | None, u_sample: mx.array,
-) -> tuple[mx.array, mx.array]:
+) -> tuple[mx.array, mx.array, mx.array]:
     """Check each stream's drafts and draw the word that follows, lazily.
 
     ``logits [streams * width, vocab]`` are the check's rows, ``ids [streams, width]`` the word each
@@ -594,8 +609,9 @@ def accept(
     drafts were drawn from. ``law [streams, LAW]``; ``shape [streams, 2, vocab]`` says how often each
     word was written plus one (1: only read, 0: neither) and its bias, and is read only where the law
     says so (None: no law here does). ``u_accept [streams, width - 1]`` and ``u_sample [streams, n]``
-    lie in [0, 1). A width of 1 is a plain draw. Returns ``(decision [2, streams], sound [streams])``:
-    how many drafts stand and the word that follows them, and 0 where a row held no finite scores.
+    lie in [0, 1). A width of 1 is a plain draw. Returns ``(decision [2, streams], sound [streams],
+    odds [streams, width - 1])``: how many drafts stand and the word that follows them, 0 where a row
+    held no finite scores, and the chance each draft had, 0 behind the first that fell.
     """
 
     streams, width = int(ids.shape[0]), int(ids.shape[1])
@@ -607,17 +623,36 @@ def accept(
         u_accept = mx.zeros((streams, 1), mx.float32)
     support, finals = int(q_ids.shape[2]), int(u_sample.shape[1])
     q_ids, q_probs = q_ids.astype(mx.int32), q_probs.astype(mx.float32)
-    if not _on_gpu():
+    if not _on_gpu() or support > 8 * _STRETCH:  # the third launch holds every word against every proposed one
         return _accept_plain(logits, ids, q_ids, q_probs, law, shape, u_accept, u_sample)
     shape = mx.zeros((1,), mx.float32) if shape is None else shape
     stats, found, team = _read(logits, law, shape, ids)
-    decision, sound = _kernel("accept")(
+    return tuple(_kernel("accept")(
         inputs=[logits, stats, found, law, shape, ids, q_ids, q_probs, u_accept.astype(mx.float32),
                 u_sample.astype(mx.float32)],
         template=[*team, ("SUPPORT", support), ("FINALS", finals)],
         grid=(streams * _THREADS, 1, 1), threadgroup=(_THREADS, 1, 1),
-        output_shapes=[(2, streams), (streams,)], output_dtypes=[mx.int32, mx.int32])
-    return decision, sound
+        output_shapes=[(2, streams), (streams,), (streams, max(width, 2) - 1)],
+        output_dtypes=[mx.int32, mx.int32, mx.float32]))
+
+
+def draw_word(
+    row: mx.array, law: mx.array, shape: mx.array | None, coin: float, overlay: Mapping[int, float] | None = None
+) -> int:
+    """The word one row of scores gives, at once. ``overlay`` is taken off the scores first."""
+
+    row = row.reshape(1, -1)
+    if overlay:
+        words = mx.array([int(word) for word in overlay], dtype=mx.int32)
+        row = row.astype(mx.float32).at[0, words].add(-mx.array([float(less) for less in overlay.values()]))
+    decision, sound, _ = accept(
+        row, mx.zeros((1, 1), mx.int32), None, None, law, shape, None, mx.array([[coin]], dtype=mx.float32))
+    mx.eval(decision, sound)
+    if not int(sound.item()):
+        from ..sampling import non_finite_logits_error
+
+        raise non_finite_logits_error(np.asarray(row.astype(mx.float32)), "sampler_law.draw_word")
+    return int(decision[1, 0].item())
 
 
 def probabilities(logits: mx.array, ids: mx.array, law: mx.array, shape: mx.array | None) -> mx.array:
@@ -659,14 +694,16 @@ def _accept_plain(logits, ids, q_ids, q_probs, law, shape, u_accept, u_sample):
     streams, width = ids.shape
     vocab = int(logits.shape[1])
     p = probabilities(logits, ids, law, shape).reshape(streams, width, vocab)
-    kept = mx.zeros((streams,), mx.int32)
+    kept, odds = mx.zeros((streams,), mx.int32), mx.zeros((streams, max(width, 2) - 1), mx.float32)
     line = mx.arange(streams)
     if width > 1:
         words = ids[:, 1:]
         mine = mx.take_along_axis(p[:, :-1], words[..., None], axis=-1)[..., 0]
         theirs = mx.sum(mx.where(q_ids == words[..., None], q_probs, 0.0), axis=-1)
         chance = mx.where(theirs > 0, mx.minimum(1.0, mine / mx.maximum(theirs, 1e-30)), (mine > 0).astype(mx.float32))
-        kept = mx.sum(mx.cumprod((u_accept < chance).astype(mx.int32), axis=1), axis=1).astype(mx.int32)
+        stand = mx.cumprod((u_accept < chance).astype(mx.int32), axis=1)
+        kept = mx.sum(stand, axis=1).astype(mx.int32)
+        odds = mx.where(mx.concatenate([mx.ones((streams, 1), mx.int32), stand[:, :-1]], axis=1) > 0, chance, 0.0)
     left = p[line, kept]
     if width > 1:
         at = mx.minimum(kept, width - 2)
@@ -680,9 +717,8 @@ def _accept_plain(logits, ids, q_ids, q_probs, law, shape, u_accept, u_sample):
     column = mx.arange(vocab, dtype=mx.int32)[None, :]
     first = mx.min(mx.where(hit, column, vocab), axis=-1)
     word = mx.where(first < vocab, first, mx.max(mx.where(left > 0, column, 0), axis=-1))
-    sound = mx.all(mx.isfinite(mx.max(logits.astype(mx.float32), axis=-1)).reshape(streams, width)
-                   & ~mx.any(mx.isnan(logits), axis=-1).reshape(streams, width), axis=-1)
-    return mx.stack([kept, word.astype(mx.int32)]), sound.astype(mx.int32)
+    sound = mx.all(_finite(logits).reshape(streams, width), axis=-1)
+    return mx.stack([kept, word.astype(mx.int32)]), sound.astype(mx.int32), odds
 
 
 class Shape:
@@ -724,4 +760,4 @@ class Shape:
         return self.table
 
 
-__all__ = ["LAW", "Shape", "accept", "law_row", "laws", "probabilities", "proposal_row", "propose"]
+__all__ = ["LAW", "Shape", "accept", "draw_word", "law_row", "laws", "probabilities", "proposal_row", "propose"]

@@ -97,7 +97,7 @@ def test_a_row_keeps_the_products_own_words(setting, dtype):
         rows, kept = mx.repeat(row, 2 * some, axis=0), []
         for first in range(0, vocab, some):
             words = mx.arange(first, first + some, dtype=mx.int32)[:, None]
-            decision, sound = sampler_law.accept(
+            decision, sound, _ = sampler_law.accept(
                 rows, mx.concatenate([mx.zeros_like(words), words], axis=1), words[..., None], mx.ones((some, 1, 1)),
                 law, shape, coin, coin)
             assert np.asarray(sound).all()
@@ -142,7 +142,8 @@ def test_a_draft_comes_from_the_words_and_odds_it_names(setting, dtype):
         row = mx.array(_scores(rng, 1, vocab, kind)).astype(getattr(mx, dtype))
         with np.errstate(invalid="ignore"):
             want = distribution_from_logits(np.asarray(row.astype(mx.float32))[0].astype(np.float64), cut)
-        word, near, chance = (np.asarray(a) for a in sampler_law.propose(mx.repeat(row, coins, axis=0), law, u, support))
+        word, near, chance, sound = (np.asarray(a) for a in sampler_law.propose(mx.repeat(row, coins, axis=0), law, u, support))
+        assert sound.all()
         assert (near == near[0]).all() and (chance == chance[0]).all()
         got = np.zeros(vocab)
         named = near[0] >= 0
@@ -175,7 +176,7 @@ def test_the_words_come_with_the_settings_own_odds(setting, copied):
 
     def draft(after):
         coin = mx.array(rng.random(streams).astype(np.float32))
-        return [np.asarray(a) for a in sampler_law.propose(mx.array(guess[after]), named, coin, support)]
+        return [np.asarray(a) for a in sampler_law.propose(mx.array(guess[after]), named, coin, support)[:3]]
 
     firsts, seconds = np.zeros(vocab), np.zeros((vocab, vocab))
     for _ in range(rounds):
@@ -189,11 +190,16 @@ def test_the_words_come_with_the_settings_own_odds(setting, copied):
             q_ids, q = np.stack([near_a, near_b], axis=1), np.stack([chance_a, chance_b], axis=1)
         ids = np.stack([np.full(streams, start), a, b], axis=1)
         scores = table[ids].reshape(streams * 3, vocab)
-        decision, sound = sampler_law.accept(
+        decision, sound, odds = sampler_law.accept(
             mx.array(scores), mx.array(ids), mx.array(q_ids), mx.array(q), law, shape,
             mx.array(rng.random((streams, 2)).astype(np.float32)), mx.array(rng.random((streams, 1)).astype(np.float32)))
         decision = np.asarray(decision).T
         assert np.asarray(sound).all()
+        # The chance a draft had is its odds here over its odds there.
+        p = np.stack([first[a], second[a, b]], axis=1)
+        q_at = np.where(q_ids == ids[:, 1:, None], q, 0).sum(-1)
+        want = np.where([[True, n > 0] for n, _ in decision], np.minimum(1, p / np.maximum(q_at, 1e-30)), 0)
+        assert np.abs(np.asarray(odds) - want).max() < 2e-3
         for i, (n, word) in enumerate(decision):
             written = [*ids[i, 1:1 + n], word]
             firsts[written[0]] += 1
@@ -214,7 +220,7 @@ def test_temperature_0_is_the_first_of_the_best_words():
     scores = mx.concatenate([scores, mx.full((2, 50_000), 1.5, mx.bfloat16)])
     law = mx.repeat(sampler_law.laws([SamplerConfig(temperature=0.0)]), 34, axis=0)
     shape = mx.zeros((34, 2, 50_000))
-    decision, sound = sampler_law.accept(scores, mx.zeros((34, 1), mx.int32), None, None, law, shape, None,
+    decision, sound, _ = sampler_law.accept(scores, mx.zeros((34, 1), mx.int32), None, None, law, shape, None,
                                          mx.array(rng.random((34, 1)).astype(np.float32)))
     assert np.asarray(sound).all()
     assert np.asarray(decision)[1].tolist() == np.asarray(mx.argmax(scores, axis=-1)).tolist()
@@ -228,7 +234,7 @@ def test_a_row_of_one_score_over_the_largest_vocabulary():
                           (SamplerConfig(temperature=1.0, top_p=1.0, top_k=7), 7)):
         law = mx.repeat(sampler_law.laws([sampler]), 8, axis=0)
         coins = (np.arange(8) + 0.5) / 8
-        decision, sound = sampler_law.accept(mx.full((8, vocab), 1.5, mx.bfloat16), mx.zeros((8, 1), mx.int32), None, None,
+        decision, sound, _ = sampler_law.accept(mx.full((8, vocab), 1.5, mx.bfloat16), mx.zeros((8, 1), mx.int32), None, None,
                                              law, None, None, mx.array(coins[:, None].astype(np.float32)))
         words = np.asarray(decision)[1]
         assert np.asarray(sound).all() and (words < kept).all() and len(set(words.tolist())) >= 7
@@ -240,9 +246,13 @@ def test_a_row_that_holds_no_number_says_so():
     for broken in (np.full((1, 300), -np.inf, np.float32), np.where(np.arange(300) == 9, np.nan, 0.0)[None],
                    np.where(np.arange(300) == 9, np.inf, 0.0)[None]):
         scores = mx.array(np.concatenate([good, broken.astype(np.float32)]))
-        _, sound = sampler_law.accept(scores, mx.zeros((2, 1), mx.int32), None, None,
+        _, sound, _ = sampler_law.accept(scores, mx.zeros((2, 1), mx.int32), None, None,
                                       sampler_law.laws([SamplerConfig()] * 2), mx.zeros((2, 2, 300)), None, mx.zeros((2, 1)))
         assert np.asarray(sound).tolist() == [1, 0]
+        law = mx.array([sampler_law.proposal_row(SamplerConfig(), 4)] * 2)
+        word, near, chance, sound = (np.asarray(a) for a in sampler_law.propose(scores, law, mx.array([0.9, 0.9]), 4))
+        assert sound.tolist() == [True, False] and word[1] == 0
+        assert near[1].tolist() == [0, -1, -1, -1] and chance[1].tolist() == [1, 0, 0, 0]
 
 
 @pytest.mark.parametrize("setting", list(SETTINGS))

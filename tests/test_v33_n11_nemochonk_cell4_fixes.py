@@ -562,7 +562,7 @@ def test_the_round_s_draw_matches_the_verify_reference_across_draft_widths() -> 
                 u_acc = mx.array(rng.uniform(0.0, 1.0, size=(drafts,)), dtype=mx.float32)
             u_res = mx.array([float(rng.uniform(0.0, 1.0))], dtype=mx.float32)
 
-            dec_mx, sound = sampler_law.accept(
+            dec_mx, sound, _ = sampler_law.accept(
                 logits_mx,
                 mx.concatenate([mx.zeros((1,), dtype=mx.int32), draft_ids])[None],
                 *((q_ids[None], q_probs[None]) if drafts else (None, None)),
@@ -2040,6 +2040,7 @@ def test_r2_p0_lookup_ccopy_compiled_bank_zero_dense_copy_and_finite_guard(
         def __init__(self, rt) -> None:
             self.rt = rt
             self.max_verify_len = 4
+            self.dense_capacity_step = 0
             self.primary_width = 4
             self.calls = 0
             self.widths: list[int] = []

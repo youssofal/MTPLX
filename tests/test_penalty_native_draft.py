@@ -650,7 +650,7 @@ def test_dflash2_top_k_zero_penalized_support_parity_bf16_and_fp16(monkeypatch) 
                 )
                 assert np.allclose(serial_steered.to_dense(), want_steered, atol=1e-12, rtol=0.0)
                 steered_seen = {
-                    bd_serve._draw_word(row, law, shape, np.random.default_rng(seed), overlay) for seed in range(120)
+                    sampler_law.draw_word(row, law, shape, np.random.default_rng(seed).random(), overlay) for seed in range(120)
                 }
                 if expected_p0 == 1.0:
                     assert steered_seen == {0}

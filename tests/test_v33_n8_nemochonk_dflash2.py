@@ -476,7 +476,7 @@ def test_block_draft_target_adapter_nemochonk_verify_partial_rollback_and_next_t
 def test_native_min_p_0005_preserved_across_sampling_and_block_draft() -> None:
     """Verify min_p=0.005 filters logits [0, -6] -> [1.0, 0.0] end-to-end."""
     from mtplx.block_draft.chain import Sampler, target_rows
-    from mtplx.block_draft.serve_loop import _accept_rows, _draw_word, _to_sampler
+    from mtplx.block_draft.serve_loop import _accept_rows, _to_sampler
     from mtplx.kernels import sampler_law
     from mtplx.sampling import SamplerConfig, distribution_from_logits
 
@@ -502,7 +502,7 @@ def test_native_min_p_0005_preserved_across_sampling_and_block_draft() -> None:
     law, shape = sampler_law.laws([cfg]), sampler_law.Shape(cfg, [], 2).told([])
     rng = np.random.default_rng(2026)
     for _ in range(200):
-        assert _draw_word(logits_mx[0], law, shape, rng) == 0
+        assert sampler_law.draw_word(logits_mx[0], law, shape, rng.random()) == 0
         outcome = _accept_rows([0, 1], mx.array([[0, 1]]), mx.array([[0.5, 0.5]]),
                                mx.array([[0.0, -6.0], [0.0, -6.0]]), law, shape, rng)
         assert (outcome.accepted, outcome.next_token) == (0, 0)
@@ -527,7 +527,7 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
     # 1. On-device min_p=0.005 filtering for [0.0, -6.0] -> [1.0, 0.0] with zero host fallback.
     nano_sampler = Sampler(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
     logits_mx = mx.array([[0.0, -6.0], [0.0, -6.0]], dtype=mx.float32)
-    decision, sound = sampler_law.accept(
+    decision, sound, _ = sampler_law.accept(
         logits_mx, mx.array([[0, 1]]), mx.array([[[0, 1]]]), mx.array([[[0.5, 0.5]]]),
         sampler_law.laws([nano_sampler]), mx.zeros((1, 2, 2)), mx.array([[0.0]]), mx.array([[0.5]]),
     )

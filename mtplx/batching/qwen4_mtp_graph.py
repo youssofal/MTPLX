@@ -1053,7 +1053,7 @@ class RoundGraph:
                 else:
                     head, words = self.short_head
                     logits = _quantized_linear_call(head, mixed)
-                token, near, chance = sampler_law.propose(
+                token, near, chance, _ = sampler_law.propose(
                     logits[:, 0, :], mine.draft_law, mine.draft[i], penalties.SUPPORT)
                 ids.append(token if words is None else words[token])
                 supports.extend((near if words is None else words[near], chance))

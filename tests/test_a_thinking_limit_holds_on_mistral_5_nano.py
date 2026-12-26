@@ -65,7 +65,7 @@ def test_the_thinking_ends_at_the_limit_and_the_answer_goes_on(sampled, monkeypa
             )
             with nemochonk_reference_mode():
                 return generation.generate_mtpk(
-                    rt, [3, 9, 1, 5], max_tokens=60, sampler=sampler, draft_sampler=sampler, speculative_depth=2, seed=5,
+                    rt, [3, 9, 1, 5], max_tokens=60, sampler=sampler, draft_sampler=sampler, speculative_depth=2, seed=7,
                     stop_token_ids=set(), verify_strategy="capture_commit", mtp_cache_policy="persistent",
                     mtp_history_policy="committed", mtp_hidden_variant="post_norm", thinking_guard=guard,
                 )
