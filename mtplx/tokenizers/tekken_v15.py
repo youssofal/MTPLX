@@ -514,11 +514,15 @@ class TekkenV15Tokenizer:
                             continue
                         fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
                         name = str(fn.get("name") or "")
-                        raw_args = fn.get("arguments", "{}")
-                        if isinstance(raw_args, Mapping):
-                            args_str = json.dumps(dict(raw_args), ensure_ascii=False)
-                        else:
-                            args_str = str(raw_args if raw_args is not None else "{}")
+                        # As the publisher spells a call, and so as the model wrote it: {"k": "v"}. The
+                        # API hands it out as {"k":"v"}; written back like that, no answer with a call
+                        # was what the model had generated, and every one was read again.
+                        args = fn.get("arguments") or {}
+                        try:
+                            args_str = json.dumps(json.loads(args) if isinstance(args, str) else args, ensure_ascii=False)
+                            args_str.encode()
+                        except ValueError:  # no JSON, or half an emoji in it
+                            args_str = str(args)
                         # Publisher v15 omits [CALL_ID] from the token stream (metadata only).
                         pieces.append(self.special_token_id("[TOOL_CALLS]"))
                         pieces.append(name)

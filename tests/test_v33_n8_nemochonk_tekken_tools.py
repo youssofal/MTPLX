@@ -254,6 +254,26 @@ def test_tekken_v15_encode_chat_protocol_and_sampling_defaults() -> None:
     assert enc_no_think.token_ids[-1] == 4
 
 
+def test_a_call_stands_in_the_prompt_as_the_model_wrote_it() -> None:
+    """mistral-common spells the arguments with ``json.dumps`` as it is, ``{"q": "cat"}``, and so does the model. The API
+    hands them out as ``{"q":"cat"}``: written back like that, every answer with a call was read again."""
+    from mtplx.server.openai import _extract_mistral_tool_calls_from_text
+
+    tok = _sample_tokenizer()
+
+    def prompt(calls) -> str:
+        messages = [{"role": "user", "content": "Look."}, {"role": "assistant", "content": "", "tool_calls": calls}]
+        return tok.decode(tok.encode_chat(messages).token_ids)
+
+    wrote = '[TOOL_CALLS]lookup[ARGS]{"q": "cat", "n": 2, "tags": ["a", "b"], "where": {"é": null}}[TOOL_CALLS]stop[ARGS]{}'
+    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}} for name in ("lookup", "stop")]
+    calls = _extract_mistral_tool_calls_from_text(wrote, tools).tool_calls
+    assert calls[0]["function"]["arguments"] == '{"q":"cat","n":2,"tags":["a","b"],"where":{"é":null}}'
+    assert prompt(calls).endswith(wrote + "</s>")
+    for given, written in (({"q": "cat"}, '{"q": "cat"}'), (None, "{}"), ("", "{}"), ("not json", "not json"), ('{"q":"\\ud83d"}', '{"q":"\\ud83d"}')):
+        assert prompt([{"function": {"name": "lookup", "arguments": given}}]).endswith(f"[ARGS]{written}</s>")
+
+
 def test_mistral_reasoning_batch_and_streaming_codecs() -> None:
     assert "mistral_think" in MISTRAL_REASONING_PARSERS
     assert "mistral" in MISTRAL_REASONING_PARSERS
