@@ -183,6 +183,24 @@ def test_a_chat_the_disk_has_no_room_for_is_tried_once(ssd, monkeypatch):
     assert agents.bank._next_to_save(set()) is None
 
 
+def test_a_prompt_that_had_to_leave_its_groups_pages_is_copied_by_the_models_thread_too(ssd, monkeypatch):
+    """Its layers are ordinary caches by then. The writer copied their rows itself, piece by piece, beside the rounds."""
+
+    agents = ssd()
+    _, by_length, *pools = _third_turn(agents, agents.turns(2))
+    running = agents.restore(max(by_length.values(), key=len) + [9], mode="reference")  # it has the answer's rows
+    for pool in pools:
+        pool._make_room(pool.free_pages + 1)  # and the group needs the pages of the prompt
+    prompt = next(entry for entry in reversed(agents.held()) if not entry.live_ref_only)
+    assert running.restore_mode == "reference_lease" and type(prompt.cache_snapshot.states[0]) is q4.QSACache
+    asked, ask = set(), mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *a, **k: (asked.add(threading.current_thread()), ask(*a, **k))[1])
+    _waited(agents)
+    _rounds(agents, until=lambda: prompt.cold_encode_completed_at is not None)
+    assert asked == {threading.main_thread()}
+    _comes_back_from_the_ssd(ssd, by_length[prompt.prefix_len])
+
+
 @pytest.mark.parametrize("the_disk", ["takes them", "is full at the third"])
 def test_the_pieces_of_a_chat_are_written_side_by_side(ssd, monkeypatch, the_disk):
     """A long chat is thousands of small files. One after the other, a chat of 88,000 tokens needed twelve seconds, and a

@@ -49,8 +49,8 @@ def in_host_memory(tree: Any) -> Any:
             bits = mx.view(node, _BITS[node.dtype.size])
             copies.append(HostTensor(str(node.dtype).removeprefix("mlx.core."), bits + mx.zeros((), bits.dtype)))
             return copies[-1]
-        if callable(getattr(type(node), "copy_out", None)):  # rows in a group's pages
-            return copy(node.copy_out().state)
+        if hasattr(type(node), "state_for_writing"):  # a layer in its group's pages, or one that had to leave them
+            return copy((node.copy_out() if hasattr(node, "copy_out") else node).state)
         if isinstance(node, dict):
             return {key: copy(item) for key, item in node.items()}
         if isinstance(node, (list, tuple)):
