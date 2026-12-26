@@ -815,7 +815,7 @@ class LeaseReturn:
         self.runtime = runtime
         self.cache = cache
         self.mtp_history_cache = mtp_history_cache
-        self.token_ids = tuple(int(token) for token in token_ids)
+        self.token_ids = token_ids
         self.source = source
         self.boundaries = list(boundaries or ())
         self.kv_offset = _cache_kv_offset(cache)

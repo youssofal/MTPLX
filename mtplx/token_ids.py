@@ -13,10 +13,8 @@ class TokenTuple(tuple):
     Equal to, hashing as, and iterating like the plain tuple. It exists so
     that code receiving a request's prompt ids can tell "already converted"
     in O(1) instead of re-running ``tuple(int(t) for t in ids)`` over
-    80K+ tokens at every layer.
+    80K+ tokens at every layer. It keeps its ``token_array`` once made.
     """
-
-    __slots__ = ()
 
 
 class TokenList(list):
@@ -44,23 +42,46 @@ def as_token_list(token_ids: Iterable[int]) -> TokenList:
     return TokenList(map(int, token_ids))
 
 
+def token_array(token_ids: Any) -> array:
+    """Token ids as one ``array("q")``, to scan, hash and compare in C. Not to
+    be written to: a ``TokenTuple`` makes it once and keeps it. A turn reads
+    the same 200K ids a dozen times over, and turning them into numbers took
+    longer each time (3 to 7 ms) than what was then done with them. An id
+    outside int64 raises OverflowError.
+
+    ``array`` reads a plain list 4.4 times faster than a tuple subclass
+    (1.9 against 6.9 ms at 150K tokens, the list's copy included), and most
+    callers hold a ``TokenTuple``."""
+
+    kept = kept_token_array(token_ids)
+    if kept is not None:
+        return kept
+    ids = token_ids if type(token_ids) in (list, tuple, array) else list(token_ids)
+    try:
+        numbers = array("q", ids)
+    except TypeError:
+        numbers = array("q", [int(token) for token in ids])
+    if type(token_ids) is TokenTuple:
+        token_ids._array = numbers
+    return numbers
+
+
+def kept_token_array(token_ids: Any) -> array | None:
+    """The ``token_array`` of a ``TokenTuple`` that has made it, else None."""
+
+    return getattr(token_ids, "_array", None) if type(token_ids) is TokenTuple else None
+
+
 def token_id_bytes(token_ids: Any) -> bytes:
     """Token ids as the bytes MTPLX hashes them in (the session's boundary
     hashes, the bank's and the SSD tier's token and block hashes): each id
     as 8 little-endian signed bytes, ``int(id).to_bytes(8, "little",
     signed=True)``, built in C. A per-token Python loop of ``to_bytes`` and
     ``update`` cost 16 ms at 156K tokens and ran several times per turn. An
-    id outside int64 raises OverflowError, as ``to_bytes`` did.
+    id outside int64 raises OverflowError, as ``to_bytes`` did."""
 
-    ``array`` reads a plain list 4.4 times faster than a tuple subclass
-    (1.9 against 6.9 ms at 150K tokens, the list's copy included), and most
-    callers hold a ``TokenTuple``."""
-
-    ids = token_ids if type(token_ids) in (list, tuple, array) else list(token_ids)
-    try:
-        data = array("q", ids)
-    except TypeError:
-        data = array("q", [int(token) for token in ids])
+    numbers = token_array(token_ids)
     if sys.byteorder != "little":
-        data.byteswap()
-    return data.tobytes()
+        numbers = array("q", numbers)
+        numbers.byteswap()
+    return numbers.tobytes()

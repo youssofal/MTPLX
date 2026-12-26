@@ -9,6 +9,8 @@ from __future__ import annotations
 from array import array
 from collections.abc import Sequence
 
+from .token_ids import TokenTuple, kept_token_array, token_array
+
 try:
     import numpy as _np
 except ImportError:  # pragma: no cover - stdlib-only environments
@@ -107,6 +109,14 @@ def common_run_len(
         return 0
     if isinstance(left, array) and isinstance(right, array) and left.typecode == right.typecode:
         return _common_array_run_len(left, left_start, right, right_start, limit)
+    if type(left) is type(right) is TokenTuple and (
+        kept_token_array(left) is not None or kept_token_array(right) is not None
+    ):
+        # A turn's prompt against a stored conversation: the prompt's array is
+        # made here at the latest, and read by every step after this one.
+        return _common_array_run_len(
+            token_array(left), left_start, token_array(right), right_start, limit
+        )
     if type(left) is type(right) and isinstance(left, (list, tuple)):
         return _common_same_seq_run_len(left, left_start, right, right_start, limit)
     if left[left_start] != right[right_start]:

@@ -199,7 +199,7 @@ from .session_bank import (
     _has_valid_boundary_logits,
     shared_prefix_len,
 )
-from .token_ids import as_token_tuple
+from .token_ids import TokenTuple, as_token_tuple
 from .runtime_options import (
     block_prefix_restore_enabled,
     env_bool,
@@ -12401,7 +12401,7 @@ def restore_or_prefill_prompt_state(
                     bank_fields = dict(bank_fields, keep_live_ref=False)
                 entry = session_bank.put(
                     runtime=rt,
-                    token_ids=list(bank_key_ids if bank_key_ids is not None else prompt_ids),
+                    token_ids=bank_key_ids if bank_key_ids is not None else prompt_tuple,
                     cache=cache_to_bank,
                     logits=state.logits,
                     hidden=state.hidden,
@@ -12464,8 +12464,8 @@ def restore_or_prefill_prompt_state(
                 keep_checkpoints=keep_checkpoints,
                 restore_point=int(state.cached_tokens) if state.cached_tokens else None,
                 stable_prefix_len=stable_prefix_len,
-                system_end=_system_prompt_end(rt, prompt_ids),
-                turn_start=_user_turn_start(rt, prompt_ids),
+                system_end=_system_prompt_end(rt, prompt_tuple),
+                turn_start=_user_turn_start(rt, prompt_tuple),
             )
             state.checkpoint_coverage = checkpoint_coverage(
                 state.gdn_boundaries,
@@ -13008,12 +13008,12 @@ def restore_or_prefill_prompt_state(
                         prompt_len=len(prompt_ids),
                         restore_point=restored.entry.prefix_len,
                         stable_prefix_len=_next_prompt_leaves_at(
-                            rt, prompt_ids, stable_prefix_len
+                            rt, prompt_tuple, stable_prefix_len
                         ),
                         image_spans=checkpoint_image_spans,
                         cuts_forwards=vision_splice is None,
-                        system_end=_system_prompt_end(rt, prompt_ids),
-                        turn_start=_user_turn_start(rt, prompt_ids),
+                        system_end=_system_prompt_end(rt, prompt_tuple),
+                        turn_start=_user_turn_start(rt, prompt_tuple),
                     )
                     if keep_checkpoints
                     else None
@@ -13154,7 +13154,7 @@ def restore_or_prefill_prompt_state(
         if session_bank is not None and not _skip_redundant_final_near:
             near_prompt_state = _restore_near_prefix_prompt_state(
                 rt,
-                prompt_ids,
+                prompt_tuple,
                 base_hidden_variant=base_hidden_variant,
                 mtp_hidden_variant=mtp_hidden_variant,
                 mtp_history_policy=mtp_history_policy,
@@ -13208,11 +13208,11 @@ def restore_or_prefill_prompt_state(
             [],
             session_bank=session_bank,
             prompt_len=len(prompt_ids),
-            stable_prefix_len=_next_prompt_leaves_at(rt, prompt_ids, stable_prefix_len),
+            stable_prefix_len=_next_prompt_leaves_at(rt, prompt_tuple, stable_prefix_len),
             image_spans=checkpoint_image_spans,
             cuts_forwards=vision_splice is None,
-            system_end=_system_prompt_end(rt, prompt_ids),
-            turn_start=_user_turn_start(rt, prompt_ids),
+            system_end=_system_prompt_end(rt, prompt_tuple),
+            turn_start=_user_turn_start(rt, prompt_tuple),
         )
         if keep_checkpoints
         else None
@@ -17151,7 +17151,7 @@ def _commit_ar_prompt_state(
             }
         snapshot_done = time.perf_counter()
         put_timing: dict[str, object] = {}
-        bank_ids = list(prompt_ids)
+        bank_ids = prompt_state.token_prefix
         if vision_splice is not None:
             from .vision.splice import vision_bank_key_ids
 
@@ -17218,7 +17218,7 @@ def _commit_mtpk_prompt_prefix(
     rt: MTPLXRuntime,
     *,
     prompt_ids: list[int],
-    bank_commit_ids: list[int],
+    bank_commit_ids: Sequence[int],
     prompt_state: PromptState,
     session_bank: SessionBank,
     base_hidden_variant: str | None,
@@ -17313,7 +17313,7 @@ def _commit_mtpk_prompt_prefix(
                 prompt_bank_fields = dict(prompt_bank_fields, keep_live_ref=False)
             entry = session_bank.put(
                 runtime=rt,
-                token_ids=list(bank_commit_ids),
+                token_ids=bank_commit_ids,
                 cache=cache_to_bank,
                 logits=prompt_state.logits,
                 hidden=prompt_state.hidden,
@@ -18855,16 +18855,18 @@ def _maybe_generate_block_draft(
         else "cycle"
     )
 
-    bank_key_ids: list[int] | None = list(prompt_ids)
-    bank_match_ids: tuple[int, ...] | None = None
+    # The prompt as the bank knows it, one object for every step of this turn.
+    bank_key_ids: TokenTuple | None
     if vision_splice is not None and (
         session_bank is not None or live_handover is not None or capture_final_state
     ):
         from .vision.splice import inside_image, vision_bank_key_ids
 
-        bank_key_ids = vision_bank_key_ids(prompt_ids, vision_splice)
+        _keyed_ids = vision_bank_key_ids(prompt_ids, vision_splice)
+        bank_key_ids = None if _keyed_ids is None else as_token_tuple(_keyed_ids)
     else:
         inside_image = None  # type: ignore[assignment]
+        bank_key_ids = as_token_tuple(prompt_ids)
 
     prefill_started_s = time.perf_counter()
     _bd_prefill_terminal_emitted = False
@@ -18941,7 +18943,6 @@ def _maybe_generate_block_draft(
         and len(prompt_ids) > 0
     ):
         restore_started = time.perf_counter()
-        bank_match_ids = as_token_tuple(bank_key_ids)
         restore_cache_factory = _session_restore_cache_factory(rt)
         policies_to_try = [effective_history_policy]
         if "cycle" not in policies_to_try:
@@ -19022,7 +19023,7 @@ def _maybe_generate_block_draft(
         _bd_rejected_ssd_entry_ids: set[str] = set()
         _bd_exact_sel = select_exact_prefix_source(
             rt,
-            bank_match_ids,
+            bank_key_ids,
             session_bank=session_bank,
             base_hidden_variant=base_hidden_variant,
             template_hash=session_template_hash,
@@ -19077,7 +19078,7 @@ def _maybe_generate_block_draft(
                     _prev_bd_rej_ids = len(_bd_rejected_ssd_entry_ids)
                     cand = restore_exact_cold_prefix(
                         rt,
-                        bank_match_ids,
+                        bank_key_ids,
                         session_bank=session_bank,
                         session_id=session_id,
                         hidden_variant=base_hidden_variant,
@@ -19191,7 +19192,7 @@ def _maybe_generate_block_draft(
                     try:
                         cand = session_bank.restore(
                             rt,
-                            bank_match_ids,
+                            bank_key_ids,
                             mode=session_restore_mode,
                             session_id=session_id,
                             hidden_variant=base_hidden_variant,
@@ -19208,7 +19209,7 @@ def _maybe_generate_block_draft(
                         if _validate_exact_restored_candidate(
                             cand,
                             rt,
-                            bank_match_ids,
+                            bank_key_ids,
                             session_bank=session_bank,
                             hidden_variant=base_hidden_variant,
                             template_hash=session_template_hash,
@@ -19277,7 +19278,7 @@ def _maybe_generate_block_draft(
                 )
                 ring_store = _get_block_draft_ring_cache(rt)
                 ring_key = (
-                    (cand_len, hash(bank_match_ids[:cand_len]))
+                    (cand_len, hash(bank_key_ids[:cand_len]))
                     if cand_len > 0
                     else None
                 )
@@ -19514,7 +19515,7 @@ def _maybe_generate_block_draft(
         want_prompt_storage or (has_unrestored_prompt and capture_final_state)
     )
     _bd_system_end = (
-        _system_prompt_end(rt, prompt_ids)
+        _system_prompt_end(rt, bank_key_ids)
         if want_prompt_prefill_hook and vision_splice is None
         else None
     )
@@ -19533,12 +19534,12 @@ def _maybe_generate_block_draft(
             prompt_len=len(prompt_ids),
             restore_point=restored_length if restored_length > 0 else None,
             stable_prefix_len=(
-                _next_prompt_leaves_at(rt, prompt_ids, stable_prefix_len)
+                _next_prompt_leaves_at(rt, bank_key_ids, stable_prefix_len)
                 if vision_splice is None
                 else None
             ),
             system_end=_bd_system_end,
-            turn_start=_user_turn_start(rt, prompt_ids) if vision_splice is None else None,
+            turn_start=_user_turn_start(rt, bank_key_ids) if vision_splice is None else None,
             image_spans=_bd_image_spans,
             cuts_forwards=vision_splice is None,
         )
@@ -19696,7 +19697,7 @@ def _maybe_generate_block_draft(
                         bank_fields = dict(bank_fields, keep_live_ref=False)
                     put_entry = session_bank.put(
                         runtime=rt,
-                        token_ids=list(bank_key_ids),
+                        token_ids=bank_key_ids,
                         cache=bank_prompt_cache,
                         logits=prompt_last_logits.reshape(1, -1),
                         hidden=None,
@@ -19906,11 +19907,7 @@ def _maybe_generate_block_draft(
             from .qwen4_reply_fold import fold_cache_reply_boundary
 
             _bd_generated_ids = tuple(int(t) for t in bd.tokens)
-            _bd_prompt_tuple = (
-                bank_match_ids
-                if bank_match_ids is not None
-                else (tuple(bank_key_ids) if bank_key_ids is not None else None)
-            )
+            _bd_prompt_tuple = bank_key_ids
             _bd_full_content_ids = (
                 (_bd_prompt_tuple + _bd_generated_ids)
                 if _bd_prompt_tuple is not None
@@ -22830,7 +22827,7 @@ def generate_mtpk(
     pre_first_token_setup_started = time.perf_counter()
     pre_first_token_setup_s = 0.0
     prompt_prefix_bank_commit: dict[str, object] = {}
-    bank_commit_ids = prompt_ids
+    bank_commit_ids: Sequence[int] = prompt_state.token_prefix
     if vision_splice is not None and session_bank is not None:
         # Same content-keyed view restore_or_prefill_prompt_state used; a
         # None here is impossible past its guard.

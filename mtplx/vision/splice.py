@@ -18,6 +18,8 @@ from typing import Any, Sequence
 import mlx.core as mx
 import numpy as np
 
+from mtplx.token_ids import token_array
+
 
 @dataclass
 class VisionSplice:
@@ -234,7 +236,9 @@ def _as_int64(token_ids: Sequence[int]) -> np.ndarray:
     """Token ids as one int64 array: every model id and every surrogate
     (below 2**63) fits, so a comparison on it is the comparison on the ids."""
 
-    return np.asarray(token_ids, dtype=np.int64)
+    if isinstance(token_ids, np.ndarray):
+        return token_ids.astype(np.int64, copy=False)
+    return np.frombuffer(token_array(token_ids), dtype=np.int64)
 
 
 def vision_image_spans(

@@ -12,6 +12,7 @@ tool result, and the next turn resumed at 18,176: 4,051 tokens read again.
 
 from __future__ import annotations
 
+import random
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,7 @@ import pytest
 from mtplx import checkpoint_anchors as anchors
 from mtplx.checkpoint_anchors import AnchorPlan, retain_checkpoints, user_turn_start
 from mtplx.generation import _inherited_gdn_boundaries
+from mtplx.token_ids import as_token_tuple
 
 START, END, NL, TOOL, TOOL_END, THINK = 900, 901, 10, 902, 903, 904
 USER, ASSISTANT, SYSTEM = 20, 21, 22
@@ -71,6 +73,30 @@ def test_no_markers_no_user_turn_or_no_answer_yet_gives_none() -> None:
     assert user_turn_start(_message(SYSTEM, [1, 1])) is None
     assert user_turn_start(_message(SYSTEM, [1]) + _message(USER, [2])) is None
     assert user_turn_start([]) is None
+
+
+def _turn_by_turn(tokens: list[int]) -> int | None:
+    """The rule read one turn at a time, from the end."""
+
+    starts = [index for index, token in enumerate(tokens) if token == START]
+    for number in range(len(starts) - 1, -1, -1):
+        role = tokens[starts[number] + 1 : starts[number] + 4]
+        if len(role) < 3 or role[:2] != [USER, NL] or role[2] == TOOL:
+            continue
+        if number + 1 == len(starts):
+            return None
+        answer = starts[number + 1]
+        return answer + 3 if tokens[answer + 1 : answer + 3] == [ASSISTANT, NL] else None
+    return None
+
+
+def test_the_turn_start_is_the_one_a_turn_by_turn_reading_finds() -> None:
+    rng = random.Random(20261226)
+    kinds = [[USER, NL, 1], [USER, NL, TOOL], [ASSISTANT, NL], [SYSTEM, NL], [USER], [USER, NL], [NL]]
+    for _ in range(500):
+        tokens = [token for _ in range(rng.randrange(8)) for token in (START, *rng.choice(kinds), *[2] * rng.randrange(3))]
+        for held in (tokens, as_token_tuple(tokens)):
+            assert user_turn_start(held) == _turn_by_turn(tokens), tokens
 
 
 def _founder_records():

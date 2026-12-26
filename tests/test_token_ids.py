@@ -5,7 +5,10 @@ from __future__ import annotations
 import pytest
 
 from mtplx.engine_session import EngineSession, EngineSessionManager, token_hash_short
-from mtplx.token_ids import TokenList, TokenTuple, as_token_list, as_token_tuple, token_id_bytes
+from mtplx.token_ids import (
+    TokenList, TokenTuple, as_token_list, as_token_tuple, kept_token_array, token_array, token_id_bytes,
+)
+from mtplx.token_prefix import common_prefix_len
 
 
 def test_token_tuple_fast_path():
@@ -69,3 +72,26 @@ def test_only_an_encoders_own_list_is_copied_unconverted():
     for derived in (marked + [np.int64(4)], marked[:2], [*marked, np.int64(4)], list(marked)):
         assert type(derived) is list
         assert all(type(t) is int for t in as_token_tuple(derived))
+
+
+def test_a_token_tuple_becomes_numbers_once():
+    ids = as_token_tuple([0, 151_643, -1, 2**62])
+    assert kept_token_array(ids) is None
+    numbers = token_array(ids)
+    assert numbers.typecode == "q" and numbers.tolist() == list(ids)
+    assert token_array(ids) is numbers and kept_token_array(ids) is numbers
+    # The tuple is still the plain tuple to everybody else.
+    assert ids == tuple(ids) and hash(ids) == hash(tuple(ids)) and type(ids[1:]) is tuple
+    # A list may change, so it keeps none.
+    held = TokenList([1, 2])
+    assert token_array(held).tolist() == [1, 2] and kept_token_array(held) is None
+
+
+def test_a_prompt_matches_a_stored_conversation_the_same_in_numbers():
+    stored = list(range(9_000))
+    for prompt in (stored + [1, 2], stored[:5_000] + [-7] + stored[5_001:], [3], stored[:4_000], [], [9] + stored):
+        expected = common_prefix_len(prompt, stored)
+        entry, asked = as_token_tuple(stored), as_token_tuple(prompt)
+        assert common_prefix_len(asked, entry) == expected
+        token_array(entry)
+        assert common_prefix_len(asked, entry) == common_prefix_len(entry, asked) == expected

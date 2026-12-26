@@ -61,6 +61,8 @@ import os
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Sequence
 
+from .token_ids import token_array
+
 #: Cell width of the absolute grid, in tokens.
 GRID_TOKENS = 8192
 #: A system segment shorter than this gets no checkpoint of its own.
@@ -328,30 +330,24 @@ def user_turn_start(tokens: Sequence[int] | None, *, limit: int | None = None) -
     end = len(tokens) if limit is None else max(0, min(len(tokens), int(limit)))
     if end <= 0:
         return None
-    try:
-        ids = np.asarray(tokens[:end], dtype=np.int64)
-    except (TypeError, ValueError):
-        ids = np.fromiter((int(token) for token in tokens[:end]), dtype=np.int64, count=end)
-    if ids.ndim != 1:
-        return None
+    ids = np.frombuffer(token_array(tokens), dtype=np.int64, count=end)
     starts = np.flatnonzero(ids == start_id)
-    user = np.asarray(user_ids, dtype=np.int64)
-    assistant = np.asarray(assistant_ids, dtype=np.int64)
-    for index in range(len(starts) - 1, -1, -1):
-        start = int(starts[index])
-        role_end = start + 1 + len(user)
-        if role_end >= end or not np.array_equal(ids[start + 1 : role_end], user):
-            continue
-        if int(ids[role_end]) == tool_id:
-            continue
-        if index + 1 >= len(starts):
-            return None
-        answer = int(starts[index + 1])
-        answer_end = answer + 1 + len(assistant)
-        if answer_end > end or not np.array_equal(ids[answer + 1 : answer_end], assistant):
-            return None
-        return answer_end
-    return None
+    # The turns with a user's role and a first token after it, all at once: an
+    # agent's tool loop is hundreds of them long.
+    turns = starts[starts + 1 + len(user_ids) < end]
+    for offset, token in enumerate(user_ids, 1):
+        turns = turns[ids[turns + offset] == token]
+    turns = turns[ids[turns + 1 + len(user_ids)] != tool_id]
+    if not len(turns):
+        return None
+    after = int(np.searchsorted(starts, turns[-1])) + 1
+    if after >= len(starts):
+        return None
+    answer = int(starts[after])
+    answer_end = answer + 1 + len(assistant_ids)
+    if answer_end > end or ids[answer + 1 : answer_end].tolist() != list(assistant_ids):
+        return None
+    return answer_end
 
 
 def next_prompt_leaves_at(tokens: Sequence[int] | None) -> int | None:

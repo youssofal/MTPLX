@@ -24,7 +24,7 @@ import mlx.core as mx
 import pytest
 
 import mtplx.block_draft as block_draft
-from mtplx import checkpoint_anchors, generation
+from mtplx import checkpoint_anchors, generation, token_ids
 from mtplx.block_draft.runtime import FastBlockDrafterRuntime
 from mtplx.block_draft.serve_loop import TargetHead
 from mtplx.checkpoint_anchors import AnchorPlan, next_prompt_leaves_at, retain_checkpoints
@@ -241,7 +241,7 @@ class _Chat:
         self.runtime, self.lane = runtime, lane
         self.bank = SessionBank(max_entries=32, max_bytes=1 << 28, per_session_max_bytes=1 << 28)
 
-    def ask(self, prompt, *, session, marked=None, out=4, bank=True):
+    def ask(self, prompt, *, session, marked=None, out=4, bank=True, save=True):
         """The answer's tokens and how much of the prompt was read for them."""
 
         shared = dict(
@@ -266,7 +266,7 @@ class _Chat:
             result = generation.generate_ar(
                 self.runtime, list(prompt), trace_metadata={"stable_prefix_len": marked}, **shared
             )
-        if bank:
+        if bank and save:
             tokens = [*prompt, *result.tokens]
             values = openai._generation_final_bank_values(
                 SimpleNamespace(runtime=self.runtime), result.final_state,
@@ -307,3 +307,24 @@ def test_a_side_question_reads_only_its_own_message(chat):
         assert answer_aside == chat.ask(side, session=None, bank=False)[0]
         result = [END, NEWLINE, START, USER, NEWLINE, TOOL, *_words(30, 30 + number), END, NEWLINE]
         history, added = prompt + answer + result, len(result)
+
+
+def test_a_warm_turn_turns_its_prompt_into_numbers_once(chat, monkeypatch):
+    """The turn's scans, hashes and comparisons all read one array of the
+    prompt. Each used to make its own: 70 ms before the first word at 200,000
+    tokens, although only a hundred of them were new."""
+
+    history = _message(SYSTEM, _words(80, 5)) + _message(USER, _words(60, 6)) + OPEN_ANSWER
+    answer, _ = chat.ask(history, session="main")
+    prompt = history + answer + [END, NEWLINE] + _message(USER, _words(20, 7)) + OPEN_ANSWER
+    whole = []
+    real = token_ids.array
+
+    def counting(typecode, values=()):
+        if hasattr(values, "__len__") and len(values) >= len(prompt):
+            whole.append(len(values))
+        return real(typecode, values)
+
+    monkeypatch.setattr(token_ids, "array", counting)
+    chat.ask(prompt, session="main", save=False)
+    assert whole == [len(prompt)]
