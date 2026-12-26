@@ -3666,6 +3666,10 @@ class V3ContinuousScheduler:
                         terminals.append(slot)
                         continue
 
+                    if self._single_chat_reads_it_locked(slot):
+                        idx += 1
+                        continue
+
                     was_same_epoch = slot.held_at_release_epoch == self._release_epoch
                     pending_transient_reprobe = False
                     busy_machine = bool(self._active or self._serial_peer)
@@ -4354,6 +4358,24 @@ class V3ContinuousScheduler:
         ask = getattr(self.hooks, "saved_prefix_tokens", None)
         slot.saved_prefix_tokens = int(ask(slot)) if callable(ask) else 0
         return slot.saved_prefix_tokens < slot.shared_prefix_tokens
+
+    def _single_chat_reads_it_locked(self, slot: V3Slot) -> bool:
+        """Whether ``slot`` waits for the chat that reads its prompt alone right now, to go on from what that one leaves.
+
+        An agent or a second window that starts seconds after the first has rules and tools in common with it, and found
+        nothing saved yet. So both read the same tokens, in turns, and both took twice as long. In turns ``slot`` would sit
+        through the common part twice; so it waits while the other one has less than that left. A picture's marks can stand
+        for another picture, so prompts with pictures do not wait.
+        """
+        prompt, unread = getattr(self.hooks, "suspended_solo_reads", None) or (None, 0)
+        if prompt is None or slot.has_image_history:
+            return False
+        same = common_prefix_len(prompt, slot.prompt_ids)
+        if same < _MIN_READ_TOKENS or 2 * same <= unread:
+            return False
+        ask = getattr(self.hooks, "saved_prefix_tokens", None)
+        common = same - (int(ask(slot)) if callable(ask) else 0)
+        return common >= _MIN_READ_TOKENS and 2 * common > unread
 
     def _share_more_locked(self, follower: V3Slot) -> None:
         """Let the reader of a shared start go on to where ``follower``'s prompt stops being the same.

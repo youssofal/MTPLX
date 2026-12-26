@@ -292,6 +292,31 @@ def test_agents_in_other_folders_read_only_their_own_part(machine, monkeypatch):
     assert sum(m.forwards) == size + 3 * own
 
 
+def test_a_prompt_waits_for_the_single_chat_that_reads_the_same_start(machine):
+    """A chat that is alone reads its prompt in a lane of its own, and the group gets turns in between. An agent that came
+    in the middle of it found nothing saved and read the common start as well, in turns with it."""
+    m = machine(width=2048)
+    rules = prompt(2, 1500)
+    single = tuple(rules + prompt(20, 100))
+    m.coordinator.suspended_solo_reads = single, len(single)
+    agent, stranger = m.ask("agent", rules + prompt(21, 100)), m.ask("stranger", prompt(3, 300))
+    m.finish(stranger)
+    assert m.forwards == [300] and agent.phase is RequestPhase.QUEUED
+    m.coordinator.suspended_solo_reads = single, 0  # read, and not in the bank yet
+    m.sched.step()
+    assert agent.phase is RequestPhase.QUEUED
+    m.save("single", rules)
+    m.coordinator.suspended_solo_reads = None
+    m.finish(agent)
+    assert m.forwards == [300, 100]
+    # It does not wait for longer than the common start is worth, nor for what is saved already.
+    m.coordinator.suspended_solo_reads = tuple(prompt(5, 1000) + prompt(6, 1100)), 2100
+    m.finish(m.ask("impatient", prompt(5, 1000) + prompt(22, 100)))
+    m.coordinator.suspended_solo_reads = single, len(single)
+    m.finish(m.ask("known", rules + prompt(23, 100)))
+    assert m.forwards == [300, 100, 1100, 100]
+
+
 def test_the_group_knows_the_end_of_two_system_turns_before_any_single_chat(model, monkeypatch):
     """Qwen 4 writes a system turn of its own (effort, tools) before the client's. When a server's first requests came
     together, the group kept a checkpoint after the first of the two, and the real end was thinned out of growing chats."""

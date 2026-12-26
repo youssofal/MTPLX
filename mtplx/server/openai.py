@@ -37445,6 +37445,7 @@ def _maybe_yield_serial_to_v3_step(
     prefill_remaining: int = 0,
     decode_elapsed_s: float = 0.0,
     solo_session_id: str | None = None,
+    solo_reads: Sequence[int] | None = None,
 ) -> int:
     """Cooperatively advance pending V3 batch requests on the owner thread between serial rounds.
 
@@ -37536,6 +37537,7 @@ def _maybe_yield_serial_to_v3_step(
     _SERIAL_V3_YIELD_TLS.solo_agent = getattr(current_round_context(), "solo_agent", False)
     _SERIAL_V3_YIELD_TLS.solo_unread = prefill_remaining
     _SERIAL_V3_YIELD_TLS.solo_session_id = str(solo_session_id) if solo_session_id else None
+    _SERIAL_V3_YIELD_TLS.solo_reads = (solo_reads, prefill_remaining) if solo_reads is not None else None
     _SERIAL_V3_YIELD_TLS.in_yield = True
     try:
         if set_live_sink is not None:
@@ -37580,6 +37582,7 @@ def _maybe_yield_serial_to_v3_step(
         _SERIAL_V3_YIELD_TLS.solo_agent = False
         _SERIAL_V3_YIELD_TLS.solo_unread = 0
         _SERIAL_V3_YIELD_TLS.solo_session_id = None
+        _SERIAL_V3_YIELD_TLS.solo_reads = None
     return ran
 
 
@@ -46560,6 +46563,11 @@ class _ServerV3SchedulerHooks:
     @property
     def suspended_solo_unread(self) -> int:
         return getattr(_SERIAL_V3_YIELD_TLS, "solo_unread", 0)
+
+    @property
+    def suspended_solo_reads(self) -> tuple[Sequence[int], int] | None:
+        """The prompt a solo turn reads and will leave in the bank, and how much of it is unread. None once it writes."""
+        return getattr(_SERIAL_V3_YIELD_TLS, "solo_reads", None)
 
     @property
     def external_decoder_active(self) -> bool:
@@ -59071,6 +59079,8 @@ def _run_generation_steps(
                     prefill_elapsed_s=elapsed_s,
                     prefill_remaining=_unread(),
                     solo_session_id=session_id,
+                    # Until the first round, when the prompt is in the bank for others.
+                    solo_reads=prompt_ids if session_bank is not None and vision_splice is None else None,
                 ):
                     _gave_turns = True
 
