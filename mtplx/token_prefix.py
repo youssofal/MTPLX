@@ -31,8 +31,9 @@ def _common_array_run_len(
     itemsize = left.itemsize
     if _np is not None:
         dt = _np.dtype(left.typecode)
-        # A walk through a chat asks for hundreds of short runs: a piece first, then all of the rest.
-        for count in (min(_SAME_SEQ_PIECE, limit), limit):
+        # A walk through a chat asks for hundreds of short runs: a piece first, then all of the rest. A search
+        # compares from the first word on, mostly with a chat that begins alike: all of it at once.
+        for count in (min(_SAME_SEQ_PIECE, limit), limit) if left_start else (limit,):
             a = _np.frombuffer(left, dtype=dt, count=count, offset=left_start * itemsize)
             b = _np.frombuffer(right, dtype=dt, count=count, offset=right_start * itemsize)
             diff = _np.not_equal(a, b)
