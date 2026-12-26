@@ -331,6 +331,8 @@ class Server:
         import mtplx.os_memory as own
         import mtplx.system_memory as whole
         import uvicorn
+        from mtplx import checkpoint_anchors, demotions, rehearsal
+        from mtplx.backends import fences
         from mtplx.batching.v3_scheduler import device_work_profile_for_chip
         from mtplx.block_draft.runtime import FastBlockDrafterRuntime
         from mtplx.cache_bank import SessionBankColdTier
@@ -354,6 +356,13 @@ class Server:
         for name, value in agent_env_block("opencode", ram_gb << 30).items():  # as the app starts it for a coding client
             if not name.startswith("MTPLX_SESSION_BANK_"):  # the store is made below
                 patch.setenv(name, value)
+        # As in a process of its own: what a server learns from its tokenizer and counts is not there before, and gone afterwards.
+        for module, fresh in (
+            (checkpoint_anchors, {"_SYSTEM_MARKERS": None, "_TURN_MARKERS": None, "_REPLY_END_MARKERS": None}),
+            (demotions, {"_COUNTS": dict.fromkeys(demotions.KINDS, 0), "_REASONS": {}}), (fences, {"_DECLINES": {}}), (rehearsal, {"STEPS": []}),
+        ):
+            for name, value in fresh.items():
+                patch.setattr(module, name, value)
         self.tok, self.judge = Words(), Judge()
         self.script = Script(self.tok.eos_token_id)
         self._on_the_processor(patch)
