@@ -365,14 +365,11 @@ def test_batch_sync_cache_line_isolation_and_worker_clamp() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_kernels_mm_compiles_cleanly_at_macos_14_target() -> None:
-    src = ROOT / "native/engine/kernels.mm"
-    text = src.read_text(encoding="utf-8")
-    assert "@selector(setForwardProgressUsage:)" in text
-    assert "@selector(setOptimizeForPersistentKernel:)" in text
-    assert "kForwardProgressUsageSIMDGroupParallel = 2" in text
-    assert "respondsToSelector:" in text
-
+def _syntax_check_at_macos_14(src: pathlib.Path) -> None:
+    """Compile one native unit as native/CMakeLists.txt does, for the oldest
+    macOS the engine installs on. MLX's headers are found where the build finds
+    them; a warning inside them is not ours."""
+    mlx_headers = pathlib.Path(mx.__file__).parent / "include"
     proc = subprocess.run(
         [
             "xcrun",
@@ -387,15 +384,35 @@ def test_kernels_mm_compiles_cleanly_at_macos_14_target() -> None:
             "-Wextra",
             "-Wno-unused-parameter",
             "-Wunguarded-availability-new",
+            "-D_METAL_",
             f"-I{ROOT / 'native/engine'}",
+            "-isystem",
+            str(mlx_headers),
+            "-isystem",
+            str(mlx_headers / "metal_cpp"),
             str(src),
         ],
         capture_output=True,
         check=False,
     )
     stderr = proc.stderr.decode("utf-8", errors="replace")
-    assert proc.returncode == 0, f"kernels.mm syntax check failed:\n{stderr}"
-    assert "warning:" not in stderr, f"Unexpected warning in kernels.mm:\n{stderr}"
+    assert proc.returncode == 0, f"{src.name} syntax check failed:\n{stderr}"
+    assert "warning:" not in stderr, f"Unexpected warning in {src.name}:\n{stderr}"
+
+
+def test_kernels_mm_compiles_cleanly_at_macos_14_target() -> None:
+    src = ROOT / "native/engine/kernels.mm"
+    text = src.read_text(encoding="utf-8")
+    assert "@selector(setForwardProgressUsage:)" in text
+    assert "@selector(setOptimizeForPersistentKernel:)" in text
+    assert "kForwardProgressUsageSIMDGroupParallel = 2" in text
+    assert "respondsToSelector:" in text
+    _syntax_check_at_macos_14(src)
+
+
+def test_side_by_side_mm_compiles_cleanly_at_macos_14_target() -> None:
+    # Builds every user's kernels at the first start, from Metal calls of its own.
+    _syntax_check_at_macos_14(ROOT / "native/engine/side_by_side.mm")
 
 
 # ---------------------------------------------------------------------------
