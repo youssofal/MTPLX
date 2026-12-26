@@ -1098,6 +1098,8 @@ def test_laguna_load_attaches_the_fused_install_report(
 ) -> None:
     """The server's [laguna-fused] startup receipt reads this attribute."""
 
+    import mlx.nn as nn
+
     from mtplx import runtime
     from mtplx.models import laguna_fused
 
@@ -1105,6 +1107,8 @@ def test_laguna_load_attaches_the_fused_install_report(
     fused_report = [{"path": "fused_gate_up", "layers_converted": 47}]
 
     class _StubLagunaRuntime:
+        model = nn.Module()  # the load looks through its layers, as through every model's
+
         def __init__(self, *args, **kwargs):
             pass
 
