@@ -168,12 +168,12 @@ def test_a_newer_mac_never_installs_it(monkeypatch):
 
 @pytest.mark.skipif(shutil.which("xcrun") is None, reason="needs Apple's Metal compiler")
 @pytest.mark.parametrize("std", ["metal3.1", "metal3.2"], ids=["macos14", "macos15"])
-@pytest.mark.parametrize("real", ["half", "bfloat"])
-def test_an_older_macos_can_build_it(std, real):
+def test_an_older_macos_can_build_every_form_we_ship(std):
+    sizes = f"64, {prompt_rows._ROW_BLOCKS}, {prompt_rows._COLUMN_BLOCKS}"
+    forms = [f"check<{real}, {bits}, {sizes}>" for real in ("half", "bfloat") for bits in prompt_rows._BITS]
     source = f"""{prefill_moe_tiles._mlx_preamble_text()}
 {prompt_rows.header()}
-using T = {real};
-constant constexpr int BITS = 4, GS = 32, ROW_BLOCKS = 8, COLUMN_BLOCKS = 4;
+template <typename T, int BITS, int GS, int ROW_BLOCKS, int COLUMN_BLOCKS>
 [[kernel]] void check(
     const device T* x [[buffer(0)]], const constant int* x_shape [[buffer(1)]], const device uint* w [[buffer(2)]],
     const constant int* w_shape [[buffer(3)]], const device T* scales [[buffer(4)]], const device T* biases [[buffer(5)]],
@@ -181,7 +181,7 @@ constant constexpr int BITS = 4, GS = 32, ROW_BLOCKS = 8, COLUMN_BLOCKS = 4;
     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{
 {prompt_rows._SOURCE}
 }}
-"""
+""" + "\n".join(f'template [[host_name("form{i}")]] [[kernel]] decltype({form}) {form};' for i, form in enumerate(forms))
     build = subprocess.run(
         ["xcrun", "-sdk", "macosx", "metal", f"-std={std}", "-w", "-x", "metal", "-c", "-", "-o", "/dev/null"],
         input=source.encode(), capture_output=True, check=False,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ from pathlib import Path
 import mlx.core as mx
 import pytest
 
-from mtplx.kernels import hc_read_older_gpus, one_read_rows, prompt_rows, rotated_rows
+from mtplx.kernels import hc_read_older_gpus, one_read_rows, prefill_moe_tiles, prompt_rows, rotated_rows
 
 ROOT = Path(__file__).resolve().parents[1]
 metal = pytest.mark.skipif(not mx.metal.is_available(), reason="runs Metal kernels")
@@ -377,3 +378,24 @@ def test_every_launch_fits_a_real_m1():
     assert one_read_rows.lanes(4, 2048, 8192) == 16 and one_read_rows.lanes(8, 4096, 2048) == 8
     assert one_read_rows.lanes(4, 2048, 1) == 8 and one_read_rows.lanes(4, 128, 64) == 0 and one_read_rows.lanes(5, 2048, 8) == 0
     assert one_read_rows.lanes(6, 4096, 12288) == 8 and one_read_rows.lanes(6, 4096, 1) == 0
+
+
+@pytest.mark.skipif(shutil.which("xcrun") is None, reason="needs Apple's Metal compiler")
+@pytest.mark.parametrize("std", ["metal3.1", "metal3.2"], ids=["macos14", "macos15"])
+def test_an_older_macos_can_build_the_check_that_reads_once(std):
+    k, n, pack = 4096, 12288, ("w", "s", "b")
+    source = prefill_moe_tiles._mlx_preamble_text() + one_read_rows.HEADER
+    for i, (real, bits) in enumerate((real, bits) for real in ("half", "bfloat") for bits in one_read_rows._BITS):
+        source += f"""
+[[kernel]] void form{i}(
+    const device {real}* x [[buffer(0)]], const device uint* w [[buffer(1)]], const device {real}* s [[buffer(2)]],
+    const device {real}* b [[buffer(3)]], device {real}* y [[buffer(4)]], uint3 at [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {{
+    using T = {real};
+    {one_read_rows.walk(bits, 64, k, n, one_read_rows.lanes(bits, k, n), pack, "x", "y", "at.x", 6)}
+}}"""
+    build = subprocess.run(
+        ["xcrun", "-sdk", "macosx", "metal", f"-std={std}", "-w", "-x", "metal", "-c", "-", "-o", "/dev/null"],
+        input=source.encode(), capture_output=True, check=False,
+    )
+    assert build.returncode == 0, build.stderr.decode()[:2000]
