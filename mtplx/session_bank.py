@@ -906,9 +906,11 @@ DEFAULT_PER_SESSION_MAX_ENTRIES = 3
 EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES = 256 * 1024 * 1024
 # A release writes a chat the SSD does not have yet before it lets go of it
 # (release_sessions, write_out_before_release). A Mac's own SSD takes 0.86 GB/s
-# of it, hashing included (#795). A disk that is not half as fast is given up on
-# and the chat dropped, so none holds a request for long.
-RELEASE_WRITE_OUT_BYTES_PER_S = 430_000_000
+# of it, hashing included (#795), and 0.37 when the Mac is busy: of two chats of
+# Flash-Next one was written a quarter of a second before the limit of half that
+# speed (26 December 2026). A disk slower than this is given up on and the chat
+# dropped, so none holds a request for half as long as reading the chat again.
+RELEASE_WRITE_OUT_BYTES_PER_S = 340_000_000
 
 
 def _release_write_out_max_s(entry: "SessionBankEntry") -> float:
