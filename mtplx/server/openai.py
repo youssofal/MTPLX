@@ -65776,12 +65776,11 @@ def _thinking_guard_config_for_request(
     tokenizer = getattr(state.runtime, "tokenizer", None)
     markers = think_marker_ids(tokenizer)
     if markers is not None:
-        starts_in_think = int(markers[0]) in {int(t) for t in prompt_ids[-8:]}
         config = thinking_guard_config_from_env(
             enabled,
             budget_tokens=budget,
             tokenizer=tokenizer,
-            starts_in_think=starts_in_think,
+            starts_in_think=_prompt_opens_thinking(state, prompt_ids),
         )
         if not getattr(config, "enabled", False):
             return None

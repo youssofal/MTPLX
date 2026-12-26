@@ -104,9 +104,12 @@ def _env_int(name: str, default: int) -> int:
 
 
 def think_marker_ids(tokenizer: Any) -> tuple[int, int] | None:
-    """Resolve single-token ``<think>``/``</think>`` ids, else None."""
+    """Resolve single-token ``<think>``/``</think>`` ids, or Mistral's own marks, else None."""
     if tokenizer is None:
         return None
+    special = getattr(tokenizer, "special_token_id", None)
+    if callable(special):  # Tekken never reads its marks from text
+        return special("[THINK]"), special("[/THINK]")
     encode = getattr(tokenizer, "encode", None)
     if encode is None:
         return None
