@@ -44,6 +44,7 @@ from mtplx.batching.qwen4_mtp import (
     request_stats,
     unpad_ar_target_cache,
 )
+from mtplx.batching import penalties
 from mtplx.batching.qwen4_mtp_graph import (
     RoundGraph,
     _GraphCache,
@@ -525,12 +526,12 @@ def test_bucketed_ar_geometry_isolation_and_zero_churn_tail_drain() -> None:
     ref_qsa._ensure_raw_capacity(32, ref_qsa.raw_keys)
     ref_qsa._ensure_pooled_capacity(8, ref_qsa.raw_keys)
 
-    samplers_bucket = (SamplerConfig(temperature=0.0),) * bucket_n
-    graph_pad = RoundGraph(lm, 0, samplers_bucket, 0, 0)
+    greedy = penalties.laws([SamplerConfig(temperature=0.0)] * n_real)
+    graph_pad = RoundGraph(lm, 0, 0, 0)
     fn_pad, windows_pad = graph_pad.compile("ar")
     assert len(windows_pad) == 4  # 4 QSA leaves for 1 full-attention layer
 
-    graph_ref = RoundGraph(lm, 0, (SamplerConfig(temperature=0.0),) * n_real, 0, 0)
+    graph_ref = RoundGraph(lm, 0, 0, 0)
     fn_ref, _ = graph_ref.compile("ar")
 
     cursor_pad = mx.array(
@@ -541,11 +542,11 @@ def test_bucketed_ar_geometry_isolation_and_zero_churn_tail_drain() -> None:
         [[2, 1, -1, 0] if b < n_real else [0, 0, -1, -1] for b in range(bucket_n)],
         dtype=mx.int32,
     )
-    draws_pad = mx.zeros((bucket_n, 3, 1), dtype=mx.float32)
+    draws_pad = penalties.beside(mx.zeros((bucket_n, 3, 1), dtype=mx.float32), greedy, (), (), 0)
 
     cursor_ref = cursor_pad[:n_real]
     meta_ref = meta_pad[:n_real]
-    draws_ref = draws_pad[:n_real]
+    draws_ref = penalties.beside(mx.zeros((n_real, 3, 1), dtype=mx.float32), greedy, (), (), 0)
 
     pad_leaves = [*batched[0].cache, qsa.keys, qsa.values, qsa.raw_keys, qsa.pooled]
     ref_leaves = [*ref_batched[0].cache, ref_qsa.keys, ref_qsa.values, ref_qsa.raw_keys, ref_qsa.pooled]
@@ -2308,7 +2309,6 @@ def test_ar_and_ar_ssd_zero_strided_inputs_across_buckets(
         graph = RoundGraph(
             lm,
             0,
-            tuple(None for _ in range(batch_size)),
             0,
             0,
             paged_page_size=16,
@@ -2319,7 +2319,7 @@ def test_ar_and_ar_ssd_zero_strided_inputs_across_buckets(
         qsa._ensure_raw_capacity(32, qsa.raw_keys)
         qsa._ensure_pooled_capacity(8, qsa.raw_keys)
         extra = ()
-        graph = RoundGraph(lm, 0, tuple(None for _ in range(batch_size)), 0, 0)
+        graph = RoundGraph(lm, 0, 0, 0)
 
     _ensure_ar_padded_target(
         target, lm.model.layers, n_real, batch_size, is_paged=is_paged, eos_id=0
@@ -2341,7 +2341,7 @@ def test_ar_and_ar_ssd_zero_strided_inputs_across_buckets(
         meta_rows = [[16, 1, 0] if b < n_real else [0, 0, -1] for b in range(batch_size)]
         cursor = mx.array(cursor_rows, dtype=mx.int32)
         meta = mx.array(meta_rows, dtype=mx.int32)
-        draws = mx.zeros((batch_size, 3, 1), dtype=mx.float32)
+        draws = penalties.beside(mx.zeros((batch_size, 3, 1)), penalties.laws([None] * batch_size), (), (), 0)
         aux = mx.zeros((batch_size, 1, 32), dtype=mx.bfloat16)
         lin = [mx.array(a) for a in target[0].cache]
         qsa_leaves = (

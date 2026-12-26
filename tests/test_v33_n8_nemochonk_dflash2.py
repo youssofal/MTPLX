@@ -531,7 +531,7 @@ def test_block_draft_nemochonk_compiled_and_native_verify_parity_and_min_p_on_de
         logits_mx, mx.array([[0, 1]]), mx.array([[[0, 1]]]), mx.array([[[0.5, 0.5]]]),
         sampler_law.laws([nano_sampler]), mx.zeros((1, 2, 2)), mx.array([[0.0]]), mx.array([[0.5]]),
     )
-    assert sound.tolist() == [1] and decision.tolist() == [[0, 0]]
+    assert sound.tolist() == [1] and decision.tolist() == [[0], [0]]
 
     # 2. Build tiny Nano model (M-*E: layer 0 GDP, layer 1 DSA+MoE) for keep=0..4 parity.
     args = ModelArgs(

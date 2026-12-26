@@ -12,7 +12,7 @@ import pytest
 
 from mtplx.batching import penalties
 from mtplx.fast_sampling import apply_penalties_batched_gpu
-from mtplx.sampling import SamplerConfig, apply_penalties, softmax
+from mtplx.sampling import SamplerConfig, apply_penalties, distribution_from_logits, softmax
 from mtplx.server import openai as server
 from tests.test_plain_beside_drafters import _Group
 
@@ -113,14 +113,30 @@ def test_a_table_grows_and_keeps_what_it_knows(monkeypatch) -> None:
     assert widths == {17, 65}
 
 
-def test_a_group_without_penalties_pays_nothing() -> None:
-    states, slots = zip(_stream(None, [1], []), _stream(SamplerConfig(**T1, min_p=0.05), [1], []))
-    draws = mx.zeros((2, 3, 4))
-    assert penalties.beside(draws, states, slots, V) is draws
+def test_a_round_reads_back_what_was_laid_beside_its_draws() -> None:
+    """Every part of one row of numbers: coins, laws and, only in a group that has penalties, the tables."""
+    samplers = SamplerConfig(temperature=0.7, top_p=0.9, top_k=50, min_p=0.05), None, SamplerConfig(**T1, **ALL)
+    states, slots = zip(*(_stream(sampler, [1, 1, 5], [4, 4]) for sampler in samplers))
+    draws = mx.random.uniform(shape=(4, 3, 3), key=mx.random.key(1))  # the last lane is nobody's
+    for n, shaped in ((2, False), (3, True)):
+        numbers = penalties.beside(draws, penalties.laws(samplers[:n]), states[:n], slots[:n], V)
+        mine = penalties.apart(numbers, 4, 2)
+        assert mx.array_equal(mine.draft, draws[:, 0, :2].T) and mx.array_equal(mine.accept, draws[:, 1, :2])
+        assert mx.array_equal(mine.final, draws[:, 2])
+        law, draft_law = np.asarray(mine.law), np.asarray(mine.draft_law)
+        np.testing.assert_allclose(law[0], [1 / 0.7, 0.9, -np.log(0.05), 50, 0, 0, 1, 0], rtol=1e-6)
+        np.testing.assert_allclose(draft_law[0], law[0])
+        assert law[1].tolist()[:4] == [1, 1, np.inf, 1] and law[3].tolist() == law[0].tolist()
+        assert (mine.shapes(V) is not None) is shaped
+    assert law[2].tolist()[4:] == pytest.approx([0.7, 0.3, 1.3, 1]) and draft_law[2].tolist()[4:] == [0, 0, 1, 0]
+    alone = penalties.sampler_law.Shape(samplers[2], [1, 1, 5], V).told([4, 4])
+    assert mx.array_equal(mine.shapes(V)[2:3], alone) and not mx.any(mine.shapes(V)[:2]).item()
+    # A sampler that keeps every word still names at most ``SUPPORT`` behind a draft.
+    assert penalties.laws([SamplerConfig(temperature=1.0, top_p=1.0, top_k=0)])[:, 0, 3].tolist() == [0, penalties.SUPPORT]
 
 
 def test_a_checked_draft_follows_the_penalised_law() -> None:
-    """Two hundred thousand checked rounds against the exact law of writing word by word."""
+    """Two hundred thousand rounds checked by hand against the exact law of writing word by word."""
     n, vocab, rng = 200_000, 12, np.random.default_rng(11)
     sampler = SamplerConfig(temperature=1.0, top_p=1.0, top_k=8, presence_penalty=1.5, frequency_penalty=0.4,
                             repetition_penalty=1.2)
@@ -176,9 +192,10 @@ def _word_by_word(group: _Group, sid: int, words: int) -> list[int]:
     written = [token]
     for i in range(words):
         logits = lm(mx.array([[token]]), cache=cache)[0, 0]
-        row = mx.array(_law(logits, sampler, prompt, written).astype(np.float32))[None]
-        u = mx.array([server._counter_rng_uniform(int(slot.rng.seed), 1 + i, 2)])
-        token = int(server._gpu_batched_sample_tokens(row, (sampler,), u)[0][0])
+        odds = distribution_from_logits(_law(logits, sampler, prompt, written), SamplerConfig(
+            temperature=sampler.temperature, top_p=sampler.top_p, top_k=sampler.top_k, min_p=sampler.min_p))
+        run = np.cumsum(odds)
+        token = int(np.searchsorted(run, server._counter_rng_uniform(int(slot.rng.seed), 1 + i, 2) * run[-1], side="right"))
         written.append(token)
         said.append(token)
     return said

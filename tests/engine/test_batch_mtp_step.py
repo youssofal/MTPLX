@@ -119,7 +119,7 @@ def test_copy_replay_decline_reuses_the_original_panel_and_proposals():
     # verification remains, with no draft, second lookup or second read.
     ids, panel, verifier = object(), object(), object()
     context = ("cursor", "hidden", "meta", "draws")
-    geometry = ((), 2, 0, 0, 2048, 2048, True, (3, 3, False), False)
+    geometry = (0, 2, 0, 0, 2048, 2048, True, (3, 3, False), False)
     stages = {"ssd_gathers": 1}
     publish = ((), (), None, (), stages)
 
@@ -136,10 +136,10 @@ def test_copy_replay_decline_reuses_the_original_panel_and_proposals():
     assert done is None and resume == [panel]
     assert stages == {"ssd_gathers": 1, "ssd_copy_verify.input_shape": 1}
 
-    runner.programs = OrderedDict({((), 2, 0, 0, True, False, None): (None, verifier)})
+    runner.programs = OrderedDict({(0, 2, 0, 0, True, False, None): (None, verifier)})
     runner.native = SimpleNamespace(batch_mtp_publish=Mock())
     runner._execute = Mock(return_value=(None,) * 4)
-    runner._separate(None, geometry, context, [], [], (), ids, (), publish, resume)
+    runner._separate(None, geometry, context, [], [], ids, (), publish, resume)
     runner._execute.assert_called_once_with(
         "copy_verify", geometry, verifier, ["cursor", "meta", "draws", ids, "hidden", panel], [], [], stages,
     )
@@ -147,27 +147,21 @@ def test_copy_replay_decline_reuses_the_original_panel_and_proposals():
     assert stages["copy_rounds"] == 1 and "draft_replay" not in stages
 
 
-def test_dense_copy_matches_explicit_point_mass_at_every_rejection_position():
-    from mtplx.batching.qwen4_mtp_graph import RoundGraph
+def test_a_copied_word_is_a_certain_draft_at_every_rejection_position():
+    """Five words of equal odds: a copied one stands one time in five, and what replaces it is one of the others."""
+    from mtplx.kernels import sampler_law
     from mtplx.sampling import SamplerConfig
-    from mtplx.server.openai import _gpu_batched_speculative_verify
 
-    samplers = (SamplerConfig(temperature=1.0, top_k=0, top_p=1.0),) * 4
-    lm = SimpleNamespace(model=SimpleNamespace(args=SimpleNamespace(indexer_compress_ratio=4)),
-                         args=SimpleNamespace(vocab_size=5))
-    graph = RoundGraph(lm, 3, samplers, 0, 0)
-    ids = mx.array([[0, 1, 2], [1, 2, 3], [2, 3, 4], [4, 3, 2]])
-    logits = mx.zeros((4, 4, 5))
-    accept = mx.array([[0.5 if j == i else 0.0 for j in range(3)] for i in range(4)])
+    law = mx.repeat(sampler_law.laws([SamplerConfig(temperature=1.0, top_k=0, top_p=1.0)]), 4, axis=0)
+    ids = mx.array([[4, 0, 1, 2], [4, 1, 2, 3], [4, 2, 3, 4], [4, 4, 3, 2]])
+    coins = mx.array([[0.5 if j == i else 0.0 for j in range(3)] for i in range(4)])
     final = mx.array([[0.0, 0.25, 0.5, 0.75]] * 4)
-    point = [dict(graph._copy_supports(ids[:, j:j + 1])) for j in range(3)]
-    assert all(step[graph.keys[0]] == ("point",) for step in point)
-    dense = [{graph.keys[0]: ("dense", None, (ids[:, j:j + 1] == mx.arange(5)).astype(mx.float32))}
-             for j in range(3)]
-    got = _gpu_batched_speculative_verify(logits, ids, point, samplers, accept, final)
-    expected = _gpu_batched_speculative_verify(logits, ids, dense, samplers, accept, final)
-    assert got[0].tolist() == [0, 1, 2, 3]
-    assert got[1].tolist() == expected[1].tolist()
+    point = ids[:, 1:, None], mx.ones((4, 3, 1))
+    wide = mx.broadcast_to(mx.arange(5), (4, 3, 5)), (ids[:, 1:, None] == mx.arange(5)).astype(mx.float32)
+    got, same = (sampler_law.accept(mx.zeros((16, 5)), ids, *q, law, None, coins, final)[0].tolist() for q in (point, wide))
+    assert got == same and got[0] == [0, 1, 2, 3]
+    # At coins of 0, a quarter, a half and three quarters: of the four words that are not the copied one, then of all five.
+    assert got[1] == [1, 1, 2, 3]
 
 
 @pytest.mark.parametrize("width", [2, 3, 4])
@@ -280,7 +274,7 @@ def test_separate_and_partial_decline_attribute_cold_phases_cleanly():
     panel, ids = object(), object()
     d0, d1, d2, d3 = object(), object(), object(), object()
     payload = [panel, ids, d0, d1, d2, d3]
-    geometry = ((), 1, 0, 0, 2048, 2048, False, (3, 2, False), False)
+    geometry = (0, 1, 0, 0, 2048, 2048, False, (3, 2, False), False)
     stages = {"batch_4": 1, "depth_1": 1, "ssd_gathers": 1}
     slots = (SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), SimpleNamespace())
     publish = (slots, slots, None, (), stages)
@@ -308,7 +302,7 @@ def test_separate_and_partial_decline_attribute_cold_phases_cleanly():
     assert "ssd_draft_ns" not in stages and "ssd_pair_ns" not in stages
 
     # 2. _separate runs cold verify (verify_replay=0) -> populates sep_verify_ns, sep_cold_ns, cold_share_ns.
-    runner.programs = OrderedDict({((), 1, 0, 0, False, False, None): (draft_prog, verify_prog)})
+    runner.programs = OrderedDict({(0, 1, 0, 0, False, False, None): (draft_prog, verify_prog)})
 
     def fake_exec(stage, _geom, _prog, _in, _d, _t, st):
         st["verify_replay"] = 0
@@ -316,7 +310,7 @@ def test_separate_and_partial_decline_attribute_cold_phases_cleanly():
         return (None, None, None, None)
 
     runner._execute = fake_exec
-    runner._separate(None, geometry, ("c", "h", "m", "d"), [], [], (), None, (), publish, resume)
+    runner._separate(None, geometry, ("c", "h", "m", "d"), [], [], None, (), publish, resume)
     assert stages["sep_verify_ns"] >= 0
     assert stages["sep_cold_ns"] == stages["sep_verify_ns"]
     assert stages["verify_share_ns"] == (stages["sep_verify_ns"] + 2) // 4

@@ -571,7 +571,7 @@ def test_the_round_s_draw_matches_the_verify_reference_across_draft_widths() -> 
                 u_res[None],
             )
             assert sound.tolist() == [1]
-            accepted, next_tok = dec_mx[0].tolist()
+            accepted, next_tok = dec_mx[:, 0].tolist()
             assert 0 <= accepted <= drafts
             assert 0 <= next_tok < V
 

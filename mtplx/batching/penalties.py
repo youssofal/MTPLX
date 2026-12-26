@@ -7,18 +7,23 @@ the repetition penalty on every token read or written so far, then presence and 
 on the tokens written, all in 32 bits.
 
 Each stream keeps the tokens its penalties fall on as a short table that grows by the word.
-The table travels behind the round's random draws, as more columns of the same array, so a
-penalised group runs the same compiled steps, one input wider. The tokens a round adds are
+The table travels behind the round's random draws and the laws of its streams' samplers, in the
+same array (``beside``), so a penalised group runs the same compiled steps, one input longer. The tokens a round adds are
 counted inside the step: a draft is checked by the law that holds after the drafts before it.
 """
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, NamedTuple, Sequence
 
 import mlx.core as mx
 import numpy as np
 
+from ..kernels import sampler_law
+
+#: Words a draft names as what it was drawn from, for every sampler. Only the drafts' acceptance knows of it:
+#: a sampler that keeps more words is still followed exactly by the check.
+SUPPORT = 64
 #: Different tokens a table has room for, then four times as many. A round's width is part of its
 #: compiled step, so there are few of them: 75,000 tokens of code hold about 4,096 different ones.
 ROOM = 4096
@@ -109,11 +114,51 @@ def tables(states: Sequence[Any], slots: Sequence[Any], vocab: int, lanes: int =
     return out
 
 
-def beside(draws: mx.array, states: Sequence[Any], slots: Sequence[Any], vocab: int) -> mx.array:
-    """The round's random draws ``[lanes, 3, W]``, the group's tables behind them where it has any."""
+def laws(samplers: Sequence[Any]) -> np.ndarray:
+    """``[2, streams, LAW]``: by what law each stream's words are drawn, and by what its drafts."""
 
-    more = tables(states, slots, vocab, int(draws.shape[0]))
-    return draws if more is None else mx.array(np.concatenate([np.asarray(draws), more], axis=2))
+    return np.asarray([[sampler_law.law_row(s) for s in samplers],
+                       [sampler_law.proposal_row(s, SUPPORT) for s in samplers]], dtype=np.float32)
+
+
+class Numbers(NamedTuple):
+    """What a round reads of its streams beside their caches, as ``beside`` laid it out."""
+
+    draft: mx.array  # [depth, lanes], a coin a draft
+    accept: mx.array  # [lanes, depth], a coin a check
+    final: mx.array  # [lanes, depth + 1], for the word behind the last kept draft
+    law: mx.array  # [lanes, LAW]
+    draft_law: mx.array  # [lanes, LAW]
+    table: mx.array | None  # [lanes, 3, 1 + room]
+
+    def shapes(self, vocab: int) -> mx.array | None:
+        """The tables spread over the vocabulary, ``[lanes, 2, vocab]``, as ``sampler_law`` reads them."""
+
+        if self.table is None:
+            return None
+        lanes, _, columns = self.table.shape
+        at = mx.broadcast_to(self.table[:, :1, 1:].astype(mx.int32), (lanes, 2, columns - 1))
+        whole = mx.zeros((lanes, 2, vocab + 1))
+        return mx.contiguous(mx.put_along_axis(whole, at, self.table[:, 1:, 1:], axis=-1)[..., :vocab])
+
+
+def beside(draws: mx.array, mine: np.ndarray, states: Sequence[Any], slots: Sequence[Any], vocab: int) -> mx.array:
+    """The round's draws ``[lanes, 3, depth + 1]`` and behind them its streams' laws ``mine`` (the first stream's for
+    a lane nobody has) and penalty tables: one row of numbers, in an order whose parts need no copy."""
+
+    coins, lanes = np.asarray(draws), int(draws.shape[0])
+    more = tables(states, slots, vocab, lanes)
+    lawful = mine[:, [i if i < mine.shape[1] else 0 for i in range(lanes)]]
+    parts = [coins[:, 0, :-1].T, coins[:, 1, :-1], coins[:, 2], lawful, *(() if more is None else (more,))]
+    return mx.array(np.concatenate([part.ravel() for part in parts]))
+
+
+def apart(numbers: mx.array, lanes: int, depth: int) -> Numbers:
+    law, at, parts = sampler_law.LAW, 0, []
+    for shape in ((depth, lanes), (lanes, depth), (lanes, depth + 1), (lanes, law), (lanes, law)):
+        parts.append(numbers[at:at + shape[0] * shape[1]].reshape(shape))
+        at += shape[0] * shape[1]
+    return Numbers(*parts, numbers[at:].reshape(lanes, 3, -1) if at < numbers.size else None)
 
 
 def penalise(scores: mx.array, ids: mx.array, table: mx.array) -> mx.array:

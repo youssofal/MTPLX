@@ -329,8 +329,8 @@ def _live_step(engine, program, inputs, extra_refs):
 
 
 def _draft_key(geometry):
-    keys, depth, _, draft_blocks, _, draft_cap, _, (_, draws, _), short = geometry
-    return keys, depth, draft_blocks, draft_cap, draws, short
+    streams, depth, _, draft_blocks, _, draft_cap, _, (_, draws, _), short = geometry
+    return streams, depth, draft_blocks, draft_cap, draws, short
 
 
 def _short_head(lm):
@@ -457,14 +457,14 @@ class _Runner:
                 mx.eval(sites.module_weights(lm.mtp))
                 self.short_head = _short_head(lm)
 
-    def _drafts_short(self, states, keys) -> bool:
+    def _drafts_short(self, states) -> bool:
         """Whether this group drafts from the likely words only. Any proposal is exact, so this is about speed alone:
         a stream whose text keeps leaving the table (other scripts) takes its group back to the whole vocabulary.
 
         That costs everybody a full read of the word table for each draft, an eighth of the round's energy, so the rare
         words of ordinary code (up to a fifth of a window) are not worth it."""
 
-        if self.short_head is None or not all(key[0] or 0 < key[2] <= 256 for key in keys):
+        if self.short_head is None:
             return False
         whole = False
         for st in states:
@@ -542,16 +542,15 @@ class _Runner:
             self.native.batch_mtp_feed(inputs, target)
         if extra_inputs:
             inputs.extend(extra_inputs)
-        keys, depth, blocks, draft_blocks, _, _, copying, _, short = geometry
+        streams, depth, blocks, draft_blocks, _, _, copying, _, short = geometry
         # A stream that joins or ends changes the rows, not the step. Once one
         # size has run live the next is recorded on its first round.
-        laws = frozenset(keys)
         if stage == "draft":
             site_key = _draft_key(geometry)
-            family = laws, depth, bool(draft_blocks), short
+            family = depth, bool(draft_blocks), short
         else:
             site_key = geometry if stage == "round" else geometry[:-1]
-            family = laws, depth, bool(blocks), bool(draft_blocks), copying
+            family = depth, bool(blocks), bool(draft_blocks), copying
         if not self.naming and site.plan(site_key, family=family):
             ticket = site.begin(
                 site_key, inputs, planned=True, kin=family, windows=windows, admit=room_for_check_copies,
@@ -602,7 +601,7 @@ class _Runner:
             if (stage, reason) not in self.seen and rehearsal.active() is None:
                 self.seen.add((stage, reason))
                 _LOG.warning("Qwen4 MTP batch %s used compiled MLX B=%d reason=%s",
-                             stage, len(geometry[0]), reason)
+                             stage, streams, reason)
         if stage in ("round", "draft"):
             stages["draft_replay"] = int(replay)
         if stage in ("ar", "ar_ssd"):
@@ -639,7 +638,7 @@ class _Runner:
         d_end = 0 if is_ar else (head.max_offset + width)
         binding = getattr(lead, "_batch_mtp", None)
         if binding is None or (head is not None and binding.head() is not head) or binding.n_real != n_real:
-            binding = lead._batch_mtp = _Cohort(slots, head, self.lm.args.vocab_size)
+            binding = lead._batch_mtp = _Cohort(slots, head)
         carried = (
             binding.carried
             if (
@@ -747,7 +746,7 @@ class _Runner:
                 target, self.lm.model.layers, n_real, bucket_n, is_paged=is_paged, eos_id=eos_id
             )
 
-        (cursor, hidden), meta, draws, samplers, rounds = self.native.batch_mtp_prepare(
+        (cursor, hidden), meta, draws, _, rounds = self.native.batch_mtp_prepare(
             states,
             slots,
             depth,
@@ -758,7 +757,7 @@ class _Runner:
             pad_offset_stride=int(lead.ratio) if (is_ar and is_paged) else 0,
         )
         vocab = int(self.lm.args.vocab_size)
-        draws = penalties.beside(draws, states, slots, vocab)
+        draws = penalties.beside(draws, binding.laws, states, slots, vocab)
         allowed = None
         if is_ar:
             # A stream with a grammar writes plainly, so what it may write next is known by now.
@@ -771,11 +770,11 @@ class _Runner:
         else:
             candidates = self.native.batch_mtp_copy(
                 states, slots, depth, self.copy_limit, self.shadow,
-                self.aux is not None and binding.sparse_rows is not None,
+                self.aux is not None,
             )
             mixed = isinstance(candidates, tuple)
             copying = candidates is not None and not mixed
-            if copying and self.aux is not None and binding.sparse_rows is not None:
+            if copying and self.aux is not None:
                 # A round in which every agent copies is too rare for a step of its own, which
                 # somebody would wait for: the copied words take the place of the drafts.
                 candidates, mixed, copying = (active_mask, candidates), True, False
@@ -795,24 +794,20 @@ class _Runner:
             draft_blocks = draft_pages * int(head.bpp) if blocks else 0
         else:
             draft_blocks = _blocks(head, d_end)
-        bucket_keys = (
-            binding.keys + (binding.keys[0],) * (bucket_n - n_real)
-            if (is_ar and bucket_n > n_real)
-            else binding.keys
-        )
         # Only verification reads the stop list. Different widths need
         # distinct live programs but share the same draft and trace wrapper.
-        # The draws are wider in a group with penalties (``penalties.beside``).
+        # The draws are longer in a group with penalties (``penalties.beside``). What the
+        # streams' samplers say is in them too, so no setting is part of a step's name.
         geometry = (
-            bucket_keys,
+            bucket_n if is_ar else n_real,
             depth,
             blocks,
             draft_blocks,
             cap_key,
             0 if is_ar else binding.draft_cap,
             copying,
-            (meta.shape[1], draws.shape[2], allowed is not None),
-            not is_ar and not copying and self._drafts_short(states, binding.keys),
+            (meta.shape[1], draws.size, allowed is not None),
+            not is_ar and not copying and self._drafts_short(states),
         )
         if geometry in self.seen:
             return self._decline(slots, "graph_trace", depth=depth)
@@ -821,7 +816,7 @@ class _Runner:
             stages[f"ar_bucket_{bucket_n}"] = 1
         context = cursor, hidden, meta, draws
         publish = states, slots, V3DecodeStepResult, _STOP, stages
-        overlay = (*candidates, binding.sparse_rows, self.copy_limit) if mixed else ()
+        overlay = (*candidates, (tuple(range(n_real)),), self.copy_limit) if mixed else ()
         completed = resume = None
         # The step writes every agent's state into new arrays and frees the old ones for the next round.
         if carried is None:
@@ -849,7 +844,6 @@ class _Runner:
                 context,
                 draft,
                 target,
-                samplers,
                 candidates,
                 overlay,
                 publish,
@@ -1018,7 +1012,6 @@ class _Runner:
         context,
         draft,
         target,
-        samplers,
         candidates,
         overlay,
         publish,
@@ -1028,7 +1021,7 @@ class _Runner:
         active_mask=0,
         paged_spec=None,
     ):
-        keys, depth, blocks, draft_blocks, _, _, copying, _, short = geometry
+        streams, depth, blocks, draft_blocks, _, _, copying, _, short = geometry
         cursor, hidden, meta, draws = context
         states, slots, _, _, stages = publish
         n = max(1, len(slots))
@@ -1039,17 +1032,16 @@ class _Runner:
 
         # MLX specializes the trace on actual input shapes. The wrapper does
         # not capture bank capacities. Metal still keys on the full geometry.
-        trace_key = keys, depth, blocks, draft_blocks, copying, short, paged_spec
-        if self._in_pieces(len(keys), len(keys) * (1 + depth)):
+        trace_key = streams, depth, blocks, draft_blocks, copying, short, paged_spec
+        if self._in_pieces(streams, streams * (1 + depth)):
             trace_key += ("in pieces",)
         program = self.programs.get(trace_key)
         if program is None:
             t_compile = time.perf_counter_ns()
-            self._maybe_extend_verify_widths(driver, len(keys), depth)
+            self._maybe_extend_verify_widths(driver, streams, depth)
             graph = RoundGraph(
                 self.lm,
                 depth,
-                samplers,
                 blocks,
                 draft_blocks,
                 paged_page_size=paged_spec[0] if paged_spec is not None else None,
@@ -1176,18 +1168,14 @@ def _capacity(entry):
 class _Cohort:
     """Attached to one merged bank. Removal, reordering and append all replace it."""
 
-    def __init__(self, slots, head, vocab):
+    def __init__(self, slots, head):
         from ..server.openai import _qwen4_sampler_key
 
         self.head = weakref.ref(head) if head is not None else (lambda: None)
         self.n_real = len(slots)
-        self.keys = tuple(_qwen4_sampler_key(slot.metadata.get("sampler")) for slot in slots)
-        self.greedy = all(key[0] for key in self.keys)
-        # Same group/row order as RoundGraph.draft. Dense laws stay on-device.
-        sampled = [key for key in dict.fromkeys(self.keys) if not key[0]]
-        self.sparse_rows = tuple(
-            tuple(i for i, k in enumerate(self.keys) if k == key) for key in sampled
-        ) if all(0 < key[2] <= 256 and key[2] < vocab for key in sampled) else None
+        samplers = [slot.metadata.get("sampler") for slot in slots]
+        self.greedy = all(_qwen4_sampler_key(sampler)[0] for sampler in samplers)
+        self.laws = penalties.laws(samplers)
         self.image_tail = tuple(
             (i, len(s.prompt_ids)) for i, s in enumerate(slots)
             if s.metadata.get("vision_tail_block_in_image")

@@ -6,6 +6,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mtplx.batching import penalties
 from mtplx.batching.qwen4_mtp_graph import RoundGraph
 from mtplx.engine.site import ReadPastItsRows, load_early
 from mtplx.models import qwen4_exp as q4
@@ -41,7 +42,7 @@ def test_a_paged_head_drafts_what_a_rectangle_drafts(lengths, depth) -> None:
     n, width = len(lengths), depth + 1
     mx.random.seed(5)
     hidden = mx.random.normal((n, 1, lm.args.hidden_size * lm.args.hc_count))
-    draws = mx.random.uniform(shape=(n, 3, width))
+    draws = penalties.beside(mx.random.uniform(shape=(n, 3, width)), penalties.laws([None] * n), (), (), 0)
     cursor = mx.array([[7 + i, 0, rows, 0] for i, rows in enumerate(lengths)], dtype=mx.int32)
     singles = [_single(rows, 20 + i, mx.float32) for i, rows in enumerate(lengths)]
     long = max(lengths) + width > 16
@@ -54,7 +55,7 @@ def test_a_paged_head_drafts_what_a_rectangle_drafts(lengths, depth) -> None:
             pages = (head.replay_page_table(), *pages[1:])
             table = int(pages[0].shape[1])
             graph = RoundGraph(
-                lm, depth, (None,) * n, 0, table * head.bpp if long else 0,
+                lm, depth, 0, table * head.bpp if long else 0,
                 paged_page_size=PAGE, paged_dense_cap=PAGE, draft_dense_cap=min(table * PAGE, 16 + PAGE),
             )
             leaves = head.k_pages, head.v_pages, head.raw_pages, head.pooled_pages
@@ -63,7 +64,7 @@ def test_a_paged_head_drafts_what_a_rectangle_drafts(lengths, depth) -> None:
             head._ensure_kv_capacity(64, head.keys, head.values)
             head._ensure_raw_capacity(64, head.raw_keys)
             head._ensure_pooled_capacity(16, head.raw_keys)
-            graph = RoundGraph(lm, depth, (None,) * n, 0, int(head.pooled.shape[1]) if long else 0)
+            graph = RoundGraph(lm, depth, 0, int(head.pooled.shape[1]) if long else 0)
             leaves = head.keys, head.values, head.raw_keys, head.pooled
         ids, *rest = graph.draft(cursor, hidden, draws, *leaves, *pages)
         bank = rest[-4:]
@@ -97,7 +98,7 @@ def test_a_one_stage_round_can_be_checked_on_the_banks_it_wrote(paged, depth) ->
     lm = _build_mini_qwen4_lm(page_budget=16)
     lm.set_dtype(mx.float32)
     hidden = mx.random.normal((1, 1, lm.args.hidden_size * lm.args.hc_count), key=mx.random.key(1))
-    draws = mx.random.uniform(shape=(1, 3, depth + 1), key=mx.random.key(2))
+    draws = penalties.beside(mx.random.uniform(shape=(1, 3, depth + 1), key=mx.random.key(2)), penalties.laws([None]), (), (), 0)
     wide = mx.random.normal((1, depth, hidden.shape[-1]), key=mx.random.key(9))
     changed = []
     for rows in (40, 41, 42, 43):  # every place in a block of four
@@ -107,14 +108,14 @@ def test_a_one_stage_round_can_be_checked_on_the_banks_it_wrote(paged, depth) ->
             tail = head.ensure_tail_pages_writable(depth + 1)
             pages = head.replay_page_table(), *tail
             table = int(pages[0].shape[1])
-            graph = RoundGraph(lm, depth, (None,), 0, table * head.bpp, paged_page_size=PAGE, paged_dense_cap=PAGE,
+            graph = RoundGraph(lm, depth, 0, table * head.bpp, paged_page_size=PAGE, paged_dense_cap=PAGE,
                                draft_dense_cap=min(table * PAGE, 16 + PAGE))
             banks = [head.k_pages, head.v_pages, head.raw_pages, head.pooled_pages]
         else:
             head._ensure_kv_capacity(64, head.keys, head.values)
             head._ensure_raw_capacity(64, head.raw_keys)
             head._ensure_pooled_capacity(16, head.raw_keys)
-            graph = RoundGraph(lm, depth, (None,), 0, int(head.pooled.shape[1]))
+            graph = RoundGraph(lm, depth, 0, int(head.pooled.shape[1]))
             banks = [head.keys, head.values, head.raw_keys, head.pooled]
         cursor = mx.array([[7, 0, rows, 0]], dtype=mx.int32)
         # What earlier rounds left past the end of the history.
@@ -149,7 +150,7 @@ def test_a_draft_on_pages_is_served_by_the_engine_and_keeps_its_program_when_the
     assert runner.disabled is None
     head = q4.merge_qwen4_caches([[_single(rows - i, 20 + i, mx.bfloat16)] for i in range(n)], paged=True, page_size=PAGE)[0]
     head.indexer_budget = 16
-    law = (SamplerConfig(temperature=1.0, top_k=20, top_p=0.95),) * n
+    law = penalties.laws([SamplerConfig(temperature=1.0, top_k=20, top_p=0.95)] * n)
     long, key, served = rows > 16, None, []
     hidden = mx.random.normal((n, 1, lm.args.hidden_size * lm.args.hc_count)).astype(mx.bfloat16)
     for step in range(9):
@@ -161,13 +162,13 @@ def test_a_draft_on_pages_is_served_by_the_engine_and_keeps_its_program_when_the
         if key is None:
             blocks = int(table.shape[1]) * head.bpp if long else 0
             program = RoundGraph(
-                lm, depth, law, blocks, blocks, paged_page_size=PAGE, paged_dense_cap=2 * PAGE,
+                lm, depth, blocks, blocks, paged_page_size=PAGE, paged_dense_cap=2 * PAGE,
                 draft_dense_cap=min(int(table.shape[1]) * PAGE, 16 + PAGE),
             ).compile("draft")
-            key = ((False, 1.0, 20, 0.95, 0.0),) * n, depth, blocks, blocks, "trunk", int(table.shape[1]), False, (4, width, False), False
+            key = n, depth, blocks, blocks, "trunk", int(table.shape[1]), False, (4, width, False), False
         cursor = mx.array([[7 + i, 0, o, 0] for i, o in enumerate(head.offsets)], dtype=mx.int32)
         stages = {}
-        runner._execute("draft", key, program, [cursor, hidden, mx.random.uniform(shape=(n, 3, width))], [head], None, stages,
+        runner._execute("draft", key, program, [cursor, hidden, penalties.beside(mx.random.uniform(shape=(n, 3, width)), law, (), (), 0)], [head], None, stages,
                         extra_inputs=(table, first, second))
         served.append(stages["draft_replay"])
         head.offsets = [o + 1 for o in head.offsets]

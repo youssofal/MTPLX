@@ -1084,7 +1084,7 @@ def test_one_compiled_step_serves_every_sampler_setting(monkeypatch) -> None:
             logits.reshape(-1, vocab), ids, q_ids[None], q_probs[None], d["law"], d["shape"],
             d["u_accept"][None], d["u_sample"][None])
         assert sound.tolist() == [1]
-        return decision[0].tolist()
+        return decision[:, 0].tolist()
 
     # 1) The check. Temperature 0 keeps a program of its own (its kernels round every sum as a plain
     #    decoding does), whatever its other settings.

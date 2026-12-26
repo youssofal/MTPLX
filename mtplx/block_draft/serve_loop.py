@@ -8049,7 +8049,7 @@ def _draw_word(
     mx.eval(decision, sound)
     if not int(sound.item()):
         raise non_finite_logits_error(np.asarray(row.astype(mx.float32)), "block_draft.row")
-    return int(decision[0, 1].item())
+    return int(decision[1, 0].item())
 
 
 def _accept_greedy(drafts: Sequence[int], step: VerifyStepResult) -> ChainOutcome:

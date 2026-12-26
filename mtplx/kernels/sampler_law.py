@@ -406,9 +406,73 @@ _ACCEPT = """
         break;
     }
     if (tid == 0u) {
-        decision[who * 2u] = int(n);
-        decision[who * 2u + 1u] = chosen;
+        decision[who] = int(n);
+        decision[threadgroups_per_grid.x + who] = chosen;
         sound[who] = won[1] == 0u && pick[0] >= 0 ? 1 : 0;
+    }
+"""
+
+
+_PROPOSE = """
+    const uint row = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const auto mine = law + row * LAW;
+    const auto line = rows + row * ROW;
+    const auto stat = stats + (size_t)row * STRETCHES * 2u;
+    const auto scores = logits + (size_t)row * VOCAB;
+    const float best = as_type<float>(line[0]);
+
+    threadgroup uint first[STRETCHES];
+    threadgroup uint word[SUPPORT];
+    threadgroup float mass[SUPPORT];
+    threadgroup int pick[1];
+    for (uint s = tid; s < STRETCHES; s += THREADS) first[s] = 0u;
+    for (uint i = tid; i < SUPPORT; i += THREADS) { word[i] = ALL; mass[i] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Count the kept words of every stretch, then write them, the lowest id first.
+    for (uint turn = 0u; turn < 2u; ++turn) {
+        for (uint s = sg; s < STRETCHES; s += GROUPS) {
+            const float nats = (best - stat[2u * s]) * mine[0];
+            const uint code = law_code(nats);
+            if (code == ALL || code > line[1] || nats > mine[2]) continue;
+            uint at = turn == 0u ? 0u : first[s];
+            for (uint e = 0u; e < 4u; ++e) {
+                const uint id = s * STRETCH + e * 32u + lane;
+                const float p = id < VOCAB ? law_mass(scores, id, line, mine, shape, ids, 0u, VOCAB) : 0.0f;
+                const uint here = p > 0.0f ? 1u : 0u;
+                const uint place = at + simd_prefix_exclusive_sum(here);
+                if (turn == 1u && here != 0u && place < SUPPORT) { word[place] = id; mass[place] = p; }
+                at += simd_sum(here);
+            }
+            if (turn == 0u && lane == 0u) first[s] = at;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (turn == 0u && tid == 0u) {
+            for (uint s = 0u, run = 0u; s < STRETCHES; ++s) { const uint n = first[s]; first[s] = run; run += n; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        float total = 0.0f, run = 0.0f;
+        for (uint i = 0u; i < SUPPORT; ++i) total += mass[i];
+        int chosen = -1;
+        for (uint i = 0u; i < SUPPORT; ++i) {
+            if (!(mass[i] > 0.0f)) continue;
+            chosen = int(i);
+            run += mass[i];
+            if (run > u[row] * total) break;
+        }
+        // A row without a number proposes word 0 as a certain one: checked like a copied word.
+        if (chosen < 0) { chosen = 0; word[0] = 0u; mass[0] = 1.0f; }
+        pick[0] = chosen;
+        token[row] = int(word[chosen]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < SUPPORT; i += THREADS) {
+        near[row * SUPPORT + i] = int(word[i]);
+        chance[row * SUPPORT + i] = mass[i];
     }
 """
 
@@ -418,6 +482,7 @@ def _kernel(name: str):
     inputs, outputs, source = {
         "scan": (["logits", "law", "shape", "ids"], ["stats"], _SCAN),
         "law": (["logits", "stats", "law", "shape", "ids"], ["rows"], _LAW),
+        "propose": (["logits", "stats", "rows", "law", "shape", "ids", "u"], ["token", "near", "chance"], _PROPOSE),
         "accept": (["logits", "stats", "rows", "law", "shape", "ids", "q_ids", "q_probs", "u_accept", "u_sample"],
                    ["decision", "sound"], _ACCEPT),
     }[name]
@@ -446,6 +511,16 @@ def law_row(sampler: Any) -> list[float]:
             -math.log(min_p) if min_p > 0.0 else math.inf, float(top_k), presence, frequency, repetition, shaped]
 
 
+def proposal_row(sampler: Any, support: int) -> list[float]:
+    """The law a draft is drawn by: the sampler's own, without penalties and with at most ``support`` words.
+
+    Any proposal keeps the answer's law. One shaped like it is accepted more often."""
+
+    row = law_row(sampler)
+    row[3] = min(row[3] or support, support)
+    return [*row[:4], 0.0, 0.0, 1.0, 0.0]
+
+
 def laws(samplers: Sequence[Any]) -> mx.array:
     """``[streams, LAW]`` for a round's streams."""
 
@@ -456,33 +531,10 @@ def _on_gpu() -> bool:
     return mx.metal.is_available() and mx.default_device() == mx.gpu
 
 
-def accept(
-    logits: mx.array, ids: mx.array, q_ids: mx.array | None, q_probs: mx.array | None,
-    law: mx.array, shape: mx.array, u_accept: mx.array | None, u_sample: mx.array,
-) -> tuple[mx.array, mx.array]:
-    """Check each stream's drafts and draw the word that follows, lazily.
+def _read(logits: mx.array, law: mx.array, shape: mx.array, ids: mx.array) -> tuple[mx.array, mx.array, list]:
+    """The first two launches over the rows of ``ids [streams, width]``, and the sizes the third one shares."""
 
-    ``logits [streams * width, vocab]`` are the check's rows, ``ids [streams, width]`` the word each
-    stream ends on and its drafts, ``q_ids`` and ``q_probs [streams, width - 1, support]`` what the
-    drafts were drawn from. ``law [streams, LAW]``; ``shape [streams, 2, vocab]`` says how often each
-    word was written plus one (1: only read, 0: neither) and its bias, and is read only where the law
-    says so. ``u_accept [streams, width - 1]``, ``u_sample [streams, n]`` in [0, 1). A width of 1 is a
-    plain draw. Returns ``(decision [streams, 2], sound [streams])``: how many drafts stand and the
-    next word, and 0 where a row held no finite scores.
-    """
-
-    streams, width = int(ids.shape[0]), int(ids.shape[1])
-    rows, vocab = int(logits.shape[0]), int(logits.shape[1])
-    if rows != streams * width:
-        raise ValueError(f"{rows} rows of scores for {streams} streams of {width}")
-    ids = ids.astype(mx.int32)
-    if width == 1:
-        q_ids, q_probs = mx.zeros((streams, 1, 1), mx.int32), mx.zeros((streams, 1, 1), mx.float32)
-        u_accept = mx.zeros((streams, 1), mx.float32)
-    support, finals = int(q_ids.shape[2]), int(u_sample.shape[1])
-    q_ids, q_probs = q_ids.astype(mx.int32), q_probs.astype(mx.float32)
-    if not _on_gpu():
-        return _accept_plain(logits, ids, q_ids, q_probs, law, shape, u_accept, u_sample)
+    rows, vocab, width = int(logits.shape[0]), int(logits.shape[1]), int(ids.shape[1])
     stretches = -(-vocab // _STRETCH)
     groups = _THREADS // 32
     size = [("VOCAB", vocab), ("STRETCHES", stretches), ("WIDTH", width), ("LAW", LAW)]
@@ -495,16 +547,76 @@ def accept(
         inputs=[logits, stats, law, shape, ids], template=team,
         grid=(rows * _THREADS, 1, 1), threadgroup=(_THREADS, 1, 1),
         output_shapes=[(rows, _ROW)], output_dtypes=[mx.uint32])
+    return stats, found, team
+
+
+def propose(logits: mx.array, law: mx.array, u: mx.array, support: int) -> tuple[mx.array, mx.array, mx.array]:
+    """Draw one draft a row, lazily: ``(word [rows], near [rows, support], chance [rows, support])``.
+
+    ``law [rows, LAW]`` are ``proposal_row``s for this ``support``. ``near`` and ``chance`` say what the word was
+    drawn from, -1 and 0 where fewer words were kept: what ``accept`` takes as ``q_ids`` and ``q_probs``.
+    """
+
+    rows, vocab, support = int(logits.shape[0]), int(logits.shape[1]), int(support)
+    ids, u = mx.zeros((rows, 1), mx.int32), u.reshape(rows).astype(mx.float32)
+    if not _on_gpu():
+        p = probabilities(logits, ids, law, None)
+        column = mx.arange(vocab, dtype=mx.int32)[None, :]
+        near = mx.sort(mx.where(p > 0, column, vocab), axis=-1)[:, :support]
+        if near.shape[1] < support:
+            near = mx.pad(near, [(0, 0), (0, support - near.shape[1])], constant_values=vocab)
+        chance = mx.where(near < vocab, mx.take_along_axis(p, mx.minimum(near, vocab - 1), axis=-1), 0.0)
+        near = mx.where(near < vocab, near, -1)
+        run = mx.cumsum(chance, axis=-1)
+        last = mx.maximum(mx.sum(chance > 0, axis=-1) - 1, 0)
+        at = mx.minimum(mx.sum(run <= u[:, None] * run[:, -1:], axis=-1), last)[:, None]
+        return mx.take_along_axis(near, at, axis=-1)[:, 0], near, chance
+    blank = mx.zeros((1,), mx.float32)
+    stats, found, team = _read(logits, law, blank, ids)
+    return tuple(_kernel("propose")(
+        inputs=[logits, stats, found, law, blank, ids, u], template=[*team, ("SUPPORT", support)],
+        grid=(rows * _THREADS, 1, 1), threadgroup=(_THREADS, 1, 1),
+        output_shapes=[(rows,), (rows, support), (rows, support)], output_dtypes=[mx.int32, mx.int32, mx.float32]))
+
+
+def accept(
+    logits: mx.array, ids: mx.array, q_ids: mx.array | None, q_probs: mx.array | None,
+    law: mx.array, shape: mx.array | None, u_accept: mx.array | None, u_sample: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Check each stream's drafts and draw the word that follows, lazily.
+
+    ``logits [streams * width, vocab]`` are the check's rows, ``ids [streams, width]`` the word each
+    stream ends on and its drafts, ``q_ids`` and ``q_probs [streams, width - 1, support]`` what the
+    drafts were drawn from. ``law [streams, LAW]``; ``shape [streams, 2, vocab]`` says how often each
+    word was written plus one (1: only read, 0: neither) and its bias, and is read only where the law
+    says so (None: no law here does). ``u_accept [streams, width - 1]`` and ``u_sample [streams, n]``
+    lie in [0, 1). A width of 1 is a plain draw. Returns ``(decision [2, streams], sound [streams])``:
+    how many drafts stand and the word that follows them, and 0 where a row held no finite scores.
+    """
+
+    streams, width = int(ids.shape[0]), int(ids.shape[1])
+    if int(logits.shape[0]) != streams * width:
+        raise ValueError(f"{logits.shape[0]} rows of scores for {streams} streams of {width}")
+    ids = ids.astype(mx.int32)
+    if width == 1:
+        q_ids, q_probs = mx.zeros((streams, 1, 1), mx.int32), mx.zeros((streams, 1, 1), mx.float32)
+        u_accept = mx.zeros((streams, 1), mx.float32)
+    support, finals = int(q_ids.shape[2]), int(u_sample.shape[1])
+    q_ids, q_probs = q_ids.astype(mx.int32), q_probs.astype(mx.float32)
+    if not _on_gpu():
+        return _accept_plain(logits, ids, q_ids, q_probs, law, shape, u_accept, u_sample)
+    shape = mx.zeros((1,), mx.float32) if shape is None else shape
+    stats, found, team = _read(logits, law, shape, ids)
     decision, sound = _kernel("accept")(
         inputs=[logits, stats, found, law, shape, ids, q_ids, q_probs, u_accept.astype(mx.float32),
                 u_sample.astype(mx.float32)],
         template=[*team, ("SUPPORT", support), ("FINALS", finals)],
         grid=(streams * _THREADS, 1, 1), threadgroup=(_THREADS, 1, 1),
-        output_shapes=[(streams, 2), (streams,)], output_dtypes=[mx.int32, mx.int32])
+        output_shapes=[(2, streams), (streams,)], output_dtypes=[mx.int32, mx.int32])
     return decision, sound
 
 
-def probabilities(logits: mx.array, ids: mx.array, law: mx.array, shape: mx.array) -> mx.array:
+def probabilities(logits: mx.array, ids: mx.array, law: mx.array, shape: mx.array | None) -> mx.array:
     """``[rows, vocab]``, every row's law in full: the plain statements ``accept`` is checked against."""
 
     streams, width = int(ids.shape[0]), int(ids.shape[1])
@@ -512,17 +624,19 @@ def probabilities(logits: mx.array, ids: mx.array, law: mx.array, shape: mx.arra
     who = mx.repeat(mx.arange(streams), width)
     inverse, top_p, floor, top_k, presence, frequency, repetition, shaped = (law[who, i, None] for i in range(LAW))
     x = logits.astype(mx.float32)
-    column = mx.arange(vocab, dtype=mx.int32)[None, None, :]
-    new = mx.cumsum((ids[:, 1:, None] == column).astype(mx.float32), axis=1) if width > 1 else None
-    new = mx.zeros((streams, 1, vocab)) if new is None else mx.concatenate([mx.zeros((streams, 1, vocab)), new], axis=1)
-    new = new.reshape(streams * width, vocab)
-    told, bias = shape[who, 0], shape[who, 1]
-    seen = mx.where(new > 0, mx.maximum(told, 1.0) + new, told)
-    written = mx.maximum(seen - 1.0, 0.0)
-    y = x + bias
-    y = mx.where(seen > 0, mx.where(y > 0, y / repetition, y * repetition), y)
-    y = mx.where(written > 0, y - (frequency * written + presence), y)
-    x = mx.where(shaped != 0, y, x)
+    if shape is not None:
+        column = mx.arange(vocab, dtype=mx.int32)[None, None, :]
+        new = mx.zeros((streams, 1, vocab))
+        if width > 1:
+            new = mx.concatenate([new, mx.cumsum((ids[:, 1:, None] == column).astype(mx.float32), axis=1)], axis=1)
+        new = new.reshape(streams * width, vocab)
+        told, bias = shape[who, 0], shape[who, 1]
+        seen = mx.where(new > 0, mx.maximum(told, 1.0) + new, told)
+        written = mx.maximum(seen - 1.0, 0.0)
+        y = x + bias
+        y = mx.where(seen > 0, mx.where(y > 0, y / repetition, y * repetition), y)
+        y = mx.where(written > 0, y - (frequency * written + presence), y)
+        x = mx.where(shaped != 0, y, x)
     nats = (mx.max(x, axis=-1, keepdims=True) - x) * inverse
     order = mx.argsort(nats, axis=-1)
     p = mx.softmax(-nats, axis=-1)
@@ -564,7 +678,7 @@ def _accept_plain(logits, ids, q_ids, q_probs, law, shape, u_accept, u_sample):
     word = mx.where(first < vocab, first, mx.max(mx.where(left > 0, column, 0), axis=-1))
     sound = mx.all(mx.isfinite(mx.max(logits.astype(mx.float32), axis=-1)).reshape(streams, width)
                    & ~mx.any(mx.isnan(logits), axis=-1).reshape(streams, width), axis=-1)
-    return mx.stack([kept, word.astype(mx.int32)], axis=1), sound.astype(mx.int32)
+    return mx.stack([kept, word.astype(mx.int32)]), sound.astype(mx.int32)
 
 
 class Shape:
@@ -606,4 +720,4 @@ class Shape:
         return self.table
 
 
-__all__ = ["LAW", "Shape", "accept", "law_row", "laws", "probabilities"]
+__all__ = ["LAW", "Shape", "accept", "law_row", "laws", "probabilities", "proposal_row", "propose"]

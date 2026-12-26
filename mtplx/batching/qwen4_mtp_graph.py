@@ -15,11 +15,11 @@ from ..engine.site import PagedPageOffsets, ReadPastItsRows, RowOffsets
 from ..fast_sampling import apply_grammar_bitmask_gpu
 from ..float32_operand import float32_operand
 from ..kernels import gdn_batched_commit as gdn_commit
-from ..kernels import qsa_pooled_row
+from ..kernels import qsa_pooled_row, sampler_law
 from ..kernels.launch_cuts import traced_body
 from ..kernels.qwen4_qproduct import group_round
 from ..models import qwen4_exp as q4
-from .penalties import penalise
+from . import penalties
 
 _PAGED_SCATTER_MAX_TG = 256
 _PAGED_FLAT_MAX_INDEX = 0x7FFFFFFF
@@ -927,13 +927,13 @@ def _commit_packet(cursor, ids, raw, final, meta):
 
 
 class RoundGraph:
-    """One model, width, sampler grouping and attention bucket. No live slots captured."""
+    """One model, width and attention bucket. No live slots captured, and no sampler: a round reads its
+    streams' laws behind its draws (``penalties.beside``), so every mixture of settings runs the same steps."""
 
     def __init__(
         self,
         lm,
         depth,
-        samplers,
         target_blocks,
         draft_blocks,
         *,
@@ -942,12 +942,9 @@ class RoundGraph:
         short_head=None,
         draft_dense_cap=None,
     ):
-        from ..server.openai import _qwen4_sampler_key
-
         self.lm = lm
         self.short_head = short_head  # (projection, token ids) of the likely words, or None: drafts read the whole head
         self.depth = depth
-        self.samplers = samplers
         self.blocks = target_blocks
         self.draft_blocks = draft_blocks
         self.ratio = lm.model.args.indexer_compress_ratio
@@ -955,13 +952,6 @@ class RoundGraph:
         self.paged_dense_cap = int(paged_dense_cap) if paged_dense_cap is not None else None
         # Set when the draft head's context is on pages too (None: one rectangle).
         self.draft_dense_cap = int(draft_dense_cap) if draft_dense_cap is not None else None
-        # Split graphs hand only the sampled support, never full draft logits,
-        # through the SSD boundary. The target reuses the server's exact laws.
-        self.keys = tuple(_qwen4_sampler_key(s) for s in samplers)
-        self.groups = tuple(
-            (key, 2 if 0 < key[2] <= 256 and key[2] < lm.args.vocab_size else 1)
-            for key in dict.fromkeys(self.keys) if not key[0]
-        )
 
     def _unpack_target(self, flat, cursor, arange, *, include_before, write_pid_count):
         target, before, qsa_entries = [], [], []
@@ -1009,15 +999,8 @@ class RoundGraph:
                 entry.bind_paged_inputs(pt, w0, w1)
         return target, before
 
-    def _scores(self, logits, ids, draws):
-        """What the target chooses by: its logits, under the penalties that came behind the draws."""
-        tables = draws[:, :, self.depth + 1:]
-        return penalise(logits, ids, tables) if tables.shape[2] else logits
-
     def ar(self, cursor, meta, draws, *rest, aux=None):
         """Native compiled AR step (W=1, depth=0): skips draft, history, and GDN rollback."""
-        from ..server.openai import _gpu_batched_sample_tokens
-
         arange = lru_cache(None)(mx.arange)
         flat = iter(rest)
         target, _ = self._unpack_target(flat, cursor, arange, include_before=False, write_pid_count=1)
@@ -1027,11 +1010,12 @@ class RoundGraph:
                 logits, wide = self.lm(ids, cache=target, return_hidden=True)
             finally:
                 self.lm.model._last_widened = None
-        scores = self._scores(logits, ids, draws)[:, 0, :]
+        scores = logits[:, 0, :]
         for allowed in flat:  # behind everything else: the tokens each stream's grammar allows
             scores = apply_grammar_bitmask_gpu(scores, allowed)
-        final, _, _ = _gpu_batched_sample_tokens(scores, self.samplers, draws[:, 2, 0])
-        raw = mx.zeros((ids.shape[0],), dtype=mx.int32)
+        mine = penalties.apart(draws, ids.shape[0], 0)
+        (raw, final), _ = sampler_law.accept(
+            scores, ids, None, None, mine.law, mine.shapes(logits.shape[-1]), None, mine.final)
         _, packet, positions = _commit_packet(cursor, ids, raw, final, meta)
         nxt = mx.contiguous(wide[:, :1, :])
         out = [packet, positions, nxt, logits]
@@ -1055,8 +1039,8 @@ class RoundGraph:
         return cache
 
     def draft(self, cursor, hidden, draws, *banks):
-        from ..server.openai import _gpu_batched_sample_tokens
-
+        """The drafts ``[B, 1 + depth]``, for each what it was drawn from (words, odds), and the head's banks."""
+        mine = penalties.apart(draws, cursor.shape[0], self.depth)
         cache = self._head_cache(banks[:4], cursor[:, 2], cursor[:, 2], banks[4:])
         ids, supports = [cursor[:, 0]], []
         with attention_phase("decode"):
@@ -1069,13 +1053,10 @@ class RoundGraph:
                 else:
                     head, words = self.short_head
                     logits = _quantized_linear_call(head, mixed)
-                token, _, distributions = _gpu_batched_sample_tokens(
-                    logits[:, 0, :], self.samplers, draws[:, 0, i], return_dists=True,
-                )
+                token, near, chance = sampler_law.propose(
+                    logits[:, 0, :], mine.draft_law, mine.draft[i], penalties.SUPPORT)
                 ids.append(token if words is None else words[token])
-                for key, _ in self.groups:
-                    near, *mass = distributions[key][2:]
-                    supports.extend((near if words is None else words[near], *mass))
+                supports.extend((near if words is None else words[near], chance))
         return mx.stack(ids, axis=1), *supports, *cache.leaves()
 
     def _history(self, cache, hidden, ids):
@@ -1092,30 +1073,14 @@ class RoundGraph:
         finally:
             q4._QSA_HISTORY_ONLY.reset(token)
 
-    def _copy_supports(self, ids):
-        # Dense verification already has the proposed ids. A point mass
-        # needs no [batch, depth, vocabulary] probability array.
-        for key, n in self.groups:
-            if n == 1:
-                yield key, ("point",)
-                continue
-            rows = [i for i, k in enumerate(self.keys) if k == key]
-            tok = ids if len(rows) == len(self.keys) else ids[mx.array(rows)]
-            yield key, ("sparse", None, tok, mx.ones(tok.shape, dtype=mx.float32))
-
     def verify(self, cursor, meta, draws, ids, *rest, aux=None, prior=None):
-        from ..server.openai import _gpu_batched_speculative_verify
-
         flat = iter(rest)
-        proposals = []
-        for j in range(self.depth):
-            if prior is not None:
-                proposals.append(dict(self._copy_supports(ids[:, j + 1:j + 2])))
-            else:
-                step = {}
-                for key, n in self.groups:
-                    step[key] = ("sparse" if n == 2 else "dense", None, *(next(flat) for _ in range(n)))
-                proposals.append(step)
+        if prior is None:
+            near, chance = zip(*((next(flat), next(flat)) for _ in range(self.depth)))
+            q_ids, q_probs = mx.stack(near, axis=1), mx.stack(chance, axis=1)
+        else:  # copied words are certain
+            q_ids = ids[:, 1:, None]
+            q_probs = mx.ones(q_ids.shape, dtype=mx.float32)
         head = tuple(next(flat) for _ in range(4))
         arange = lru_cache(None)(mx.arange)
         target, before = self._unpack_target(
@@ -1128,9 +1093,10 @@ class RoundGraph:
             finally:
                 self.lm.model._last_widened = None
 
-        raw, final = _gpu_batched_speculative_verify(
-            self._scores(logits, ids, draws), ids[:, 1:], proposals, self.samplers,
-            draws[:, 1, :self.depth], draws[:, 2, :self.depth + 1],
+        mine = penalties.apart(draws, ids.shape[0], self.depth)
+        (raw, final), _ = sampler_law.accept(
+            logits.reshape(-1, logits.shape[-1]), ids, q_ids, q_probs, mine.law, mine.shapes(logits.shape[-1]),
+            mine.accept, mine.final,
         )
         keep, packet, positions = _commit_packet(cursor, ids, raw, final, meta)
         rows = draft.arange(ids.shape[0])
@@ -1147,7 +1113,7 @@ class RoundGraph:
 
     def _windows(self, stage):
         """Exact KV, raw and pooled write ranges in the flattened graph ABI."""
-        supports = 1 + self.depth * sum(n for _, n in self.groups)
+        supports = 1 + self.depth * 2
         src = {
             "draft": 3,
             "verify": 4 + supports,
