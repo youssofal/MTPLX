@@ -33,13 +33,14 @@ EXACTNESS.  Every bit of the two states equals the stock replay's:
 Nothing here is trusted from argument alone.  ``install`` compares the
 kernel with the stock replay for every layer it binds, with the layer's own
 gate parameters and element types, at 1, 2 and 3 kept rows (every commit of
-the default four-row window); a wider window's count of kept rows is
-compared on random rows the first time it is asked for.  A layer or a count
-that differs keeps the six launches and is counted.
+the default four-row window).  A wider window can break after any number of
+rows.  Those commits share one kernel that reads the number at run time, so a
+break at a new place never builds a kernel while the user waits; it is
+compared on random rows at ``ANY_KEEPS`` before it serves.  A layer or a
+kernel that differs keeps the six launches and is counted.
 
 Scope: batch 1, a float32 delta state, 1 to ``MAX_KEEP`` kept rows (the
-four-row window of default decode and the copy lane's windows of up to 25
-rows).  Text and image turns commit the same layers.  The layer that carries the n-gram rows
+four-row window of default decode and rounds of up to 128 copied rows).  Text and image turns commit the same layers.  The layer that carries the n-gram rows
 keeps its own replay (a whole layer forward).
 """
 
@@ -56,9 +57,8 @@ from mtplx.kernels.first_use import remembered
 
 CUT = "gdn_commit"
 
-#: Kept rows the kernel replays: every window the product verifies (the copy
-#: lane's widest is 25 rows) less the row a commit drops at least.
-MAX_KEEP = 24
+#: Kept rows the kernel replays: every window the product verifies (a round of copied words checks up to 128 rows).
+MAX_KEEP = 128
 
 _HV, _HK, _HD = _rows._HV, _rows._HK, _rows._HD
 _C, _QK = _rows._C, _rows._QK
@@ -150,9 +150,25 @@ _SOURCE = r"""
     }
 """
 
+# The same statements for any number of kept rows: the rows handed over are the kept ones, and a key is read where
+# it is used instead of from an array whose size is part of the kernel.
+_KEYS_AHEAD = """    float kr[KEEP][4];
+    for (int t = 0; t < KEEP; ++t) {
+        for (int i = 0; i < 4; ++i) {
+            kr[t][i] = (float)krow[(size_t)t * KS + hk * (uint)HD + 4u * lane + (uint)i];
+        }
+    }
+"""
+_ANY_SOURCE = (
+    "    const int KEEP = int(xnew_shape[0]);\n"
+    + _SOURCE.replace(_KEYS_AHEAD, "    const device T* keys = krow + hk * (uint)HD + 4u * lane;\n")
+    .replace("kr[t][i]", "(float)keys[(size_t)t * KS + (uint)i]")
+    .replace("decay[KEEP];", f"decay[{MAX_KEEP}];").replace("beta[KEEP];", f"beta[{MAX_KEEP}];")
+)
+
 
 @lru_cache(maxsize=None)
-def _kernel(threads: int, hv: int = _HV, hk: int = _HK, hd: int = _HD):
+def _kernel(threads: int, hv: int = _HV, hk: int = _HK, hd: int = _HD, any_count: bool = False):
     ops, why = _rows._library_ops()
     if ops is None:
         raise RuntimeError(why)
@@ -169,11 +185,11 @@ def _kernel(threads: int, hv: int = _HV, hk: int = _HK, hd: int = _HD):
         + f"constant constexpr int HV_PER_HK = {hv_per_hk};\n"
     )
     return mx.fast.metal_kernel(
-        name=f"mtplx_gdn_commit_t{int(threads)}{suffix}",
+        name=f"mtplx_gdn_commit{'_any' if any_count else ''}_t{int(threads)}{suffix}",
         input_names=["xnew", "krow", "vrow", "arow", "brow", "state", "A_log", "dt_bias", "dstate", "beta_table"],
         output_names=["state_out", "dstate_out"],
         header=header,
-        source=_SOURCE,
+        source=_ANY_SOURCE if any_count else _SOURCE,
         ensure_row_contiguous=False,
     )
 
@@ -191,6 +207,7 @@ def replay_step(
     keep: int,
     *,
     threads: Optional[int] = None,
+    any_count: Optional[bool] = None,
 ):
     """``(conv window [3, C], delta state [HV, HD, HD])`` after ``keep`` rows, one launch.
 
@@ -218,20 +235,23 @@ def replay_step(
     # never through ``mx.contiguous`` (it copies a state whose recycled buffer
     # is 16 KB larger than the state, round to round differently: see
     # gdn_rows_fused.rows_step).
-    return _kernel(int(threads), hv, hk, hd)(
+    if any_count is None:
+        any_count = keep_i not in DEFAULT_KEEPS
+    kept = slice(None, keep_i)
+    return _kernel(int(threads), hv, hk, hd, any_count)(
         inputs=[
-            qkv_rows,
-            k_rows,
-            v_rows,
-            a_rows,
-            b_rows,
+            qkv_rows[kept],
+            k_rows[kept],
+            v_rows[kept],
+            a_rows[kept],
+            b_rows[kept],
             conv_state.reshape(-1),
             A_log,
             dt_bias,
             delta_state.reshape(-1),
             _rows.beta_table(dtype),
         ],
-        template=[("T", dtype), ("StT", delta_state.dtype), ("KEEP", keep_i)],
+        template=[("T", dtype), ("StT", delta_state.dtype), *([] if any_count else [("KEEP", keep_i)])],
         grid=(int(threads), 1, hv),
         threadgroup=(int(threads), 1, 1),
         output_shapes=[(3, c), (hv, hd, hd)],
@@ -312,6 +332,8 @@ _VERDICTS: dict[tuple, str] = {}
 
 #: Kept rows of the default window (four rows): proven for every bound layer at install.
 DEFAULT_KEEPS = (1, 2, 3)
+#: Where the kernel for every other number of kept rows is compared with the stock replay.
+ANY_KEEPS = (4, 23, 64, MAX_KEEP - 1)
 
 
 def _keep_reason(
@@ -326,6 +348,9 @@ def _keep_reason(
     """Why ``keep`` kept rows are not served for these element types (checked once, on random rows), or None."""
 
     hv_i, hk_i, hd_i = int(hv), int(hk), int(hd)
+    keeps = (int(keep),)
+    if keep not in DEFAULT_KEEPS:
+        keep, keeps = MAX_KEEP, ANY_KEEPS  # one kernel, one verdict
     key = (
         (str(dtype), str(a_log_dtype), int(keep))
         if (hv_i, hk_i, hd_i) == (_HV, _HK, _HD)
@@ -335,14 +360,14 @@ def _keep_reason(
     if verdict is None:
         try:
             case = _captured_case(
-                int(keep) + 1, dtype, 5300 + 7 * int(keep) + 131 * hv_i, a_log_dtype, hv=hv_i, hk=hk_i, hd=hd_i
+                max(keeps) + 1, dtype, 5300 + 7 * int(keep) + 131 * hv_i, a_log_dtype, hv=hv_i, hk=hk_i, hd=hd_i
             )
-            why = check_case(*case, int(keep))
+            why = next(filter(None, (check_case(*case, count) for count in keeps)), None)
         except Exception as exc:  # noqa: BLE001 - a kernel that cannot be built or checked is not served
             why = f"probe raised {type(exc).__name__}: {exc}"
         verdict = _VERDICTS[key] = "" if why is None else str(why)
         if verdict:
-            print(f"[mtplx] launch cut {CUT}: {keep} kept rows keep the six-launch commit: {verdict}", flush=True)
+            print(f"[mtplx] launch cut {CUT}: {' or '.join(map(str, keeps))} kept rows keep the six-launch commit: {verdict}", flush=True)
     return verdict or None
 
 
@@ -351,7 +376,7 @@ def _probe(dtype: Optional[mx.Dtype] = None) -> Optional[str]:
 
     The proof of what a model then serves is per layer and per count of kept
     rows: ``install`` runs every bound layer's own gate parameters through
-    1 to 3 kept rows, and a wider window's count is checked on its first use.
+    1 to 3 kept rows. The kernel for every other count is checked before its first use (``prove_any``).
     """
 
     from mtplx.kernels import gdn_conv_norm
@@ -466,6 +491,14 @@ def install(model: Any) -> dict:
     return report
 
 
+def prove_any(model: Any) -> bool:
+    """Build and check the kernel that serves a break anywhere in a round of many rows, before a chat needs it."""
+
+    bound = [m for m in _rows._gdn_modules(model) if getattr(m, _ATTR, None)]
+    kinds = {(m.conv1d.weight.dtype, m.A_log.dtype, int(m.num_v_heads), int(m.num_k_heads), int(m.head_v_dim)) for m in bound}
+    return bool(kinds) and all(_keep_reason(t, a, MAX_KEEP, hv=hv, hk=hk, hd=hd) is None for t, a, hv, hk, hd in kinds)
+
+
 def replay(module: Any, qkv, k, v, a, b, conv_pre, delta_pre, keep: int):
     """``(conv window [B, 3, C], delta state [B, HV, HD, HD])`` after ``keep`` rows, or None when the stock replay must serve.
 
@@ -506,7 +539,6 @@ def replay(module: Any, qkv, k, v, a, b, conv_pre, delta_pre, keep: int):
         launch_cuts.declined(CUT, "captured rows of another shape")
         return None
     if keep not in DEFAULT_KEEPS and _keep_reason(dtype, module.A_log.dtype, keep, hv=hv, hk=hk, hd=hd) is not None:
-        # A wider window's count of kept rows, checked on its first use.
         launch_cuts.declined(CUT, f"{keep} kept rows did not prove themselves")
         return None
     new_conv, new_state = replay_step(
@@ -534,4 +566,4 @@ def reset_for_tests() -> None:
     _VERDICTS.clear()
 
 
-__all__ = ["CUT", "MAX_KEEP", "check_case", "engagement", "install", "replay", "replay_step", "reset_for_tests", "stock_replay"]
+__all__ = ["CUT", "MAX_KEEP", "check_case", "engagement", "install", "prove_any", "replay", "replay_step", "reset_for_tests", "stock_replay"]

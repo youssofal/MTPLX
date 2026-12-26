@@ -39,6 +39,25 @@ def test_one_launch_equals_the_stock_replay(rows, keep, dtype, a_log_in_element_
     assert gdn_commit.check_case(*case, keep) is None
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("rows", [24, 104, 128])
+def test_a_round_of_many_rows_may_break_anywhere(rows, dtype):
+    """The state after a break equals the library's replay of the kept rows, at every place of the round."""
+
+    gdn_rows_fused.beta_table(dtype)
+    qkv, q, k, v, a, b, conv_pre, delta_pre, A_log, dt_bias = gdn_commit._captured_case(rows, dtype, rows, mx.float32)
+    history = mx.concatenate([conv_pre, qkv], axis=1)
+    state = delta_pre
+    for keep in range(1, rows):
+        _, state = gdn_commit.stock_replay(  # one row more than the last time
+            *(t[:, keep - 1 : keep] for t in (qkv, q, k, v, a, b)), conv_pre, A_log, dt_bias, state, 1)
+        conv, got = gdn_commit.replay_step(
+            qkv.squeeze(0), k.reshape(rows, 2048), v.reshape(rows, 6144), a.squeeze(0), b.squeeze(0), conv_pre, A_log, dt_bias, delta_pre, keep)
+        mx.eval(state, conv, got)
+        assert launch_cuts.bits_equal(state.reshape(got.shape), got), keep
+        assert launch_cuts.bits_equal(history[0, keep : keep + 3], conv), keep
+
+
 @pytest.mark.parametrize("threads", [256, 512, 1024])
 def test_every_thread_layout_gives_the_same_bits(threads):
     gdn_rows_fused.beta_table(mx.bfloat16)
@@ -146,7 +165,7 @@ def test_a_bound_layer_replays_its_own_capture_in_one_launch(monkeypatch, a_log_
     assert gdn_commit.replay(layer, qkv, k, v, a, b, conv_pre, delta_pre, 2) is None
 
 
-def test_a_wider_window_proves_its_count_on_first_use(monkeypatch):
+def test_one_kernel_serves_every_wider_break_and_is_checked_once(monkeypatch):
     monkeypatch.setenv("MTPLX_FUSED_CONVNORM_VERIFY", "1")
     layer = _layer(a_log_dtype=mx.bfloat16)
 
@@ -156,9 +175,12 @@ def test_a_wider_window_proves_its_count_on_first_use(monkeypatch):
 
     assert gdn_commit.install(_Model())["bound"] == 1
     (qkv, q, k, v, a, b), conv_pre, delta_pre = _captured(layer, rows=6, seed=12)
-    assert (str(mx.bfloat16), str(mx.bfloat16), 5) not in gdn_commit._VERDICTS
+    assert not [key for key in gdn_commit._VERDICTS if key[2] > 3]
+    assert gdn_commit.prove_any(_Model())
+    proofs = dict(gdn_commit._VERDICTS)
+    assert gdn_commit.replay(layer, qkv, k, v, a, b, conv_pre, delta_pre, 4) is not None
     got = gdn_commit.replay(layer, qkv, k, v, a, b, conv_pre, delta_pre, 5)
-    assert gdn_commit._VERDICTS[(str(mx.bfloat16), str(mx.bfloat16), 5)] == ""
+    assert gdn_commit._VERDICTS == proofs and set(proofs.values()) == {""}
     want = gdn_commit.stock_replay(qkv, q, k, v, a, b, conv_pre, layer.A_log, layer.dt_bias, delta_pre, 5)
     mx.eval(*got, *want)
     for left, right in zip(want, got):
