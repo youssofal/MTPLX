@@ -423,11 +423,16 @@ def test_mx_compile_single_trace_across_changing_prev_keep(hv, hk, dtype, gate_t
 
 
 # ---------------------------------------------------------------------------
-# Widths S in (1, 2, 4, 8, 16), prev_keep in (0..16), general geometries
+# Widths S in (1, 2, 4, 8, 16), prev_keep in (0..16), the rows before it fewer and more, general geometries
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("S,prev_max,prev_keep", [(1, 4, 0), (1, 4, 1), (2, 4, 2), (4, 4, 3), (8, 8, 5), (8, 16, 11), (16, 16, 16)])
+@pytest.mark.parametrize(
+    "S,prev_max,prev_keep",
+    [(1, 4, 0), (1, 4, 1), (2, 4, 2), (4, 4, 3), (8, 8, 5), (8, 16, 11), (16, 16, 16)]
+    # A check of the 35B takes the open rows of a smaller or larger one over.
+    + [(4, 2, 1), (4, 2, 2), (8, 2, 1), (8, 2, 2), (8, 4, 1), (8, 4, 4), (2, 8, 7), (4, 8, 5)],
+)
 @pytest.mark.parametrize("hv,hk", [(32, 16), (48, 16)])
 @pytest.mark.parametrize("gate_type", ["sigmoid", "silu"])
 def test_widths_and_prev_keep_sweep(S, prev_max, prev_keep, hv, hk, gate_type):
