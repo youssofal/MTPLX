@@ -57982,11 +57982,11 @@ def _run_generation_dispatched(
             if qwen4_gate is not None:
                 qwen4_gate.leave_v3()
     if effective_mode != "ar" and _controls_need_plain_decoding(state, kwargs.get("client_controls")):
-        # logit_bias / min_p / repetition_penalty: the MTP loop of generate_mtpk
-        # never reads them. SamplerConfig (sampling.py) requires such a request
-        # to go to a path that applies them: generate_ar (ClientControlledDraw).
-        # The block drafter's check applies them, Inkling applies them in its own
-        # MTP loop, and Mistral 5 Nano drafts and verifies under min_p itself.
+        # logit_bias / min_p / repetition_penalty: on the older Qwen packs the MTP
+        # loop of generate_mtpk never reads them. SamplerConfig (sampling.py)
+        # requires such a request to go to a path that applies them: generate_ar
+        # (ClientControlledDraw). The block drafter's check, Mistral 5 Nano's
+        # rounds and Inkling's own loop apply them.
         effective_mode = "ar"
         kwargs["generation_mode"] = "ar"
         request_observability_for_lane["mtp_disabled_reason"] = "client_controls"

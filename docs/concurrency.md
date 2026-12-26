@@ -90,10 +90,10 @@ can use the block drafter. When compatible text requests overlap, the V3
 scheduler can share decode work using the model's own MTP head. A request
 that began alone can continue on its original route as others join.
 
-An image, constrained output, an active thinking budget or a sampling
-adjustment such as a nonzero `min_p` can require the solo route. Explicit
-defaults such as `min_p: 0`, `repetition_penalty: 1` and an empty
-`logit_bias` leave the sampler unchanged.
+An image, constrained output or an active thinking budget can require the
+solo route. Sampler settings never do: requests with different
+temperatures, top-p, top-k, `min_p`, penalties or a `logit_bias` share the
+same rounds, at the same speed.
 
 The request limit is a ceiling. Memory also limits how many requests can
 run together. With no output limit, each request reserves space for the
@@ -122,7 +122,7 @@ One after the other, as before:
 - On a Mac that reads the experts from the SSD (less memory than the whole
   model needs) chats do not take turns. Each turn would push the other chats'
   experts out of memory, and all of them would get slower.
-- A request with `logit_bias`, `repetition_penalty` or an
+- A request with an
   [`X-MTPLX-Priority`](server.md#request-priority-x-mtplx-priority) of `high`
   or `low` is answered in one go. `high` goes ahead of every other chat, also
   between two steps of a prompt being read; `low` starts when no other chat is
