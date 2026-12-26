@@ -47,6 +47,7 @@ _NUMBERS = frozenset("""
     mtp_depth requested_mtp_depth request_effective_mtp_depth verify_calls accepted_drafts rejected_drafts
     drafted_tokens correction_tokens bonus_tokens block_draft_width context_copy_probes context_copy_active
     context_copy_rounds context_copy_drafted_tokens context_copy_accepted_tokens context_copy_accepted_blocks
+    context_copy_native_rounds context_copy_own_tokens context_copy_rewritten_rounds context_copy_saved_ms
     sampled_draft_chain_rounds sampled_draft_chain_cuts v3_decode_rounds v3_prefill_chunks
     native_engine_active native_engine_api engine_active engine_api_version abi_version lossless
     prefill_native_steps prefill_total_steps prefill_native_pct draft_native_rounds draft_total_rounds
