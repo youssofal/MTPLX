@@ -264,10 +264,20 @@ def test_mac_app_red_v3_badge_gating_and_13_locales():
                 assert table[key] != key, f"{lang}.lproj left {key!r} untranslated"
 
 
+def test_a_release_can_stop_before_anything_goes_to_apple():
+    release_script = (REPO_ROOT / "scripts" / "release_macos_v1.sh").read_text(encoding="utf-8")
+    assert "notarytool" not in release_script
+    stop = release_script.index("MTPLX_RELEASE_STOP_AFTER_APP:-0")
+    assert release_script.index("codesign --verify --deep --strict") < stop < release_script.index('finish_macos_release.sh" "$OUT_ROOT"')
+    # Apple is asked for its login only; the login is tried before anything is sent, also when this half runs alone.
+    finish = (REPO_ROOT / "scripts" / "finish_macos_release.sh").read_text(encoding="utf-8")
+    assert finish.index("notarytool history") < finish.index('"${1:-}" != "check"') < finish.index("notarytool submit")
+
+
 def test_no_release_script_pipes_into_grep_q():
     """grep -q leaves at the first hit. The program before it is then cut off, and with pipefail a hit counts, now and then, as none:
     on 26 December a wheel that carries its engine was called one without, on a busy Mac."""
-    scripts = ("scripts/release_macos_v1.sh", "scripts/sign_update_feed.sh", "scripts/sparkle_rehearsal_kit.sh", "apps/MTPLXApp/script/build_and_run.sh")
+    scripts = ("scripts/release_macos_v1.sh", "scripts/finish_macos_release.sh", "scripts/sign_update_feed.sh", "scripts/sparkle_rehearsal_kit.sh", "apps/MTPLXApp/script/build_and_run.sh")
     found = [
         (name, line.strip())
         for name in scripts
@@ -286,7 +296,7 @@ def test_release_script_keeps_bundled_python_clean_and_versions_aligned():
 
     # A refused login or a Keychain window must show up before the hour of gates.
     first_gate = release_script.index('echo "Release gate: pytest"')
-    for early in ("notarytool history", 'sign_update_feed.sh" check', "MTPLX_RELEASE_PILLAR_QA_URL:-"):
+    for early in ('finish_macos_release.sh" check', 'sign_update_feed.sh" check', "MTPLX_RELEASE_PILLAR_QA_URL:-"):
         assert release_script.index(early) < first_gate, early
     # The suite skips engine tests without an engine. The gate builds this tree's own and names it.
     engine = release_script.index('MTPLX_REQUIRE_NATIVE=1 uv pip install --quiet --python "$ROOT/.venv/bin/python" -e')

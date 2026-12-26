@@ -11,15 +11,12 @@ GITHUB_REPO="${MTPLX_GITHUB_REPO:-youssofal/MTPLX}"
 GITHUB_ASSET_BASE="${MTPLX_GITHUB_ASSET_BASE:-https://github.com/$GITHUB_REPO/releases/download/$RELEASE_TAG}"
 OUT_ROOT="${MTPLX_RELEASE_OUT:-$HOME/.mtplx/releases/$VERSION-$(/bin/date -u +%Y%m%dT%H%M%SZ)}"
 APP_BUNDLE="$OUT_ROOT/MTPLX.app"
-DMG="$OUT_ROOT/MTPLX-$VERSION.dmg"
-DMG_STAGE="$OUT_ROOT/dmg-stage"
 PYTHON_DIST="$OUT_ROOT/python"
 PYTOOLS_VENV="$OUT_ROOT/python-tools-venv"
 SITE_OUT="$OUT_ROOT/site"
 RELEASES_OUT="$SITE_OUT/releases"
 NOTES_OUT="$RELEASES_OUT/notes"
 SPARKLE_ARCHIVES="$OUT_ROOT/sparkle-archives"
-APP_NOTARY_ZIP="$OUT_ROOT/MTPLX-$VERSION.app.zip"
 
 # Guard against accidentally shipping a pre-1.0 or malformed version.
 if [[ ! "$VERSION" =~ ^[1-9][0-9]*\.[0-9]+\.[0-9]+$ ]]; then
@@ -42,6 +39,10 @@ for _bn_manifest in "$HOME"/.mtplx/releases/*/site/releases/latest.json; do
   _bn_val="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("app_build",""))' "$_bn_manifest" 2>/dev/null || true)"
   [[ "$_bn_val" =~ ^[0-9]+$ ]] || continue
   if (( _bn_val > LAST_SHIPPED_BUILD )); then LAST_SHIPPED_BUILD="$_bn_val"; fi
+done
+for _bn_plist in "$HOME"/.mtplx/releases/*/MTPLX.app/Contents/Info.plist; do  # one that waits for Apple has no latest.json yet
+  _bn_val="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$_bn_plist" 2>/dev/null || true)"
+  if [[ "$_bn_val" =~ ^[0-9]+$ ]] && (( _bn_val > LAST_SHIPPED_BUILD )); then LAST_SHIPPED_BUILD="$_bn_val"; fi
 done
 BASE_BUILD="$("$BUILD_NUMBER_TOOL" "$VERSION")"
 if [[ -n "${MTPLX_RELEASE_BUILD:-}" ]]; then
@@ -107,23 +108,9 @@ mkdir -p "$OUT_ROOT" "$PYTHON_DIST" "$SITE_OUT" "$RELEASES_OUT" "$NOTES_OUT" "$S
 
 # Both logins are tried now. The gates and the builds take over an hour, and
 # a refused login or a Keychain window at the end would cost all of it.
-NOTARY_LOGIN=()
-if [[ -n "${MTPLX_NOTARY_PROFILE:-}" ]]; then
-  NOTARY_LOGIN=(--keychain-profile "$MTPLX_NOTARY_PROFILE")
-elif [[ -n "${MTPLX_ASC_KEY:-}" && -n "${MTPLX_ASC_KEY_ID:-}" && -n "${MTPLX_ASC_ISSUER_ID:-}" ]]; then
-  NOTARY_LOGIN=(--key "$MTPLX_ASC_KEY" --key-id "$MTPLX_ASC_KEY_ID" --issuer "$MTPLX_ASC_ISSUER_ID")
-fi
 if [[ "${MTPLX_SKIP_NOTARIZATION:-0}" != "1" ]]; then
-  if [[ "${#NOTARY_LOGIN[@]}" == "0" ]]; then
-    echo "error: notarization credentials missing; set MTPLX_NOTARY_PROFILE or App Store Connect key env" >&2
-    exit 1
-  fi
-  if ! xcrun notarytool history "${NOTARY_LOGIN[@]}" >/dev/null; then
-    echo "error: Apple's notary service refused the login above" >&2
-    exit 1
-  fi
+  "$ROOT/scripts/finish_macos_release.sh" check
 fi
-
 (cd "$APP_ROOT" && swift package resolve)
 # The key of the update feed. With MTPLX_SPARKLE_SIGN_LATER=1 it is not asked for
 # at all: the release is built unattended and scripts/sign_update_feed.sh ends it.
@@ -200,10 +187,6 @@ if [[ -n "$PILLAR_QA_RUNNER" ]]; then
   "$PILLAR_QA_RUNNER" stop
   trap - EXIT
 fi
-
-submit_notarization() {
-  xcrun notarytool submit "$1" "${NOTARY_LOGIN[@]}" --wait
-}
 
 # Bundled Python interpreter: python-build-standalone (Astral), pinned by
 # release tag + sha256 so every build ships the exact same interpreter.
@@ -388,108 +371,11 @@ if [[ "$(/usr/bin/dwarfdump --uuid "$OUT_ROOT/dSYMs/MTPLXApp.dSYM" | /usr/bin/aw
   exit 1
 fi
 
-if [[ "${MTPLX_SKIP_NOTARIZATION:-0}" != "1" ]]; then
-  echo "Submitting app for notarization"
-  /usr/bin/ditto -c -k --keepParent --norsrc "$APP_BUNDLE" "$APP_NOTARY_ZIP"
-  submit_notarization "$APP_NOTARY_ZIP"
-  xcrun stapler staple "$APP_BUNDLE"
-  xcrun stapler validate "$APP_BUNDLE"
-  /usr/sbin/spctl --assess --type execute --verbose "$APP_BUNDLE"
+# Until here nothing has left this Mac: with MTPLX_RELEASE_STOP_AFTER_APP=1 the
+# hour of gates and builds needs nobody's word. The rest goes to Apple first.
+if [[ "${MTPLX_RELEASE_STOP_AFTER_APP:-0}" == "1" ]]; then
+  echo "The signed app is ready: $APP_BUNDLE"
+  echo "Apple has not seen it yet. To go on: scripts/finish_macos_release.sh $OUT_ROOT"
+  exit 0
 fi
-
-echo "Creating DMG"
-/bin/rm -rf "$DMG_STAGE"
-/bin/mkdir -p "$DMG_STAGE"
-/usr/bin/ditto --norsrc "$APP_BUNDLE" "$DMG_STAGE/MTPLX.app"
-/bin/ln -s /Applications "$DMG_STAGE/Applications"
-/usr/bin/xattr -rc "$DMG_STAGE" >/dev/null 2>&1 || true
-/usr/bin/find "$DMG_STAGE" -depth -exec /usr/bin/xattr -c {} + >/dev/null 2>&1 || true
-
-/usr/bin/hdiutil create \
-  -volname "MTPLX $VERSION" \
-  -srcfolder "$DMG_STAGE" \
-  -ov \
-  -format UDZO \
-  "$DMG"
-
-/usr/bin/codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG"
-/usr/bin/codesign --verify --deep --strict --verbose=4 "$APP_BUNDLE"
-
-if [[ "${MTPLX_SKIP_NOTARIZATION:-0}" != "1" ]]; then
-  echo "Submitting DMG for notarization"
-  submit_notarization "$DMG"
-  xcrun stapler staple "$DMG"
-  xcrun stapler validate "$DMG"
-  /usr/sbin/spctl --assess --type execute --verbose "$APP_BUNDLE"
-  /usr/sbin/spctl --assess --type open --context context:primary-signature --verbose "$DMG"
-else
-  echo "warning: notarization skipped; this artifact is not release-ready" >&2
-fi
-
-DMG_SHA256="$(/usr/bin/shasum -a 256 "$DMG" | /usr/bin/awk '{print $1}')"
-DMG_SIZE="$(/usr/bin/stat -f%z "$DMG")"
-printf '%s  %s\n' "$DMG_SHA256" "$(basename "$DMG")" > "$DMG.sha256"
-
-RELEASE_NOTES_URL="https://mtplx.com/releases/notes/v$VERSION.html"
-DMG_URL="$GITHUB_ASSET_BASE/$(basename "$DMG")"
-
-# Sparkle's "what's new" dialog and the hosted notes page render the real
-# release notes authored in docs/releases/v$VERSION.md (gated above).
-# scripts/render_release_notes.py owns the page template — light AND dark
-# mode readable (#367) — and the rehearsal kit renders through the same
-# file, so do not inline a template copy here again.
-"$PYTOOLS_VENV/bin/python" "$ROOT/scripts/render_release_notes.py" \
-  "$RELEASE_NOTES_MD" "$NOTES_OUT/v$VERSION.html" "$VERSION"
-
-"$PYTOOLS_VENV/bin/python" - "$RELEASES_OUT/latest.json" "$VERSION" "$APP_BUILD" "$DMG_URL" "$DMG_SHA256" "$DMG_SIZE" "$RELEASE_NOTES_URL" <<'PY'
-import datetime
-import json
-import sys
-
-path, version, build, dmg_url, sha, size, notes = sys.argv[1:]
-payload = {
-    "app_version": version,
-    "app_build": build,
-    "minimum_cli_version": version,
-    "recommended_cli_version": version,
-    "dmg_url": dmg_url,
-    "dmg_sha256": sha,
-    "dmg_size_bytes": int(size),
-    "pypi_version": version,
-    "homebrew_formula_version": version,
-    "release_notes_url": notes,
-    "published_at": datetime.datetime.now(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-}
-with open(path, "w", encoding="utf-8") as handle:
-    json.dump(payload, handle, indent=2, sort_keys=True)
-    handle.write("\n")
-PY
-
-/usr/bin/ditto --norsrc "$DMG" "$SPARKLE_ARCHIVES/$(basename "$DMG")"
-/usr/bin/ditto --norsrc "$NOTES_OUT/v$VERSION.html" "$SPARKLE_ARCHIVES/MTPLX-$VERSION.html"
-/usr/bin/ditto --norsrc "$NOTES_OUT/v$VERSION.html" "$NOTES_OUT/MTPLX-$VERSION.html"
-
-if [[ "${MTPLX_SPARKLE_SIGN_LATER:-0}" != "1" ]]; then
-  "$ROOT/scripts/sign_update_feed.sh" sign "$OUT_ROOT"
-else
-  echo "The update feed is NOT signed yet. Before anything is published: scripts/sign_update_feed.sh sign $OUT_ROOT"
-fi
-
-cat > "$SITE_OUT/download.html" <<HTML
-<!doctype html>
-<meta charset="utf-8">
-<meta http-equiv="refresh" content="0; url=$DMG_URL">
-<title>Download MTPLX</title>
-<p><a href="$DMG_URL">Download MTPLX $VERSION</a></p>
-HTML
-
-cat <<SUMMARY
-
-Release artifact staged locally.
-DMG: $DMG
-SHA256: $DMG_SHA256
-Size: $DMG_SIZE
-Website payload: $SITE_OUT
-
-No upload has been performed by this script.
-SUMMARY
+"$ROOT/scripts/finish_macos_release.sh" "$OUT_ROOT"

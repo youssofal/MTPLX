@@ -4,8 +4,9 @@
 #   scripts/sign_update_feed.sh check OUT_ROOT   may both of Sparkle's tools read the key? macOS asks for the password here
 #   scripts/sign_update_feed.sh sign OUT_ROOT    sign the DMG in OUT_ROOT and write OUT_ROOT/site/releases/appcast.xml
 #
-# scripts/release_macos_v1.sh calls both. With MTPLX_SPARKLE_SIGN_LATER=1 it calls neither: a release can then be built while
-# nobody is there to answer the Keychain, and `sign` finishes it in seconds. The settings are the release script's own.
+# scripts/release_macos_v1.sh begins with the first, scripts/finish_macos_release.sh ends with the second. With
+# MTPLX_SPARKLE_SIGN_LATER=1 they call neither: a release can then be built while nobody is there to answer the Keychain, and
+# `sign` finishes it in seconds. The settings are the release script's own.
 set -euo pipefail
 
 VERB="${1:-}"

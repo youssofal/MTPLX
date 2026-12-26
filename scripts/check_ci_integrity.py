@@ -72,7 +72,7 @@ SCAN_SUFFIXES = frozenset({".py", ".sh", ".swift", ".strings", ".yml", ".yaml", 
 
 def check_release_skip_flags(root: pathlib.Path) -> dict[str, Any]:
     hits: list[str] = []
-    targets = [root / "scripts" / "release_macos_v1.sh"]
+    targets = [root / "scripts" / name for name in ("release_macos_v1.sh", "finish_macos_release.sh", "sign_update_feed.sh")]
     wf_dir = root / ".github" / "workflows"
     if wf_dir.is_dir():
         targets.extend(sorted(wf_dir.glob("*.yml")))

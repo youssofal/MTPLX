@@ -84,7 +84,7 @@ def test_body_and_version_are_embedded():
 
 
 def test_release_scripts_share_this_template():
-    for script in ("release_macos_v1.sh", "sparkle_rehearsal_kit.sh"):
+    for script in ("finish_macos_release.sh", "sparkle_rehearsal_kit.sh"):
         text = (REPO / "scripts" / script).read_text(encoding="utf-8")
         assert "render_release_notes.py" in text, (
             f"{script} must render notes through scripts/render_release_notes.py"
