@@ -12,8 +12,12 @@ from __future__ import annotations
 import gc
 import weakref
 
+import mlx.core as mx
+
 from mtplx.cache_bank import SessionBankColdTier
+from mtplx.cache_bank.codec import encode_staged_payload, stage_payload
 from mtplx.cache_bank.cold_tier import PendingWrite
+from mtplx.cache_state import CacheSnapshot
 
 
 def _tier(tmp_path) -> SessionBankColdTier:
@@ -72,3 +76,33 @@ def test_a_failed_write_is_released_too(tmp_path, monkeypatch):
         assert int(cold._stats.get("write_failures", 0)) == 1
     finally:
         cold.close()
+
+
+def test_the_bytes_of_a_chat_go_with_their_last_reader_and_do_not_wait_for_the_collector() -> None:
+    """A function in the encoder called itself through its own closure and so kept every tensor it had cut. Python's
+    collector makes a full pass only now and then: until it did, each turn of a chat left its whole state in memory,
+    512 MB after eight turns of a 64 MB chat (26 December 2026). The two tests above collect first and cannot see it."""
+
+    class Pause:
+        """Captured with the bytes, so it lives as long as they do."""
+
+        def __call__(self) -> None:
+            pass
+
+    with mx.stream(mx.cpu):
+        rows = (mx.ones((1, 2, 600, 8)), mx.ones((1, 2, 600, 8)))
+        staged = stage_payload(
+            cache_snapshot=CacheSnapshot(states=[rows], meta_states=[("600",)]),
+            logits=mx.zeros((1, 1, 4)), hidden=None, mtp_history_snapshot=None,
+        )
+    pause = Pause()
+    alive = weakref.ref(pause)
+    gc.collect()
+    gc.disable()
+    try:
+        encoded = encode_staged_payload(staged, on_yield=pause, consume=True)
+        assert sum(map(len, encoded.tensors.values())) == encoded.nbytes > 2 * 600 * 8
+        del encoded, pause
+        assert alive() is None, "the encoder still holds the bytes it has handed out"
+    finally:
+        gc.enable()

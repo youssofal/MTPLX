@@ -774,6 +774,29 @@ def stage_payload(
     )
 
 
+def _map_staged_tensors(node: Any, cut: Callable[[dict[str, Any]], dict[str, Any]]) -> Any:
+    """``node`` with ``cut(tensor)`` in the place of every staged tensor. A module's function and not a nested one: one
+    that calls itself through its own closure keeps all it captured, here every byte of the chat, until Python's
+    collector makes one of its rare full passes."""
+
+    if not isinstance(node, dict):
+        return node
+    kind = node.get("kind")
+    if kind == "staged_tensor":
+        return cut(node)
+    if kind in {"tuple", "list"}:
+        out = {"kind": kind, "items": [_map_staged_tensors(item, cut) for item in node.get("items", ())]}
+        if "qsa_layout" in node:
+            out["qsa_layout"] = str(node["qsa_layout"])
+        return out
+    if kind == "dict":
+        return {
+            "kind": "dict",
+            "items": [[_map_staged_tensors(k, cut), _map_staged_tensors(v, cut)] for k, v in node.get("items", ())],
+        }
+    return dict(node)
+
+
 def encode_staged_payload(
     staged: StagedPayload,
     *,
@@ -888,28 +911,7 @@ def encode_staged_payload(
         return out_spec
 
     def _walk_node(node: Any) -> Any:
-        if not isinstance(node, dict):
-            return node
-        kind = node.get("kind")
-        if kind == "staged_tensor":
-            return _slice_staged_tensor(node)
-        if kind in {"tuple", "list"}:
-            out = {
-                "kind": kind,
-                "items": [_walk_node(item) for item in node.get("items", ())],
-            }
-            if "qsa_layout" in node:
-                out["qsa_layout"] = str(node["qsa_layout"])
-            return out
-        if kind == "dict":
-            return {
-                "kind": "dict",
-                "items": [
-                    [_walk_node(k), _walk_node(v)]
-                    for k, v in node.get("items", ())
-                ],
-            }
-        return dict(node)
+        return _map_staged_tensors(node, _slice_staged_tensor)
 
     tree = staged.tree
     cache_node = tree["cache_snapshot"]
