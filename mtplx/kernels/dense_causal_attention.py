@@ -15,7 +15,7 @@ from mtplx.float32_operand import float32_operand
 
 from . import launch_cuts, qsa_draft_rows, v3_gqa_paged_attend
 from .expert_block import products
-from .first_use import gpu_minima
+from .first_use import Mismatch, ProofCache, gpu_minima
 from .hc_prefill import M1_MAX_THREADS, device_threadgroup_cap
 
 CUT = "dense_causal_attention"
@@ -432,7 +432,8 @@ def verify_v3_dense_parity(
     return report
 
 
-def _proof(shape, keys, values, valid, bound, *, price):
+def _arms(shape, keys, values, valid, bound):
+    """The compiled masked read, the compiled direct one, and the operands both are run on."""
     heads, kv_heads, dim, rows, blocks = shape
     scale = dim ** -0.5
     end = mx.array(valid, dtype=mx.int32)
@@ -445,17 +446,17 @@ def _proof(shape, keys, values, valid, bound, *, price):
     def direct(query, k, v, offset):
         return _attention(query, k, v, offset, scale, blocks)
 
-    arguments = [q, keys, values, end]
-    reference = mx.fast.scaled_dot_product_attention(q, keys[:, :, :valid], values[:, :, :valid], scale=scale, mask="causal")
-    compiled, candidate = mx.compile(stock), mx.compile(direct)
+    return mx.compile(stock), mx.compile(direct), [q, keys, values, end]
+
+
+def _proof(shape, keys, values, valid, bound):
+    """The proof cache's pair: the shape when both reads give the library's bits on the live rows, or why not."""
+    compiled, candidate, arguments = _arms(shape, keys, values, valid, bound)
+    reference = mx.fast.scaled_dot_product_attention(
+        arguments[0], keys[:, :, :valid], values[:, :, :valid], scale=shape[2] ** -0.5, mask="causal")
     if not products.same(reference, compiled(*arguments)) or not products.same(reference, candidate(*arguments)):
-        return "the causal read differs from the stock attention reduction"
-    if price:
-        before, after = gpu_minima(compiled, candidate, arguments)
-        # Use the same five-percent admission margin as the install-time races.
-        if not (0 < after and after * 100 <= before * 95):
-            return f"causal read {after} ns vs masked {before} ns at {valid} rows"
-    return None
+        return None, Mismatch("the causal read differs from the stock attention reduction")
+    return list(shape), None
 
 
 def _probe():
@@ -463,7 +464,7 @@ def _probe():
     keys = mx.random.normal((1, 1, length, dim), key=mx.random.key(51)).astype(mx.float16)
     values = mx.random.normal(keys.shape, key=mx.random.key(52)).astype(mx.float16)
     blocks = qsa_draft_rows.blocks_for(length, heads * rows)
-    return _proof((heads, 1, dim, rows, blocks), keys, values, length-2, length, price=False)
+    return _proof((heads, 1, dim, rows, blocks), keys, values, length-2, length)[1]
 
 
 def _probe_v3_paged():
@@ -582,11 +583,13 @@ def prepare(bank, entries, rows):
         return None
     decisions = vars(runtime).setdefault("_dense_causal_attention_plans", {})
     if key not in decisions:
-        try:
-            why = _proof(shape, cache.keys, cache.values, cache.size() + rows, bound, price=True)
-        except (OSError, RuntimeError, ValueError) as exc:
-            why = f"long causal attention check failed: {exc}"
-        decisions[key] = None if why else (*shape, str(cache.keys.dtype))
+        # This runs inside an answer (0.2 to 0.9 s a width), so its answer is kept with the pack's other proofs:
+        # a Mac pays for it once, not after every start.
+        live = (shape, cache.keys, cache.values, cache.size() + rows, bound)
+        proofs = getattr(runtime, "kernel_proofs", None) or ProofCache(None, None)
+        plan, why = proofs.decide(CUT, [*shape, str(cache.keys.dtype), key[2]], lambda: _proof(*live),
+                                  race=lambda _plan: gpu_minima(*_arms(*live)))
+        decisions[key] = None if plan is None else (*shape, str(cache.keys.dtype))
         if why:
             launch_cuts.declined(CUT, why)
     return decisions[key]

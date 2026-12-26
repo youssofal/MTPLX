@@ -5,6 +5,7 @@ import pytest
 
 from mtplx.engine import runtime
 from mtplx.kernels import dense_causal_attention as lane, launch_cuts, qsa_draft_rows
+from mtplx.kernels.first_use import ProofCache
 
 pytestmark = pytest.mark.skipif(not runtime.available(), reason=runtime.unavailable())
 
@@ -159,6 +160,14 @@ def test_the_dense_verify_bank_prices_once_and_uses_the_causal_read(tmp_path, mo
     actual = run("a,+dense_causal_attention")
     assert prices and launch_cuts.report()[lane.CUT]["engaged"] > before
     assert all(launch_cuts.bits_equal(a, b) for a, b in zip(actual, expected))
+
+    # The price is taken inside an answer, so a later start of the same Mac reads it back.
+    for measures in (True, False):
+        rt.kernel_proofs = ProofCache({"mac": 1}, tmp_path / "proofs")
+        vars(rt).pop("_dense_causal_attention_plans")
+        prices.clear()
+        again = run("a,+dense_causal_attention")
+        assert bool(prices) is measures and all(launch_cuts.bits_equal(a, b) for a, b in zip(again, expected))
 
 
 def test_a_request_starting_in_the_long_older_fp16_cell_keeps_the_shipped_route(monkeypatch):
