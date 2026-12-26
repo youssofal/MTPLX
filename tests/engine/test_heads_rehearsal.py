@@ -96,10 +96,12 @@ def _outside(result) -> tuple[dict, int]:
 
 
 def test_a_long_answer_finds_every_bank_it_grows_into_ready(pack, lane, monkeypatch):
-    """Its bank is full after 1,024 words and grows. A little later the answer goes over to selected rows, in that bank."""
+    """Its bank is full after 1,024 words and grows, to a size other chats open on. A little later the answer goes over
+    to selected rows, in that bank."""
 
     rt, edge = lane
-    _rehearse(pack, rt, monkeypatch, *((2048, 0) if edge == 2048 else (4092, 4092 - 1400)))
+    for size in ((2048, 0), (3072, 3072 - 1400)) if edge == 2048 else ((4092, 4092 - 1400), (5120, 5120 - 1400)):
+        _rehearse(pack, rt, monkeypatch, *size)
     for bank in generation._qwen4_fixed_m4_other_banks(rt):
         _rehearse(pack, rt, monkeypatch, *bank)
     answer = generate(pack, rt, monkeypatch, ids=_words(edge - 1096), max_tokens=1200, seed=5)
