@@ -48,6 +48,11 @@ is adapted from mlx-serve's MIT licensed msv_attn_p256 kernel, Copyright 2026
 David Dalcu. See native_extensions/qsa_kernels/mtplx_qsa_kernels/NOTICE for
 the full provenance, the list of MTPLX modifications, and the license set.
 
+This product includes the blocked prompt kernel for gated recurrent layers in
+mtplx/kernels/gdn_blocked_prefill.py, ported from the Apache-2.0 licensed oMLX
+repository (https://github.com/jundot/omlx, Copyright 2025 oMLX contributors,
+omlx/custom_kernels/qwen35_prefill/gdn.py, v0.5.4rc1).
+
 This product includes a loader for Prism ML's prism_hadamard_qwen35 model
 packs (Ternary Bonsai 2 27B) under mtplx/models/prism_hadamard_qwen35.py. Its
 loading contract (the packed module list, the blockwise Walsh-Hadamard
