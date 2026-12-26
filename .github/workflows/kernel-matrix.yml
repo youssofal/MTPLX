@@ -4,9 +4,9 @@ name: kernel-matrix
 # Apple Silicon M1 (7 GB RAM) — the exact GPU family the 2.0.1 turbo-default
 # promotion must not break. Three jobs:
 #
-# 1. kernel-exactness: every turbo kernel lane x {bf16, fp16} x {4, 6, 8}-bit
-#    synthetic shapes vs stock MLX, plus the load-time selfcheck suite.
-#    No model download needed.
+# 1. kernel-exactness: `mtplx doctor kernels` (every kernel at the widths of an
+#    M1 beside the library, what a start proves, the compiled engine), plus the
+#    load-time selfcheck suites. No model download needed. Its report is kept.
 # 2. small-model-smoke: download the 4B q4 artifact (~3.3 GB, fits 7 GB RAM),
 #    boot `--profile turbo`, assert the selfcheck reports every engaged lane
 #    ok in /health, and run a short generation through the OpenAI API.
@@ -30,6 +30,7 @@ on:
       - "mtplx/kernel_selfcheck.py"
       - "mtplx/packed_concats.py"
       - "mtplx/gdn_capture.py"
+      - "mtplx/engine/**"
       - "mtplx/models/inkling/**"
       - "native/**"
       - "tests/test_exactness_320_319.py"
@@ -66,35 +67,19 @@ jobs:
             tests/test_kernel_selfcheck.py \
             tests/test_attention_split.py \
             tests/test_exactness_320_319.py
-      - name: Selfcheck matrix (bf16/fp16 x 4/6/8-bit) on this GPU family
-        run: |
-          python - <<'EOF'
-          import json
-          import mlx.core as mx
-          import os
-          os.environ["MTPLX_NAX_VERIFY"] = "1"
-          os.environ["MTPLX_GQA_PACKED_SDPA"] = "1"
-          # #319: exercise the fused post-norm lane (bitwise-gated) in CI —
-          # it was silently skipped on every run before 2026-08-22.
-          os.environ["MTPLX_FUSE_POST_NORM_RESIDUAL"] = "1"
-          from mtplx.kernel_selfcheck import run_kernel_selfcheck
-          failures = []
-          for bits in (4, 6, 8):
-              for dtype in (mx.bfloat16, mx.float16):
-                  report = run_kernel_selfcheck(dtype, bits, 64)
-                  bad = {
-                      lane: status
-                      for lane, status in report["lanes"].items()
-                      if status == "fallback"
-                  }
-                  tag = report["dtype"]
-                  print(json.dumps({"bits": bits, "dtype": tag, **report["lanes"]}))
-                  if bad:
-                      failures.append((bits, tag, bad, report["dmax"]))
-          if failures:
-              raise SystemExit(f"kernel selfcheck failures on this hardware: {failures}")
-          print("all engaged lanes exact on", mx.device_info().get("architecture"))
-          EOF
+      # The runner's virtual GPU calls itself air64_v27. That name has no
+      # generation in it, so MLX and MTPLX both leave their M1 kernels out.
+      - name: Every kernel of an M1, beside the library
+        shell: bash
+        env:
+          MLX_METAL_GPU_ARCH: applegpu_g13g
+        run: python -m mtplx.cli doctor kernels --output-dir mac-check | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep its report
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mac-check
+          path: mac-check
 
   small-model-smoke:
     if: github.event_name != 'pull_request'
