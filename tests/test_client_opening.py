@@ -294,6 +294,34 @@ def test_opencode_opens_its_app_or_its_terminal_ui(monkeypatch, tmp_path):
     assert reconciled == [("mtplx-qwen38-27b-optimized-speed", {"include_drafts_sqlite": False})]
 
 
+def test_opencode_opens_in_the_terminal_where_its_app_is_not_installed(monkeypatch, tmp_path):
+    """`open -a` fails for a missing app. Nobody looked, so MTPLX said "Opened OpenCode Desktop"."""
+    from mtplx import opencode
+
+    monkeypatch.setattr(co.sys, "platform", "darwin")
+    monkeypatch.setattr(co, "installed_terminals", lambda search_dirs=None: list(co.FIXTURE_TERMINALS))
+    monkeypatch.setattr(co, "saved_choice", lambda client, config=None: None)
+    for name in ("repair_opencode_desktop_state", "reconcile_opencode_desktop_model"):
+        monkeypatch.setattr(opencode, name, lambda *_a, **_kw: {"status": "clean"})
+    asked = []
+
+    def run(argv, **_kw):
+        asked.append(argv[2])
+        return subprocess.CompletedProcess(argv, int(argv[2].startswith("OpenCode")), "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", run)
+    monkeypatch.setattr(opencode.shutil, "which", lambda _name: "/opt/homebrew/bin/opencode")
+    monkeypatch.chdir(tmp_path)
+    result = opencode.open_opencode("m")
+    assert result["ok"] and result["opened"] == "OpenCode in Terminal"
+    assert asked == ["OpenCode", "OpenCode Desktop", TERMINAL.path]
+    # Whoever asked for the app, or has neither, hears that it is not there.
+    assert opencode.open_opencode("m", surface="app")["error"] == "OpenCode app not found"
+    monkeypatch.setattr(opencode.shutil, "which", lambda _name: None)
+    assert opencode.open_opencode("m")["error"] == "OpenCode app not found"
+
+
 def test_claude_code_opens_mtplxs_claude_app_copy_only_when_picked(monkeypatch, capsys):
     """The Claude app copy is experimental: never the default, and when picked
     the server opens it on MTPLX-owned folders only."""

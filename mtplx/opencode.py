@@ -362,12 +362,17 @@ def launch_opencode_app(*, model_id: str | None = None) -> dict[str, Any]:
     last_error = "OpenCode app not found"
     for app_name in ("OpenCode", "OpenCode Desktop"):
         try:
-            subprocess.Popen(
+            opened = subprocess.run(
                 ["/usr/bin/open", "-a", app_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=False,
                 env=client_opening.opened_app_env(),
             )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            last_error = str(exc)
+            continue
+        if opened.returncode == 0:
             return {
                 "ok": True,
                 "status": "launched",
@@ -375,8 +380,6 @@ def launch_opencode_app(*, model_id: str | None = None) -> dict[str, Any]:
                 "desktop_state_repair": state_repair,
                 "desktop_model_reconcile": model_reconcile,
             }
-        except OSError as exc:
-            last_error = str(exc)
     return {
         "ok": False,
         "status": "launch_failed",
@@ -390,11 +393,12 @@ def open_opencode(
     model_id: str, *, workspace: str | None = None, surface: str | None = None
 ) -> dict[str, Any]:
     """Open OpenCode where the user chose (``opencode_opens_in``): the
-    OpenCode app by default, or OpenCode's terminal UI on the MTPLX model in
-    the terminal they picked. Both read the config MTPLX wrote. ``surface``
-    ("app" or "terminal", from ``mtplx start opencode --app|--cli``) decides
-    for this launch only. ``opened`` in the result names what opened, for the
-    caller's line ("OpenCode Desktop", "OpenCode in Ghostty")."""
+    OpenCode app by default, or its terminal UI where only that is installed
+    or in the terminal they picked. Both read the config MTPLX wrote.
+    ``surface`` ("app" or "terminal", from ``mtplx start opencode
+    --app|--cli``) decides for this launch only. ``opened`` in the result
+    names what opened, for the caller's line ("OpenCode Desktop", "OpenCode in
+    Ghostty")."""
 
     saved = client_opening.saved_choice("opencode")
     if surface == client_opening.OWN_APP:
@@ -404,7 +408,11 @@ def open_opencode(
     else:
         opening = client_opening.resolve("opencode", saved)
     if opening.surface == client_opening.OWN_APP:
-        return {**launch_opencode_app(model_id=model_id), "opened": "OpenCode Desktop"}
+        result = launch_opencode_app(model_id=model_id)
+        if result["ok"] or surface or saved or not shutil.which("opencode"):
+            return {**result, "opened": "OpenCode Desktop"}
+        # Nobody asked for the app, and only the terminal version is installed.
+        opening = client_opening.terminal_for("opencode", None)
     reconcile_opencode_desktop_model(model_id, include_drafts_sqlite=False)
     # No --model: the config names the model, and OpenCode 2 refuses the flag
     # here, prints its help and closes.
