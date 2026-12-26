@@ -178,6 +178,21 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
         )
         XCTAssertTrue(fnCaution.caution)
 
+        // A 64 GB Mac keeps part of Bare Speed on the SSD: "About 75 GB in
+        // memory with this pack" would be wrong there, the caution is not.
+        let fn64 = try XCTUnwrap(NgramTableMemoryHint(
+            packBytes: 106_300_000_000,
+            macBytes: 64 * 1_073_741_824,
+            tableGigabytes: NgramTableMemoryHint.tableGigabytes(forFamily: Qwen4Family.flashNext)
+        ))
+        XCTAssertEqual(ModelControlWording.ngramTableDetail(.ssd, hint: fn64, running: nil)?.text, "About 75 GB in memory with this pack.")
+        XCTAssertNil(ModelControlWording.ngramTableDetail(.ssd, hint: fn64, running: nil, partlyOnSSD: true))
+        XCTAssertNil(ModelControlWording.ngramTableDetail(.auto, hint: fn64, running: nil, partlyOnSSD: true))
+        XCTAssertEqual(
+            ModelControlWording.ngramTableDetail(.gpu, hint: fn64, running: nil, partlyOnSSD: true)?.text,
+            "RAM needs about 107 GB and this Mac has 64 GB. Storage is the safe choice here."
+        )
+
         // On a 256 GB Mac, Flash-Next pins cleanly with no caution.
         let fn256 = try XCTUnwrap(NgramTableMemoryHint(
             packBytes: 115_061_256_248,

@@ -853,7 +853,10 @@ private struct SettingsTabContent: View {
             hint: ngramTableHint,
             running: draftConfig.model == persistedConfiguration.model
                 ? projection.snapshot.ngramTableRunning
-                : nil
+                : nil,
+            partlyOnSSD: settingsModelOption.flatMap {
+                ModelMemoryNote(model: $0, ramGiB: HardwareInspector.memoryGiB, limitGB: draftConfig.memoryLimitGB)
+            }?.runs == true
         )
         let isQwen4MoE = settingsModelFamily == Qwen4Family.moe
         return ModelControlReadout(

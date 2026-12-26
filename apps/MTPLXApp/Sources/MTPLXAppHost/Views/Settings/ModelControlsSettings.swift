@@ -235,11 +235,14 @@ enum ModelControlWording {
     }
 
     /// The memory line for a placement, or nil when the pack's size is not
-    /// known. A pinned table that does not fit this Mac is a caution.
+    /// known, or when part of the model itself stays on the SSD: then its
+    /// limit says what it takes. A pinned table that does not fit this Mac is
+    /// a caution.
     static func ngramTableDetail(
         _ mode: MTPLXNgramTableMode,
         hint: NgramTableMemoryHint?,
-        running: MTPLXNgramTableMode?
+        running: MTPLXNgramTableMode?,
+        partlyOnSSD: Bool = false
     ) -> (text: String, caution: Bool)? {
         if mode == .gpu, let hint, hint.pinnedIsTight {
             var text = tr(
@@ -253,7 +256,7 @@ enum ModelControlWording {
             return (text, true)
         }
         var parts: [String] = []
-        if let hint {
+        if let hint, !partlyOnSSD {
             switch mode {
             case .auto:
                 parts.append(tr(

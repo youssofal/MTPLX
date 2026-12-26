@@ -134,7 +134,9 @@ final class Release2114CatalogTests: XCTestCase {
                 )
                 switch verdict {
                 case .recommended, .tightFit: break
-                case .streamsFromSSD: XCTAssertEqual(model.modelFamily, "nemochonk", "\(row.tier) \(row.ram_gib) \(model.id)")
+                case .streamsFromSSD:
+                    let flashNext = model.id == "flash-next-bare-speed" && row.tier == "modern" && row.ram_gib == 64
+                    XCTAssertTrue(flashNext || model.modelFamily == "nemochonk", "\(row.tier) \(row.ram_gib) \(model.id)")
                 default: XCTFail("\(row.tier) \(row.ram_gib) \(model.id): \(verdict)")
                 }
                 XCTAssertLessThanOrEqual(model.effectiveResidentMemoryGiB, hardware.unifiedMemoryGiB, model.id)
