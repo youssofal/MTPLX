@@ -48293,10 +48293,17 @@ def _return_mlx_pool_when_owner_idle(state: Any) -> dict[str, Any]:
 
 
 def _wire_owner_idle_pool_return(state: Any, scheduler: Any) -> None:
-    """Point the owner thread's idle turn at ``_return_mlx_pool_when_owner_idle``."""
+    """Point the owner thread's idle turn at ``_return_mlx_pool_when_owner_idle``, and the gap
+    between two turns at the pool alone.
+
+    What a read leaves in the pool fits no other prompt's length. Kept from turn to turn it filled
+    the pool to its limit (8.6 GB after three turns of an agent), and from there on macOS got every
+    freed buffer back one by one: 30 to 100 ms more processor time a read (26 December 2026)."""
 
     if hasattr(scheduler, "on_owner_idle"):
         scheduler.on_owner_idle = lambda: _return_mlx_pool_when_owner_idle(state)
+    if hasattr(scheduler, "on_turn_kept"):
+        scheduler.on_turn_kept = lambda: _clear_mlx_cache_after_request(state, reason="turn_kept")
 
 
 def _auto_clear_mlx_cache_after_completed_request(
@@ -48305,11 +48312,11 @@ def _auto_clear_mlx_cache_after_completed_request(
     session_id: str | None,
     request_observability: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    # By default no answer does. MLX's pool goes back to macOS once the model's thread has had
-    # nothing to do for a second (``_return_mlx_pool_when_owner_idle``), or when a request's
-    # memory check finds the Mac short. An agent's next turn comes 15 to 50 ms after an answer.
-    # Handing the pool back in between, and again in that turn's check, cost each turn both
-    # releases, the wait until macOS had the pages, and fetching the same buffers again.
+    # By default no client waits for it. MLX's pool goes back to macOS in the gap between two
+    # turns (``ModelWorkScheduler.on_turn_kept``), once the model's thread has had nothing to do
+    # for a second, or when a request's memory check finds the Mac short. Here it cost the answer's
+    # end 6 to 13 ms, 36 to 66 beside a busy processor, and what keeps the chat had to fetch every
+    # buffer from macOS again (26 December 2026).
     # MTPLX_CLEAR_CACHE_AFTER_REQUEST=always does it after every answer, "aime" for that client.
     raw = (os.environ.get("MTPLX_CLEAR_CACHE_AFTER_REQUEST") or "auto").strip().lower()
     client = str((request_observability or {}).get("request_client_evidence") or "").lower()
@@ -48318,6 +48325,9 @@ def _auto_clear_mlx_cache_after_completed_request(
     elif raw == "aime" and client == "aime":
         reason = "aime_configured"
     else:
+        turn_ends_here = getattr(getattr(state, "model_scheduler", None), "turn_ends_here", None)
+        if session_id is None and callable(turn_ends_here):
+            turn_ends_here()
         return None
     return _clear_mlx_cache_after_request(state, reason=reason)
 
@@ -58453,7 +58463,7 @@ def _run_generation(state: ServerState, prompt_ids: list[int], **kwargs: Any) ->
             # their memory, which belongs in MLX's pool by the next turn.
             cut_off.__traceback__ = None
             _auto_clear_mlx_cache_after_completed_request(
-                state, session_id=kwargs.get("session_id"), request_observability=observability
+                state, session_id=None, request_observability=observability  # nothing of it is kept
             )
             raise
     from mtplx.engine.sites import rehearsed

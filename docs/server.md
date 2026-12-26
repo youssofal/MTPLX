@@ -222,11 +222,10 @@ or `MTPLX_MEMORY_BUDGET` is set. `/health` reports it as `mlx_cache_limit`
 with the applied `limit_bytes`. That pool is reclaimable, so it is not lost
 memory, but it is 8 GiB the page cache does not get; lowering it is the first
 lever if `auto` keeps sizing the budget too small. The engine returns the pool
-to macOS about a second after its model thread goes idle, and at once when a
-request finds the Mac short of memory, so between conversations it holds nothing
-while an agent's next turn finds the buffers of the last one
-(`MTPLX_CLEAR_CACHE_AFTER_REQUEST=off` keeps it, `always` returns it after every
-request too; the scheduler stats count the idle returns under `owner_idle`). While work runs the pool keeps its full
+to macOS in the gap between two turns, when the answer is delivered and the chat
+kept, so between requests it holds nothing
+(`MTPLX_CLEAR_CACHE_AFTER_REQUEST=off` keeps it, `always` returns it before the
+answer's end; the scheduler stats count the later idle returns under `owner_idle`). While work runs the pool keeps its full
 limit: a prefill reuses its buffers inside every chunk, and a 2 GiB limit
 cost 6 to 10% of the 16K and 64K prefill rate on a 128 GB Mac.
 

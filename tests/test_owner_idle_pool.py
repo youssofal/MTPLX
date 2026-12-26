@@ -93,6 +93,54 @@ def test_background_work_after_a_request_is_followed_by_one_return():
         scheduler.shutdown(wait=True, cancel_futures=True)
 
 
+def test_the_gap_after_a_kept_turn_is_used_at_once_and_only_when_nothing_waits():
+    scheduler, idle = _scheduler(5.0)
+    order: list[str] = []
+    go_on = threading.Event()
+    scheduler.on_turn_kept = lambda: order.append("gap")
+    try:
+        scheduler.submit_foreground(lambda: order.append("answer"), batch_key="chat.stream").result(timeout=2)
+        time.sleep(0.05)
+        assert order == ["answer"], "its chat is not kept yet"
+        scheduler.submit_foreground(lambda: order.append("kept"), batch_key="postcommit.stream.final:a").result(timeout=2)
+        scheduler.submit_foreground(lambda: None, batch_key="warmup.background:0").result(timeout=2)
+        assert _wait_for(lambda: order == ["answer", "kept", "gap"])
+        # The next request is already here: it goes first, and the gap comes after its own turn.
+        order.clear()
+        keep = scheduler.submit_foreground(lambda: (go_on.wait(2), order.append("kept")), batch_key="postcommit.stream.final:a")
+        following = scheduler.submit_foreground(lambda: order.append("answer"), batch_key="chat.stream")
+        go_on.set()
+        keep.result(timeout=2)
+        following.result(timeout=2)
+        time.sleep(0.05)
+        assert order == ["kept", "answer"]
+        assert idle == [], "the idle turn keeps its own time"
+    finally:
+        go_on.set()
+        scheduler.shutdown(wait=True, cancel_futures=True)
+
+
+def test_an_answer_that_nothing_is_kept_of_ends_its_turn_itself(monkeypatch):
+    monkeypatch.delenv("MTPLX_CLEAR_CACHE_AFTER_REQUEST", raising=False)
+    scheduler, _idle = _scheduler(5.0)
+    gaps: list[str] = []
+    monkeypatch.setattr(openai, "_clear_mlx_cache_after_request", lambda _state, *, reason, **_k: gaps.append(reason))
+    state = SimpleNamespace(model_scheduler=scheduler)
+    openai._wire_owner_idle_pool_return(state, scheduler)
+
+    def end_of_answer(session_id):
+        return openai._auto_clear_mlx_cache_after_completed_request(state, session_id=session_id, request_observability={})
+
+    try:
+        scheduler.submit_foreground(end_of_answer, "chat-1", batch_key="chat.stream").result(timeout=2)
+        time.sleep(0.05)
+        assert gaps == []
+        scheduler.submit_foreground(end_of_answer, None, batch_key="chat.stream").result(timeout=2)
+        assert _wait_for(lambda: gaps == ["turn_kept"])
+    finally:
+        scheduler.shutdown(wait=True, cancel_futures=True)
+
+
 def test_a_return_that_raises_is_counted_and_the_owner_keeps_serving():
     scheduler, _calls = _scheduler(0.02)
 

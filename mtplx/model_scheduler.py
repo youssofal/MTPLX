@@ -313,6 +313,14 @@ class _OwnerIdleTurn:
 _OWNER_IDLE = _OwnerIdleTurn()
 
 
+class _TurnKept:
+    """Sentinel `_take_next` returns once a turn is over, its chat kept, and nothing waits
+    (``on_turn_kept``)."""
+
+
+_TURN_KEPT = _TurnKept()
+
+
 def _batch_key_class(batch_key: str) -> str:
     """Stable telemetry class for a batch key: the prefix before the first ':'.
 
@@ -422,6 +430,12 @@ class ModelWorkScheduler:
         # which arrive as separate items. Keepalive beats are not work.
         self.on_owner_idle: Callable[[], Any] | None = None
         self.owner_idle_grace_s = 1.0
+        # The gap between two turns: called on the owner thread once a turn's chat is kept (a
+        # "postcommit" item ended, or ``turn_ends_here``) and nothing waits, 30 to 60 ms before an
+        # agent's next request is here. The server empties MLX's pool there: no client waits for it.
+        self.on_turn_kept: Callable[[], Any] | None = None
+        self._turn_is_kept = False
+        self._turn_ends_here = False
         self._owner_worked = False
         self._owner_last_done_s = 0.0
         self._owner_idle_turns = 0
@@ -482,6 +496,12 @@ class ModelWorkScheduler:
 
     def is_owner_thread(self) -> bool:
         return self._owner_thread_id == get_ident()
+
+    def turn_ends_here(self) -> None:
+        """The running item is its turn's last: nothing of the answer will be kept."""
+
+        if self.is_owner_thread():
+            self._turn_ends_here = True
 
     def foreground_pending(self, at_least: int = _MIN_INTERNAL_PRIORITY) -> int:
         """How many foreground items of priority ``at_least`` or higher wait."""
@@ -1326,6 +1346,9 @@ class ModelWorkScheduler:
                 self._last_owner_activity_s = time.monotonic()
                 self._owner_worked = True
                 self._owner_last_done_s = self._last_owner_activity_s
+                if not str(item.batch_key or "").startswith("warmup"):  # its short steps follow a turn
+                    self._turn_is_kept = self._turn_ends_here or str(item.batch_key or "").startswith("postcommit")
+                    self._turn_ends_here = False
                 if item.kind == "foreground":
                     self._keepalive_attentive_anchor_s = self._last_owner_activity_s
                 if item.kind != "idle_persistence":
@@ -1359,6 +1382,12 @@ class ModelWorkScheduler:
                     return
                 if item is _KEEPALIVE:
                     self._run_keepalive()
+                    continue
+                if item is _TURN_KEPT:
+                    try:
+                        self.on_turn_kept()
+                    except Exception:
+                        LOGGER.exception("work between two turns failed")
                     continue
                 if item is _OWNER_IDLE:
                     self._run_owner_idle()
@@ -1459,6 +1488,9 @@ class ModelWorkScheduler:
                     wait_until = (
                         keepalive_at if wait_until is None else min(wait_until, keepalive_at)
                     )
+                if self._turn_is_kept and self.on_turn_kept is not None:
+                    self._turn_is_kept = False
+                    return _TURN_KEPT
                 if self._owner_worked and self.on_owner_idle is not None:
                     idle_at = self._owner_last_done_s + self.owner_idle_grace_s
                     if now >= idle_at:
