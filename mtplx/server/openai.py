@@ -44602,7 +44602,7 @@ class _Qwen4BatchedExecutionDriver:
             import numpy as np
 
             from mtplx.batching.rows_ahead import RowsAhead
-            from mtplx.ple_prefill_lookahead import early_enabled
+            from mtplx.ple_prefill_lookahead import early_enabled, prepare_sidecar_span_rows
 
             trunk, slot.table_rows = self.lm.model, False
             ids = np.asarray(slot.prompt_ids, dtype=np.int64)
@@ -44610,7 +44610,7 @@ class _Qwen4BatchedExecutionDriver:
             if callable(offered) and offered(ids, [(0, len(ids))]) is not None:
                 table = trunk.layers[trunk._ple_stage_idx].ple.ple_embedding
                 slot.table_rows = RowsAhead(
-                    lambda start, end: table.prefill_lookahead_prepare(ids, start, end, vectorized=early_enabled()),
+                    lambda start, end: prepare_sidecar_span_rows(table, ids, start, end, vectorized=early_enabled()),
                     len(ids),
                 )
         return slot.table_rows or None

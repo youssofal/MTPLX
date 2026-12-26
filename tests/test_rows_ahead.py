@@ -85,6 +85,16 @@ def test_no_piece_waits_for_its_rows_and_the_answer_is_the_same(read, writer):
     assert len(waited) >= 3 and all(waited) and words == today
 
 
+def test_text_that_repeats_itself_is_fetched_ahead_too(read, model, monkeypatch):
+    """Half as many different rows as a part asks for, and the reader refuses it, because so few may be in a cache
+    that only the model's own thread may use. Every other piece of his agents' prompts then waited 50 to 160 ms."""
+    table = model.model.layers[1].ple.ple_embedding.ngram_embedding._sidecar
+    monkeypatch.setattr(table, "_hot_cap_rows", 65_536)
+    words, waited, _ = read(prompt(3, 40) * 125, ahead=True)
+    assert len(waited) >= 3 and not any(waited)
+    assert words == read(prompt(3, 40) * 125, ahead=False)[0]
+
+
 @pytest.mark.parametrize("tokens", [513, 1024, 1300, 9_999])
 def test_pieces_of_any_width_get_exactly_their_rows(tokens):
     def fetch(start, end):
