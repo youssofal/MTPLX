@@ -577,11 +577,13 @@ final class AgentCLIIntegrationTests: XCTestCase {
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
         let folder = try FileManager.default.attributesOfItem(atPath: settings.deletingLastPathComponent().path)
         XCTAssertEqual((folder[.posixPermissions] as? NSNumber)?.intValue, 0o700)
-        let parsed = try JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: [String: String]]
-        XCTAssertEqual(parsed?["env"]?["ANTHROPIC_AUTH_TOKEN"], "sk-local")
-        XCTAssertEqual(parsed?["env"]?["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8123")
-        XCTAssertEqual(parsed?["env"]?["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "65536")
-        XCTAssertEqual(parsed?["env"]?["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32000")
+        let parsed = try JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: Any]
+        let env = parsed?["env"] as? [String: String]
+        XCTAssertEqual(env?["ANTHROPIC_AUTH_TOKEN"], "sk-local")
+        XCTAssertEqual(env?["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8123")
+        XCTAssertEqual(env?["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "65536")
+        XCTAssertEqual(env?["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32000")
+        XCTAssertEqual(parsed?["disableAutoMode"] as? String, "disable")
     }
 
     func testAnUnknownServedWindowLeavesTheClientsOwnDefault() {
