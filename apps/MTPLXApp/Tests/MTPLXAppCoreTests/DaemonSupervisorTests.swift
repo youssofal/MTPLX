@@ -1843,11 +1843,12 @@ final class DaemonSupervisorTests: XCTestCase {
         let unrelatedLaunchID = "unrelated-\(UUID().uuidString)"
         let argumentImposterPID = directory.appendingPathComponent("argument-imposter.pid")
         let valueImposterPID = directory.appendingPathComponent("value-imposter.pid")
+        // The child names itself once it runs, like the two imposters below:
+        // while a process changes programs the kernel has no environment to
+        // read for it, and /usr/bin/python3 changes programs three times.
         let script = """
-        /usr/bin/python3 -c 'import time; time.sleep(300)' &
-        child_pid=$!
+        PID_FILE=\(shellQuoted(childPID.path)) /usr/bin/python3 -c 'import os, time; open(os.environ["PID_FILE"], "w").write(str(os.getpid())); time.sleep(300)' &
         echo "$$" > \(shellQuoted(parentPID.path))
-        echo "$child_pid" > \(shellQuoted(childPID.path))
         trap 'exit 0' TERM INT
         while :; do sleep 1; done
         """
