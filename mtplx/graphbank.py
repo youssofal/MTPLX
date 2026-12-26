@@ -2613,9 +2613,7 @@ def compiled_verify_mode(runtime: Any = None) -> str:
         ):
             return "on"
         if getattr(runtime, "dense_verify_default", False):
-            from .engine import runtime as engine_runtime
-
-            return "on" if engine_runtime.enabled() else "off"
+            return "on"  # with or without the native engine: the graph MLX compiled is what it replays
     raw = (configured or "").strip().lower()
     if raw in {"", "0", "false", "no", "off"}:
         return "off"
