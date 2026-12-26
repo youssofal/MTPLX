@@ -1004,7 +1004,9 @@ def test_system_log_window_scoping_restart_deltas_and_no_cumulative_summation(tm
     assert "Prefill preemptions (window)" in html_text
     assert "+0 (0.00s)" in html_text
     assert "(+0 observed in window)" in html_text
-    assert "99" not in html_text
+    # The report names its input files, and pytest numbers the folder they are
+    # in (pytest-7990): only the report's own words may not say 99.
+    assert "99" not in html_text.replace(str(tmp_path), "")
 
 
 def test_trace_report_and_autopsy_sanitize_session_id_against_path_traversal(tmp_path, monkeypatch):
