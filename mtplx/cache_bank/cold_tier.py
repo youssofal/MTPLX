@@ -7,7 +7,7 @@ import atexit
 from bisect import bisect_right
 import hashlib
 from collections import Counter, OrderedDict, deque
-from contextlib import closing
+from contextlib import closing, suppress
 import json
 import logging
 import os
@@ -5206,6 +5206,7 @@ class SessionBankColdTier:
             )
         except ColdEncodeInterrupted:
             self._inc("settle_deferred")
+            return
         except (OSError, sqlite3.Error) as exc:
             self._inc("settle_deferred")
             logger.warning(
@@ -5215,6 +5216,11 @@ class SessionBankColdTier:
                 type(exc).__name__,
                 exc,
             )
+        # The write changed the index, so its rows are read anew: here, while nobody waits.
+        # SQLite walks through every chat's token text for them (23 ms with 120 chats on
+        # the disk), and the next request did it before its first token, after every save.
+        with suppress(OSError, sqlite3.Error):
+            self._manifest_rows_for_model(model_path="", mtp_enabled=False)
 
     def _current_server_identity(self) -> ServerIdentity | None:
         provider = self.server_identity

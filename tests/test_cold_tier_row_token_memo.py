@@ -264,6 +264,18 @@ def test_memo_holds_compact_arrays(tier):
     assert tokens.typecode == "I"
 
 
+def test_a_save_leaves_the_index_read_for_the_next_request(tier, monkeypatch):
+    """Reading its rows takes 23 ms with 120 chats on the disk. The next request did it, after every save."""
+    prompt = tuple(range(200)) + (9,)
+    tier._insert_manifest(_meta("old", list(range(150))))
+    for name, length in (("a", 180), ("b", 190)):
+        tier._insert_manifest(_meta(name, list(range(length))))
+        tier._settle_to_cap(keep=name)
+        with monkeypatch.context() as patched:
+            patched.setattr(tier, "_fetch_manifest_meta_rows", lambda: pytest.fail("read again"))
+            assert tier.exact_prefix_len(prompt, model_path="model", mtp_enabled=False, require_mtp_history=False) == length
+
+
 def test_token_array_falls_back_to_a_tuple_for_ids_that_do_not_fit():
     assert cold_tier_module._token_array([1, 2**40]) == (1, 2**40)
     assert cold_tier_module._token_array([-1]) == (-1,)
