@@ -73,16 +73,24 @@ def test_a_test_cannot_leave_the_next_one_on_another_device(turn, monkeypatch, r
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="MLX keeps no freed buffers without Metal")
-def test_what_a_file_had_used_goes_back_before_the_next_one(tmp_path):
+def test_a_file_leaves_nothing_to_the_next(tmp_path):
     (tmp_path / "test_first.py").write_text(
         "import mlx.core as mx\n"
-        "def test_leaves_a_freed_buffer():\n"
+        "from mtplx import ple_row_gather as rows\n"
+        "def test_leaves_a_freed_buffer_and_a_models_decision():\n"
         "    mx.eval(mx.zeros((64 << 20,), dtype=mx.uint8))\n"
-        "def test_a_buffer_stays_for_the_same_file():\n"
+        "    rows.set_active_ple_pin_decision(rows.resolve_ple_pin_policy(\n"
+        "        total_ram_bytes=128 << 30, model_weights_bytes=0, ngram_path=None))\n"
+        "def test_both_stay_for_the_same_file():\n"
         "    assert mx.get_cache_memory() >= 64 << 20\n"
+        "    assert rows.active_ple_pin_decision() is not None\n"
     )
     (tmp_path / "test_second.py").write_text(
-        "import mlx.core as mx\ndef test_starts_without_it():\n    assert mx.get_cache_memory() < 1 << 20\n"
+        "import mlx.core as mx\n"
+        "from mtplx import ple_row_gather as rows\n"
+        "def test_starts_without_them():\n"
+        "    assert mx.get_cache_memory() < 1 << 20\n"
+        "    assert rows.active_ple_pin_decision() is None\n"
     )
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", "-p", "no:cacheprovider", str(tmp_path)],

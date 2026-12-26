@@ -148,14 +148,21 @@ def pytest_report_header(config):
 
 
 @pytest.fixture(autouse=True, scope="module")
-def _freed_memory_goes_back_after_each_file():
-    """MLX keeps freed buffers for the next one of their size, by default up to most of the Mac's memory. The release
-    gate runs every file in one process: a third of them alone would pile up 70 GB there."""
+def _a_file_leaves_nothing_to_the_next():
+    """The release gate runs every file in one process.
+
+    MLX keeps freed buffers for the next one of their size, by default up to most of the Mac's memory: a third of the
+    files alone would pile up 70 GB. And what the row table of a loaded model may keep in memory stays decided until
+    another model is loaded: the tests of a small Mac's default then got the answer for that model.
+    """
 
     yield
     mlx_core = sys.modules.get("mlx.core")
     if mlx_core is not None:
         mlx_core.clear_cache()
+    row_table = sys.modules.get("mtplx.ple_row_gather")
+    if row_table is not None:
+        row_table.clear_active_ple_pin_decision()
 
 
 @pytest.fixture(autouse=True)
