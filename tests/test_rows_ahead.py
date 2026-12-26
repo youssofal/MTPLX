@@ -23,6 +23,7 @@ HEADS = 16
 
 @pytest.fixture(scope="module")
 def model(tmp_path_factory):
+    before = mx.default_device()
     mx.set_default_device(mx.cpu)
     mx.random.seed(17)
     tiny = TextModel(
@@ -45,7 +46,8 @@ def model(tmp_path_factory):
     write_ngram_sidecar(source, source / "pack", bits=4, group=32)
     table.attach_sidecar(source / "pack" / NGRAM_FILE)
     mx.eval(tiny.parameters())
-    return tiny
+    yield tiny
+    mx.set_default_device(before)
 
 
 @pytest.fixture

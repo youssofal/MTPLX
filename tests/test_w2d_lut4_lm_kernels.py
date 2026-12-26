@@ -187,6 +187,8 @@ class _CallableAffineLinear(nn.Module):
         self.bits = int(bits)
         self.group_size = int(group_size)
         self.mode = "affine"
+        if w.ndim == 3:
+            self.num_experts = int(w.shape[0])  # as the layer it stands in for
 
     def __call__(self, x: mx.array, indices: mx.array | None = None, sorted_indices: bool = False) -> mx.array:
         if self.weight.ndim == 3:

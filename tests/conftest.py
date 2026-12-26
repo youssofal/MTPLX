@@ -148,21 +148,48 @@ def pytest_report_header(config):
 
 
 @pytest.fixture(autouse=True, scope="module")
-def _a_file_leaves_nothing_to_the_next():
+def _a_file_leaves_nothing_to_the_next(request):
     """The release gate runs every file in one process.
 
     MLX keeps freed buffers for the next one of their size, by default up to most of the Mac's memory: a third of the
     files alone would pile up 70 GB. And what the row table of a loaded model may keep in memory stays decided until
     another model is loaded: the tests of a small Mac's default then got the answer for that model.
+
+    What a loaded model installs goes back too: the compiled engine's idle memory (a later request's bill counted it),
+    the proven hyper-connection read (a later test on the CPU got the GPU's kernel) and the repaired ``ArraysCache``
+    (models imported before it hold the old class). So does MLX's device, and the file that moved it fails: a fixture of
+    a whole file runs before any guard of a single test, and every later file ran without the GPU, its GPU tests red, or
+    green for nothing.
     """
 
+    mlx_core = sys.modules.get("mlx.core")
+    device = mlx_core.default_device() if mlx_core is not None else None
+    caches = sys.modules.get("mlx_lm.models.cache")
+    arrays_cache = getattr(caches, "ArraysCache", None)
     yield
+    engine = sys.modules.get("mtplx.engine.runtime")
+    if engine is not None:
+        engine.release_idle_temporaries()
+    hc_read = sys.modules.get("mtplx.kernels.hc_verify_read")
+    if hc_read is not None:
+        hc_read.reset_state()
+    repaired = getattr(caches, "ArraysCache", None)
+    if repaired is not arrays_cache:
+        for name, module in list(sys.modules.items()):
+            if name.startswith("mlx_lm.") and getattr(module, "ArraysCache", None) is repaired:
+                module.ArraysCache = arrays_cache
+    left = None
     mlx_core = sys.modules.get("mlx.core")
     if mlx_core is not None:
+        if device is not None and mlx_core.default_device() != device:
+            left = mlx_core.default_device()
+            mlx_core.set_default_device(device)
         mlx_core.clear_cache()
     row_table = sys.modules.get("mtplx.ple_row_gather")
     if row_table is not None:
         row_table.clear_active_ple_pin_decision()
+    if left is not None:
+        pytest.fail(f"{request.node.nodeid} left MLX on {left} and began on {device}: put the device back")
 
 
 @pytest.fixture(autouse=True)

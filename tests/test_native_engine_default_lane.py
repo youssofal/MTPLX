@@ -110,7 +110,9 @@ def test_with_nothing_set_the_proven_set_is_what_runs(unset):
         engine_runtime.DEFAULT_SPLIT,
     ) == ("hybrid", "minimal", 256)
     launch_cuts.load_all()
-    assert {name for name in launch_cuts.CUTS if launch_cuts.requested(name)} == {
+    # Four more register only when a model loads on a Mac that needs them, which an earlier file may have done.
+    at_load = {"one_read_rows", "prompt_attention", "prompt_rows", "prompt_seen"}
+    assert {name for name in launch_cuts.CUTS if launch_cuts.requested(name)} - at_load == {
         "decode_widths", "dense_causal_attention", "dense_down_residual", "dense_gate_up", "dense_kv_trim", "dense_recurrent_rows",
         "dense_residual_norm", "dense_tape_commit", "exact_draft_step", "exact_proposal_chain",
         "expert_block", "gdn_commit", "gdn_qkv_view", "gdn_rows", "hc_down_split", "hc_mixer_row",

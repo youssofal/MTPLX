@@ -10,6 +10,9 @@ import json
 
 import pytest
 
+from mtplx.hy_v3_mtp_patch import install_hy_v3_model_shim
+
+install_hy_v3_model_shim()  # without it this file skipped itself, unless a neighbour had done it before
 hy_v3 = pytest.importorskip(
     "mlx_lm.models.hy_v3",
     reason="mlx-lm does not ship models/hy_v3 yet (unreleased upstream)",

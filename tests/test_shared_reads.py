@@ -37,6 +37,7 @@ LAYERS = 8
 
 @pytest.fixture(scope="module")
 def model():
+    before = mx.default_device()
     mx.set_default_device(mx.cpu)
     mx.random.seed(17)
     tiny = TextModel(
@@ -51,7 +52,8 @@ def model():
         )
     )
     mx.eval(tiny.parameters())
-    return tiny
+    yield tiny
+    mx.set_default_device(before)
 
 
 class Machine:
