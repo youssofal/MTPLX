@@ -104,7 +104,7 @@ struct SystemTab: View {
 
                 LazyVGrid(
                     columns: [
-                        GridItem(.adaptive(minimum: 132), alignment: .leading),
+                        GridItem(.adaptive(minimum: 132), alignment: .topLeading),
                     ],
                     alignment: .leading,
                     spacing: 16
