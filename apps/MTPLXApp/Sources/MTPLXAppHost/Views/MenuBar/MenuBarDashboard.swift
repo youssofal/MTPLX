@@ -124,7 +124,7 @@ struct MenuBarDashboard: View {
     // MARK: The dial
 
     private var prefilling: PrefillState? {
-        guard !backend.inFlight.contains(where: { $0.hasDecodeProgress }) else { return nil }
+        guard backend.inFlight.writing == 0 else { return nil }
         return backend.inFlight.lazy.compactMap(\.prefillState).first { $0.tokensTotal > 0 }
     }
 
@@ -135,7 +135,10 @@ struct MenuBarDashboard: View {
         }
         if backend.daemonState.kind == .running, case .live(let value) = backend.headlineDecode,
            backend.inFlight.contains(where: { $0.hasDecodeProgress }) {
-            return .init(value: value, phase: tr("DECODE"), live: true, best: best)
+            let phase = backend.inFlight.count > 1
+                ? tr("%@ of %@ writing", String(backend.inFlight.writing), String(backend.inFlight.count))
+                : tr("DECODE")
+            return .init(value: value, phase: phase, live: true, best: best)
         }
         return .init(value: backend.headlineDecode.value ?? backend.latest?.decodeTokS, phase: tr("DECODE"), live: false, best: best)
     }

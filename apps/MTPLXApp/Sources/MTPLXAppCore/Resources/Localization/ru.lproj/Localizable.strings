@@ -1829,6 +1829,8 @@
 
 /* Dashboard truthfulness, live fan readout, and Inkling K3 waterfall. */
 "%@ of %@ prefill reads (2K+ new tokens) ran while macOS slowed the GPU." = "%@ из %@ чтений префилла (2K+ новых токенов) выполнились при замедлении GPU системой macOS.";
+"%@ of %@ writing" = "пишут: %@ из %@";
+"%@ of %@ writing · 5-min avg %@ TPS" = "пишут: %@ из %@ · ср. 5 мин %@ TPS";
 "%@ reads" = "%@ чтений";
 "%@ total" = "всего %@";
 "%@ · %@ total" = "%@ · всего %@";
@@ -1852,6 +1854,7 @@
 "Token-weighted average across %@ prefill reads (2K+ new tokens)." = "Взвешенное по токенам среднее по %@ чтениям префилла (2K+ новых токенов).";
 "Trapping (throttling)" = "Предельное (троттлинг)";
 "Verify: %@" = "Проверка: %@";
+"all agents %@ tok/s" = "все агенты %@ tok/s";
 "effort %@" = "уровень %@";
 "first tool call at %@" = "первый вызов инструмента в %@";
 "hit" = "попадание";

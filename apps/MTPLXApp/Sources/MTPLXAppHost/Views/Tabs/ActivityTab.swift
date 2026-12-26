@@ -235,7 +235,8 @@ struct ActivityTab: View {
 
     @ViewBuilder
     private func inFlightCard(requests: [InFlightRequest]) -> some View {
-        Card(tr("In Flight"), subtitle: backend.inFlightSubtitle) {
+        let together = requests.togetherTokS.map { " · " + tr("%@ tok/s", Format.tps($0)) } ?? ""
+        Card(tr("In Flight"), subtitle: backend.inFlightSubtitle + together) {
             if requests.isEmpty {
                 PillBadge(text: tr("idle"), systemImage: "moon.stars", tint: .secondary)
             } else if let lane = DrafterLaneReadout.active(
@@ -549,6 +550,9 @@ struct ActivityTab: View {
         if let raw = latest.decodeTokS {
             parts.append(tr("%@ tok/s generation", Format.tps(raw)))
         }
+        if let together = latest.togetherTokS {
+            parts.append(tr("all agents %@ tok/s", Format.tps(together)))
+        }
         if let request = latest.requestTokS {
             parts.append(tr("%@ tok/s end-to-end", Format.tps(request)))
         }
@@ -661,7 +665,8 @@ struct ActivityTab: View {
         guard let latest else {
             return (tr("waiting"), "clock", .secondary, false)
         }
-        let userRate = latest.decodeTokS ?? latest.requestTokS
+        // Beside other agents a turn has a share of the GPU: the Mac is as fast as all of them together.
+        let userRate = latest.togetherTokS ?? latest.decodeTokS ?? latest.requestTokS
         let displayRate = latest.decodeTokS ?? latest.displayDecodeTokS
         let prompt = latest.promptTokens ?? 0
         if let userRate {
@@ -693,7 +698,7 @@ struct ActivityTab: View {
     }
 
     private func decodeTint(_ latest: MetricsLatest?) -> Color {
-        guard let rate = latest?.decodeTokS ?? latest?.displayDecodeTokS else {
+        guard let rate = latest?.togetherTokS ?? latest?.decodeTokS ?? latest?.displayDecodeTokS else {
             return .secondary
         }
         if rate >= 30 { return Brand.success }

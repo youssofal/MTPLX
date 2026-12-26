@@ -1829,6 +1829,8 @@
 
 /* Dashboard truthfulness, live fan readout, and Inkling K3 waterfall. */
 "%@ of %@ prefill reads (2K+ new tokens) ran while macOS slowed the GPU." = "%@ dari %@ pembacaan prefill (2K+ token baru) berjalan saat macOS melambatkan GPU.";
+"%@ of %@ writing" = "%@ dari %@ menulis";
+"%@ of %@ writing · 5-min avg %@ TPS" = "%@ dari %@ menulis · rata 5 mnt %@ TPS";
 "%@ reads" = "%@ baca";
 "%@ total" = "%@ total";
 "%@ · %@ total" = "%@ · %@ total";
@@ -1852,6 +1854,7 @@
 "Token-weighted average across %@ prefill reads (2K+ new tokens)." = "Rata-rata tertimbang token dari %@ pembacaan prefill (2K+ token baru).";
 "Trapping (throttling)" = "Sangat tinggi (pembatasan)";
 "Verify: %@" = "Verifikasi: %@";
+"all agents %@ tok/s" = "semua agen %@ tok/s";
 "effort %@" = "upaya %@";
 "first tool call at %@" = "panggilan alat pertama pada %@";
 "hit" = "hit";

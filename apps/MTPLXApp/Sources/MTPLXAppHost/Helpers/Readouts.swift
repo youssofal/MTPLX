@@ -334,8 +334,9 @@ struct DecodeChartSummary: Equatable {
 }
 
 /// Clarifies what the hero gauge is displaying (live decode vs finished last
-/// turn held at rest alongside the 5-minute average) and exposes the
-/// consistent `ALL-TIME MAX` value.
+/// turn held at rest alongside the 5-minute average; with several requests at
+/// work, how many of them write what it shows) and exposes the consistent
+/// `ALL-TIME MAX` value.
 struct HeroDecodeCaption: Equatable {
     let statusSubtitle: String?
     let allTimeMax: Double?
@@ -344,12 +345,20 @@ struct HeroDecodeCaption: Equatable {
         headlineDecode: HeadlineDecodeReading,
         isLiveDecode: Bool,
         hasRealRequest: Bool,
-        rolling: RollingMetrics?
+        rolling: RollingMetrics?,
+        inFlight: [InFlightRequest] = []
     ) {
         let summary = DecodeChartSummary(rolling: hasRealRequest ? rolling : nil)
         let avg = summary.mean.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
 
-        if isLiveDecode {
+        if isLiveDecode, inFlight.count > 1 {
+            let (writing, all) = (String(inFlight.writing), String(inFlight.count))
+            if let avg {
+                self.statusSubtitle = tr("%@ of %@ writing · 5-min avg %@ TPS", writing, all, Format.tps(avg))
+            } else {
+                self.statusSubtitle = tr("%@ of %@ writing", writing, all)
+            }
+        } else if isLiveDecode {
             if let avg {
                 self.statusSubtitle = tr("live · 5-min avg %@ TPS", Format.tps(avg))
             } else {

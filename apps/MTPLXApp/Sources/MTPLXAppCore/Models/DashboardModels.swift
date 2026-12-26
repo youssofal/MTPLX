@@ -595,6 +595,8 @@ public struct InFlightRequest: Codable, Equatable, Sendable, Identifiable {
     public var prefillState: PrefillState?
     public var cancelled: Bool
     public var executedSpeculationMode: String? = nil
+    /// Writes now, by the engine's word: false while it reads its prompt or waits for another's.
+    public var writing: Bool? = nil
 
     public var generatedTokens: Int? {
         lastProgress.values["completion_tokens"]?.intValue ?? lastProgress.values["generated_tokens"]?.intValue
@@ -619,6 +621,7 @@ public struct InFlightRequest: Codable, Equatable, Sendable, Identifiable {
         case prefillState = "prefill_state"
         case cancelled
         case executedSpeculationMode = "executed_speculation_mode"
+        case writing
     }
 }
 
@@ -733,6 +736,8 @@ public struct MetricsLatest: Codable, Equatable, Sendable {
     }
 
     public var decodeTokS: Double? { values["decode_tok_s"]?.doubleValue }
+    /// What all requests write together while this one is not alone; `decodeTokS` is its own share.
+    public var togetherTokS: Double? { values["together_tok_s"]?.doubleValue }
     public var prefillTokS: Double? { values["prefill_tok_s"]?.doubleValue }
     public var ttftS: Double? { values["ttft_s"]?.doubleValue }
     public var sessionId: String? { values["session_id"]?.stringValue }

@@ -893,6 +893,104 @@ def test_dashboard_progress_does_not_set_sticky_speed_record():
     assert queue.empty()
 
 
+def _agents_at_work(state, names):
+    """Register requests that write, each feeding the dashboard as the server does."""
+    for name in names:
+        state.dashboard.in_flight.register(
+            InFlightHandle(request_id=name, cancel_event=Event(), started_s=time.time(), session_id=f"s-{name}")
+        )
+    return {name: openai._DashboardDecodeProgress(state, name) for name in names}
+
+
+def test_with_several_agents_the_dial_shows_what_they_write_together(monkeypatch):
+    """25 Dec: five agents wrote 158 tokens a second and the dial, the chart and the menu bar showed 30."""
+    state = _fake_state()
+    frames = []
+    monkeypatch.setattr(state.dashboard.bus, "publish", frames.append)
+    monkeypatch.setattr(state.dashboard.progress_events, "should_publish", lambda *_a, **_kw: True)
+    agents = _agents_at_work(state, "abcde")
+    # Ten rounds a second, three tokens a round for each, for eight seconds. "a" then writes on alone.
+    for tenth in range(80):
+        for name, progress in agents.items():
+            progress.on_tokens(3, 1000.0 + tenth / 10, session_id=f"s-{name}")
+    live = [frame["progress"] for frame in frames[-5:]]
+    assert {frame["request_id"] for frame in live} == set("abcde")
+    for frame in live:
+        assert frame["phase_tok_s"] == pytest.approx(30.0, abs=0.7)
+        assert frame["together_tok_s"] == pytest.approx(150.0, abs=3.0)
+
+    for name in "bcde":
+        openai._dashboard_record_completion(
+            state, envelope={"request_id": name, "completion_tokens": 240, "decode_tok_s": 30.0}, stats={}
+        )
+    rolling = state.dashboard.rolling.snapshot()
+    assert [point["tok_s"] for point in rolling["history"]] == [pytest.approx(150.0, abs=3.0)] * 4
+    assert rolling["mean"] == pytest.approx(150.0, abs=3.0)
+    assert rolling["sticky_all_time_max"] == pytest.approx(150.0, abs=3.0)
+    # The live chart has one line for all of them: 350 frames within 0.75 s are one point.
+    assert [point["session_id"] for point in rolling["live_history"]].count("together") == 1
+
+    # Alone again, the dial shows the one that writes: nothing of the others is left in its frame.
+    for tenth in range(80, 120):
+        agents["a"].on_tokens(9, 1000.0 + tenth / 10, session_id="s-a")
+    assert frames[-1]["progress"]["together_tok_s"] is None
+    assert frames[-1]["progress"]["phase_tok_s"] > 70.0
+
+
+def test_agents_waiting_for_a_long_prompt_are_not_writing(monkeypatch):
+    """A prompt read in one piece holds the others up. The app must not go on showing the speed they had."""
+    state = _fake_state()
+    frames = []
+    clock = [3000.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(state.dashboard.bus, "publish", frames.append)
+    monkeypatch.setattr(state.dashboard.progress_events, "should_publish", lambda *_a, **_kw: True)
+    agents = _agents_at_work(state, ["one", "two"])
+
+    def write(seconds):
+        for _ in range(10 * seconds):
+            clock[0] += 0.1
+            for progress in agents.values():
+                progress.on_tokens(5, clock[0], session_id=None)
+        return frames[-1]["progress"]["together_tok_s"], writing()
+
+    def writing():
+        return [row["writing"] for row in state.dashboard.in_flight.snapshot()]
+
+    assert writing() == [False, False]
+    assert write(6) == (pytest.approx(100.0, abs=2.0), [True, True])
+    clock[0] += 10.0
+    assert writing() == [False, False]
+    # Two of the last five seconds were written, not two of the last twelve.
+    assert write(2) == (pytest.approx(40.0, abs=2.0), [True, True])
+    assert write(4) == (pytest.approx(100.0, abs=2.0), [True, True])
+
+
+def test_a_finished_turn_says_what_was_written_beside_it():
+    """The app holds this figure when everybody is done. A turn written alone has only its own speed."""
+    state = _fake_state()
+    alone = _agents_at_work(state, ["alone"])["alone"]
+    for tenth in range(30):
+        alone.on_tokens(9, 2000.0 + tenth / 10, session_id="s")
+    row = {"request_id": "alone", "completion_tokens": 270, "decode_tok_s": 90.0}
+    openai._record_request_metrics(state, row)
+    openai._dashboard_record_completion(state, envelope=dict(row), stats={})
+    assert "together_tok_s" not in state.last_metrics[-1]
+    assert state.dashboard.rolling.snapshot()["history"][-1]["tok_s"] == 90.0
+
+    # An hour later. The silence is nobody's speed, and three words get the speed around them, not a guess from 0.1 s.
+    agents = _agents_at_work(state, ["long", "short"])
+    for tenth in range(40):
+        agents["long"].on_tokens(3, 5600.0 + tenth / 10, session_id="s")
+        if tenth >= 38:
+            agents["short"].on_tokens(3, 5600.0 + tenth / 10, session_id="s")
+    openai._record_request_metrics(state, {"request_id": "short", "completion_tokens": 6, "decode_tok_s": 30.0})
+    assert state.last_metrics[-1]["together_tok_s"] == pytest.approx(31.0, abs=0.6)
+    # Three words beside it do not make "long" one of several.
+    openai._record_request_metrics(state, {"request_id": "long", "completion_tokens": 120, "decode_tok_s": 30.0})
+    assert "together_tok_s" not in state.last_metrics[-1]
+
+
 def test_dashboard_live_history_is_bounded_and_downsampled():
     rolling = RollingMetrics()
     original_interval = rolling.LIVE_SAMPLE_MIN_INTERVAL_S

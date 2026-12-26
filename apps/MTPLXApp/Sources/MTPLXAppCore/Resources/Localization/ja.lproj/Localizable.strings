@@ -1829,6 +1829,8 @@
 
 /* Dashboard truthfulness, live fan readout, and Inkling K3 waterfall. */
 "%@ of %@ prefill reads (2K+ new tokens) ran while macOS slowed the GPU." = "%2$@ 回のプリフィル読込（2K+ 新規トークン）のうち %1$@ 回は macOS が GPU を制限中に実行されました。";
+"%@ of %@ writing" = "%2$@件中%1$@件が生成中";
+"%@ of %@ writing · 5-min avg %@ TPS" = "%2$@件中%1$@件が生成中 · 5分平均 %3$@ TPS";
 "%@ reads" = "%@ 回読込";
 "%@ total" = "累計 %@";
 "%@ · %@ total" = "%@ · 累計 %@";
@@ -1852,6 +1854,7 @@
 "Token-weighted average across %@ prefill reads (2K+ new tokens)." = "%@ 回のプリフィル読込（2K+ 新規トークン）のトークン加重平均。";
 "Trapping (throttling)" = "極高（制限中）";
 "Verify: %@" = "検証: %@";
+"all agents %@ tok/s" = "全エージェント %@ tok/s";
 "effort %@" = "思考強度 %@";
 "first tool call at %@" = "初回ツール呼び出し %@";
 "hit" = "ヒット";

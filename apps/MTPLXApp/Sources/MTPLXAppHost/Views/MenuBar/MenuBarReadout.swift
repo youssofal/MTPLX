@@ -57,18 +57,18 @@ final class MenuBarReadout: ObservableObject {
     }
 
     /// The whole reading from what is in flight: the speed while a request
-    /// decodes; while one reads its prompt (no tokens out yet), the percent
-    /// of its prompt read, capped at 99 so "100%" never sits beside a first
-    /// token still to come.
+    /// decodes; while one reads its prompt and none writes, the percent of its
+    /// prompt read, capped at 99 so "100%" never sits beside a first token
+    /// still to come.
     static func reading(decode: HeadlineDecodeReading, state: DaemonState, inFlight: [InFlightRequest]) -> Reading {
         let kind = state.kind
-        let decoding = inFlight.contains { $0.hasDecodeProgress }
+        let prefill = inFlight.writing > 0 ? nil : inFlight.lazy.compactMap(\.prefillState)
+            .first(where: { $0.tokensTotal > 0 && $0.tokensDone != nil })
+        let decoding = prefill == nil && inFlight.contains { $0.hasDecodeProgress }
         var reading = reading(decode: decode, state: state, decoding: decoding)
         guard kind == .running, !inFlight.isEmpty else { return reading }
         reading.requestActive = true
-        if !decoding,
-           let prefill = inFlight.lazy.compactMap(\.prefillState)
-               .first(where: { $0.tokensTotal > 0 && $0.tokensDone != nil }) {
+        if let prefill {
             reading.prefillPercent = min(99, max(0, Int((prefill.progress * 100).rounded(.down))))
         }
         return reading

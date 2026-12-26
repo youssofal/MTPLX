@@ -245,7 +245,8 @@ struct LiveHero: View {
             headlineDecode: backend.headlineDecode,
             isLiveDecode: backend.headlineDecode.isLive && backend.inFlight.contains { $0.hasDecodeProgress },
             hasRealRequest: backend.observedCompletionCount > 0,
-            rolling: backend.rolling
+            rolling: backend.rolling,
+            inFlight: backend.inFlight
         )
         let stickyMax = heroInfo.allTimeMax ?? 0
         // The fastest decode seen picks the dial face, so the face fits
@@ -355,7 +356,8 @@ struct LiveHero: View {
            HeroPrefillGate.showsPrefill(
                prefill: prefill,
                promptTokens: currentPrefillRequest?.promptTokens,
-               sessionPrefixLen: currentPrefillSessionPrefixLen
+               sessionPrefixLen: currentPrefillSessionPrefixLen,
+               writing: backend.inFlight.writing
            ) {
             return .prefill(
                 progress: prefill.progress,

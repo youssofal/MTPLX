@@ -353,6 +353,9 @@ extension InFlightRequest {
         return String(trimmed.prefix(60)) + "…"
     }
 
+    /// An engine that does not say who writes: every request past its prompt does.
+    var isWriting: Bool { writing ?? hasDecodeProgress }
+
     var hasDecodeProgress: Bool {
         if let completion = lastProgress.values["completion_tokens"]?.doubleValue, completion > 0 {
             return true
@@ -367,6 +370,16 @@ extension InFlightRequest {
             return true
         }
         return false
+    }
+}
+
+extension [InFlightRequest] {
+    /// How many write now.
+    var writing: Int { count(where: \.isWriting) }
+
+    /// What they write together. Nil for one alone, whose own speed says it all.
+    var togetherTokS: Double? {
+        lazy.filter(\.isWriting).compactMap { $0.lastProgress.values["together_tok_s"]?.doubleValue }.first
     }
 }
 
@@ -437,6 +450,8 @@ extension DaemonState {
 /// new-token count once a chunk or the completion has reported it, and before
 /// that the prompt minus the resolved session's known prefix. A cold prompt, a
 /// file read or an edited history still shows as prefill from its first frame.
+/// While another request writes, the dial is that writing's: with five agents
+/// one of them nearly always reads.
 /// No timer, no hold: a morph either happens at once or not at all.
 enum HeroPrefillGate {
     /// About a second of prompt processing on an M5 Max, a few seconds on an
@@ -452,8 +467,10 @@ enum HeroPrefillGate {
         return prefill.newWorkTokens
     }
 
-    static func showsPrefill(prefill: PrefillState, promptTokens: Int?, sessionPrefixLen: Int?) -> Bool {
-        prefill.isActive
+    static func showsPrefill(
+        prefill: PrefillState, promptTokens: Int?, sessionPrefixLen: Int?, writing: Int = 0
+    ) -> Bool {
+        prefill.isActive && writing == 0
             && newWorkTokens(prefill: prefill, promptTokens: promptTokens, sessionPrefixLen: sessionPrefixLen)
                 >= minimumNewTokens
     }

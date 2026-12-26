@@ -1829,6 +1829,8 @@
 
 /* Dashboard truthfulness, live fan readout, and Inkling K3 waterfall. */
 "%@ of %@ prefill reads (2K+ new tokens) ran while macOS slowed the GPU." = "%2$@ 次预填充读取（2K+ 新 token）中有 %1$@ 次在 macOS 限制 GPU 时运行。";
+"%@ of %@ writing" = "%2$@ 个中 %1$@ 个正在生成";
+"%@ of %@ writing · 5-min avg %@ TPS" = "%2$@ 个中 %1$@ 个正在生成 · 5 分钟均值 %3$@ TPS";
 "%@ reads" = "%@ 次读取";
 "%@ total" = "累计 %@";
 "%@ · %@ total" = "%@ · 累计 %@";
@@ -1852,6 +1854,7 @@
 "Token-weighted average across %@ prefill reads (2K+ new tokens)." = "%@ 次预填充读取（2K+ 新 token）的 token 加权平均值。";
 "Trapping (throttling)" = "极高（限频中）";
 "Verify: %@" = "验证：%@";
+"all agents %@ tok/s" = "所有智能体 %@ tok/s";
 "effort %@" = "推理强度 %@";
 "first tool call at %@" = "首次工具调用在 %@";
 "hit" = "命中";

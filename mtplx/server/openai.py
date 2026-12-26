@@ -23191,6 +23191,18 @@ def _stamp_splice_telemetry(record: dict[str, Any]) -> None:
         record.setdefault("splice_stopped_reason", None)
 
 
+def _add_turn_together(state: "ServerState", record: dict[str, Any]) -> None:
+    """What all requests wrote while this one did, when it did not write alone: the speed of the Mac,
+    where ``decode_tok_s`` is the speed of one answer."""
+
+    try:
+        rate = state.dashboard.in_flight.turn_together_tok_s(str(record["request_id"]))
+    except Exception:
+        return
+    if rate is not None:
+        record["together_tok_s"] = rate
+
+
 def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> bool:
     """Single sink for per-request telemetry records.
 
@@ -23202,6 +23214,7 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     """
     if _STREAM_ROWS.would_drop(record):
         return False
+    _add_turn_together(state, record)
     warming = getattr(state, "background_warmup", None)
     if warming is not None and not record.get("warmup"):
         warming.follow(int(record.get("context_len") or 0))
@@ -25385,6 +25398,7 @@ def _dashboard_record_completion(
     try:
         request_id = envelope.get("request_id") or stats.get("request_id")
         if isinstance(request_id, str) and request_id:
+            _add_turn_together(state, envelope)
             dashboard.in_flight.deregister(request_id)
             dashboard.progress_events.forget(request_id)
         prompt_tokens = int(envelope.get("prompt_tokens") or 0)
@@ -25397,6 +25411,9 @@ def _dashboard_record_completion(
             if isinstance(raw_decode_tok_s, (int, float)) and raw_decode_tok_s > 0
             else display_decode_tok_s
         )
+        if decode_tok_s and envelope.get("together_tok_s"):
+            # The dial shows what the Mac writes, so its chart, its average and its record do too.
+            decode_tok_s = envelope["together_tok_s"]
         session_id = envelope.get("session_id")
         dashboard.lifetime.record_completion(
             prompt_tokens=prompt_tokens,
@@ -25752,9 +25769,11 @@ def _dashboard_publish_progress(
         dashboard.in_flight.update_progress(request_id, enriched)
         registry_update_time_s = time.perf_counter() - registry_started_s
         decode_tok_s = payload.get("decode_tok_s")
-        # The live chart plots what the live gauge shows: the current phase's
-        # rate when the stream measures one, else the cumulative rate.
-        live_tok_s = payload.get("phase_tok_s")
+        # The live chart plots what the live gauge shows: what several requests
+        # write together, else the current phase's rate when the stream
+        # measures one, else the cumulative rate.
+        together_tok_s = payload.get("together_tok_s")
+        live_tok_s = together_tok_s or payload.get("phase_tok_s")
         if not (isinstance(live_tok_s, (int, float)) and live_tok_s > 0):
             live_tok_s = decode_tok_s
         is_new_max = False
@@ -25763,7 +25782,8 @@ def _dashboard_publish_progress(
             rolling_started_s = time.perf_counter()
             is_new_max = dashboard.rolling.observe_progress(
                 float(live_tok_s),
-                payload.get("session_id") or request_id,
+                # One line in the chart for all of them, not a point from each.
+                "together" if together_tok_s else payload.get("session_id") or request_id,
             )
             rolling_update_time_s = time.perf_counter() - rolling_started_s
         bus_started_s = time.perf_counter()
@@ -34332,9 +34352,9 @@ class _DashboardDecodeProgress:
         if count <= 0:
             return None
         recorder = _flight(self._state)
+        dashboard = getattr(self._state, "dashboard", None)
         if self.decode_started_s is None:
             self.decode_started_s = timestamp_s
-            dashboard = getattr(self._state, "dashboard", None)
             handle = (
                 dashboard.in_flight.get(self._request_id)
                 if dashboard is not None
@@ -34346,6 +34366,8 @@ class _DashboardDecodeProgress:
         self.completion_tokens += count
         recorder.on_tokens(self._request_id, count, timestamp_s)
         self.phase_meter.observe(count, timestamp_s)
+        if dashboard is not None:
+            dashboard.in_flight.wrote(self._request_id, count, timestamp_s)
         self._frame_s = timestamp_s
         self._frame_session_id = session_id
         return _dashboard_publish_progress(
@@ -34374,6 +34396,8 @@ class _DashboardDecodeProgress:
         )
         payload["request_id"] = self._request_id
         payload["session_id"] = self._frame_session_id
+        # With several agents at work ``phase_tok_s`` is one of them, whichever reported last.
+        payload["together_tok_s"] = self._state.dashboard.in_flight.together_tok_s(self._request_id)
         return payload
 
 

@@ -188,6 +188,7 @@ def test_decode_progress_publishes_what_the_stream_loop_published():
         )
         payload["request_id"] = "chatcmpl-same"
         payload["session_id"] = "sess-same"
+        payload["together_tok_s"] = None  # said on every frame: this request writes alone
         expected = openai._dashboard_publish_progress(
             inline_state, request_id="chatcmpl-same", payload=payload
         )

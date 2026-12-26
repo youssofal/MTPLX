@@ -140,6 +140,17 @@ class InFlightHandle:
     last_progress: dict[str, Any] = field(default_factory=dict)
     prefill_state: dict[str, Any] | None = None
     executed_speculation_mode: str | None = None
+    # (when, tokens written by everybody so far) at this request's first and latest words.
+    wrote_first: tuple[float, int] | None = None
+    wrote_last: tuple[float, int] | None = None
+    wrote_beside_others: bool = False
+
+    def writing(self, now_s: float) -> bool:
+        """Writes now: for a second at least, which a chat's title never does, and without the two
+        seconds of silence that mean it waits for another's prompt."""
+        if self.wrote_first is None or self.wrote_last is None:
+            return False
+        return self.wrote_last[0] - self.wrote_first[0] >= 1.0 and now_s - self.wrote_last[0] < 2.0
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -152,6 +163,7 @@ class InFlightHandle:
             "prompt_tokens": self.prompt_tokens,
             "last_progress": dict(self.last_progress),
             "prefill_state": dict(self.prefill_state) if self.prefill_state else None,
+            "writing": self.writing(time.perf_counter()),
             "cancelled": bool(self.cancel_event.is_set()),
         }
         if self.executed_speculation_mode is not None:
@@ -160,17 +172,23 @@ class InFlightHandle:
 
 
 class InFlightRegistry:
-    """Tracks active generation requests for cancellation + a live panel.
+    """Tracks active generation requests for cancellation + a live panel,
+    and how fast they write together.
 
     The registry is thread-safe and exposes a stale-handle reaper so
     bugs that leak handles cannot starve the dashboard's request panel.
     """
 
     STALE_AFTER_S = 3600.0  # 1 hour
+    # The live total looks back as far as one stream's own rate does (stream_rate.PhaseRateMeter).
+    TOTAL_WINDOW_S = 5.0
+    TOTAL_MIN_SPAN_S = 1.0
 
     def __init__(self) -> None:
         self._handles: dict[str, InFlightHandle] = {}
         self._lock = threading.Lock()
+        # (when, tokens written by everybody so far), as far back as the live total looks.
+        self._written: deque[tuple[float, int]] = deque()
 
     def register(self, handle: InFlightHandle) -> None:
         with self._lock:
@@ -204,6 +222,51 @@ class InFlightRegistry:
             handle = self._handles.get(request_id)
             if handle is not None:
                 handle.last_progress = dict(progress)
+
+    def wrote(self, request_id: str, tokens: int, when_s: float) -> None:
+        """Count what ``request_id`` wrote at ``when_s`` (perf_counter) toward what everybody writes."""
+        with self._lock:
+            handle = self._handles.get(request_id)
+            if handle is None:
+                return
+            others = [h for h in self._handles.values() if h is not handle and h.wrote_last]
+            if handle.wrote_last is None and not others:
+                self._written.clear()  # nobody was writing: the silence before is nobody's speed
+            when_s = max(when_s, self._written[-1][0]) if self._written else when_s
+            now = (when_s, tokens + (self._written[-1][1] if self._written else 0))
+            self._written.append(now)
+            while len(self._written) > 1 and self._written[1][0] <= when_s - self.TOTAL_WINDOW_S:
+                self._written.popleft()
+            handle.wrote_first = handle.wrote_first or now
+            handle.wrote_last = now
+            if any(other.writing(when_s) for other in others):
+                handle.wrote_beside_others = True
+
+    def together_tok_s(self, request_id: str) -> float | None:
+        """Tokens a second everybody writes now. None while ``request_id`` is the only one writing."""
+        with self._lock:
+            handle = self._handles.get(request_id)
+            if handle is None or handle.wrote_last is None:
+                return None
+            now_s = self._written[-1][0]
+            return self._total_locked() if sum(h.writing(now_s) for h in self._handles.values()) > 1 else None
+
+    def turn_together_tok_s(self, request_id: str) -> float | None:
+        """Tokens a second everybody wrote while ``request_id`` did. None when it wrote alone all the time."""
+        with self._lock:
+            handle = self._handles.get(request_id)
+            if handle is None or not handle.wrote_beside_others:
+                return None
+            (since, before), (until, after) = handle.wrote_first, handle.wrote_last
+            if until - since < self.TOTAL_MIN_SPAN_S:
+                return self._total_locked()  # a few words: too short for a speed of its own
+            return (after - before) / (until - since)
+
+    def _total_locked(self) -> float | None:
+        (since, before), (until, after) = self._written[0], self._written[-1]
+        # The oldest mark lies before the window; after a pause for a long prompt, far before it.
+        span_s = min(until - since, self.TOTAL_WINDOW_S)
+        return (after - before) / span_s if span_s >= self.TOTAL_MIN_SPAN_S else None
 
     def update_prefill(self, request_id: str, prefill: dict[str, Any] | None) -> None:
         with self._lock:

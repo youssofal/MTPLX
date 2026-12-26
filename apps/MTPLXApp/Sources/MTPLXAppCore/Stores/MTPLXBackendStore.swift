@@ -7379,11 +7379,15 @@ public final class MTPLXBackendStore: ObservableObject {
                 // alternate between two integers as the
                 // `displayDecodeTokS` cascade picked a different source
                 // each frame.
-                let merged = Self.mergeLatestValues(existing: latest?.values ?? [:],
-                                                   incoming: progress)
+                let besideFollowed = isAboutAnotherRequest(progress)
+                let merged = besideFollowed ? progress : Self.mergeLatestValues(
+                    existing: latest?.values ?? [:], incoming: progress
+                )
                 let mergedLatest = MetricsLatest(values: merged)
-                latest = mergedLatest
-                updateSmoothedMetrics(mergedLatest)
+                if !besideFollowed {
+                    latest = mergedLatest
+                    updateSmoothedMetrics(mergedLatest)
+                }
                 if let value = headlineDecodeTPS(from: mergedLatest, live: true) {
                     updateHeadlineDecode(value: value, isCompletion: false)
                 }
@@ -7422,7 +7426,11 @@ public final class MTPLXBackendStore: ObservableObject {
             // request has already finished.
             updateSmoothedMetrics(envelope, snapToFinal: true)
             smoothedFrozen = true
-            if let value = headlineDecodeTPS(from: envelope, live: false) {
+            // A turn that ends while others write leaves the dial to them.
+            let othersWrite = inFlight.contains {
+                $0.writing == true && $0.requestId != envelope.values["request_id"]?.stringValue
+            }
+            if !othersWrite, let value = headlineDecodeTPS(from: envelope, live: false) {
                 updateHeadlineDecode(value: value, isCompletion: true)
             }
             prefillStatus = nil
@@ -7445,6 +7453,12 @@ public final class MTPLXBackendStore: ObservableObject {
                 thermal = value
             }
         case .prefill(let payload):
+            // Prompts read side by side report in turn. The gauge follows the
+            // first until it is read; it used to jump between them.
+            if let followed = inFlight.first(where: Self.hasActivePrefill)?.requestId,
+               let request = payload.values["request_id"]?.stringValue, request != followed {
+                break
+            }
             if Self.prefillPhase(in: payload) == "completed" {
                 prefillStatus = nil
             } else {
@@ -7556,9 +7570,23 @@ public final class MTPLXBackendStore: ObservableObject {
     /// than showing the spiky early cumulative figure. A completed request
     /// is held at its receipt's cumulative `decode_tok_s`, the honest
     /// whole-request summary.
+    ///
+    /// With several requests at work the gauge is the Mac's, not one of
+    /// theirs: it shows what they write together, live and held. On
+    /// 2026-12-25 five agents wrote 158 tok/s and it read 30.
     private func headlineDecodeTPS(from latest: MetricsLatest?, live: Bool) -> Double? {
         guard let latest else { return nil }
+        if let together = latest.togetherTokS, together > 0 { return together }
         return Self.headlineDecodeTPS(values: latest.values, live: live)
+    }
+
+    /// The tiles and bars describe one request and stay with it until it
+    /// ends. The frames of others beside it only move the gauge: taken in
+    /// turn, they changed every tile ten times a second.
+    private func isAboutAnotherRequest(_ progress: [String: JSONValue]) -> Bool {
+        guard !smoothedFrozen, let followed = trackedRequestKey,
+              let request = progress["request_id"]?.stringValue, request != followed else { return false }
+        return inFlight.contains { $0.requestId == followed }
     }
 
     nonisolated static func headlineDecodeTPS(
