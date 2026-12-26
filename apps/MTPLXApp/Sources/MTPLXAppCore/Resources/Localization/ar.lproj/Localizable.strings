@@ -234,7 +234,7 @@
 "Auto (BF16)" = "تلقائي (BF16)";
 "Auto (FP16)" = "تلقائي (FP16)";
 "auto bf16" = "تلقائي bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "يخصص الوضع التلقائي نصف ذاكرة RAM المتبقية بعد تحميل النموذج. يتم إخلاء المطالبات القديمة بعد تجاوز الحد الأقصى.";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "يستخدم الوضع التلقائي الذاكرة التي يتركها النموذج ويعيدها عندما تحتاجها المحادثات. يتم إخلاء المطالبات القديمة بعد تجاوز الحد الأقصى.";
 "auto fp16" = "تلقائي fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "التلقائي يختار وضعاً لكل تطبيق. اختر وضعاً لاستخدامه في كل مكان.";
 "Auto picks the recommended profile for the selected model." = "يختار الوضع التلقائي ملف التعريف الموصى به للنموذج المحدد.";
@@ -465,7 +465,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "يستخدم الافتراضي منحنى Apple. يقوم الذكي بالتعزيز أثناء الطلبات. يثبت الأقصى المراوح المتحقق منها.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "يستخدم الافتراضي منحنى مروحة Apple، ويعزز الذكي أثناء التوليد، ويثبت الأقصى عند الحد الأقصى المتحقق منه.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "تم اختيار الإعدادات الافتراضية لجهاز الـ Mac الخاص بك. افتح متقدم إذا كنت تريد التعديل.";
-"Defaults to mtplx in PATH if blank." = "يتم التعيين افتراضياً إلى mtplx في PATH إذا تُرك فارغاً.";
+"Blank uses the engine that comes with the app." = "إذا تُرك فارغًا، يُستخدم المحرك المرفق بالتطبيق.";
 "Defaults to ~/.mtplx/session-bank when blank." = "يتم التعيين افتراضياً إلى ‎~/.mtplx/session-bank عندما يكون فارغاً.";
 "Degraded" = "متدهور";
 "DEGRADED" = "متدهور";
@@ -1441,7 +1441,7 @@
 "Target" = "الهدف";
 "target %@ rpm" = "الهدف %@ rpm";
 "Target default" = "الافتراضي للهدف";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "يخصص الافتراضي للهدف نصف ذاكرة RAM المتبقية بعد تحميل النموذج؛ يستخدم المقيد الحدود أدناه.";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "يستخدم الافتراضي للهدف الذاكرة التي يتركها النموذج؛ يستخدم المقيد الحدود أدناه.";
 "The default is %@ for %@." = "الافتراضي هو %1$@ لـ %2$@.";
 "Telegram configured with a home channel." = "تم تكوين Telegram مع قناة رئيسية.";
 "Telegram configured; no home channel set." = "تم تكوين Telegram؛ لم يتم تعيين قناة رئيسية.";

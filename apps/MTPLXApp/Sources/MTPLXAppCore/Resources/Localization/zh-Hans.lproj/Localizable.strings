@@ -234,7 +234,7 @@
 "Auto (BF16)" = "自动（BF16）";
 "Auto (FP16)" = "自动（FP16）";
 "auto bf16" = "自动 bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "“自动”会将模型加载后剩余内存的一半作为预算。超过上限后会逐出旧提示。";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "“自动”使用模型剩下的内存，聊天需要时会让出来。超过上限后会逐出旧提示。";
 "auto fp16" = "自动 fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "自动会为每个应用选择模式。选定一种即可在所有应用中使用。";
 "Auto picks the recommended profile for the selected model." = "“自动”会为所选模型选择推荐的配置。";
@@ -465,7 +465,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "“默认”使用 Apple 的曲线。“智能”在请求期间提升转速。“最大”锁定已验证的风扇转速。";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "“默认”使用 Apple 的风扇曲线，“智能”在生成期间提升转速，“最大”锁定已验证的最大转速。";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "已为你的 Mac 选取默认设置。若要微调，请打开“高级”。";
-"Defaults to mtplx in PATH if blank." = "留空时默认为 PATH 中的 mtplx。";
+"Blank uses the engine that comes with the app." = "留空时使用应用自带的引擎。";
 "Defaults to ~/.mtplx/session-bank when blank." = "留空时默认为 ~/.mtplx/session-bank。";
 "Degraded" = "已降级";
 "DEGRADED" = "已降级";
@@ -1441,7 +1441,7 @@
 "Target" = "目标";
 "target %@ rpm" = "目标 %@ 转/分";
 "Target default" = "目标默认值";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "“目标默认值”会将模型加载后剩余内存的一半作为预算；“有界”使用下方的限制。";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "“目标默认值”使用模型剩下的内存；“有界”使用下方的限制。";
 "The default is %@ for %@." = "%2$@ 的默认值是 %1$@。";
 "Telegram configured with a home channel." = "Telegram 已配置主频道。";
 "Telegram configured; no home channel set." = "Telegram 已配置；未设置主频道。";

@@ -234,7 +234,7 @@
 "Auto (BF16)" = "自動（BF16）";
 "Auto (FP16)" = "自動（FP16）";
 "auto bf16" = "自動 bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "自動では、モデル読み込み後に残るRAMの半分を割り当てます。上限を超えると古いプロンプトから退避されます。";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "自動では、モデルが使わないメモリを使用し、チャットに必要になると返します。上限を超えると古いプロンプトから退避されます。";
 "auto fp16" = "自動 fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "自動はアプリごとにモードを選びます。どこでも使うモードを1つ選ぶこともできます。";
 "Auto picks the recommended profile for the selected model." = "自動では選択したモデルにおすすめのプロファイルを選びます。";
@@ -465,7 +465,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "デフォルトはAppleのカーブを使用します。スマートはリクエスト中にブーストします。最大は検証済みのファン速度に固定します。";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "デフォルトはAppleのファンカーブを使用し、スマートは生成中にブーストし、最大は検証済みの最大速度に固定します。";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "デフォルト設定はお使いのMacに合わせて選択されています。調整するには「詳細」を開いてください。";
-"Defaults to mtplx in PATH if blank." = "空欄の場合はPATH上のmtplxが使用されます。";
+"Blank uses the engine that comes with the app." = "空欄の場合はアプリに付属するエンジンを使います。";
 "Defaults to ~/.mtplx/session-bank when blank." = "空欄の場合は~/.mtplx/session-bankが使用されます。";
 "Degraded" = "機能低下";
 "DEGRADED" = "機能低下";
@@ -1441,7 +1441,7 @@
 "Target" = "ターゲット";
 "target %@ rpm" = "目標 %@ rpm";
 "Target default" = "ターゲットデフォルト";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "「ターゲットデフォルト」はモデル読み込み後の残存RAMの半分を割り当てます。「制限あり」は下記の上限を使用します。";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "「ターゲットデフォルト」はモデルが使わないメモリを使用します。「制限あり」は下記の上限を使用します。";
 "The default is %@ for %@." = "%2$@ のデフォルトは %1$@ です。";
 "Telegram configured with a home channel." = "Telegramがホームチャンネル付きで設定されました。";
 "Telegram configured; no home channel set." = "Telegramが設定されました（ホームチャンネル未設定）。";

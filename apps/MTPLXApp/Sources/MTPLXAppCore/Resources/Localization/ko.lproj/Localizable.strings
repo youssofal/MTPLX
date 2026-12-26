@@ -234,7 +234,7 @@
 "Auto (BF16)" = "자동 (BF16)";
 "Auto (FP16)" = "자동 (FP16)";
 "auto bf16" = "자동 bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "자동 모드는 모델이 로드된 후 남은 RAM의 절반을 할당합니다. 상한을 초과하면 오래된 프롬프트가 축출됩니다.";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "자동 모드는 모델이 남겨 둔 메모리를 사용하고 채팅에 필요하면 돌려줍니다. 상한을 초과하면 오래된 프롬프트가 축출됩니다.";
 "auto fp16" = "자동 fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "자동은 앱마다 모드를 고릅니다. 하나를 선택하면 모든 곳에서 사용합니다.";
 "Auto picks the recommended profile for the selected model." = "자동 모드는 선택된 모델에 권장되는 프로필을 선택합니다.";
@@ -465,7 +465,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "기본값은 Apple 커브를 사용합니다. 스마트 모드는 요청 중에 가속합니다. 최대 모드는 검증된 팬 속도로 고정합니다.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "기본값은 Apple 팬 커브를 사용하며, 스마트 모드는 생성 중에 가속하고, 최대 모드는 검증된 최대치로 고정합니다.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Mac에 최적화된 기본값이 선택되었습니다. 미세 조정하려면 고급을 여십시오.";
-"Defaults to mtplx in PATH if blank." = "비워 두면 PATH의 mtplx가 기본값으로 사용됩니다.";
+"Blank uses the engine that comes with the app." = "비워 두면 앱에 포함된 엔진을 사용합니다.";
 "Defaults to ~/.mtplx/session-bank when blank." = "비워 두면 ~/.mtplx/session-bank가 기본값으로 사용됩니다.";
 "Degraded" = "성능 저하됨";
 "DEGRADED" = "성능 저하됨";
@@ -1441,7 +1441,7 @@
 "Target" = "타깃";
 "target %@ rpm" = "목표 %@ rpm";
 "Target default" = "타깃 기본값";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "타깃 기본값은 모델이 로드된 후 남은 RAM의 절반을 할당합니다. 제한 모드는 아래의 한도를 사용합니다.";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "타깃 기본값은 모델이 남겨 둔 메모리를 사용합니다. 제한 모드는 아래의 한도를 사용합니다.";
 "The default is %@ for %@." = "%2$@의 기본값은 %1$@입니다.";
 "Telegram configured with a home channel." = "기본 채널과 함께 Telegram이 구성되었습니다.";
 "Telegram configured; no home channel set." = "Telegram이 구성되었으나 기본 채널이 설정되지 않았습니다.";

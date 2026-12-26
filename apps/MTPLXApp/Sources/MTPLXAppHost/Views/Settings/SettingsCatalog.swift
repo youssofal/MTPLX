@@ -311,10 +311,10 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .mtpCohorts: return tr("A switch for a feature still in testing. In this version it changes nothing on any model; leave it off.")
         case .memoryLimit: return tr("The most memory this model may use. Auto takes about three quarters of this Mac's.")
         case .allowSwap: return tr("Serve contexts larger than what fits in memory. macOS pages to SSD, so speed drops sharply, but long sessions stop being refused.")
-        case .ramPolicy: return tr("Target default budgets half the RAM left after the model loads; bounded uses the limits below.")
+        case .ramPolicy: return tr("Target default uses the memory the model leaves free; bounded uses the limits below.")
         case .ramBlockPrefix: return tr("Restore a shared prompt prefix and prefill only the changed suffix.")
         case .ramMaxEntries: return tr("Number of warm prefixes allowed to stay in RAM.")
-        case .ramTotalCap: return tr("Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap.")
+        case .ramTotalCap: return tr("Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap.")
         case .ramPerSessionCap: return tr("Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap.")
         case .ssdPolicy: return nil
         case .ssdFolder: return tr("Defaults to ~/.mtplx/session-bank when blank.")
@@ -333,7 +333,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .hermes: return tr("Agent handoff, tools, and gateway state.")
         case .fanMode: return tr("Default uses Apple's curve. Smart boosts during requests. Max pins verified fans.")
         case .thermalPolling: return tr("Required to verify fan ramp before benchmarks.")
-        case .executablePath: return tr("Defaults to mtplx in PATH if blank.")
+        case .executablePath: return tr("Blank uses the engine that comes with the app.")
         case .streamCadence: return nil
         case .stallWatchdog: return tr("Seconds a stalled response waits before it is cancelled. 0 turns this off.")
         case .embeddingModels: return tr("One per line: a Hugging Face id or local path, optionally REF=served-id. Serves /v1/embeddings.")

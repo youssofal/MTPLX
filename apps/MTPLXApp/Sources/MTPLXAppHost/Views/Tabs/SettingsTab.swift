@@ -1624,7 +1624,7 @@ private struct SettingsTabContent: View {
         SettingsGroup(group: .engine) {
             SettingsRow(item: .executablePath, layout: .stacked) {
                 TextField(
-                    "mtplx (in PATH)",
+                    tr("Auto"),
                     text: Binding(
                         get: { draftConfig.executablePath ?? "" },
                         set: { draftConfig.executablePath = $0.isEmpty ? nil : $0 }

@@ -234,7 +234,7 @@
 "Auto (BF16)" = "Авто (BF16)";
 "Auto (FP16)" = "Авто (FP16)";
 "auto bf16" = "авто bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "«Авто» выделяет половину памяти, оставшейся после загрузки модели. При превышении лимита старые промпты вытесняются.";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "«Авто» использует память, которую оставляет модель, и возвращает её, когда она нужна чатам. При превышении лимита старые промпты вытесняются.";
 "auto fp16" = "авто fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "Авто выбирает режим для каждого приложения. Выберите один, чтобы использовать его везде.";
 "Auto picks the recommended profile for the selected model." = "«Авто» выбирает рекомендуемый профиль для выбранной модели.";
@@ -463,7 +463,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "«Стандарт» использует кривую Apple. «Умный» ускоряет во время запросов. «Макс.» фиксирует проверенный максимум вентиляторов.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "«Стандарт» использует кривую вентиляторов Apple, «Умный» ускоряет во время генерации, «Макс.» фиксирует проверенный максимум.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Значения по умолчанию подобраны для вашего Mac. Откройте «Дополнительно», чтобы их изменить.";
-"Defaults to mtplx in PATH if blank." = "Если пусто, используется mtplx из PATH.";
+"Blank uses the engine that comes with the app." = "Если пусто, используется движок, который идёт вместе с приложением.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Если пусто, используется ~/.mtplx/session-bank.";
 "Degraded" = "Ограниченный режим";
 "DEGRADED" = "ОГРАНИЧЕННЫЙ РЕЖИМ";
@@ -1441,7 +1441,7 @@
 "Target" = "Целевая";
 "target %@ rpm" = "целевая скорость %@ об/мин";
 "Target default" = "Целевое значение по умолчанию";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "Целевое значение по умолчанию выделяет половину памяти, оставшейся после загрузки модели; ограниченный режим использует лимиты ниже.";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "Целевое значение по умолчанию использует память, которую оставляет модель; ограниченный режим использует лимиты ниже.";
 "The default is %@ for %@." = "По умолчанию %1$@ для %2$@.";
 "Telegram configured with a home channel." = "Telegram настроен с домашним каналом.";
 "Telegram configured; no home channel set." = "Telegram настроен; домашний канал не задан.";

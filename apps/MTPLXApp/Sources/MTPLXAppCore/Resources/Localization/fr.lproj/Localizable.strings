@@ -234,7 +234,7 @@
 "Auto (BF16)" = "Auto (BF16)";
 "Auto (FP16)" = "Auto (FP16)";
 "auto bf16" = "auto bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "Auto alloue la moitié de la RAM restante après le chargement du modèle. Les anciennes invites sont expulsées au-delà de la limite.";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "Auto utilise la mémoire que le modèle laisse libre et la rend quand les discussions en ont besoin. Les anciennes invites sont expulsées au-delà de la limite.";
 "auto fp16" = "auto fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "Auto choisit un mode pour chaque app. Choisissez-en un pour l'utiliser partout.";
 "Auto picks the recommended profile for the selected model." = "Auto choisit le profil recommandé pour le modèle sélectionné.";
@@ -465,7 +465,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Par défaut utilise la courbe Apple. Intelligent accélère pendant les requêtes. Max bloque les ventilateurs au maximum vérifié.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Par défaut utilise la courbe Apple, Intelligent accélère pendant la génération, Max bloque au maximum vérifié.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Les paramètres par défaut sont choisis pour votre Mac. Ouvrez Avancé pour les ajuster.";
-"Defaults to mtplx in PATH if blank." = "Par défaut utilise mtplx dans PATH si vide.";
+"Blank uses the engine that comes with the app." = "Si vide, utilise le moteur fourni avec l'app.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Par défaut utilise ~/.mtplx/session-bank si vide.";
 "Degraded" = "Dégradé";
 "DEGRADED" = "DÉGRADÉ";
@@ -1441,7 +1441,7 @@
 "Target" = "Cible";
 "target %@ rpm" = "cible %@ tr/min";
 "Target default" = "Valeur par défaut cible";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "La valeur par défaut cible alloue la moitié de la RAM restante après chargement du modèle ; limité utilise les seuils ci-dessous.";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "La valeur par défaut cible utilise la mémoire que le modèle laisse libre ; limité utilise les seuils ci-dessous.";
 "The default is %@ for %@." = "La valeur par défaut est %1$@ pour %2$@.";
 "Telegram configured with a home channel." = "Telegram configuré avec un canal principal.";
 "Telegram configured; no home channel set." = "Telegram configuré ; aucun canal principal défini.";

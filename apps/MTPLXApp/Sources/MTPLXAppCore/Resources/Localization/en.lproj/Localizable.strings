@@ -234,7 +234,7 @@
 "Auto (BF16)" = "Auto (BF16)";
 "Auto (FP16)" = "Auto (FP16)";
 "auto bf16" = "auto bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap.";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap.";
 "auto fp16" = "auto fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "Auto picks a mode for each app. Choose one to use it everywhere.";
 "Auto picks the recommended profile for the selected model." = "Auto picks the recommended profile for the selected model.";
@@ -465,7 +465,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Defaults are picked for your Mac. Open Advanced if you want to tweak.";
-"Defaults to mtplx in PATH if blank." = "Defaults to mtplx in PATH if blank.";
+"Blank uses the engine that comes with the app." = "Blank uses the engine that comes with the app.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Defaults to ~/.mtplx/session-bank when blank.";
 "Degraded" = "Degraded";
 "DEGRADED" = "DEGRADED";
@@ -1441,7 +1441,7 @@
 "Target" = "Target";
 "target %@ rpm" = "target %@ rpm";
 "Target default" = "Target default";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "Target default budgets half the RAM left after the model loads; bounded uses the limits below.";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "Target default uses the memory the model leaves free; bounded uses the limits below.";
 "The default is %@ for %@." = "The default is %@ for %@.";
 "Telegram configured with a home channel." = "Telegram configured with a home channel.";
 "Telegram configured; no home channel set." = "Telegram configured; no home channel set.";

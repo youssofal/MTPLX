@@ -234,7 +234,7 @@
 "Auto (BF16)" = "Otomatik (BF16)";
 "Auto (FP16)" = "Otomatik (FP16)";
 "auto bf16" = "otomatik bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "Otomatik mod, model yüklendikten sonra kalan RAM'in yarısını ayırır. Üst sınırı aşan eski istemler atılır.";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "Otomatik mod, modelin boş bıraktığı belleği kullanır ve sohbetler ihtiyaç duyduğunda geri verir. Üst sınırı aşan eski istemler atılır.";
 "auto fp16" = "otomatik fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "Otomatik her uygulama için bir mod seçer. Her yerde kullanmak için birini seçin.";
 "Auto picks the recommended profile for the selected model." = "Otomatik mod, seçili model için önerilen profili seçer.";
@@ -465,7 +465,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "Varsayılan, Apple'ın eğrisini kullanır. Akıllı, istekler sırasında hızlandırır. Maks, doğrulanmış fan hızını sabitler.";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "Varsayılan Apple'ın fan eğrisini kullanır, Akıllı üretim sırasında hızlandırır, Maks doğrulanmış en yükseği sabitler.";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "Varsayılanlar Mac'inize göre seçilir. İnce ayar yapmak isterseniz Gelişmiş bölümünü açın.";
-"Defaults to mtplx in PATH if blank." = "Boş bırakılırsa PATH içindeki mtplx kullanılır.";
+"Blank uses the engine that comes with the app." = "Boş bırakılırsa uygulamayla birlikte gelen motor kullanılır.";
 "Defaults to ~/.mtplx/session-bank when blank." = "Boş bırakılırsa ~/.mtplx/session-bank kullanılır.";
 "Degraded" = "Düşük performans";
 "DEGRADED" = "DÜŞÜK PERFORMANS";
@@ -1441,7 +1441,7 @@
 "Target" = "Hedef";
 "target %@ rpm" = "hedef %@ dev/dk";
 "Target default" = "Hedef varsayılanı";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "Hedef varsayılanı, model yüklendikten sonra kalan RAM'in yarısını ayırır; sınırlı mod aşağıdaki limitleri kullanır.";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "Hedef varsayılanı, modelin boş bıraktığı belleği kullanır; sınırlı mod aşağıdaki limitleri kullanır.";
 "The default is %@ for %@." = "%2$@ için varsayılan %1$@.";
 "Telegram configured with a home channel." = "Telegram bir ana kanalla yapılandırıldı.";
 "Telegram configured; no home channel set." = "Telegram yapılandırıldı; ana kanal ayarlanmadı.";

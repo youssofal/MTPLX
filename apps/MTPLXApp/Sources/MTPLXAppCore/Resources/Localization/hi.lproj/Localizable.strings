@@ -234,7 +234,7 @@
 "Auto (BF16)" = "स्वचालित (BF16)";
 "Auto (FP16)" = "स्वचालित (FP16)";
 "auto bf16" = "स्वचालित bf16";
-"Auto budgets half the RAM left after the model loads. Old prompts are evicted past the cap." = "स्वचालित मॉडल लोड होने के बाद बची आधी RAM आवंटित करता है। सीमा पार होने पर पुराने प्रॉम्प्ट हटा दिए जाते हैं।";
+"Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap." = "स्वचालित मॉडल के बाद बची मेमोरी का उपयोग करता है और चैट को ज़रूरत होने पर उसे लौटा देता है। सीमा पार होने पर पुराने प्रॉम्प्ट हटा दिए जाते हैं।";
 "auto fp16" = "स्वचालित fp16";
 "Auto picks a mode for each app. Choose one to use it everywhere." = "ऑटो हर ऐप के लिए एक मोड चुनता है। हर जगह उपयोग के लिए कोई एक चुनें।";
 "Auto picks the recommended profile for the selected model." = "ऑटो चयनित मॉडल के लिए अनुशंसित प्रोफ़ाइल चुनता है।";
@@ -465,7 +465,7 @@
 "Default uses Apple's curve. Smart boosts during requests. Max pins verified fans." = "डिफ़ॉल्ट Apple के कर्व का उपयोग करता है। स्मार्ट अनुरोधों के दौरान गति बढ़ाता है। मैक्स सत्यापित पंखों को पिन करता है।";
 "Default uses Apple's fan curve, Smart boosts during generation, Max pins verified max." = "डिफ़ॉल्ट Apple के फ़ैन कर्व का उपयोग करता है, स्मार्ट जनरेशन के दौरान गति बढ़ाता है, मैक्स सत्यापित अधिकतम को पिन करता है।";
 "Defaults are picked for your Mac. Open Advanced if you want to tweak." = "आपके Mac के लिए डिफ़ॉल्ट चुने गए हैं। यदि आप बदलाव करना चाहते हैं तो उन्नत खोलें।";
-"Defaults to mtplx in PATH if blank." = "खाली होने पर PATH में mtplx पर डिफ़ॉल्ट होता है।";
+"Blank uses the engine that comes with the app." = "खाली छोड़ने पर ऐप के साथ आने वाला इंजन इस्तेमाल होता है।";
 "Defaults to ~/.mtplx/session-bank when blank." = "खाली होने पर ~/.mtplx/session-bank पर डिफ़ॉल्ट होता है।";
 "Degraded" = "क्षीण";
 "DEGRADED" = "क्षीण";
@@ -1441,7 +1441,7 @@
 "Target" = "टारगेट";
 "target %@ rpm" = "टारगेट %@ rpm";
 "Target default" = "टारगेट डिफ़ॉल्ट";
-"Target default budgets half the RAM left after the model loads; bounded uses the limits below." = "टारगेट डिफ़ॉल्ट मॉडल लोड होने के बाद बची हुई आधी RAM आवंटित करता है; सीमित नीचे दी गई सीमाओं का उपयोग करता है।";
+"Target default uses the memory the model leaves free; bounded uses the limits below." = "टारगेट डिफ़ॉल्ट मॉडल के बाद बची मेमोरी का उपयोग करता है; सीमित नीचे दी गई सीमाओं का उपयोग करता है।";
 "The default is %@ for %@." = "%2$@ के लिए डिफ़ॉल्ट %1$@ है।";
 "Telegram configured with a home channel." = "Telegram एक होम चैनल के साथ कॉन्फ़िगर किया गया।";
 "Telegram configured; no home channel set." = "Telegram कॉन्फ़िगर किया गया; कोई होम चैनल सेट नहीं।";
