@@ -190,14 +190,60 @@ def test_on_new_memory_an_answer_records_one_size_and_stays_with_it():
         chooser.only((), rows)
         taken.append(chooser.choose(row[: rows - 1], row[: rows - 1], room=99))
         chooser.observe(taken[-1], 0, words=1)
-    assert taken == [8] * 4 and chooser.draft(1) == 8
-    chooser.only((8,), 8)  # its own check is recorded by now, the others are not
-    assert chooser.choose(unsure, unsure, room=99) == 8
+    assert taken == [4] * 4 and chooser.draft(1) == chooser.draft(99) == 4
+    chooser.only((4,), 4)  # its own check is recorded by now, the others are not
+    assert chooser.choose(sure[:3], sure[:3], room=99) == 4
     chooser.only((2, 4, 8), 8)  # the idle server has been here
     assert chooser.choose(unsure, unsure, room=99) == 2 and chooser.draft(99) == 4
     # Hard text drafts three words, so that is what a chat records that grows further.
     chooser.only((), 4)
     assert chooser.choose(unsure[:3], unsure[:3], room=99) == 4 and chooser.draft(99) == 4
+
+
+def _after(stands, rounds=400, seed=3):
+    """A pack that has written: each drafted word stood with the chance ``stands``, whatever the drafter thought of it."""
+
+    rng, learned = np.random.default_rng(seed), Learned()
+    chooser = CheckRows(LARGE, learned)
+    for _ in range(rounds):
+        best = rng.uniform(0.3, 1, 7)
+        rows, stood = chooser.choose(best, best, room=99), 0
+        while stood < rows - 1 and rng.random() < stands:
+            stood += 1
+        chooser.observe(rows, stood, words=stood + 1)
+    return learned
+
+
+@pytest.mark.parametrize("stands", [0.2, 0.4, 0.55, 0.65, 0.85, 0.95])
+def test_the_size_that_stands_alone_is_the_faster_one_for_this_text(stands):
+    """An agent's long chat right after a start makes no pause, so its memory has one size for thousands of words. It was
+    always eight rows. On ordinary text those bring no more words than four and take a quarter to a third longer."""
+
+    faster = max((4, 8), key=lambda rows: sum(stands**k for k in range(rows)) / LARGE[rows])
+    assert faster == (4 if stands < 0.7 else 8)
+    learned = _after(stands)
+    chooser = CheckRows(LARGE, learned)
+    chooser.only((), chooser.draft(99))
+    assert chooser.open == (faster,)
+    # It stays with it while that is recorded, whatever the next rounds bring.
+    for stood in (0, 7, 7, 7, 7, 7, 0, 0):
+        rows = chooser.choose([0.9] * 7, [0.9] * 7, room=99)
+        assert rows == faster
+        chooser.observe(rows, min(stood, rows - 1), words=2)
+        chooser.only((), chooser.draft(99))
+    # And it never takes more than what is drafted.
+    late = CheckRows(LARGE, learned)
+    late.only((), 4)
+    assert late.open == (4,)
+
+
+def test_before_anybody_has_written_four_rows_stand_alone():
+    from mtplx.block_draft.check_rows import FIRST_CHANCE, FIRST_PACE
+
+    chooser = CheckRows(LARGE, Learned())
+    chooser.only((), 8)
+    assert chooser.open == (4,)
+    assert sum(FIRST_CHANCE**k for k in range(4)) == pytest.approx(FIRST_PACE, abs=0.02)
 
 
 def test_a_drafter_that_is_too_sure_is_found_out():
