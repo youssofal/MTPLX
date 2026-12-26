@@ -961,7 +961,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed",
         size_bytes=56_500_000_000,
         peak_memory_gib=56.0,
-        streamed_speed=((36, 50), (48, 70), (64, 90), (96, 100)),
+        streamed_speed=((36, 45), (48, 65), (64, 80), (96, 100)),
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-mistral5-nano-bare-speed",
@@ -980,7 +980,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed",
         size_bytes=59_300_000_000,
         peak_memory_gib=60.0,
-        streamed_speed=((36, 45), (48, 65), (64, 85), (96, 100)),
+        streamed_speed=((36, 40), (48, 60), (64, 75), (96, 100)),
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-mistral5-nano-optimized-speed",
@@ -999,7 +999,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality",
         size_bytes=63_329_304_222,
         peak_memory_gib=66.0,
-        streamed_speed=((48, 55), (64, 80), (96, 100)),
+        streamed_speed=((48, 50), (64, 70), (96, 100)),
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-mistral5-nano-optimized-quality",
@@ -1019,7 +1019,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
         size_bytes=56_500_000_000,
         peak_memory_gib=56.0,
-        streamed_speed=((36, 50), (48, 70), (64, 90), (96, 100)),
+        streamed_speed=((36, 45), (48, 65), (64, 80), (96, 100)),
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-mistral5-nano-bare-speed-fp16",
@@ -1038,7 +1038,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
         size_bytes=59_300_000_000,
         peak_memory_gib=60.0,
-        streamed_speed=((36, 45), (48, 65), (64, 85), (96, 100)),
+        streamed_speed=((36, 40), (48, 60), (64, 75), (96, 100)),
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-mistral5-nano-optimized-speed-fp16",
@@ -1057,7 +1057,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
         size_bytes=63_329_304_222,
         peak_memory_gib=66.0,
-        streamed_speed=((48, 55), (64, 80), (96, 100)),
+        streamed_speed=((48, 50), (64, 70), (96, 100)),
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-mistral5-nano-optimized-quality-fp16",

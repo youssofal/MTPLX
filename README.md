@@ -116,7 +116,7 @@ Mistral 5 Nano Preview is Mistral's Mixture-of-Experts model for coding, agents 
 | [Mistral-5-Nano-MTPLX-Optimized-Speed](https://huggingface.co/Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed) | 8-bit attention | 59.3 GB | 96 GB and up | 36, 48 and 64 GB |
 | [Mistral-5-Nano-MTPLX-Optimized-Quality](https://huggingface.co/Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality) | Mistral's own weights | 63.3 GB | 96 GB and up | 48 and 64 GB |
 
-A Mac that cannot hold the whole model keeps the experts in use in memory and reads the others from the SSD when they are needed. It answers the same, only slower: with an M5 Max held to the memory of a 48 GB Mac, Bare Speed wrote 41 tokens a second against 57 with everything in memory. A Mac that is too small for a pack hears it before the download.
+A Mac that cannot hold the whole model keeps the experts in use in memory and reads the others from the SSD when they are needed. It answers the same, only slower: with an M5 Max held to the memory of a 36, a 48 and a 64 GB Mac, Bare Speed wrote 30, 49 and 54 tokens a second against 72 with everything in memory. A Mac that is too small for a pack hears it before the download.
 
 The app and `mtplx start` offer Bare Speed from 48 GB and all three packs from 96 GB, right behind Qwen 4 35B-A3B and Flash Next. M1 and M2 Macs get the `-FP16` build of each pack.
 

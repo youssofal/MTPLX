@@ -3038,7 +3038,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 56_500_000_000,
             peakMemoryGiB: 56.0,
-            streamedSpeed: [36: 50, 48: 70, 64: 90, 96: 100],
+            streamedSpeed: [36: 45, 48: 65, 64: 80, 96: 100],
             recommendedFor: [.modernApple],
             supportsVision: true
         ),
@@ -3062,7 +3062,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 59_300_000_000,
             peakMemoryGiB: 60.0,
-            streamedSpeed: [36: 45, 48: 65, 64: 85, 96: 100],
+            streamedSpeed: [36: 40, 48: 60, 64: 75, 96: 100],
             recommendedFor: [.modernApple],
             supportsVision: true
         ),
@@ -3087,7 +3087,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 63_329_304_222,
             peakMemoryGiB: 66.0,
-            streamedSpeed: [48: 55, 64: 80, 96: 100],
+            streamedSpeed: [48: 50, 64: 70, 96: 100],
             recommendedFor: [.modernApple],
             supportsVision: true
         ),
@@ -3109,7 +3109,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 56_500_000_000,
             peakMemoryGiB: 56.0,
-            streamedSpeed: [36: 50, 48: 70, 64: 90, 96: 100],
+            streamedSpeed: [36: 45, 48: 65, 64: 80, 96: 100],
             recommendedFor: [.legacyApple],
             supportsVision: true
         ),
@@ -3131,7 +3131,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 59_300_000_000,
             peakMemoryGiB: 60.0,
-            streamedSpeed: [36: 45, 48: 65, 64: 85, 96: 100],
+            streamedSpeed: [36: 40, 48: 60, 64: 75, 96: 100],
             recommendedFor: [.legacyApple],
             supportsVision: true
         ),
@@ -3153,7 +3153,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             ],
             sizeBytes: 63_329_304_222,
             peakMemoryGiB: 66.0,
-            streamedSpeed: [48: 55, 64: 80, 96: 100],
+            streamedSpeed: [48: 50, 64: 70, 96: 100],
             recommendedFor: [.legacyApple],
             supportsVision: true
         ),

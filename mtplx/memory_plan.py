@@ -788,8 +788,10 @@ NANO_MIN_SLOTS = 125
 NANO_STREAM_TOKENS_PER_GIB = 4096
 _MAC_MEMORY_GIB = (16, 18, 24, 32, 36, 48, 64, 96, 128)
 # (experts per layer in memory, of 512; percent of the speed with all of them there).
-# From recorded picks, between a fast chip with a 7 GB/s SSD and a slower one with 5 GB/s.
-_NANO_SPEED = ((128, 45), (164, 50), (187, 55), (230, 65), (264, 70), (321, 80), (364, 85), (399, 90), (512, 100))
+# An M5 Max held to 36, 48 and 64 GB wrote 30, 49 and 54 tokens a second with Bare Speed against 72
+# (26 Dec 2026, hot). The other packs lie between, by the reads their recorded picks cause. A slower
+# chip waits for the SSD in a smaller part of its round and comes nearer to its full speed.
+_NANO_SPEED = ((128, 40), (164, 45), (187, 50), (230, 60), (264, 65), (321, 70), (364, 75), (399, 80), (512, 100))
 
 
 @dataclass(frozen=True)
