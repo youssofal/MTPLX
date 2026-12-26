@@ -8455,6 +8455,18 @@ class PagedBatchedQSACache(BatchedQSACache):
     def free_pages(self) -> int:
         return len(self._free_pages) + self._pool_cap - self._pool_used
 
+    def has_pages(self, rows: Sequence[int], joining: Sequence[int] = ()) -> bool:
+        """Whether every stream here can have so many ``rows``, and those ``joining`` theirs, in the pages there are."""
+
+        self._take_back_pages()
+        pages = lambda n: -(-int(n) // self.page_size)  # noqa: E731
+        more = sum(map(pages, joining)) + bool(joining)  # one for the empty lanes of a wider group
+        for wanted, offset, own in zip(rows, self.offsets, self._slot_pages):
+            more += max(0, pages(wanted) - len(own))
+            # A page that somebody else has as well is copied before the next row goes into it.
+            more += any(self._page_immutable[pid] or self._page_refcounts[pid] > 1 for pid in own[offset // self.page_size :])
+        return more <= self.free_pages
+
     def writes_on(self, chat: HeldQSACache, paused: Sequence[Any] = ()) -> bool:
         """Whether a stream here, or one that is ``paused``, has the rows of ``chat`` as well: then they stay, whatever
         becomes of ``chat``. Any thread may ask."""

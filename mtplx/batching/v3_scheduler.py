@@ -5247,6 +5247,38 @@ class V3ContinuousScheduler:
             s.reserved_tokens = old
         return False
 
+    def _has_pages_locked(self, streams: list[V3Slot], *, last_way_out: bool = False) -> bool:
+        """Whether the pools they write in, or are about to join, have the next rows of ``streams`` already. Then they go on,
+        however little memory is left: the price of a group also has room for what others still read, and for a layer that
+        moves."""
+        capacity, ask = self.qwen4_capacity, getattr(self.hooks, "has_pages", None)
+        if capacity is None or not callable(ask):
+            return False
+        active = list(self._active.values())
+        growing = [(s, s.reserved_tokens) for s in streams if s.needs_growth]
+        for s, rows in growing:
+            s.reserved_tokens = max(rows, capacity.reserve_rows(s.total_context_tokens + s.verify_width))
+        peak = self._qwen4_peak_locked(active)
+        if peak <= capacity.budget_bytes and ask(active, streams, last_way_out=last_way_out):
+            self._reserved_bytes = max(self._reserved_bytes, peak)
+            for s, _ in growing:
+                s.reserved_bytes = capacity.slot_reserved_bytes(s)
+            return True
+        for s, rows in growing:
+            s.reserved_tokens = rows
+        return False
+
+    def _who_has_pages_locked(self, cohort: list[V3Slot], writing: list[V3Slot], **how: Any) -> list[V3Slot]:
+        """Those of ``cohort`` who can go on without new memory: all, or the ones already ``writing`` while newcomers wait."""
+        if self._drain_resume:
+            return []  # it leaves its own rows for a pool
+        if self._has_pages_locked(cohort, **how):
+            return cohort
+        if len(writing) < len(cohort) and writing and self._has_pages_locked(writing, **how):
+            self._join_waits = self._release_epoch, _QWEN4_DRAIN_TURN_ROUNDS
+            return writing
+        return []
+
     def _stop_for_memory_locked(self, slot: V3Slot) -> None:
         slot.metadata["memory_stop"] = {
             "reason": "qwen4_cache_growth_refused",
@@ -5407,6 +5439,8 @@ class V3ContinuousScheduler:
                         self._retained_extra_dense_cow_bytes_locked(active)
                     )
                 return ready
+            if self._has_pages_locked(cohort):
+                return ready
             # No room for the join yet: the streams that already write go on without it.
             cohort_ids = {id(s) for s in cohort}
             has_live_prefill = any(
@@ -5428,6 +5462,8 @@ class V3ContinuousScheduler:
         elif self._try_grow_locked(growing, join_cohort=cohort if joining else None):
             self._drain_resume = False
             return ready
+        elif goes_on := self._who_has_pages_locked(cohort, writing):
+            return goes_on
         if self._serial_peer:
             # Only these rows need new storage. Keep serving their peers
             # if shrinking the batch and parking those rows still fits.
@@ -5463,6 +5499,8 @@ class V3ContinuousScheduler:
                 if self._try_grow_locked(growing, join_cohort=cohort if joining else None, last_way_out=True):
                     self._drain_resume = False
                     return ready
+                if goes_on := self._who_has_pages_locked(cohort, writing, last_way_out=True):
+                    return goes_on
                 # Whoever has written nothing yet goes first. Then recover the most space; on ties stop growing rows before funded peers.
                 victims = [s for s in (merged if len(merged) > 1 else self._decode_ready) if not s.is_terminal and not s.cancel_event.is_set()]
                 for victim in sorted(

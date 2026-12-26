@@ -39223,6 +39223,7 @@ class _Qwen4BatchedExecutionDriver:
     WORTH_A_MOVE_BYTES = 24 << 20
     _spare_since: float | None = None
     _pages_asked: bool = False  # the store dropped chats because memory is short
+    _bring_their_rows: frozenset[int] = frozenset()  # prompts for which no pages are kept ready any more
     _asked_at: float = float("-inf")
     #: For so long after that no pool grows for agents whose prompts are not read yet.
     MEMORY_IS_SHORT_S = 10.0
@@ -40307,6 +40308,30 @@ class _Qwen4BatchedExecutionDriver:
             room if any(pool._held for bank in banks for _, pool in bank[:1]) else None,
         )
 
+    def has_pages(self, active: Sequence[Any], streams: Sequence[Any], *, last_way_out: bool = False) -> bool:
+        """Whether all who write in the pools, and ``streams`` that are about to join them, find the rows they reserved in
+        pages that are there: then no layer moves, and nothing is asked of the Mac. The pools know who shares a page.
+
+        Over its limit MLX waits at every step, so there whatever can leave has to leave first. When the other way is to
+        cut an answer (``last_way_out``), slowly is better than not at all."""
+        over = int(_mlx_memory_stats_live().get("active_memory_bytes") or 0) > int(self.state.metal_memory_caps["memory_limit_bytes"])
+        if over and not last_way_out:
+            return False
+        (trunk, draft, ids), (beside, _, plain) = self._groups()
+        slots = {int(s.slot_id): s for s in active}
+        joining = [s for s in streams if int(s.slot_id) not in {*ids, *plain}]
+        if not ids or not {*ids, *plain} <= slots.keys() or any(int(s.verify_width) <= 1 for s in joining):
+            return False
+        written = lambda s: int(s.reserved_tokens)  # noqa: E731
+        drafted = lambda s: max(0, written(s) - self.draft_base(s))  # noqa: E731
+        for cache, who, more, rows in ((trunk, ids, joining, written), (draft, ids, joining, drafted), (beside, plain, (), written)):
+            pool = next((entry for entry in cache or () if hasattr(entry, "is_paged")), None)  # its layers are alike
+            if pool is None and cache is not trunk:
+                continue
+            if not getattr(pool, "is_paged", False) or not pool.has_pages([rows(slots[i]) for i in who], [rows(s) for s in more]):
+                return False
+        return True
+
     def draft_base(self, slot: Any) -> int:
         """Tokens at the start of ``slot``'s conversation that its draft head does not hold.
 
@@ -40379,6 +40404,15 @@ class _Qwen4BatchedExecutionDriver:
     def ask_pages_back(self) -> None:
         """The store dropped a chat because memory is short, and it may have lived in a pool."""
         self._pages_asked, self._asked_at = True, time.monotonic()
+
+    def _keep_no_pages_ready(self) -> None:
+        """A request would be refused or an answer cut, so the pages kept ready for the prompts being read go back as well.
+        Those prompts have rows of their own until they join, and ask for pages then."""
+        if pools := self._pools():
+            self._bring_their_rows = frozenset(int(slot.slot_id) for slot in self._being_read())
+            self._ready_pools = self._ready_pools[0], ()
+        for pool in pools:
+            pool._awaited = 0
 
     def give_pages_back(self) -> None:
         """What was asked for goes back now, or a first part of it now and the rest between the next rounds."""
@@ -40574,16 +40608,23 @@ class _Qwen4BatchedExecutionDriver:
 
             def _pool_gave_room() -> None:
                 nonlocal deficit
+                if last_way_out:
+                    self._keep_no_pages_ready()
                 reclaimable_pool, max_layer_compact = self._reclaimable_paged_pool_bytes()
+                # A layer that shrinks is there twice for a moment. When the other way is a refusal, that may go over the
+                # line: the first layer gives back more than it takes.
                 if (
-                    reclaimable_pool > 0
-                    and max_layer_compact <= max(0, _live_room_bytes())
-                    and _system_admission_shortfall_bytes(
-                        _read_system_memory(),
-                        growth_bytes=max_layer_compact,
-                        floor="abort",
+                    reclaimable_pool > (max_layer_compact if last_way_out else 0)
+                    and (
+                        last_way_out
+                        or max_layer_compact <= max(0, _live_room_bytes())
+                        and _system_admission_shortfall_bytes(
+                            _read_system_memory(),
+                            growth_bytes=max_layer_compact,
+                            floor="abort",
+                        )
+                        == 0
                     )
-                    == 0
                     and self.compact_active_paged_pool() > 0
                 ):
                     # The need stays: a group's own pool shrinks in ``peak_bytes`` and in ``held`` alike, and one
@@ -40715,7 +40756,8 @@ class _Qwen4BatchedExecutionDriver:
             LOGGER.warning("Qwen4 cache growth check failed: %s", exc)
             return False
         _note_guard_health(state, where="qwen4_batch_growth", error=None)
-        return deficit <= 0
+        # An answer that goes on in the pages it has is not stopped because the engine is over its line.
+        return deficit <= 0 or not (need + saved_room())
 
     @staticmethod
     def _materialize_module_constants(root: Any) -> None:
@@ -43341,7 +43383,8 @@ class _Qwen4BatchedExecutionDriver:
         capacity = getattr(self._scheduler_obj(), "qwen4_capacity", None)
         if not hasattr(capacity, "pool_pages") or self._memory_is_short():
             return 0, 0
-        soon, early, reading = 2 * len(self._active_slot_ids), self._pages_early(), self._being_read()
+        soon, early = 2 * len(self._active_slot_ids), self._pages_early()
+        reading = [slot for slot in self._being_read() if int(slot.slot_id) not in self._bring_their_rows]
         group, beside, drafts = capacity.pool_pages(reading) if reading else (0, 0, 0)
         if soon + group + beside <= early:
             return soon + group + beside, soon + drafts
@@ -47718,6 +47761,9 @@ class _ServerV3SchedulerHooks:
 
     def a_chat_is_put_away(self) -> bool:
         return self.qwen4_driver is not None and self.qwen4_driver.a_chat_is_put_away()
+
+    def has_pages(self, active: Sequence[Any], streams: Sequence[Any], **how: Any) -> bool:
+        return self.qwen4_driver is not None and self.qwen4_driver.has_pages(active, streams, **how)
 
     def will_read_from(self, slot: Any, start: int) -> None:
         if self.qwen4_driver is not None:

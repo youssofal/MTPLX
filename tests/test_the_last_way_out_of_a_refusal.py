@@ -18,8 +18,10 @@ import pytest
 import mtplx.server.openai as srv
 from mtplx.batching.state import RequestPhase
 from mtplx.batching.v3_scheduler import V3RequestSpec
+from mtplx.models.qwen4_exp import PagedBatchedQSACache, pack_qsa_cow_pages
 from tests.client_simulation import Talk, report
 from tests.test_clients_find_their_cache import LINE, _chat_with_helpers, server  # noqa: F401  the fixture
+from tests.test_chat_rows_held_once import _attention
 from tests.test_group_growth_keeps_the_chat_that_just_ended import GROWTH, _slot, desk  # noqa: F401  the fixture
 from tests.test_qwen4_capacity import _start_merged_decode, _unit_qwen4_scheduler
 from tests.test_w2_concurrency_scheduler import VirtualClock
@@ -128,6 +130,33 @@ def test_a_helper_is_served_when_the_ssd_cannot_take_the_chat(
     assert drv.state.dashboard.memory_guard_events[-1]["action"] == "last_way_out"
 
 
+def test_a_pool_gives_its_free_pages_back_when_the_other_way_is_a_refusal(desk: Any, line: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """The engine was over its line, so no layer was copied, and helpers were refused while half of a pool was free."""
+    helper, pool = _slot("helper", 0), [6_000]
+    drv = line(-1_500, helper)  # without that pool 1,500 bytes more than it needs
+    monkeypatch.setattr(srv, "_mlx_memory_stats_live", lambda: {"ok": True, "active_memory_bytes": int(desk.bank.total_nbytes) + pool[-1], "cache_memory_bytes": 0})
+    monkeypatch.setattr(drv, "_reclaimable_paged_pool_bytes", lambda: (pool[-1] - 1_000, 1_200))
+    monkeypatch.setattr(drv, "compact_active_paged_pool", lambda: (pool.append(1_000), 5_000)[1])
+    assert drv.growth_fits(GROWTH, helper) is False and pool == [6_000]
+    assert drv.growth_fits(GROWTH, helper, last_way_out=True) is True and pool == [6_000, 1_000]
+
+
+def test_the_pages_kept_for_a_prompt_go_back_before_an_answer_is_cut(line: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """A pool of 192 pages, 64 of them in use and the rest kept for a helper that was still reading: the writer was cut."""
+    writer, reader = _slot("writer", 1), _slot("reader", 2)
+    drv, pool = line(500, writer), SimpleNamespace(is_paged=True, nbytes=0, _awaited=128)
+    monkeypatch.setattr(drv, "_pools", lambda: [pool])
+    monkeypatch.setattr(drv, "_being_read", lambda: [reader])
+    monkeypatch.setattr(drv, "_active_slot_ids", (1,), raising=False)
+    monkeypatch.setattr(drv, "_pages_early", lambda: 512)
+    capacity = SimpleNamespace(pool_pages=lambda slots: (64 * len(slots), 0, 64 * len(slots)))
+    monkeypatch.setattr(drv, "_scheduler_obj", lambda: SimpleNamespace(qwen4_capacity=capacity, _draining=None))
+    assert drv._awaited_pages() == (66, 66)
+    assert drv.growth_fits(GROWTH, writer) is False and pool._awaited == 128
+    drv.growth_fits(GROWTH, writer, last_way_out=True)
+    assert pool._awaited == 0 and drv._awaited_pages() == (2, 2)  # two for the writer, and none for the reader again
+
+
 def test_a_newcomer_waits_when_the_answers_under_way_could_not_be_finished(desk: Any, line: Any) -> None:  # noqa: F811
     """What they may need later is asked for, and nobody leaves for it now."""
     desk.save("idle", 100, at=NOW - 30)
@@ -139,6 +168,13 @@ def test_a_newcomer_waits_when_the_answers_under_way_could_not_be_finished(desk:
     assert drv.growth_fits(GROWTH, helper, later_bytes=could_leave + 1_900) is True
     assert drv.growth_fits(GROWTH, helper, later_bytes=could_leave + 2_100) is False
     assert desk.resident() == {"idle"}
+
+
+def test_an_answer_that_needs_nothing_new_goes_on_when_the_engine_is_over_its_line(desk: Any, line: Any) -> None:  # noqa: F811
+    drv = line(GROWTH + 500)  # 500 bytes over it already
+    writer = _slot("writer", 1)
+    assert drv.growth_fits(0, writer) is True
+    assert drv.growth_fits(GROWTH, writer) is False
 
 
 # ---------------------------------------------------------------- when the scheduler takes it
@@ -259,6 +295,61 @@ def test_no_answer_under_way_is_cut_for_a_newcomer(prompt: int, newcomer_waits: 
     sched.run_until_idle()
     assert "memory_stop" not in slots["writer"].metadata and slots["writer"].tokens_generated == 200
     assert ("memory_stop" not in slots["newcomer"].metadata) is newcomer_waits
+
+
+@pytest.mark.parametrize("free_pages_for, waits", [(("writer", "newcomer"), False), (("writer",), True)])
+def test_an_answer_goes_on_in_the_pages_its_pool_has(free_pages_for: tuple[str, ...], waits: bool) -> None:
+    """There was no memory for a larger pool, and an answer was cut although its pool had a place for its next rows."""
+    slots: dict[str, Any] = {}
+    writes = lambda: "writer" in slots and slots["writer"].tokens_generated >= 5  # noqa: E731
+    sched, hooks = _unit_qwen4_scheduler(budget=1_000_000, guard=lambda _peak, slot: not (writes() and slot.phase == RequestPhase.DECODE_READY))
+    hooks.has_pages = lambda _active, streams, **_: {s.request_id for s in streams} <= set(free_pages_for)
+    slots["writer"] = sched.submit(V3RequestSpec(request_id="writer", prompt_ids=[1] * 8_100, max_tokens=300, verify_width=4))
+    while not writes():
+        sched.step()
+    slots["newcomer"] = sched.submit(V3RequestSpec(request_id="newcomer", prompt_ids=[2] * 4_000, max_tokens=40, verify_width=4))
+    joins = sched._qwen4_pre_merge_join_peak_locked
+    sched._qwen4_pre_merge_join_peak_locked = lambda cohort: (  # the page pool's price for the two, which this capacity does not have
+        ([slots["newcomer"]], True, 900_000) if len(cohort) == 2 and not slots["newcomer"].decode_rounds_run else joins(cohort)
+    )
+    while not slots["writer"].is_terminal:
+        sched.step()
+    assert slots["writer"].tokens_generated == 300 and "memory_stop" not in slots["writer"].metadata
+    assert (slots["newcomer"].tokens_generated == 0) is waits
+    sched.run_until_idle()
+    assert slots["newcomer"].tokens_generated == 40 and "memory_stop" not in slots["newcomer"].metadata
+
+
+def test_a_pool_knows_whose_next_rows_it_has() -> None:
+    """Two helpers have the pages of their common beginning only once. By the sum of their lengths the pool was full."""
+    shared = [3 + at % 700 for at in range(1024)]
+    copy = pack_qsa_cow_pages(_attention(shared), checkpoint_id=1, prefix_tokens=len(shared))
+    chats = [_attention([*shared, *(1000 + 7 * name + at for at in range(300))]) for name in range(2)]
+    for chat in chats:
+        chat._cow_prefix_pages = copy
+    pool = PagedBatchedQSACache.from_single_caches(chats)
+    pool.widen(4)
+    room = pool.free_pages * 256
+    assert pool._pool_used == 8 and room >= 4 * 256  # 6 pages each, 4 of them the same
+    assert pool.has_pages([1536 + room, 1324]) and not pool.has_pages([1537 + room, 1324])
+    assert pool.has_pages([1324, 1324], joining=[room - 256]) and not pool.has_pages([1324, 1324], joining=[room])
+    # The page a stream writes in next is somebody else's as well: it takes one of its own first.
+    left = pool.extract_slot(0, parked=True)
+    assert left and pool.has_pages([1536, 1324]) and not pool.has_pages([1536 + room, 1324])
+
+
+def test_over_mlxs_limit_an_answer_goes_on_in_its_pages_only_before_it_would_be_cut(desk: Any, line: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """Every step waits for the one before it there. One writer was cut a thousandth over the limit."""
+    drv, writer = line(0), _slot("writer", 1)
+    pool = SimpleNamespace(is_paged=True, has_pages=lambda rows, joining=(): True)
+    monkeypatch.setattr(drv, "_groups", lambda: (([pool], [pool], (1,)), (None, None, ())))
+    monkeypatch.setattr(drv, "draft_base", lambda _slot: 0)
+    writer.verify_width, writer.reserved_tokens = 4, 2_048
+    limit = int(drv.state.metal_memory_caps["memory_limit_bytes"])
+    for active, goes_on in ((limit, True), (limit + 1, False)):
+        monkeypatch.setattr(srv, "_mlx_memory_stats_live", lambda active=active: {"active_memory_bytes": active})
+        assert drv.has_pages([writer], [writer]) is goes_on
+        assert drv.has_pages([writer], [writer], last_way_out=True) is True
 
 
 def test_a_newcomer_leaves_room_for_the_answers_under_way() -> None:
