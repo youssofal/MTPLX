@@ -1226,6 +1226,10 @@ class EngineSession:
         self.created_at_s = time.time()
         self.last_access_s = self.created_at_s
         self.committed_token_ids: tuple[int, ...] = ()
+        # The prompt of the newest turn, from the moment the turn is given this session. A client has the last
+        # frame of a streamed answer before the turn commits, so its next request can come while
+        # ``committed_token_ids`` is a turn behind, or still empty.
+        self.turn_prompt_ids: tuple[int, ...] = ()
         self.boundaries: list[BoundarySnapshot] = []
         # Prompt lengths of the turns this session generated from; the
         # resolver's turn-boundary reuse (#446) reads them.
@@ -2534,6 +2538,8 @@ class EngineSessionManager:
                     if pooled_aux:
                         return f"{session_id}::aux", "claude_code_auxiliary"
                     continue
+                if prompt_ids:
+                    self.get_or_create(session_id).turn_prompt_ids = tuple(prompt_ids)
             elif _is_opencode_request(lowered_headers):
                 kind = str(lowered_headers.get("x-mtplx-request-kind") or "").strip().lower()
                 if kind in _OPENCODE_SIDE_REQUEST_KINDS:
@@ -2849,6 +2855,15 @@ class EngineSessionManager:
         rewound conversation keeps those tokens, so it keeps its session; a
         session shorter than that has nothing to protect and is taken as
         before.
+
+        The conversation is known by the prompt of its newest turn and by what
+        it committed. The safety check of a session's first tool call comes a
+        few milliseconds after that answer's last frame, before its commit: on
+        26 December 2026 it found nothing committed, took the session, and
+        253,739 tokens left memory as superseded. When nothing is known at all
+        (the engine started between an answer and its check), a long request
+        without tools that is not streamed is a side request by its shape: the
+        conversation's own requests always stream or bring tools.
         """
         request_class = (
             str(lowered_headers.get("x-claude-code-request-class") or "")
@@ -2862,33 +2877,20 @@ class EngineSessionManager:
         if not prompt_ids:
             return None
         session = self.peek(session_id)
-        if session is None:
-            return None
-        side_reason = self._outside_conversation_prefix(session, prompt_ids)
-        if side_reason is None:
+        span = _COMMON_PREFIX_REUSE_MIN_TOKENS
+        streams = () if session is None else (session.turn_prompt_ids, session.committed_token_ids)
+        known = [stream for stream in streams if len(stream) >= span]
+        if not known:
+            shaped_like_a_check = tools_active is False and stream is False and len(prompt_ids) >= span
+            return "long_without_tools_and_not_streamed" if shaped_like_a_check else None
+        opening = tuple(int(token) for token in prompt_ids[:span])
+        if any(stream[:span] == opening for stream in known):
             return None
         if (
             tools_active is True
             and stream is not False
-            and self._shifted_conversation_preamble(session, prompt_ids)
+            and any(self._shifted_conversation_preamble(stream, prompt_ids) for stream in known)
         ):
-            return None
-        return side_reason
-
-    @staticmethod
-    def _outside_conversation_prefix(
-        session: "EngineSession",
-        prompt_ids: list[int] | tuple[int, ...],
-    ) -> str | None:
-        """The side-request reason when ``prompt_ids`` does not open with the
-        first _COMMON_PREFIX_REUSE_MIN_TOKENS tokens ``session`` committed
-        (its system prompt and tool contract), else None. A session shorter
-        than that has nothing to protect."""
-        committed = session.committed_token_ids
-        span = _COMMON_PREFIX_REUSE_MIN_TOKENS
-        if len(committed) < span:
-            return None
-        if tuple(int(token) for token in prompt_ids[:span]) == committed[:span]:
             return None
         return "prompt_does_not_share_the_conversation_prefix"
 
@@ -2933,10 +2935,10 @@ class EngineSessionManager:
     @classmethod
     def _shifted_conversation_preamble(
         cls,
-        session: "EngineSession",
+        committed: tuple[int, ...],
         prompt_ids: list[int] | tuple[int, ...],
     ) -> bool:
-        """True when ``prompt_ids`` continues ``session`` across a small
+        """True when ``prompt_ids`` continues ``committed`` across a small
         leading preamble shift (for example a mid-session model or effort
         switch or ``<system-reminder>`` reorganization).
 
@@ -2955,7 +2957,6 @@ class EngineSessionManager:
         """
         span = _COMMON_PREFIX_REUSE_MIN_TOKENS
         chunk = _CLAUDE_CODE_PREAMBLE_SHIFT_CHUNK_TOKENS
-        committed = session.committed_token_ids
         if len(committed) < span or len(prompt_ids) < span:
             return False
         head_span = min(span, _CLAUDE_CODE_PREAMBLE_HEAD_TOKENS)
