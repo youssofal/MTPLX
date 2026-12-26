@@ -11,7 +11,6 @@ import pytest
 
 import mtplx.a3b_compiled_target_prefix as a3b_tp
 import mtplx.chat_encode_cache as chat_cache
-import mtplx.context_copy as context_copy
 import mtplx.generation as gen
 import mtplx.graphbank as graphbank
 import mtplx.qwen4_draft_program as q4_draft
@@ -191,9 +190,6 @@ def test_reclaim_host_caches_clears_all_process_and_runtime_caches():
         a3b_tp._SHARED_M2_STEPS[(id(rt), "test")] = (object(), {}, weakref.ref(rt))
         chat_cache.GLOBAL_CHAT_ENCODE_CACHE.put("k_test", [1, 2, 3], {})
         chat_cache.GLOBAL_CHAT_SEGMENT_MEMO.put("s_test", [4, 5])
-        idx = context_copy.NgramIndex(3, 4)
-        idx.sync((1, 2, 3, 4, 5))
-        context_copy.give_back_prompt_ngram_index(idx, (1, 2, 3, 4, 5))
         gen._ROT_K5V4_UNPACK_CACHE[128] = (mx.zeros((1,)),) * 6
 
         report = gen.reclaim_host_caches(rt)
@@ -202,7 +198,6 @@ def test_reclaim_host_caches_clears_all_process_and_runtime_caches():
         assert report["a3b_shared_steps"] >= 1
         assert report["chat_encode_entries"] >= 1
         assert report["chat_segment_entries"] >= 1
-        assert report["prompt_ngram_indexes"] >= 1
         assert report["rot_k5v4_unpack_entries"] >= 1
         assert report["model_decode_run_fns"] == 1
         assert report["model_ple_hot_rows"] == 2

@@ -514,7 +514,7 @@ def test_stage3_decoder_layer_deferred_combine_and_m1_gate(monkeypatch: pytest.M
 
 
 # ---------------------------------------------------------------------------
-# 5. generation.py: adaptive_depth native draft & warmup context_copy snap
+# 5. generation.py: the native draft
 # ---------------------------------------------------------------------------
 
 

@@ -1,8 +1,8 @@
 """Wave 3A-1: End-to-End 35B/Qwen Generation Loop Wiring & Live Real-Model 35B GPU Parity.
 
 Verifies every MTPLX v3 Wave 3A-1 deliverable:
-1. Law 2 default-ON 4-gram prompt & self-copy lookup chain (greedy & sampled,
-   pre-draw selection, ADAPTIVE_DEPTH_DEFAULT == False fixed depth 3).
+1. Copied text from the chat and from the answer itself, on by default, greedy and
+   sampled (mtplx/copied_rounds.py).
 2. Coarse-to-fine exact draft vocabulary readout (memory-budget priced, exact top-1 /
    shortlist parity + counted full-head fallback).
 3. Cell-fenced pure-Metal affine panel MoE (Class-A 4-launch for M=1..4 on 35B top_k=8;
@@ -14,7 +14,7 @@ Verifies every MTPLX v3 Wave 3A-1 deliverable:
    smode_pipelines_built == 0, smode_bytes_allocated == 0) and opt-in S-Mode
    Standard & Extreme activation (tiered rotated KV, prefill-only W4A8 keyed by
    request prompt width, Dv GDN state compression, Extreme relaxed acceptance + KL).
-6. Live real-model Qwen3.6-35B-A3B Metal GPU parity, route counters, lookup hit rate,
+6. Live real-model Qwen3.6-35B-A3B Metal GPU parity, route counters,
    and clearly labeled PROVISIONAL tok/s (strictly sequential loading per Law 5).
 """
 
@@ -35,7 +35,6 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-from mtplx import draft_lookup_chain as dlc
 from mtplx import round_program as rp
 from mtplx.attention_context import attention_phase
 from mtplx.engine import contracts, runtime as engine_runtime
@@ -169,9 +168,7 @@ def _make_scripted_runtime(model) -> MTPLXRuntime:
 
 def _clean_v3_env(monkeypatch) -> None:
     for key in (
-        "MTPLX_LOOKUP_CHAIN",
         "MTPLX_CONTEXT_COPY",
-        "MTPLX_CONTEXT_COPY_BATCHED",
         "MTPLX_COARSE_TO_FINE_DRAFT",
         "MTPLX_V3_MOE_PANEL",
         "MTPLX_COMPUTE_MODE",
@@ -276,101 +273,6 @@ print(json.dumps({
 
 
 # ---------------------------------------------------------------------------
-# 2. Law 2 Default-ON 4-Gram Lookup Chain (Greedy & Sampled Pre-Draw Selection)
-# ---------------------------------------------------------------------------
-
-
-def test_4gram_lookup_chain_default_on_greedy_and_sampled_b5_exact_parity(monkeypatch):
-    """4-gram lookup chain ships ON by default, activates on 4-5 gram & self-copy hits, and preserves exactness."""
-    _clean_v3_env(monkeypatch)
-    assert dlc.ADAPTIVE_DEPTH_DEFAULT is False
-
-    # Build a prompt with 4-gram/5-gram rewrite chunks (length 24) where 6-gram prompt ccopy
-    # misses at the edit boundary (only 4 tokens match before each edit) AND generated output
-    # repeats tokens (self-copy).
-    def next_tok(t: int) -> int:
-        # Cycle 0..11 cleanly
-        return (t + 1) % 12
-
-    # Prompt contains 5-token pieces separated by markers so 6-gram misses
-    # while 4-gram lookup hits immediately, AND generated output repeats (self-copy).
-    # Use a realistic imperfect MTP drafter (predicts t+2 instead of t+1) so lookup
-    # chain acceptance clearly boosts tokens/round over pure MTP.
-    prompt = [0, 1, 2, 3, 4, 60, 5, 6, 7, 8, 9, 61, 10, 11, 0, 1, 2, 62, 3, 4, 5, 6, 7, 11]
-
-    class _ImperfectDraftModel(_ScriptedPatternModel):
-        def mtp_forward(self, hidden_states, next_token_ids, *, return_hidden=False, **_kwargs):
-            toks = next_token_ids.reshape(-1).tolist()
-            rows = []
-            for tok in toks:
-                row = [0.0] * self.vocab
-                row[(int(tok) + 2) % 12] = 12.0
-                rows.append(row)
-            logits = mx.array([rows], dtype=mx.float32)
-            hidden = mx.zeros((1, len(toks), self.hidden_size), dtype=mx.float32)
-            return (logits, hidden) if return_hidden else logits
-
-    model = _ImperfectDraftModel(64, next_tok)
-    rt = _make_scripted_runtime(model)
-
-    ar = generate_ar(rt, prompt, max_tokens=64, sampler=SamplerConfig(temperature=0.0), stop_token_ids=set())
-    on = generate_mtpk(
-        rt,
-        prompt,
-        max_tokens=64,
-        sampler=SamplerConfig(temperature=0.0),
-        speculative_depth=3,
-        stop_token_ids=set(),
-        verify_strategy="capture_commit",
-    )
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
-    off = generate_mtpk(
-        rt,
-        prompt,
-        max_tokens=64,
-        sampler=SamplerConfig(temperature=0.0),
-        speculative_depth=3,
-        stop_token_ids=set(),
-        verify_strategy="capture_commit",
-    )
-
-    assert list(on.tokens) == list(ar.tokens)
-    assert list(on.tokens) == list(off.tokens)
-    lc = on.stats.v3_lookup_chain
-    assert lc["enabled"] is True
-    assert lc["adaptive_depth_default"] is False
-    assert lc["fixed_depth_baseline"] == 3
-    assert lc["hits"] > 0
-    assert lc["rounds"] > 0
-    assert lc["zero_gpu_draft_dispatches"] == lc["rounds"]
-    assert lc["b5_pre_draw_selections"] >= lc["rounds"]
-    # Lookup chain accepts longer chains (up to 7+1 tokens/rd) than fixed-depth-3 MTP (4 tokens/rd).
-    on_tok_per_rd = len(on.tokens) / max(1, on.stats.total_rounds)
-    off_tok_per_rd = len(off.tokens) / max(1, off.stats.total_rounds)
-    assert on_tok_per_rd > off_tok_per_rd, f"Expected higher tok/rd: {on_tok_per_rd:.2f} vs {off_tok_per_rd:.2f}"
-
-    # Sampled turn (peaked logits => deterministic check + B5 pre-draw + Class B verifier).
-    _clean_v3_env(monkeypatch)
-    on_s = generate_mtpk(
-        rt,
-        prompt,
-        max_tokens=48,
-        sampler=SamplerConfig(temperature=0.6, top_p=0.95, top_k=8),
-        speculative_depth=3,
-        seed=42,
-        stop_token_ids=set(),
-        verify_strategy="capture_commit",
-    )
-    assert on_s.stats.v3_lookup_chain["enabled"] is True
-    assert on_s.stats.v3_lookup_chain["rounds"] > 0
-    assert on_s.stats.v3_lookup_chain["b5_pre_draw_selections"] > 0
-    assert on_s.stats.v3_verifier["rounds"] > 0
-    assert on_s.stats.v3_verifier["relaxed_enabled"] is False
-    assert list(on_s.tokens) == list(ar.tokens[:48])
-
-
-# ---------------------------------------------------------------------------
 # 3. Coarse-to-Fine Exact Draft Vocabulary Readout
 # ---------------------------------------------------------------------------
 
@@ -379,7 +281,6 @@ def test_coarse_to_fine_draft_head_budget_parity_and_fallback(monkeypatch):
     """CoarseToFineDraftLMHead installs via budget check, preserves top-1 parity, and counts calls/fallbacks."""
     _clean_v3_env(monkeypatch)
     monkeypatch.setenv("MTPLX_COARSE_TO_FINE_DRAFT", "1")
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
 
     vocab, hidden = 1024, 128
@@ -692,7 +593,6 @@ def test_smode_std_and_extreme_synthetic_hooks_and_kl_receipt(monkeypatch):
     from mtplx.smode.profile import detect_chip_tier_and_dual_die
 
     _clean_v3_env(monkeypatch)
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
 
     class _HybridSyntheticModel:
@@ -957,7 +857,7 @@ def _release_gpu_memory() -> None:
     reason=f"Real 35B-A3B model pack not found at {MODEL_35B_PATH}",
 )
 def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
-    """Live M5 Max GPU verification of 35B-A3B Lossless: lookup chain, C2F, MoE panel, parity, zero S-Mode."""
+    """Live M5 Max GPU verification of 35B-A3B Lossless: copied text, C2F, MoE panel, parity, zero S-Mode."""
     _clean_v3_env(monkeypatch)
     rt = load_runtime(str(MODEL_35B_PATH), mtp=True)
     try:
@@ -971,7 +871,7 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
             max_tokens=max_toks,
             sampler=SamplerConfig(temperature=0.0),
         )
-        # 2. Greedy MTP-3 Default Lossless (Law 2 ON: 4-gram lookup + C2F + MoE panel fence!)
+        # 2. Greedy MTP-3 with copied text, the default
         mtp_on = generate_mtpk(
             rt,
             prompt_ids,
@@ -979,8 +879,7 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
             sampler=SamplerConfig(temperature=0.0),
             speculative_depth=3,
         )
-        # 3. Greedy MTP-3 with lookup & ccopy OFF (pure MTP baseline for tok/rd comparison)
-        monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
+        # 3. Greedy MTP-3 without copied text, to compare the tokens a round
         monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
         mtp_pure = generate_mtpk(
             rt,
@@ -1045,7 +944,7 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
             f"({mtp_rp.stats.native_round_pct:.1f}%) top_decline={mtp_rp.stats.top_decline_reason} "
             f"declines={mtp_rp.stats.round_decline_counters}"
             f"\n  Parity vs AR:       on_exact={greedy_exact_match} pure_exact={pure_exact_match} rp_exact={rp_exact_match}"
-            f"\n  Lookup chain:       {mtp_on.stats.v3_lookup_chain}"
+            f"\n  Copied text:        {mtp_on.stats.context_copy_rounds} rounds, {mtp_on.stats.context_copy_accepted_tokens} words"
             f"\n  Context copy:       rounds={mtp_on.stats.context_copy_rounds} acc={mtp_on.stats.context_copy_accepted_tokens}"
             f"\n  Coarse-to-fine:     {mtp_on.stats.v3_coarse_to_fine}"
             f"\n  MoE panel fence:    {mtp_on.stats.v3_moe_panel}"
@@ -1057,7 +956,7 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
             f"tok/rd={len(mtp_sampled.tokens)/max(1, mtp_sampled.stats.total_rounds):.2f} "
             f"tok_s={mtp_sampled.stats.decode_tok_s:.2f} (PROVISIONAL) "
             f"native={mtp_sampled.stats.native_rounds}/{mtp_sampled.stats.total_rounds} "
-            f"({mtp_sampled.stats.native_round_pct:.1f}%) lookup={mtp_sampled.stats.v3_lookup_chain}"
+            f"({mtp_sampled.stats.native_round_pct:.1f}%) copied rounds={mtp_sampled.stats.context_copy_rounds}"
             f" smode={mtp_sampled.stats.v3_smode}",
             flush=True,
         )
@@ -1077,14 +976,9 @@ def test_live_35b_lossless_code_rewrite_greedy_and_sampled_parity(monkeypatch):
             f"MTPLX_ROUND_PROGRAM=1 length mismatch: {len(mtp_rp_tokens)} vs expected {expected_rp_len}"
         )
         assert rp_exact_match, "MTPLX_ROUND_PROGRAM=1 diverged from AR greedy output"
-        assert mtp_on.stats.v3_lookup_chain["enabled"] is True
-        assert mtp_on.stats.v3_lookup_chain["adaptive_depth_default"] is False
-        assert mtp_on.stats.v3_lookup_chain["probes"] >= mtp_on.stats.v3_lookup_chain["hits"]
-        assert (
-            mtp_on.stats.v3_lookup_chain["rounds"] > 0
-            or mtp_on.stats.context_copy_rounds > 0
-        ), "Expected prompt/lookup copy to fire on code-rewrite prompt!"
-        assert on_tok_rd > pure_tok_rd, f"Expected lookup/copy to boost tok/rd: {on_tok_rd:.2f} vs {pure_tok_rd:.2f}"
+        assert mtp_on.stats.context_copy_active is True
+        assert mtp_on.stats.context_copy_rounds > 0, "no copied round on a prompt that asks for its own code back"
+        assert on_tok_rd > pure_tok_rd, f"copied text brought no words a round: {on_tok_rd:.2f} vs {pure_tok_rd:.2f}"
         assert mtp_pure.stats.native_rounds > 0, f"Expected native Metal verify rounds on pure 35B MTP: {mtp_pure.stats.round_decline_counters}"
         assert mtp_on.stats.v3_moe_panel["enabled"] is True
         assert mtp_on.stats.v3_moe_panel["fenced_layers"] > 0
@@ -1120,7 +1014,6 @@ def test_live_35b_smode_std_and_extreme_sequential(monkeypatch):
     _clean_v3_env(monkeypatch)
     # _CODE_REWRITE_PROMPT (~393 tokens) already exceeds the real default
     # prefill_w4a8_min_prompt_len (128). Keep pure MTP active by isolating copy/lookup.
-    monkeypatch.setenv("MTPLX_LOOKUP_CHAIN", "0")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
 
     chip_tier, _ = detect_chip_tier_and_dual_die()

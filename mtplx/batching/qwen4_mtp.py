@@ -10,10 +10,9 @@ from collections import OrderedDict
 
 import mlx.core as mx
 
-from .. import compact_vocab_guard, rehearsal
+from .. import compact_vocab_guard, copied_text, rehearsal
 from ..compile_state import compiled_dispatch_scope
 from ..constrained import allowed_next
-from ..context_copy import context_copy_batched_enabled, context_copy_enabled
 from ..engine import runtime, sites, sites_qwen4
 from ..engine.contracts import StopReason
 from ..engine.site import room_for_check_copies
@@ -425,12 +424,13 @@ class _Runner:
         lm_args = getattr(lm, "args", None)
         inner_args = getattr(getattr(lm, "model", None), "args", None)
         # Qwen4 reserves the vocabulary from EOS onward for control/media ids.
+        copying = os.getenv("MTPLX_CONTEXT_COPY_BATCHED", "").strip().lower()
         self.copy_limit = (
             (getattr(lm_args, "eos_id", None) or getattr(lm_args, "vocab_size", 0))
-            if (lm_args is not None and context_copy_enabled() and context_copy_batched_enabled())
+            if (lm_args is not None and copied_text.enabled() and copying not in {"0", "false", "off"})
             else 0
         )
-        self.shadow = os.getenv("MTPLX_CONTEXT_COPY_BATCHED", "").lower() == "shadow"
+        self.shadow = copying == "shadow"
         if mx.default_device() != mx.gpu:
             self.disabled = "cpu"
         elif not runtime.enabled() or not hasattr(runtime.native_module(), "build_side_by_side"):

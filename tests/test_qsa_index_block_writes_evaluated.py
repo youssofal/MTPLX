@@ -50,6 +50,7 @@ import mlx.core as mx
 import mlx.utils
 import pytest
 
+import copied_walk
 import mtplx.generation as generation
 import mtplx.graphbank as graphbank
 import mtplx.models.qwen4_exp as qwen4_exp
@@ -59,6 +60,7 @@ from mtplx.models.qwen4_exp import Attention, QSACache, TextArgs
 _GPU = mx.metal.is_available()
 _NEEDS_GPU = pytest.mark.skipif(not _GPU, reason="needs the Metal GPU")
 _RATIO = 2
+_PROMPT = [3, 5, 7, 9, 11, 13] + list(range(20, 40))
 
 
 def _tiny_args() -> TextArgs:
@@ -441,7 +443,7 @@ def _generate(
     sampler = SamplerConfig(temperature=0.6, top_p=0.95, top_k=20)
     out = generation.generate_mtpk(
         rt,
-        [3, 5, 7, 9, 11, 13] + list(range(20, 40)),
+        list(_PROMPT),
         max_tokens=max_tokens,
         sampler=sampler,
         draft_sampler=sampler,
@@ -492,30 +494,21 @@ def _copy_streak(
     lazy_history: bool = True,
     stop_after_copy_rounds: int | None = None,
 ):
-    """A generation whose context-copy lane proposes a prompt block every round.
+    """A generation whose first three rounds copy the prompt's first words.
 
-    The tiny random model rejects the blocks, so the lane runs its three
-    probation rounds back to back, each appending the committed row to the
-    draft history without drafting, then backs off and drafts as usual.
-    Records the pending work of the draft history's keys as each append starts.
+    The tiny random model rejects them, so the three run back to back, each
+    keeping one row for the draft history, which the head reads when it drafts
+    again. Records the pending work of the draft history's keys as each append
+    starts.
     """
 
-    import mtplx.context_copy as context_copy
-
-    copy_probes = 0
-
-    def fake_find(self, history, max_pos=None):
-        nonlocal copy_probes
-        copy_probes += 1
-        return (0, 64)
-
-    monkeypatch.setattr(context_copy.NgramIndex, "find", fake_find)
+    asked = copied_walk.offer(monkeypatch, lambda words: _PROMPT[:words], times=3)
     if stop_after_copy_rounds is not None:
         stop_token: int | None = None
 
         def stop_on_nth_copy(token: int, _stops: set[int]) -> bool:
             nonlocal stop_token
-            if copy_probes >= stop_after_copy_rounds and stop_token is None:
+            if len(asked) >= stop_after_copy_rounds and stop_token is None:
                 stop_token = int(token)
             return stop_token is not None and int(token) == stop_token
 

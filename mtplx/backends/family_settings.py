@@ -94,7 +94,6 @@ MODEL_TUNED_KEYS: tuple[str, ...] = (
     "kv_bytes_per_token",
     "prewarm_geometry",
     "depth_policy_priors",
-    "copy_lane",
     "first_verify_reserve_tokens",
     "compiled_verify_depths",
 )
@@ -109,8 +108,6 @@ class ModelTunedSetting:
     # Env keys the engine reads this value from (the stamp target). Empty for
     # values that are derived, or consumed through the launch resolver.
     env: tuple[str, ...] = ()
-    # For a dict value: (field, env key) pairs, stamped field by field.
-    env_by_field: tuple[tuple[str, str], ...] = ()
     # What the engine does when nothing is stamped. The stamp only carries a
     # key whose family value differs from this, so a block that matches the
     # engine default changes nothing at all.
@@ -158,42 +155,13 @@ _EV_PRIORS_27B = {
     "min_depth": 1,
 }
 
-_COPY_LANE_ENV = (
-    ("block_k", "MTPLX_CONTEXT_COPY_K"),
-    ("probation_k", "MTPLX_CONTEXT_COPY_PROBATION_K"),
-    ("ngram_min", "MTPLX_CONTEXT_COPY_NGMIN"),
-    ("ngram_max", "MTPLX_CONTEXT_COPY_NGMAX"),
-)
-_COPY_LANE_27B = {
-    # context_copy.py defaults: block K 24 (probation 8), n-gram key 6 to 10.
-    # The EMA engage / suspend pair 0.5 / 0.35 is a literal in generation.py
-    # (three sites near lines 10420, 10766, 11040), not an env: recorded here
-    # so its owner is visible, changed there.
-    "block_k": 24,
-    "probation_k": 8,
-    "ngram_min": 6,
-    "ngram_max": 10,
-    "ema_engage": 0.5,
-    "ema_suspend": 0.35,
-}
-
-# Flash-Next's OWN copies: edit these two for Flash-Next. The 27B block and
-# the engine defaults keep reading the 27B dictionaries above.
+# Flash-Next's OWN copy: edit this one for Flash-Next. The 27B block keeps
+# reading the 27B dictionary above.
 _EV_PRIORS_FLASH_NEXT = dict(_EV_PRIORS_27B)
-_COPY_LANE_FLASH_NEXT = dict(_COPY_LANE_27B)
 _EV_PRIORS_QWEN4 = dict(_EV_PRIORS_27B)
-_COPY_LANE_QWEN4 = dict(_COPY_LANE_27B)
 
 # Qwen4 MoE (Qwen4-35B-A3B & Qwen4 MoE trunks): tuned for fast ~3B-active MoE
-# verify economics and keeping every copy-lane verify window (M = 1 + block_k:
-# 9 and 13 rows) strictly inside hc_verify_read_q8 (M <= 15), moe_grouped_verify
-# (2 <= M <= 16, pre-installed row set includes 9 and 13), and v3_gqa_paged_attend
-# (1 <= M <= 16).
-FAST_LANE_COPY_BLOCK_K = 12
-FAST_COPY_LANE_QWEN4_MOE: dict[str, Any] = {
-    **_COPY_LANE_27B,
-    "block_k": FAST_LANE_COPY_BLOCK_K,
-}
+# verify economics.
 _EV_PRIORS_QWEN4_MOE: dict[str, Any] = {
     "accept_priors": (0.90, 0.65, 0.38),
     "baseline_tok_s": 120.0,
@@ -210,7 +178,6 @@ _EV_PRIORS_QWEN4_MOE: dict[str, Any] = {
     "base_depth": 3,
     "min_depth": 1,
 }
-_COPY_LANE_QWEN4_MOE = dict(FAST_COPY_LANE_QWEN4_MOE)
 
 #: Ultra-long context threshold (128K tokens) where QSA models auto-window
 #: committed MTP head prefill history to ``QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS``.
@@ -222,14 +189,11 @@ QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS: int = 8_192
 #: Qwen4 MoE (``qwen4_moe``, incl. Qwen4-35B-A3B). Consumed by
 #: :func:`fast_lane_env_stamp` so both families share every proven fast lane
 #: (4,096 wide prefill + 4,096 QSA sparse crossover on tensor-unit GPUs,
-#: block_k=12 copy windows staying inside M<=15/16 kernels, coalesced
-#: ``moe_grouped_verify``, and compiled fixed-M4 copy windows).
+#: coalesced ``moe_grouped_verify``, and compiled fixed-M4 copy windows).
 QWEN4_FAST_LANE_POLICIES: dict[str, dict[str, Any]] = {
     "qwen4_exp": {
         "prefill_wide_chunk_tokens": 4096,
         "qsa_prefill_wide_min_context": 4096,
-        "copy_block_k": FAST_LANE_COPY_BLOCK_K,
-        "copy_max_verify_rows": 1 + FAST_LANE_COPY_BLOCK_K,
         "moe_coalesced": True,
         "moe_coalesced_down": "auto",
         "fixed_m4_copy_windows": True,
@@ -242,8 +206,6 @@ QWEN4_FAST_LANE_POLICIES: dict[str, dict[str, Any]] = {
     "qwen4_moe": {
         "prefill_wide_chunk_tokens": 4096,
         "qsa_prefill_wide_min_context": 4096,
-        "copy_block_k": FAST_LANE_COPY_BLOCK_K,
-        "copy_max_verify_rows": 1 + FAST_LANE_COPY_BLOCK_K,
         "moe_coalesced": True,
         "moe_coalesced_down": "auto",
         "fixed_m4_copy_windows": True,
@@ -256,8 +218,6 @@ QWEN4_FAST_LANE_POLICIES: dict[str, dict[str, Any]] = {
     "qwen4": {
         "prefill_wide_chunk_tokens": 4096,
         "qsa_prefill_wide_min_context": 4096,
-        "copy_block_k": FAST_LANE_COPY_BLOCK_K,
-        "copy_max_verify_rows": 1 + FAST_LANE_COPY_BLOCK_K,
         "moe_coalesced": False,
         "moe_coalesced_down": "auto",
         "fixed_m4_copy_windows": True,
@@ -403,14 +363,6 @@ QWEN4_EXP_SETTINGS: dict[str, ModelTunedSetting] = _block(
         ),
     ),
     ModelTunedSetting(
-        key="copy_lane",
-        value=_COPY_LANE_FLASH_NEXT,
-        source=INHERITED,
-        receipt="6-gram key, block 8 to 24, EMA 0.5 / 0.35: tuned on the 27B on 2026-08-25 and 08-28. Cell P3.7(b)",
-        env_by_field=_COPY_LANE_ENV,
-        engine_default=_COPY_LANE_27B,
-    ),
-    ModelTunedSetting(
         key="first_verify_reserve_tokens",
         value=1024,
         source=FAMILY_OWN,
@@ -522,14 +474,6 @@ QWEN3_8_SETTINGS: dict[str, ModelTunedSetting] = _block(
         receipt="M5 Max, 27B Speed-V2, 13 to 18K, recalibrated 2026-08-07 (openai.py --adaptive-ev-*)",
     ),
     ModelTunedSetting(
-        key="copy_lane",
-        value=_COPY_LANE_27B,
-        source=MEASURED,
-        receipt="2026-08-25 and 2026-08-28 copy-lane receipts (context_copy.py)",
-        env_by_field=_COPY_LANE_ENV,
-        engine_default=_COPY_LANE_27B,
-    ),
-    ModelTunedSetting(
         key="first_verify_reserve_tokens",
         value=512,
         source=MEASURED,
@@ -550,7 +494,6 @@ def _qwen4_released_block(
     *,
     label: str,
     ev_priors: dict[str, Any],
-    copy_lane: dict[str, Any],
     kv_receipt: str,
     prewarm_receipt: str,
 ) -> dict[str, ModelTunedSetting]:
@@ -649,14 +592,6 @@ def _qwen4_released_block(
             receipt=f"{label}: starts from conservative EV priors until release MTP acceptance is measured",
         ),
         ModelTunedSetting(
-            key="copy_lane",
-            value=copy_lane,
-            source=INHERITED,
-            receipt=f"{label}: inherits conservative 6-gram context-copy lane parameters pending calibration",
-            env_by_field=_COPY_LANE_ENV,
-            engine_default=_COPY_LANE_27B,
-        ),
-        ModelTunedSetting(
             key="first_verify_reserve_tokens",
             value=1024,
             source=INHERITED,
@@ -679,7 +614,6 @@ def _qwen4_released_block(
 QWEN4_SETTINGS: dict[str, ModelTunedSetting] = _qwen4_released_block(
     label="Qwen4 Dense (qwen4)",
     ev_priors=_EV_PRIORS_QWEN4,
-    copy_lane=_COPY_LANE_QWEN4,
     kv_receipt="derived from qwen4 config.json (defaults: 10 indexed-attention layers x K+V x 2 KV heads x 256 x bf16)",
     prewarm_receipt="derived from qwen4 config.json (defaults: 2 KV heads, 16 query heads, head dim 256)",
 )
@@ -688,7 +622,6 @@ QWEN4_MOE_SETTINGS: dict[str, ModelTunedSetting] = _block(
     *_qwen4_released_block(
         label="Qwen4 MoE (qwen4_moe)",
         ev_priors=_EV_PRIORS_QWEN4_MOE,
-        copy_lane=_COPY_LANE_QWEN4_MOE,
         kv_receipt="derived from qwen4_moe config.json (defaults: 10 indexed-attention layers x K+V x 2 KV heads x 256 x bf16)",
         prewarm_receipt="derived from qwen4_moe config.json (defaults: 2 KV heads, 16 query heads, head dim 256)",
     ).values(),
@@ -727,19 +660,6 @@ QWEN4_MOE_SETTINGS: dict[str, ModelTunedSetting] = _block(
             "(120 tok/s baseline, 1.1 ms draft, 0.7 ms extra verify, base depth 3)"
         ),
     ),
-    ModelTunedSetting(
-        key="copy_lane",
-        value=_COPY_LANE_QWEN4_MOE,
-        source=MEASURED,
-        receipt=(
-            "Qwen4 MoE (qwen4_moe / Qwen4-35B-A3B, 2026-12-03): block_k=12 caps "
-            "copy verify windows to M in {9, 13} so every copy round stays strictly "
-            "inside hc_verify_read_q8 (M<=15), moe_grouped_verify (M<=16, "
-            "pre-compiled widths include 9 and 13), and v3_gqa_paged_attend (M<=16)"
-        ),
-        env_by_field=_COPY_LANE_ENV,
-        engine_default=_COPY_LANE_27B,
-    ),
 )
 
 
@@ -755,7 +675,6 @@ _EV_PRIORS_NEMOCHONK: dict[str, Any] = {
     "base_depth": 3,
     "min_depth": 1,
 }
-_COPY_LANE_NEMOCHONK = dict(_COPY_LANE_27B)
 
 # --- Mistral 5 Nano (nemochonk) ---------------------------------------------
 #
@@ -853,14 +772,6 @@ NEMOCHONK_SETTINGS: dict[str, ModelTunedSetting] = _block(
         ),
     ),
     ModelTunedSetting(
-        key="copy_lane",
-        value=_COPY_LANE_NEMOCHONK,
-        source=INHERITED,
-        receipt="Mistral 5 Nano (nemochonk): inherits conservative 6-gram context-copy lane parameters pending calibration",
-        env_by_field=_COPY_LANE_ENV,
-        engine_default=_COPY_LANE_27B,
-    ),
-    ModelTunedSetting(
         key="first_verify_reserve_tokens",
         value=1024,
         source=INHERITED,
@@ -934,13 +845,6 @@ def family_env_stamp(
     for setting in block.values():
         if setting.requires and setting.requires not in have:
             continue
-        if setting.env_by_field and isinstance(setting.value, dict):
-            defaults = setting.engine_default if isinstance(setting.engine_default, dict) else {}
-            for field_name, env_key in setting.env_by_field:
-                field_value = setting.value.get(field_name)
-                if field_value is not None and field_value != defaults.get(field_name):
-                    stamp[env_key] = str(field_value)
-            continue
         if not setting.env:
             continue
         value = resolved_value(family, setting.key)
@@ -969,7 +873,6 @@ def fast_lane_env_stamp(
     *,
     capabilities: Iterable[str] = (),
     enable_coalesced_moe: bool = True,
-    cap_copy_window: bool = True,
     enable_compiled_copy_windows: bool = True,
     attention_quant: str | None = None,
 ) -> dict[str, str]:
@@ -980,8 +883,6 @@ def fast_lane_env_stamp(
     (Qwen4-35B-A3B), and ``qwen4``:
     - ``MTPLX_QWEN4_PREFILL_WIDE_CHUNK=4096`` and ``MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT=4096``
       plus ``MTPLX_HC_PREFILL_NAX=1`` and ``MTPLX_QSA_NAX_HALF2=1`` on tensor-unit GPUs;
-    - ``MTPLX_CONTEXT_COPY_K=12`` so copy verify windows ``M = 1 + k`` stay in
-      ``{9, 13} <= 15`` (inside ``moe_grouped_verify`` and ``v3_gqa_paged_attend``);
     - ``MTPLX_QWEN4_MOE_COALESCED=1`` (``moe_grouped_verify`` on MoE trunks);
     - ``MTPLX_FIXED_M4_COPY_WINDOWS=1`` (compiled copy windows on the fixed-M4 bank);
     - ``MTPLX_QWEN4_QPRODUCT=1`` and ``MTPLX_ROW_STABLE_QPRODUCT=1`` (Class-A
@@ -1010,8 +911,6 @@ def fast_lane_env_stamp(
     if policy is None:
         return stamp
     have = frozenset(str(item) for item in capabilities)
-    if cap_copy_window:
-        stamp["MTPLX_CONTEXT_COPY_K"] = str(int(policy["copy_block_k"]))
     if enable_coalesced_moe and policy.get("moe_coalesced"):
         stamp["MTPLX_QWEN4_MOE_COALESCED"] = "1"
         down_mode = str(policy.get("moe_coalesced_down") or "auto")

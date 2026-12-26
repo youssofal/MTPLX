@@ -878,7 +878,7 @@ def test_exact_class_b_distribution_preservation_with_dynamic_depth():
 
 # ---------------------------------------------------------------------------
 # 9. Additional edge cases: decaying depth profile, KV-bucket shift, LRU/TTL,
-#    validation, and LookupChainSlot integration
+#    and validation
 # ---------------------------------------------------------------------------
 
 
@@ -981,54 +981,6 @@ def test_seed_cache_min_rounds_guard_lru_eviction_and_blending():
     assert cache.get("mA", "greedy") is None
     assert cache.get("mB", "greedy") is not None
     assert cache.get("mC", "greedy") is not None
-
-
-def test_lookup_escalation_gate_drives_real_lookup_chain_slot():
-    """Verify LookupEscalationGate integrates cleanly with mtplx.draft_lookup_chain.LookupChainSlot."""
-    from mtplx.draft_lookup_chain import LookupChainSlot
-
-    # Build a realistic 120-token prompt containing a verbatim code block
-    verbatim_code = list(range(500, 620))
-    slot = LookupChainSlot(slot_id=0, max_draft_len=16, allow_self_copy=True)
-    slot.seed_prompt(verbatim_code)
-
-    gate = LookupEscalationGate(base_block_k=7, escalated_block_k=14, max_verify_rows=15)
-    # Warm up MTP throughput baseline (~0.30 tok/ms)
-    for _ in range(3):
-        gate.observe_mtp(accepted_depths=2, round_ms=10.0)
-
-    # Emit initial 4-gram anchor matching start of verbatim_code
-    slot.append_committed(verbatim_code[:4])
-    offset = 4
-    proposed_lengths: list[int] = []
-
-    for _ in range(5):
-        cap = gate.plan_block_k(remaining_tokens=200)
-        prop = slot.propose(max_draft_len=cap)
-        assert prop is not None
-        assert len(prop.tokens) == cap
-        assert len(prop.tokens) + 1 <= HC_VERIFY_READ_MAX_ROWS
-        proposed_lengths.append(len(prop.tokens))
-        # Verbatim target matches every proposed token!
-        expected_slice = tuple(verbatim_code[offset : offset + len(prop.tokens)])
-        assert prop.tokens == expected_slice
-        slot.append_committed(prop.tokens)
-        offset += len(prop.tokens)
-        gate.observe_lookup(drafted=len(prop.tokens), accepted=len(prop.tokens), round_ms=11.0)
-
-    # First two rounds at block_k=7 (M=8), then escalated to block_k=14 (M=15)!
-    assert proposed_lengths == [7, 7, 14, 14, 14]
-    assert gate.is_escalated is True
-    assert gate.current_verify_rows == 15
-
-    # Now model emits novel tokens outside prompt -> 4-gram misses -> instant backoff to 7!
-    slot.append_committed([9001, 9002, 9003, 9004])
-    prop_miss = slot.propose(max_draft_len=gate.plan_block_k())
-    assert prop_miss is None
-    gate.observe_probe_miss()
-    assert gate.current_block_k == 7
-    assert gate.current_verify_rows == 8
-    assert gate.is_escalated is False
 
 
 def test_validation_guards():

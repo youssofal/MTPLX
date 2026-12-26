@@ -61,7 +61,6 @@ def test_flash_next_inherited_values_say_so_and_name_their_cell():
         "decode_clear_every",
         "decode_clear_context_threshold",
         "depth_policy_priors",
-        "copy_lane",
     }
     for key in inherited:
         assert "Cell" in block[key].receipt or "P2.2" in block[key].receipt, key
@@ -168,17 +167,6 @@ def test_one_number_edit_moves_the_chunk_and_its_compiled_width_together(monkeyp
     }
     # The 27B block did not move.
     assert fs.family_env_stamp("qwen3_8") == {}
-
-
-def test_copy_lane_fields_stamp_one_by_one(monkeypatch):
-    from dataclasses import replace
-
-    block = dict(fs.QWEN4_EXP_SETTINGS)
-    lane = dict(block["copy_lane"].value)
-    lane["block_k"] = 16
-    block["copy_lane"] = replace(block["copy_lane"], value=lane)
-    monkeypatch.setitem(fs.FAMILY_SETTINGS, "qwen4_exp", block)
-    assert fs.family_env_stamp("qwen4_exp") == {"MTPLX_CONTEXT_COPY_K": "16"}
 
 
 def test_geometry_is_derived_never_typed():
@@ -403,7 +391,5 @@ def test_flash_next_owns_its_own_copies_of_the_inherited_tables():
     # default the stamp compares against).
     flash = fs.family_settings("qwen4_exp")
     dense = fs.family_settings("qwen3_8")
-    for key in ("depth_policy_priors", "copy_lane"):
-        assert flash[key].value == dense[key].value
-        assert flash[key].value is not dense[key].value
-    assert flash["copy_lane"].engine_default is dense["copy_lane"].value
+    assert flash["depth_policy_priors"].value == dense["depth_policy_priors"].value
+    assert flash["depth_policy_priors"].value is not dense["depth_policy_priors"].value

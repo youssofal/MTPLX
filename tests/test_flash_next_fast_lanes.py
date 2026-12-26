@@ -6,10 +6,9 @@ Covers:
 2. Zero accidental fences across legacy FENCES, MOE_GROUPED_VERIFY, and V3
    ``v3_plan`` on M1-M4 (SIMD), M5 Max (NAX), and M5 Ultra (dual-die NAX).
 3. ``family_settings`` tuning for ``qwen4_moe`` & ``fast_lane_env_stamp`` for
-   both Flash-Next (``qwen4_exp``) and Qwen4-35B-A3B (``qwen4_moe``), proving
-   ``copy_lane`` ``block_k=12`` keeps every verify window strictly inside
-   ``hc_verify_read_q8`` (M<=15), ``moe_grouped_verify`` (M<=16), and
-   ``v3_gqa_paged_attend`` (M<=16).
+   both Flash-Next (``qwen4_exp``) and Qwen4-35B-A3B (``qwen4_moe``); copied
+   rounds stay inside ``hc_verify_read_q8`` (M<=15), ``moe_grouped_verify``
+   (M<=16), and ``v3_gqa_paged_attend`` (M<=16).
 4. ``qwen4_m4_stage3`` compatibility, resolved down_mode ('grouped' on
    Flash-Next I=640 vs 'hybrid' on Qwen4-35B-A3B I=512), and ``moe_grouped_verify``
    dispatch across all four stage3 wrapper classes (M=2..16; M=1 falls through).
@@ -29,7 +28,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
-from mtplx import context_copy
+from mtplx import copied_rounds
 from mtplx import memory_plan as mp
 from mtplx import qwen4_m4_stage3 as stage3
 from mtplx import system_memory as sm
@@ -183,8 +182,6 @@ def test_zero_accidental_fences_on_flash_next_and_qwen4_35b(label: str, cfg: dic
 
     geom = Geometry.from_config(cfg)
     assert fences.MOE_GROUPED_VERIFY.why_not(geom) == ""
-    assert fences.fast_copy_window_max_block_k(cfg) == 14
-    assert fences.recommended_fast_copy_block_k(cfg) == 12
 
     # Zero declines across M1-M4 (SIMD), M5 Max (NAX), and M5 Ultra (dual-die NAX),
     # for every verify width inside M in {1, 2, 4, 8, 9, 13, 15, 16}.
@@ -255,7 +252,7 @@ def test_inkling_config_v3_plan_admits_loop_and_vision() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_qwen4_moe_settings_tuned_for_wide_prefill_and_fast_copy_windows() -> None:
+def test_qwen4_moe_settings_are_tuned_for_wide_prefill_and_copied_rounds_stay_on_the_fast_kernels() -> None:
     block = fs.family_settings("qwen4_moe")
     assert block is not None
 
@@ -267,22 +264,18 @@ def test_qwen4_moe_settings_tuned_for_wide_prefill_and_fast_copy_windows() -> No
     assert block["qsa_prefill_wide_min_context"].source == fs.MEASURED
     assert block["qsa_prefill_wide_min_context"].requires == fs.TENSOR_UNIT_GPU
 
-    # Copy lane block_k=12 keeps all verify widths inside hc_verify_read_q8 (M<=15)
-    # and moe_grouped_verify (M<=16, pre-compiled rows include 9 and 13).
-    copy_lane = block["copy_lane"].value
-    assert copy_lane["block_k"] == 12
-    assert copy_lane["probation_k"] == 8
-    widths = context_copy.ladder_widths((copy_lane["block_k"], copy_lane["probation_k"]))
-    assert widths == frozenset({9, 13})
+    # Copied rounds stay inside hc_verify_read_q8 (M<=15) and moe_grouped_verify (M<=16,
+    # pre-compiled rows include 9 and 13).
+    widths = set(copied_rounds.ladder("flash")) - {4}
+    assert widths == {9, 13}
     assert max(widths) <= fences.HC_VERIFY_READ_MAX_ROWS
     assert widths.issubset(set(stage3.MOE_GROUPED_VERIFY_ROWS))
 
-    # Non-NAX stamp carries copy block_k=12 only (never stamps M5 wide prefill).
-    assert fs.family_env_stamp("qwen4_moe") == {"MTPLX_CONTEXT_COPY_K": "12"}
+    # Without tensor units nothing is stamped (never the M5's wide prefill).
+    assert fs.family_env_stamp("qwen4_moe") == {}
     assert fs.family_env_stamp("qwen4_moe", capabilities=(fs.TENSOR_UNIT_GPU,)) == {
         "MTPLX_QWEN4_PREFILL_WIDE_CHUNK": "4096",
         "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT": "4096",
-        "MTPLX_CONTEXT_COPY_K": "12",
     }
 
     # MoE EV priors are distinct from dense 27B priors.
@@ -297,8 +290,6 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
     assert policy is not None
     assert policy["prefill_wide_chunk_tokens"] == 4096
     assert policy["qsa_prefill_wide_min_context"] == 4096
-    assert policy["copy_block_k"] == 12
-    assert policy["copy_max_verify_rows"] == 13 <= fences.HC_VERIFY_READ_MAX_ROWS
     assert policy["moe_coalesced"] is True
     assert policy["verify_strategy"] == "batched"
 
@@ -306,7 +297,6 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
     assert nax_stamp == {
         "MTPLX_QWEN4_PREFILL_WIDE_CHUNK": "4096",
         "MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT": "4096",
-        "MTPLX_CONTEXT_COPY_K": "12",
         "MTPLX_QWEN4_MOE_COALESCED": "1",
         "MTPLX_FIXED_M4_COPY_WINDOWS": "1",
         "MTPLX_QWEN4_QPRODUCT": "1",
@@ -334,7 +324,6 @@ def test_fast_lane_env_stamp_unlocks_all_fast_lanes_for_flash_next_and_35b(famil
     assert "MTPLX_QSA_NAX_HALF2" not in portable_stamp
     assert "MTPLX_QWEN4_HC_VERIFY_Q4" not in portable_stamp
     assert "MTPLX_ADAPTIVE_EV_DEPTH" not in portable_stamp
-    assert portable_stamp["MTPLX_CONTEXT_COPY_K"] == "12"
     assert portable_stamp["MTPLX_QWEN4_MOE_COALESCED"] == "1"
     assert portable_stamp["MTPLX_FIXED_M4_COPY_WINDOWS"] == "1"
     assert "MTPLX_QWEN4_HC_VERIFY_Q8" not in portable_stamp

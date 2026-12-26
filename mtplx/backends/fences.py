@@ -182,15 +182,10 @@ EXPERT_LANE = Fence(
 #: - ``hc_verify_read_q8`` serves up to 15 verify rows (``M <= 15``);
 #: - ``moe_grouped_verify`` serves 2..16 verify rows (``2 <= M <= 16``);
 #: - ``v3_gqa_paged_attend`` serves 1..16 verify rows (``1 <= M <= 16``).
-#: Because a context-copy verify window forwards ``M = 1 + block_k`` rows,
-#: keeping ``block_k <= 14`` (and ladder rung ``block_k = 12`` -> ``M in {9, 13}``)
-#: guarantees every copy round stays strictly inside ALL three fast kernels.
+#: The rows of a copied round (``copied_rounds.ladder``) stay inside all three.
 HC_VERIFY_READ_MAX_ROWS = 15
 MOE_GROUPED_VERIFY_MIN_ROWS = 2
 MOE_GROUPED_VERIFY_MAX_ROWS = 16
-FAST_COPY_WINDOW_MAX_ROWS = min(HC_VERIFY_READ_MAX_ROWS, MOE_GROUPED_VERIFY_MAX_ROWS)
-FAST_COPY_WINDOW_MAX_BLOCK_K = FAST_COPY_WINDOW_MAX_ROWS - 1
-RECOMMENDED_FAST_COPY_BLOCK_K = 12
 
 
 def _moe_grouped_verify_limits(geometry: Geometry) -> str:
@@ -227,28 +222,6 @@ MOE_GROUPED_VERIFY = Fence(
     check=_moe_grouped_verify_limits,
 )
 
-
-def fast_copy_window_max_block_k(config_or_geometry: Mapping[str, Any] | Geometry | None) -> int:
-    """Largest ``block_k`` whose ``1 + block_k`` verify window stays inside all fast verify kernels."""
-
-    if config_or_geometry is None:
-        return FAST_COPY_WINDOW_MAX_BLOCK_K
-    geom = (
-        config_or_geometry
-        if isinstance(config_or_geometry, Geometry)
-        else Geometry.from_config(config_or_geometry)
-    )
-    max_rows = MOE_GROUPED_VERIFY_MAX_ROWS
-    if geom.streams >= 2:
-        max_rows = min(max_rows, HC_VERIFY_READ_MAX_ROWS)
-    return max(1, max_rows - 1)
-
-
-def recommended_fast_copy_block_k(config_or_geometry: Mapping[str, Any] | Geometry | None) -> int:
-    """Recommended copy-lane ``block_k`` (12 -> ladder widths {9, 13} <= 15) for Qwen4 / Flash-Next."""
-
-    cap = fast_copy_window_max_block_k(config_or_geometry)
-    return min(RECOMMENDED_FAST_COPY_BLOCK_K, cap)
 
 #: One-row and prefill reads of the hyper-connection streams.  The read at
 #: verify widths (``mtplx.kernels.hc_verify_read``) takes its sizes from the
@@ -1440,8 +1413,6 @@ __all__ = [
     "DENSE_VERIFY_SHAPES",
     "DRAFT_VOCABULARY",
     "EXPERT_LANE",
-    "FAST_COPY_WINDOW_MAX_BLOCK_K",
-    "FAST_COPY_WINDOW_MAX_ROWS",
     "FENCES",
     "FIXED_VERIFY",
     "Fence",
@@ -1459,7 +1430,6 @@ __all__ = [
     "MTL_GPU_FAMILY_APPLE9",
     "MTL_GPU_FAMILY_METAL4",
     "QWEN_MROPE_VISION_MODEL_TYPES",
-    "RECOMMENDED_FAST_COPY_BLOCK_K",
     "RECURRENT_KERNELS",
     "RECURRENT_OUTPUT_KERNEL",
     "ROUNDED_BANK",
@@ -1476,9 +1446,7 @@ __all__ = [
     "classify_apple_chip_tier",
     "count_decline",
     "declines",
-    "fast_copy_window_max_block_k",
     "plan",
-    "recommended_fast_copy_block_k",
     "reset_declines",
     "survey",
     "v3_dense_mlp_admitted",

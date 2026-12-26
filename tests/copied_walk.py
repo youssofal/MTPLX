@@ -63,9 +63,9 @@ def once(patch, words):
     patch.setattr(copied_rounds, "CopiedRounds", Once)
 
 
-def offer(patch, words, *, every=1):
+def offer(patch, words, *, every=1, times=None):
     """Every so many rounds the answer is offered ``words(n)``, a copy of n words that fills the widest round there is
-    room for. Returns the rooms the lane was asked for, as they come."""
+    room for; no more than ``times`` of them. Returns the rooms the lane was asked for, as they come."""
 
     asked = []
 
@@ -73,7 +73,8 @@ def offer(patch, words, *, every=1):
         def next(self, tokens, room, checks):
             super().next(tokens, room, checks)
             asked.append(room)
-            self._rows = max((rows for rows in self.widths if rows <= room), default=0) if len(asked) % every == 0 else 0
+            now = len(asked) % every == 0 and (times is None or len(asked) <= times * every)
+            self._rows = max((rows for rows in self.widths if rows <= room), default=0) if now else 0
             self._draft = words(self._rows - 1) if self._rows else ()
             return self._draft
 
