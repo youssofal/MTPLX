@@ -979,6 +979,18 @@ def _main_session(session_id: str) -> str:
     return session_id.partition(AGENT_SESSION)[0]
 
 
+# How long an agent has to be silent, while its main chat goes on, before its chat may leave memory. In the founder's
+# evening of 25 December none of 106 pauses between two turns of an agent was longer than 10 s.
+FINISHED_AGENT_S = 120.0
+
+
+def _is_finished_agent(session_id: str, used: Mapping[str, float]) -> bool:
+    """Whether ``session_id`` is an agent's chat and its main chat went on after the agent's last word."""
+
+    main = _main_session(session_id)
+    return main != session_id and used.get(main, 0.0) > used[session_id] + REST_S
+
+
 def _clear_mlx_cache_after_lease_eviction(released_bytes: int) -> bool:
     """Return freed Metal buffers to macOS after evicting >= 256 MiB of live-ref leases for memory.
 
@@ -10699,11 +10711,7 @@ class SessionBank:
 
         entries, active = list(self._entries.values()), self._active_session_ids()
         refcounts = _pinned_boundary_refcounts(entries)
-        since = time.time() - time.monotonic()
-        used = {sid: since + at for sid, at in list(self._session_last_active.items())}
-        for entry in entries:
-            if sid := entry.session_id:
-                used[sid] = max(used.get(sid, 0.0), entry.last_access_s)
+        used = self._last_used(entries)
         agents: dict[str, float] = {}
         for sid, at in used.items():
             if (main := _main_session(sid)) != sid:
@@ -10712,10 +10720,9 @@ class SessionBank:
         def order(entry: SessionBankEntry) -> tuple[Any, ...]:
             sid = entry.session_id or ""
             main = _main_session(sid)
-            finished = main != sid and used.get(main, 0.0) > used[sid] + REST_S
             return (
                 *_entry_pinned_priority(entry, refcounts),
-                0 if self._has_a_newer_state(entry) else 1 if finished else 2,
+                0 if self._has_a_newer_state(entry) else 1 if _is_finished_agent(sid, used) else 2,
                 sid in active and not _is_anon_session_id(sid),
                 max(entry.last_access_s, agents.get(sid, 0.0)),
                 main == sid,
@@ -10724,6 +10731,41 @@ class SessionBank:
             )
 
         return order
+
+    def _last_used(self, entries: Iterable[SessionBankEntry]) -> dict[str, float]:
+        """When each chat was used last."""
+
+        since = time.time() - time.monotonic()
+        used = {sid: since + at for sid, at in list(self._session_last_active.items())}
+        for entry in entries:
+            if sid := entry.session_id:
+                used[sid] = max(used.get(sid, 0.0), entry.last_access_s)
+        return used
+
+    def let_finished_agents_go(self) -> int:
+        """The chats of agents that are done leave memory once the SSD has them. Each takes 1 to 4 GB on the 35B, and a
+        client starts agent after agent: until 3.2 they stayed until the store was full or the Mac short of memory. An
+        agent that is called again after all comes back from the SSD, in about a second at 60,000 tokens. The last chat
+        that holds what every new agent begins with stays. Returns how many states went."""
+
+        now, gone = time.time(), 0
+        used = self._last_used(list(self._entries.values()))
+        for sid in [sid for sid, at in used.items() if now - at >= FINISHED_AGENT_S and _is_finished_agent(sid, used)]:
+            entries, held = list(self._entries.values()), self.protected_donor_keys()
+            refcounts = _pinned_boundary_refcounts(entries)
+            chat = [entry for entry in entries if entry.session_id == sid]
+            if any(
+                entry.token_ids in held
+                or self._persistence_active_for(entry)
+                or any(_entry_pinned_priority(entry, refcounts))
+                or not (self._has_a_newer_state(entry) or self.entry_is_durable(entry))
+                for entry in chat
+            ):
+                continue
+            for entry in chat:
+                self._evict_entry(entry, reason="agent_finished", cancel_queued_persistence=True)
+            gone += len(chat)
+        return gone
 
     def _has_a_newer_state(self, entry: SessionBankEntry) -> bool:
         """Whether the chat went on from ``entry``: a later state of it holds nine tenths of these tokens."""

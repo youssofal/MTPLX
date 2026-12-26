@@ -33945,6 +33945,9 @@ async def _memory_pressure_loop(
                     touch = getattr(bank, "touch_sessions", None)
                     if in_flight is not None and callable(touch):
                         touch(in_flight.session_ids())
+                    # What finished agents held goes to those who still write; when nobody does, back to the Mac.
+                    if callable(finished := getattr(bank, "let_finished_agents_go", None)) and finished():
+                        _maybe_trim_mlx_cache_at_settled_transition(state, reason="agents_finished")
                     ceiling = int(bank.effective_max_bytes())
                     if int(bank.total_nbytes) > ceiling + 256 * 1024**2:
                         # protect_active: the ceiling reads the working set
