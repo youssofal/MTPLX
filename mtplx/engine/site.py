@@ -1252,6 +1252,15 @@ def _input_writes(ir: ProgramIR) -> list:
     return rows
 
 
+def _other_input_writes(first: ProgramIR, second: ProgramIR) -> str | None:
+    """The first launch of two aligned recordings that writes into other declared inputs, or None."""
+
+    for position, (step, one, two) in enumerate(zip(first.steps, _input_writes(first), _input_writes(second))):
+        if one != two:
+            return f"launch {position} ({step.kernel_name}): writes into inputs (slot, input, offset) {one} against {two}"
+    return None
+
+
 def _same_observable_input_writes(first: ProgramIR, second: ProgramIR) -> bool:
     """True when aligned recordings perform identical observable declared-input writes.
 
@@ -3739,6 +3748,11 @@ class ReplaySite:
                 what = f"have one length ({was} launches) and a copy in another place ({moved}){why_suffix}"
                 spent = f"{was} launches each, a copy in another place ({moved}){why_suffix}"
                 difference = None
+            elif "barrier differs" in difference:
+                # A moved barrier alone was settled above, so it is not the reason. Name what is.
+                difference = compare_structure(
+                    first, ir, same_bytes=self._settle_copies, _ignore_barriers=True
+                ) or _other_input_writes(first, ir) or difference
         else:
             # Which kernels make the difference: a whole-bank copy reads as
             # one copy kernel per bank, anything else is another question.

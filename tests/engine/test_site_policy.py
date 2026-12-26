@@ -2066,3 +2066,31 @@ def test_burst_only_runs_after_bitcheck_and_counts_every_dispatch():
     assert taken == [1]
     assert report["native"] == 3 and report["calls"] == 7
     assert site.counters["launches"] == 9 and site.counters["command_buffers"] == 3
+
+
+def test_a_refusal_names_what_differs_behind_a_moved_barrier():
+    """Two steps of the finished 3.2 app were refused with "barrier differs", and a moved barrier alone never refuses
+    one: what differed behind it stood nowhere."""
+    from mtplx.engine.ir import ArrayIR, BufferIR, ProgramIR, StepIR
+    from mtplx.engine.site import _Entry
+
+    def recording(*, barrier: bool, into: int = 2, reads: int = 0) -> ProgramIR:
+        run = ("threads", (4, 1, 1), (4, 1, 1))
+        return ProgramIR(
+            name="behind_a_barrier",
+            buffers=[BufferIR(0, "input", 16, index=0), BufferIR(1, "input", 16, index=1, clobbered=into == 1),
+                     BufferIR(2, "temp", 16), BufferIR(3, "output", 16, index=0)],
+            steps=[
+                StepIR(0, "k0", [(0, 0, 0, "r"), (1, 3, 0, "w")], [], run),
+                StepIR(1, "k1", [(0, 3, 0, "r"), (1, into, 4, "w")], [], run, barrier_before=barrier),
+                StepIR(2, "k2", [(0, reads, 0, "r"), (1, 3, 0, "w")], [], run, barrier_before=True),
+            ],
+            inputs=[ArrayIR(buffer=n, offset=0, shape=(4,), dtype="float32") for n in (0, 1)],
+            outputs=[ArrayIR(buffer=3, offset=0, shape=(4,), dtype="float32")],
+        )
+
+    for other, said in ((dict(reads=1), "launch 2 (k2): slot 0 reads"), (dict(into=1), "launch 1 (k1): writes into inputs")):
+        site, entry = _site(FakeEngine(_fn), settle_copies=True), _Entry("abc123")
+        entry.state, entry.ir = "candidate", recording(barrier=False)
+        assert site._one_program(entry, recording(barrier=True, **other)) == "refused"
+        assert said in site.last_refusal["detail"] and "barrier" not in site.last_refusal["detail"]
