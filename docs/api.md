@@ -128,7 +128,7 @@ They work in this order: format, bias, repetition penalty, presence and frequenc
 
 - **Seeds** hold for a chat that writes alone. When several chats share rounds, another drafter works, and the same request can take other words that are just as likely.
 - **One answer per request:** `n` and `best_of` above 1 are refused with 400.
-- **Routes:** all of this holds on `/v1/chat/completions`, `/v1/completions` and `/v1/messages`. `/v1/responses` takes `temperature`, `top_p`, `top_k`, `seed` and the presence and frequency penalty, and refuses the others by name.
+- **Routes:** all of this holds on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses` (which names the format under `text`).
 - **Samplers MTPLX does not have** (typical-p, tail-free, top-a, Mirostat, DRY, XTC and the like) change nothing. The request log lists them under `client_sampler_fields_ignored`, because some clients send them with every request.
 - **Connected apps:** for the coding agents and chat apps that MTPLX sets up, the app's own settings count by default; see [Who controls connected-app settings](#who-controls-connected-app-settings).
 

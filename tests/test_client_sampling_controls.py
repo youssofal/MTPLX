@@ -101,6 +101,7 @@ PATHS = pytest.mark.parametrize("path,body", [
     ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
     ("/v1/completions", {"prompt": "hi", "max_tokens": 4}),
     ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
+    ("/v1/responses", {"input": "hi", "max_output_tokens": 4}),
 ])
 
 

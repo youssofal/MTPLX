@@ -29,6 +29,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
 
+from .request_policy import SAMPLER_FIELDS
+
 
 class ResponsesRequest(BaseModel):
     """The deliberately bounded Responses request surface supported by MTPLX."""
@@ -952,7 +954,9 @@ def response_fields(request: ResponsesRequest) -> dict[str, Any]:
 
 
 def translate_request(request: ResponsesRequest) -> ResponsesConversion:
-    extras = sorted((request.model_extra or {}).keys())
+    # Sampler settings that this API does not have work here as on the other routes.
+    sampler = {name: value for name, value in (request.model_extra or {}).items() if name in SAMPLER_FIELDS}
+    extras = sorted((request.model_extra or {}).keys() - sampler.keys())
     if extras:
         raise unsupported("unsupported field(s): " + ", ".join(extras))
     if request.background:
@@ -1083,6 +1087,7 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
             request.presence_penalty,
             request.frequency_penalty,
             reasoning_effort,
+            *sampler.values(),
         )
     ):
         metadata["allow_client_controls"] = True
@@ -1124,6 +1129,7 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
             else {}
         ),
         "suppress_stats_footer": True,
+        **sampler,
     }
     return ResponsesConversion(
         chat=chat,
