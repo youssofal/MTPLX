@@ -547,6 +547,10 @@ def prepare(bank, entries, rows):
         launch_cuts.declined(CUT, f"{rows} rows at 64K or above: only the {primary}-row verify is priced")
         return None
     model = getattr(runtime.model, "language_model", runtime.model)
+    from mtplx.attention_split import packed_verify_serves
+
+    if packed_verify_serves(model, cache, rows):
+        return None
     heads = int(getattr(getattr(model, "args", None), "num_attention_heads", 0))
     _, kv_heads, _, dim = cache.keys.shape
     # At 64K on the older FP16 path, even a declined first-use race cost

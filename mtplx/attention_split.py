@@ -1136,10 +1136,13 @@ def _install_split_attention_hook(attn: Any) -> bool:
             # epoch (and not mutated in-place) is equivalent to the kernel's
             # built-in semantics; any caller-supplied, windowed, stale-offset,
             # cross-cache, or mutated bool mask must fall back to stock SDPA.
+            # A compiled check of the dense lane reads the bank up to the end of its reduction class (16,383 rows of
+            # 16,384), and its mask ends there. A kernel with a reduction of its own stops at the last row written.
+            view = 0 if checked is not None else int(getattr(cache, "attention_rows", 0) or 0)
             should_use_gqa_packed = is_proven_tail_causal_mask(
                 mask,
                 q_len=q_len,
-                capacity=packed_capacity,
+                capacity=view or packed_capacity,
                 cache=cache,
                 expected_epoch=pre_update_mask_epoch,
                 expected_offset=pre_update_offset_obj,
@@ -1601,6 +1604,19 @@ def _full_attention_layers(model: Any):
         if _takes_shared_kv(attn):
             continue
         yield attn
+
+
+def packed_verify_serves(model: Any, cache: Any, rows: int) -> bool:
+    """Whether a check of ``rows`` rows over this bank takes the packed read, by the floors the load set."""
+    from .kernel_selfcheck import lane_disabled
+
+    attn = next(iter(_full_attention_layers(model)), None)
+    if rows not in range(2, 9) or not getattr(attn, "_mtplx_gqa_packed_sdpa_enabled", False) or lane_disabled("gqa_packed_sdpa"):
+        return False
+    capacity, floors = int(cache.keys.shape[2]), attn._mtplx_portable_thresholds
+    if floors is None:
+        return capacity >= attn._mtplx_gqa_packed_sdpa_threshold
+    return cache.attention_rows == capacity >= floors.get(rows, float("inf"))  # the library's bits: its own reduction
 
 
 def configure_split_full_attention(

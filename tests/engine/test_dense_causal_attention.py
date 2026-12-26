@@ -170,6 +170,88 @@ def test_the_dense_verify_bank_prices_once_and_uses_the_causal_read(tmp_path, mo
         assert bool(prices) is measures and all(launch_cuts.bits_equal(a, b) for a, b in zip(again, expected))
 
 
+def _dense_runtime(tmp_path, dtype=mx.bfloat16):
+    from mtplx.attention_split import configure_split_full_attention
+    from mtplx.mtp_patch import MTPContract
+    from mtplx.runtime import MTPLXRuntime
+    from tests.a3b_tiny_synth import tiny_model_with_draft_head
+    from tests.test_dense_mrope_generation import _Tokenizer
+
+    model = tiny_model_with_draft_head(tmp_path, dense=True)
+    model.set_dtype(dtype)
+    configure_split_full_attention(model, enabled=False)
+    return model, MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
+
+
+def _long_cache(model, rows, capacity, dtype=mx.bfloat16):
+    cache = model.make_cache()
+    mx.eval(model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=cache), [entry.state for entry in cache])
+    for entry in cache:
+        if hasattr(entry, "keys"):
+            shape = (*entry.keys.shape[:2], capacity, entry.keys.shape[-1])
+            entry.keys = mx.random.normal(shape, key=mx.random.key(73)).astype(dtype)
+            entry.values = mx.random.normal(shape, key=mx.random.key(74)).astype(dtype)
+            entry.offset = rows
+    return cache
+
+
+def test_the_packed_read_serves_a_long_check_with_the_library_bits_and_no_race_inside_the_answer(tmp_path, monkeypatch):
+    from mtplx import graphbank
+    from mtplx.attention_split import configure_split_full_attention
+
+    prices = []
+    monkeypatch.setattr(lane, "gpu_minima", lambda stock, candidate, operands: prices.append(operands[0].shape) or (200, 100))
+    ids = mx.array([[4, 5, 6, 7]], dtype=mx.int32)
+
+    def run(setting, floors):
+        model, rt = _dense_runtime(tmp_path)  # a runtime keeps its traces, so each read gets its own
+        if floors:
+            configure_split_full_attention(model, portable_thresholds=floors, count_verify=True, packed_verify=True)
+        monkeypatch.setenv(launch_cuts.ENV, setting)
+        bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=256)
+        logits, hidden, _ = bank.forward_ar_capture(ids, cache=_long_cache(model, 32881, 33024))
+        mx.eval(logits, hidden)
+        assert bank.stats["compiled_calls"] == 1 and bank.stats["fallback_calls"] == 0
+        return logits, hidden
+
+    expected = run("a,-dense_causal_attention", None)
+    engaged = lambda: launch_cuts.report()["packed_verify_attention"]["engaged"]
+    before = engaged()
+    actual = run("a,+dense_causal_attention", {4: 2048})
+    assert engaged() > before and prices == []
+    assert all(launch_cuts.bits_equal(a, b) for a, b in zip(actual, expected))
+
+
+def test_a_profile_own_read_serves_where_the_view_ends_before_the_bank(tmp_path, monkeypatch):
+    """A chat of 14,000 tokens has a bank of 16,384 rows and a view of 16,383, the last of its reduction class. The turbo
+    profile's read was refused there, and the slower library read took over between 12,000 and 16,383 tokens."""
+    from mtplx import attention_split, graphbank
+
+    ids = mx.array([[4, 5, 6, 7]], dtype=mx.int32)
+
+    def run(own_read):
+        monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA", own_read)
+        monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_THRESHOLD", "8192")
+        monkeypatch.setenv(launch_cuts.ENV, "a")
+        served = sum(attention_split.gqa_packed_route_engaged_counts.values())
+        model, rt = _dense_runtime(tmp_path)
+        bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=16384)
+        cache = _long_cache(model, 14000, 14080)
+        logits, hidden, _ = bank.forward_ar_capture(ids, cache=cache)
+        mx.eval(logits, hidden)
+        assert bank.stats["compiled_calls"] == 1 and bank.stats["fallback_calls"] == 0
+        banks = [entry for entry in cache if hasattr(entry, "keys")]
+        assert all((entry.keys.shape[2], entry.attention_rows, entry.size()) == (16384, 16383, 14004) for entry in banks)
+        return logits, hidden, sum(attention_split.gqa_packed_route_engaged_counts.values()) - served, len(banks)
+
+    *expected, none, _ = run("0")
+    *actual, served, layers = run("1")
+    assert none == 0 and served == layers
+    for want, got in zip(expected, actual):  # another way of adding, the same answer
+        want, got = want.astype(mx.float32), got.astype(mx.float32)
+        assert mx.linalg.norm(got - want).item() < 0.02 * mx.linalg.norm(want).item()
+
+
 def test_a_request_starting_in_the_long_older_fp16_cell_keeps_the_shipped_route(monkeypatch):
     from types import SimpleNamespace
 
