@@ -238,6 +238,23 @@ def test_no_answer_that_must_come_out_the_same_again_gets_wide_rounds(tiny, monk
 
 
 @gpu
+@pytest.mark.parametrize("rows", [16, 104])
+def test_what_the_app_shows_of_the_drafter_stays_the_drafters(tiny, monkeypatch, rows):
+    """It draws a bar for every place of a round and writes the drafter's sizes beside its name: a hundred copied words made
+    a hundred bars. Words a round counts every round."""
+    answers, write = [], loop.generate_block_draft
+    monkeypatch.setattr(loop, "generate_block_draft", lambda *args, **how: answers.append(write(*args, **how)) or answers[-1])
+    copies = Copies(tiny.rt.model, tiny.prompt, rows, [None, 5, None], rests=True)
+    tokens, answer = tiny.answer(copies, 2 * rows + 60), answers[-1]
+    assert sum(kept for _, kept in copies.kept) > rows
+    drafted, accepted = answer.extra["drafted_by_depth"], answer.extra["accepted_by_depth"]
+    assert len(drafted) == len(accepted) <= 7 and all(kept <= made for kept, made in zip(accepted, drafted)), (drafted, accepted)
+    assert max(answer.extra["verify_width_counts"]) <= 8 and len(answer.accepted_histogram) == 8
+    assert sum(answer.extra["verify_width_counts"].values()) == answer.rounds - len(copies.kept)
+    assert answer.tokens_per_round == pytest.approx((len(tokens) - 1) / answer.rounds, abs=7 / answer.rounds)  # the last round is cut
+
+
+@gpu
 def test_the_rows_a_wide_round_kept_reach_the_draft_head_as_if_read_one_by_one(tiny):
     """In pieces whose steps are compiled once, or word by word: the same memory of the chat."""
     taps, rings = mx.random.normal((130, 128), key=mx.random.key(1)), []

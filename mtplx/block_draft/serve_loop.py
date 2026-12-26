@@ -9036,6 +9036,7 @@ def generate_block_draft(
     rounds = 0
     accepted_counts: list[int] = []
     width_counts: dict[int, int] = {}
+    copied_counts: list[int] = []  # words kept by the rounds only copied words have
     tree_rounds = 0
     tree_lookup_hits = 0
     tree_lookup_accepted = 0
@@ -10451,7 +10452,11 @@ def generate_block_draft(
                         dt_prop = time.perf_counter() - t0
                         propose_s += dt_prop
 
-                        width_counts[checked] = width_counts.get(checked, 0) + 1
+                        # What the app shows of the drafter, a bar for every place of a round and its sizes, is the
+                        # drafter's: a round of a hundred copied words stands in the figures of copied text alone.
+                        only_copied = copied is not None and verify_width in wide_rounds
+                        if not only_copied:
+                            width_counts[checked] = width_counts.get(checked, 0) + 1
 
                         if adapter._has_ssd_ple and round_tree is None and adapter._can_compile_verify:
                             _start_ple = getattr(adapter, "start_ple_aux_async", None)
@@ -10596,7 +10601,7 @@ def generate_block_draft(
 
                         rounds += 1
                         acc_int = int(outcome.accepted)
-                        accepted_counts.append(acc_int)
+                        (copied_counts if only_copied else accepted_counts).append(acc_int)
                         if acc_int >= (checked - 1):
                             bonus_tokens += 1
                         else:
@@ -10907,7 +10912,7 @@ def generate_block_draft(
         else None
     )
 
-    avg_accept_len = round(float(accepted_drafts) / max(1, rounds), 4)
+    avg_accept_len = round(float(accepted_drafts) / max(1, rounds - len(copied_counts)), 4)
     propose_ms_rd = round(1000.0 * propose_s / max(1, rounds), 3)
     verify_ms_rd = round(1000.0 * verify_s / max(1, rounds), 3)
 
@@ -10938,7 +10943,7 @@ def generate_block_draft(
         rounds=rounds,
         accepted_drafts=accepted_drafts,
         accepted_per_round=avg_accept_len,
-        tokens_per_round=round(float(accepted_drafts + rounds) / max(1, rounds), 4)
+        tokens_per_round=round(float(accepted_drafts + sum(copied_counts) + rounds) / max(1, rounds), 4)
         if rounds
         else 0.0,
         accepted_histogram=histogram,
