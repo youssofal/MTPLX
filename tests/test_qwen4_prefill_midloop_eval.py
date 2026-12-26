@@ -130,12 +130,13 @@ def test_each_flush_names_the_stream_and_the_finished_layers_states(tiny, monkey
     # The PLE layer keeps four states (conv tail, delta state, PLE conv tail,
     # n-gram context); all four are named.
     assert max(len(arrays) for arrays in calls) == 5
-    # Two layers a flush: one flush (after layer 1), naming both layers.
+    # Two layers a flush: the first layer goes over at once, then one flush (after layer 1), naming both layers.
     calls.clear()
     cache = tiny.make_cache()
     _forward(tiny, _prompt(40), cache, layers=2, monkeypatch=monkeypatch)
-    assert len(calls) == 1
-    assert len(calls[0]) == 1 + len(_state_arrays(cache[0])) + len(_state_arrays(cache[1]))
+    assert len(calls) == 2
+    assert len(calls[0]) == 1 + len(_state_arrays(cache[0]))
+    assert len(calls[1]) == 1 + len(_state_arrays(cache[0])) + len(_state_arrays(cache[1]))
 
 
 def test_a_flush_names_the_in_forward_boundary_captures(tiny, monkeypatch):
@@ -183,6 +184,33 @@ def test_a_short_piece_starts_on_the_gpu_while_python_builds_the_rest(tiny, monk
     with attention_phase("prefill"):
         mx.eval(tiny(mx.array([_prompt(40)]), cache=tiny.make_cache()))
     assert calls == []
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_the_first_layer_after_a_pause_goes_over_at_once(tiny, monkeypatch, wide):
+    """Beside writers a piece stops between layers. Each stretch hands its first layer over alone, however wide the
+    piece is, and the finished stretch is still waited for, as before."""
+
+    from mtplx.batching.layer_slices import LayerCosts, LayerSlices, sliced_by
+
+    if wide:
+        monkeypatch.setattr(qwen4_exp, "_PREFILL_MIDLOOP_MIN_ROWS", 8)
+    log: list[str] = []
+    early, waited = mx.async_eval, mx.eval
+    monkeypatch.setattr(qwen4_exp.mx, "async_eval", lambda *arrays: (log.append("early"), early(*arrays))[1])
+    monkeypatch.setattr(qwen4_exp.mx, "eval", lambda *arrays: (log.append("wait"), waited(*arrays))[1])
+    ends = LayerSlices.ends_at
+    monkeypatch.setattr(LayerSlices, "ends_at", lambda self, index: index == 1 or (index == 3 and ends(self, index)))
+    cache = tiny.make_cache()
+    slices = LayerSlices(lambda: 0.0, LayerCosts(1e-6), turn=lambda seconds: log.append("writers"))
+    with attention_phase("prefill"), sliced_by(slices):
+        got = tiny(mx.array([_prompt(40)]), cache=cache)
+    assert log == ["early", "wait", "writers", "early"]
+    monkeypatch.undo()
+    monkeypatch.setenv(SWITCH, "0")
+    with attention_phase("prefill"):
+        want = tiny(mx.array([_prompt(40)]), cache=tiny.make_cache())
+    assert np.array_equal(np.array(got.astype(mx.float32)), np.array(want.astype(mx.float32)))
 
 
 @pytest.mark.parametrize("rows", [5, 17, 60])
