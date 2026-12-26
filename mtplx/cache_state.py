@@ -27,6 +27,30 @@ class CacheSnapshot:
     states: tuple[Any, ...]
     meta_states: tuple[Any, ...]
 
+    @property
+    def nbytes(self) -> int:
+        """Bytes its arrays hold. Keeping a chat weighs each of its checkpoints several times, so
+        the sum is remembered, unless a layer's rows are in a page pool and can still move."""
+
+        kept = self.__dict__.get("_nbytes")
+        if kept is None:
+            import mlx.core as mx
+
+            kept, fixed, todo = 0, True, [self.states, self.meta_states]
+            while todo:
+                item = todo.pop()
+                if isinstance(item, mx.array):
+                    kept += item.nbytes
+                elif isinstance(item, (list, tuple)):
+                    todo.extend(item)
+                elif isinstance(item, dict):
+                    todo.extend(item.values())
+                elif isinstance(size := getattr(item, "nbytes", None), int):
+                    kept, fixed = kept + size, False
+            if fixed:
+                self.__dict__["_nbytes"] = kept
+        return kept
+
 
 @dataclass(frozen=True)
 class _PagedGQARouteDecision:

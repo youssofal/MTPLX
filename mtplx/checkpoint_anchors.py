@@ -361,11 +361,10 @@ def next_prompt_leaves_at(tokens: Sequence[int] | None) -> int | None:
     markers = _TURN_MARKERS
     if markers is None or not tokens:
         return None
-    start_id = markers[0]
-    for position in range(len(tokens), 0, -1):
-        if tokens[position - 1] == start_id:
-            return position
-    return None
+    import numpy as np
+
+    opens = np.flatnonzero(token_numbers(tokens) == markers[0])
+    return int(opens[-1]) + 1 if len(opens) else None
 
 
 @dataclass(frozen=True)

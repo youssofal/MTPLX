@@ -1176,9 +1176,7 @@ def _clone_boundary_aux(aux):
 def _tree_nbytes(value: Any) -> int:
     if value is None:
         return 0
-    if isinstance(value, CacheSnapshot):
-        return _tree_nbytes(value.states) + _tree_nbytes(value.meta_states)
-    if isinstance(value, mx.array):
+    if isinstance(value, (mx.array, CacheSnapshot)):
         return int(value.nbytes)
     if isinstance(value, (list, tuple)):
         return sum(_tree_nbytes(item) for item in value)
@@ -1197,7 +1195,7 @@ def _is_saved_layer(state: Any) -> bool:
 
 
 def _snapshot_nbytes(snapshot: CacheSnapshot) -> int:
-    return _tree_nbytes(snapshot.states) + _tree_nbytes(snapshot.meta_states)
+    return snapshot.nbytes
 
 
 def _live_cache_nbytes(cache: list[Any] | None) -> int:
