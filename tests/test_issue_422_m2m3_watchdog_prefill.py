@@ -14,7 +14,6 @@ import mtplx.generation as gen
 import mtplx.models.qwen4_exp as qwen4_exp
 import mtplx.nax_detect as nax_detect
 from mtplx.attention_context import attention_phase
-from mtplx.batching.layer_slices import run_to_end
 from tests.test_prefill_inforward_boundary_capture import _prompt, _tiny_args
 
 
@@ -318,54 +317,53 @@ def test_qwen4_midloop_sync_on_m2_and_async_on_m5(monkeypatch):
         assert qwen4_exp._prefill_midloop_eval_layers(1024, kv_offset=0) == 4
 
 
-@pytest.mark.parametrize("together", [False, True], ids=["one chat", "read together"])
-@pytest.mark.parametrize("layers", [1, 2])
-def test_an_m2_has_one_stretch_of_layers_at_a_time_and_the_next_is_built_meanwhile(monkeypatch, layers, together):
-    """macOS has to find the GPU of an M1 to M3 free between two stretches. Until 26 December 2026 Python waited for each
-    one before it built the next. Now it builds first and then waits, so a stretch still never joins one that runs."""
-
+def test_qwen4_forward_uses_sync_eval_on_mocked_m2_and_is_bit_identical(monkeypatch):
     import mlx_lm.models.cache as cache_module
 
-    monkeypatch.setattr(qwen4_exp, "ArraysCache", cache_module.ArraysCache)
-    monkeypatch.setattr(qwen4_exp, "_PREFILL_MIDLOOP_MIN_ROWS", 8)
-    monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g14s")
-    mx.random.seed(7)
-    model = qwen4_exp.TextModel(_tiny_args())
-    mx.eval(model.parameters())
-    words, count = _prompt(32, seed=5), len(model.model.layers)
-    assert count == 4
+    prev_ac = qwen4_exp.ArraysCache
+    qwen4_exp.ArraysCache = cache_module.ArraysCache
+    try:
+        mx.random.seed(7)
+        model = qwen4_exp.TextModel(_tiny_args())
+        mx.eval(model.parameters())
+        tokens = mx.array([_prompt(32, seed=5)])
 
-    def read(every: int):
-        monkeypatch.setenv("MTPLX_QWEN4_PREFILL_MIDLOOP_EVAL", str(every))
+        monkeypatch.setattr(qwen4_exp, "_PREFILL_MIDLOOP_MIN_ROWS", 8)
+        monkeypatch.setenv("MTPLX_QWEN4_PREFILL_MIDLOOP_EVAL", "0")
+        ref_cache = model.make_cache()
         with attention_phase("prefill"):
-            if not together:
-                cache = model.make_cache()
-                return model(mx.array([words]), cache=cache), cache
-            caches = [model.make_cache(), model.make_cache()]
-            steps = model.model.forward_packed_prefill(mx.array(words, dtype=mx.int32), [(0, 20), (20, 32)], caches)
-            return run_to_end(steps), [entry for cache in caches for entry in cache]
+            ref_logits = model(tokens, cache=ref_cache)
+        mx.eval(ref_logits)
 
-    want, _ = read(0)
-    mx.eval(want)
-    log: list[tuple[str, set[int]]] = []
-    wait, give = mx.eval, mx.async_eval
+        monkeypatch.setenv("MTPLX_QWEN4_PREFILL_MIDLOOP_EVAL", "1")
+        monkeypatch.setattr(nax_detect, "gpu_architecture", lambda: "applegpu_g14s")
+        sync_calls = []
+        async_calls = []
+        real_eval = qwen4_exp.mx.eval
+        real_async = qwen4_exp.mx.async_eval
 
-    def noted(what, real):
-        def call(*arrays):
-            flat = [one for item in arrays for one in (item if isinstance(item, list) else [item])]
-            log.append((what, {id(one) for one in flat}))
-            return real(*arrays)
+        def spy_eval(*args, **kwargs):
+            sync_calls.append(len(args))
+            return real_eval(*args, **kwargs)
 
-        return call
+        def spy_async(*args, **kwargs):
+            async_calls.append(len(args))
+            return real_async(*args, **kwargs)
 
-    monkeypatch.setattr(qwen4_exp.mx, "eval", noted("wait", wait))
-    monkeypatch.setattr(qwen4_exp.mx, "async_eval", noted("give", give))
-    got, cache = read(layers)
-    monkeypatch.setattr(qwen4_exp.mx, "eval", wait)
-    monkeypatch.setattr(qwen4_exp.mx, "async_eval", give)
-    # Every layer alone, or the first layer at once and the second as the rest of the first stretch.
-    assert [what for what, _ in log] == (["give", "wait"] * 3 if layers == 1 else ["give", "give", "wait"])
-    for (_, given), (what, waited) in zip(log, log[1:]):
-        assert what == "give" or (waited and waited <= given)  # it waits for what the GPU was given last
-    wait(got, [entry.state for entry in cache if entry.state is not None])
-    assert np.array_equal(np.array(got.astype(mx.float32)), np.array(want.astype(mx.float32)), equal_nan=True)
+        monkeypatch.setattr(qwen4_exp.mx, "eval", spy_eval)
+        monkeypatch.setattr(qwen4_exp.mx, "async_eval", spy_async)
+
+        cache = model.make_cache()
+        with attention_phase("prefill"):
+            got_logits = model(tokens, cache=cache)
+        real_eval(got_logits)
+
+        assert len(sync_calls) == len(model.model.layers) - 1
+        assert len(async_calls) == 0
+        assert np.array_equal(
+            np.array(got_logits.astype(mx.float32)),
+            np.array(ref_logits.astype(mx.float32)),
+            equal_nan=True,
+        )
+    finally:
+        qwen4_exp.ArraysCache = prev_ac

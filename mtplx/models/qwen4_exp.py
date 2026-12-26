@@ -6294,8 +6294,8 @@ def _prefill_midloop_sync_required(*, kv_offset: int = 0) -> bool:
 
     ``mx.async_eval`` queues work onto the same Metal command stream without
     yielding to WindowServer, which still triggers ``Impacting Interactivity``
-    watchdog kills on M1/M2 (and M3 at >= 64K context). There each layer group
-    retires before the next one is handed over (``_wait_for``); M4/M5+ stay async.
+    watchdog kills on M1/M2 (and M3 at >= 64K context). Synchronous ``mx.eval``
+    retires each layer group cleanly on M1-M3 while leaving M4/M5+ async.
     """
     raw = (os.environ.get("MTPLX_QWEN4_PREFILL_MIDLOOP_SYNC") or "").strip().lower()
     if raw:
@@ -6306,17 +6306,6 @@ def _prefill_midloop_sync_required(*, kv_offset: int = 0) -> bool:
     if gen == 15 and int(kv_offset) >= 65536:
         return True
     return False
-
-
-def _wait_for(with_gpu: list) -> None:
-    """Wait for the stretch of layers the GPU was given last.
-
-    An M1 to M3 gets one stretch at a time, so that macOS finds its GPU free in between (#422). It gets it when the one
-    before is done, and Python builds the next one meanwhile. Until 26 December 2026 the GPU stood still for that."""
-
-    if with_gpu:
-        mx.eval(with_gpu)
-        with_gpu.clear()
 
 
 def _prefill_midloop_eval_layers(rows: int, *, kv_offset: int = 0) -> int:
@@ -17242,9 +17231,7 @@ class Qwen4ExpTextModel(nn.Module):
                 )
                 last = len(self.layers) - 1
                 total_rows = int(h.shape[0]) * int(h.shape[1])
-                # M1 to M3 hand over the first layer alone and then whole stretches.
-                early = 1 << 30 if midloop_sync else _early_hand_over(total_rows)
-                with_gpu: list[mx.array] = []
+                early = _early_hand_over(total_rows)
                 slices = self._prompt_slices(total_rows)
                 defer_active = (
                     _deferred_combine_enabled()
@@ -17362,15 +17349,14 @@ class Qwen4ExpTextModel(nn.Module):
                         if not next_can_reuse:
                             taps[index] = h
                     if pause:
-                        _wait_for(with_gpu)
                         mx.eval(h, *_midloop_state_arrays(cache[slices.first : index + 1]))
                         yield from slices.pause()
                         start = handed = index + 1
                     elif midloop_flush:
-                        if midloop_sync:
-                            _wait_for(with_gpu)
-                            with_gpu.append(h)
-                        mx.async_eval(h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1]))
+                        flush_fn = mx.eval if midloop_sync else mx.async_eval
+                        flush_fn(
+                            h, *_midloop_state_arrays(cache[index + 1 - midloop : index + 1])
+                        )
                         handed = index + 1
                     elif early and index < last and (index - start) % early == 0:
                         mx.async_eval(h, *(pending or ()), *_midloop_state_arrays(cache[handed : index + 1]))
@@ -17381,7 +17367,6 @@ class Qwen4ExpTextModel(nn.Module):
                     _record_deferred_combine_event("flushes_final")
                 elif defer_active and self.layers:
                     _record_deferred_combine_event("flushes_final")
-                _wait_for(with_gpu)
         finally:
             for leftover in pending_ple_handles.values():
                 leftover.cancel()
@@ -17452,8 +17437,7 @@ class Qwen4ExpTextModel(nn.Module):
             midloop and _prefill_midloop_sync_required(kv_offset=max_kv_offset)
         )
         last = n_layers - 1
-        early = 1 << 30 if midloop_sync else _early_hand_over(t_total)
-        with_gpu: list[mx.array] = []
+        early = _early_hand_over(t_total)
         slices = self._prompt_slices(t_total)
         defer_active = (
             _deferred_combine_enabled()
@@ -17512,22 +17496,17 @@ class Qwen4ExpTextModel(nn.Module):
                 if hand_over:
                     mx.async_eval(h, *(pending or ()), *state_arrs)
                 elif pause:
-                    _wait_for(with_gpu)
                     mx.eval(h, *state_arrs)
                     yield from slices.pause()
                     start = index + 1
                 else:
-                    if midloop_sync:
-                        _wait_for(with_gpu)
-                        with_gpu.append(h)
-                    mx.async_eval(h, *state_arrs)
+                    (mx.eval if midloop_sync else mx.async_eval)(h, *state_arrs)
         if pending is not None:
             h = _hyper_residual_write(h, *pending)
             pending = None
             _record_deferred_combine_event("flushes_final")
         elif defer_active and self.layers:
             _record_deferred_combine_event("flushes_final")
-        _wait_for(with_gpu)
         self._last_widened = h
         return h
 
