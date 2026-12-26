@@ -7,13 +7,19 @@ stored bank entry must remain reusable. Both policies share the same committed
 mtp-history cache shape, so the entry must NOT be rejected as a policy mismatch.
 
 The unit tests here exercise ``SessionBank.restore`` and the helper directly
-without needing a real MLX runtime.
+without needing a real MLX runtime. The stored chat has a layer of its own and
+the draft head's history, one token shorter: an entry that says ``committed``
+and has none is not served (#758).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import mlx.core as mx
+from mlx_lm.models.cache import KVCache
+
+from mtplx.cache_state import snapshot_cache
 from mtplx.session_bank import (
     CacheMissReason,
     SessionBank,
@@ -23,18 +29,24 @@ from mtplx.session_bank import (
 
 class _StubRuntime:
     """Minimal runtime stub. ``put`` only reads ``model_path``/``mtp_enabled``;
-    ``restore`` reads ``model_path`` and (for non-empty caches) calls ``make_cache``,
-    which we never reach because our test caches are empty."""
+    ``restore`` fills the caches made here."""
 
     def __init__(self, model_path: str = "models/example") -> None:
         self.model_path = Path(model_path)
         self.mtp_enabled = True
 
     def make_cache(self) -> list:
-        return []
+        return [KVCache()]
 
     def make_mtp_cache(self) -> list:
-        return []
+        return [KVCache()]
+
+
+def _layer(tokens: int) -> KVCache:
+    layer = KVCache()
+    rows = mx.arange(tokens, dtype=mx.float32).reshape(1, 1, tokens, 1)
+    layer.update_and_fetch(rows, -rows)
+    return layer
 
 
 def _seed_entry(bank: SessionBank, *, mtp_history_policy: str, tokens=(1, 2, 3, 4)) -> None:
@@ -42,10 +54,11 @@ def _seed_entry(bank: SessionBank, *, mtp_history_policy: str, tokens=(1, 2, 3, 
     entry = bank.put(
         runtime=runtime,
         token_ids=list(tokens),
-        cache=[],
+        cache=[_layer(len(tokens))],
         logits=None,
         hidden=None,
         hidden_variant="post_norm",
+        mtp_history_snapshot=snapshot_cache([_layer(len(tokens) - 1)]),
         session_id="sess-1",
         template_hash="tmpl-abc",
         mtp_history_policy=mtp_history_policy,

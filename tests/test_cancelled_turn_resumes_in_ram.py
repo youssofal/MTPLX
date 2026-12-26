@@ -171,9 +171,9 @@ def test_a_floor_held_in_ram_still_has_to_be_beaten(cancelled_turn):
     assert read_back == []
 
 
-@pytest.mark.parametrize("ram_exact, floor, on_ssd", [(0, 41, True), (30, 30, False)])
+@pytest.mark.parametrize("ram_exact, floor, on_ssd", [(0, 41, True), (30, 41, True), (42, 42, False)])
 def test_the_lane_is_told_whose_floor_it_has(monkeypatch, ram_exact, floor, on_ssd):
-    """A whole prefix of 41 tokens on SSD, and one of 30 in RAM or none."""
+    """A whole prefix of 41 tokens on SSD, and none, a shorter or a longer one in RAM: the longest counts."""
     told: list[tuple[int, bool]] = []
 
     def near(*_args, **kwargs):

@@ -79,8 +79,9 @@ class _Recurrent:
     """A linear-attention layer's slot in the trunk cache: not trimmable, so a
     restore below an entry's end takes its state from the boundary there."""
 
-    def __init__(self, value: float = 0.0):
-        self.state = [mx.full((2, 2), value), None]
+    def __init__(self, value: float | None = None):
+        # Two slots, as the real layer has: empty in a new cache, both filled by the first token.
+        self.state = [None, None] if value is None else [mx.full((2, 2), value), mx.full((2, 2), -value)]
         self.meta_state = ("owned_recurrent_state", "persistent_eval")
 
     def is_trimmable(self) -> bool:
@@ -125,7 +126,7 @@ def rows():
 
 def _boundary(value: float) -> CacheSnapshot:
     return CacheSnapshot(
-        states=(None, [mx.full((2, 2), value), None]),
+        states=(None, [mx.full((2, 2), value), mx.full((2, 2), -value)]),
         meta_states=(None, ("owned_recurrent_state", "persistent_eval")),
     )
 
