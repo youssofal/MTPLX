@@ -1031,6 +1031,7 @@ def test_generate_block_draft_warm_turn_seeds_w4_and_cancels_ple_on_error(
             drafter_rt=_StubDrafter(),
             sampler=Sampler(temperature=1.0, top_p=0.95, top_k=20),
             max_tokens=64,
+            seed_explicit=False,
             stop_token_ids=frozenset(),
             restored_length=31140,
         )

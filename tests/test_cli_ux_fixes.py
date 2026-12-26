@@ -832,6 +832,7 @@ def test_quickstart_generate_handles_unpinned_seed_none(monkeypatch, tmp_path):
     import types
 
     seeds: list[int] = []
+    chosen: list[bool] = []
 
     class TinyTokenizer:
         model_max_length = 100
@@ -843,6 +844,7 @@ def test_quickstart_generate_handles_unpinned_seed_none(monkeypatch, tmp_path):
 
     def fake_generate_mtpk(*_args, **kwargs):
         seeds.append(kwargs["seed"])
+        chosen.append(kwargs["seed_explicit"])
         return SimpleNamespace(
             text="ok",
             stats=SimpleNamespace(
@@ -911,6 +913,7 @@ def test_quickstart_generate_handles_unpinned_seed_none(monkeypatch, tmp_path):
 
     assert isinstance(seeds[0], int) and 0 <= seeds[0] < 2**31
     assert seeds[1] == 9
+    assert chosen == [False, True]  # a seed nobody typed leaves the widths of a round to the clock
 
 
 def test_max_idle_min_none_and_init_portable_hf_model(monkeypatch, tmp_path, capsys):

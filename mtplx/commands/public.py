@@ -16494,6 +16494,7 @@ def _quickstart_generate(
                 draft_sampler=_draft_sampler_from_spec(draft_sampler),
                 speculative_depth=int(getattr(args, "depth", 3)),
                 seed=seed,
+                seed_explicit=raw_seed is not None,
                 mtp_hidden_variant="post_norm",
                 mtp_cache_policy="persistent",
                 mtp_history_policy="committed",

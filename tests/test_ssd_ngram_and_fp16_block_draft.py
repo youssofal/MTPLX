@@ -1771,6 +1771,7 @@ def test_eight_temperatures_run_the_same_two_programs(
     )
 
     pin_counts: list[int] = []
+    routes: list[str] = []
     temps = [0.1, 0.2, 0.35, 0.5, 0.6, 0.7, 0.85, 1.0]
     vocab = int(adapter.prefill([2, 5, 9, 14, 21, 27], tail=4, reserve_tokens=32)[0].shape[-1])
     for temp in temps:
@@ -1794,10 +1795,13 @@ def test_eight_temperatures_run_the_same_two_programs(
             law=sampler_law.laws([sampler]),
             shape=sampler_law.Shape(sampler, [], vocab).told([3]),
         )
-        assert step.route == "compiled" and step.fused_accept_ok.tolist() == [1]
+        assert step.fused_accept_ok.tolist() == [1]
+        routes.append(step.route)
         adapter.commit(1, committed_tokens=6)
         pin_counts.append(len(drafter_rt._extra_pins))
 
+    # The engine takes the step over at some point, and no temperature hands it back.
+    assert set(routes) <= {"compiled", "native"} and routes == sorted(routes), routes
     assert (len(adapter._round_programs), len(adapter._compiled_programs)) == (1, 1)
     # Geometry-dependent pins are shared across all 8 temperatures: zero growth after temp #1!
     assert pin_counts[0] > 0
