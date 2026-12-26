@@ -172,7 +172,7 @@ def test_live_batch_draft_preserves_lattices_on_wrap_join_and_reorder(monkeypatc
         args = bridge, model.embed_tokens, model.unembed, anchors, active
         monkeypatch.setenv(DRAFT_REPLAY_ENV, "off")
         oracle = batch._draft_lattices_batch(*args, use_metal=False)
-        monkeypatch.setenv(DRAFT_REPLAY_ENV, "force")
+        monkeypatch.delenv(DRAFT_REPLAY_ENV)
         actual = batch._draft_lattices_batch(*args, use_metal=False)
         for got, want in zip(actual, oracle, strict=True):
             for name in ("candidates", "unary", "scores0", "scores_edges"):
@@ -195,7 +195,7 @@ def test_live_shared_draft_keeps_ids_and_honest_cpu_counters(monkeypatch, temper
     ]
     monkeypatch.setenv(DRAFT_REPLAY_ENV, "off")
     ref = batch.generate_batch(rt, reqs)
-    monkeypatch.setenv(DRAFT_REPLAY_ENV, "force")
+    monkeypatch.delenv(DRAFT_REPLAY_ENV)  # as every Mac runs every pack
     got = batch.generate_batch(rt, reqs)
     for out, want in zip(got, ref, strict=True):
         assert out.tokens == want.tokens

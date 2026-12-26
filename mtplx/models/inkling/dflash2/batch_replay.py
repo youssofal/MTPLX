@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from math import ceil
 from time import perf_counter
 
@@ -11,18 +10,12 @@ import numpy as np
 
 from mtplx.engine import runtime as engine_runtime
 from mtplx.engine.site import replay_allowed
-from mtplx.kernels.skinny_nax_qmm import MAX_ROWS, MIN_ROWS, resolved_min_rows
+from mtplx.kernels import skinny_nax_qmm as own_head
 
 from ..launch_limits import GroupRefused
 from ..precision import AffineWeight
 from .kernels import _selector_edges_packed, selector_edge_scores_batch, topk_logits_sharded
-from .model import (
-    DRAFT_REPLAY_ENV,
-    _build_ring_block_mask,
-    _extract_weight_arrays,
-    draft_replay_enabled,
-    draft_site,
-)
+from .model import _build_ring_block_mask, _extract_weight_arrays, draft_site
 from .tree import CandidateLattice
 
 
@@ -55,10 +48,19 @@ def qualified_batch_default(rt, slots: int, *, use_metal: bool) -> bool:
     )
 
 
-def batch_draft_candidate(default: bool = False) -> bool:
-    if default:
-        return draft_replay_enabled()
-    return os.getenv(DRAFT_REPLAY_ENV, "").strip().lower() in {"1", "on", "true", "force"}
+def _head_positions(hidden, head, needed):
+    """Positions the vocabulary head is asked for, ``needed`` of them.
+
+    Our own kernel gives a row the same bits whatever rows stand beside it, so only the positions a round can reach
+    are projected. The library picks its kernel by the number of rows, with other last bits: there it gets the whole
+    block, as the Python draft gives it."""
+    batch, whole = hidden.shape[:2]
+    if (
+        isinstance(head, AffineWeight) and own_head.available()
+        and own_head.applies(hidden, head.codes, head.scales, head.biases, bits=head.bits, group_size=head.group_size)
+    ):
+        return max(needed, ceil(max(own_head.MIN_ROWS, own_head.resolved_min_rows()) / batch))
+    return whole
 
 
 def _forward(drafter, embed, head, inputs, *, positions_to_score, use_metal):
@@ -79,16 +81,10 @@ def _forward(drafter, embed, head, inputs, *, positions_to_score, use_metal):
         k = mx.concatenate(inputs[start:start + batch], axis=0)
         v = mx.concatenate(inputs[start + batch:start + 2 * batch], axis=0)
         x = layer.forward_block_ring(x, k, v, positions, masks[key], use_metal=use_metal)
-    # Preserve the full diffusion block and the small selector projection's
-    # reduction order. The large vocabulary head can omit unreachable rows.
+    # Preserve the full diffusion block and the small selector projection's reduction order.
     hidden = mx.fast.rms_norm(x, drafter.norm, drafter.cfg.rms_norm_eps)[:, 1:, :]
-    # Never cross the affine kernel's row boundaries. The seven/eight-slot
-    # heads use the original wide product, then trim before top-k selection.
-    head_positions = block - 1
-    if batch * head_positions <= MAX_ROWS:
-        floor = max(MIN_ROWS, resolved_min_rows())
-        head_positions = max(positions_to_score, ceil(floor / batch))
-    logits = drafter.draft_logits(hidden[:, :head_positions], head)[:, :positions_to_score]
+    asked = _head_positions(hidden, head, positions_to_score)
+    logits = drafter.draft_logits(hidden[:, :asked], head)[:, :positions_to_score]
     selector = drafter.selector
     ids_top, unary = topk_logits_sharded(logits, selector.top_k, use_metal=use_metal)
     projection = selector.hidden_projection(hidden)[:, :positions_to_score]

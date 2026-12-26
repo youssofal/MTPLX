@@ -89,8 +89,8 @@ from .dflash2.config import configured_tree_width_cap, dflash2_mode
 from .dflash2.history import DraftPromptBank, finish_prefill, measure_prefill, prompt_bank, record_prefill
 from .dflash2.batch_decision import verify_unfiltered_batch
 from .dflash2.bridge import GPU_VERIFY_ENV, gpu_verify_enabled
-from .dflash2.batch_replay import batch_draft_candidate, qualified_batch_default, replay_draft_batch
-from .dflash2.model import DFlash2Drafter
+from .dflash2.batch_replay import qualified_batch_default, replay_draft_batch
+from .dflash2.model import DFlash2Drafter, draft_replay_enabled
 from .dflash2.tree import (
     CandidateLattice,
     DraftTree,
@@ -1701,9 +1701,8 @@ def _draft_lattices_batch(
     max_positions: int | None = None,
     edge_weight: float = 1.0,
     use_metal: bool = True,
-    replay_default: bool = False,
 ) -> list[CandidateLattice]:
-    """Run a single weight-shared draft forward. Only the validated site counts as replay."""
+    """One draft forward for all chats, replayed by the engine once its step is proved."""
     drafter = getattr(dflash2, "drafter", dflash2)
     if not anchor_ids:
         return []
@@ -1711,7 +1710,7 @@ def _draft_lattices_batch(
         raise ValueError(f"Expected {len(anchor_ids)} ContextKv objects, got {len(ctxs)}")
     raw = None
     if (len(ctxs) > 1 and isinstance(drafter, DFlash2Drafter)
-            and batch_native_replay_enabled() and batch_draft_candidate(replay_default)):
+            and batch_native_replay_enabled() and draft_replay_enabled()):
         raw = replay_draft_batch(
             drafter, embed_fn, target_unembed, anchor_ids, ctxs,
             max_positions=max_positions, edge_weight=edge_weight, use_metal=use_metal,
@@ -1960,7 +1959,6 @@ def _step_batch_dflash2_round_body(
             [slot.dflash_ctx for slot in active],
             max_positions=w_round - 1,
             use_metal=use_metal,
-            replay_default=shared_default,
         )
         if drafter_obj is not None and callable(getattr(drafter_obj, "draft_replay_stats", None)):
             draft_stats_after = drafter_obj.draft_replay_stats()

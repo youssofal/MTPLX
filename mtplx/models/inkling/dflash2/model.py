@@ -160,6 +160,7 @@ def draft_site(drafter: Any):
             fence_strided=False,
             settle_copies=True,
             split=0,
+            family_spans_rows=True,
         )
         ref = weakref.ref(drafter)
 
