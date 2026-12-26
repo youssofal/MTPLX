@@ -303,6 +303,33 @@ def test_a_token_is_counted_with_the_bytes_it_takes(his_mac):
     assert [s["rows"] for s in server._rehearsal_steps(state, (*long, 262144))] == list(long)  # a quarter of 37 GB
 
 
+def test_an_invented_chat_never_costs_a_saved_one(his_mac, monkeypatch):
+    """A 96 GB Mac with the 35B Optimized-Quality. The store keeps room for the highest the engine ever stood: past the
+    engine's limit chats leave, which leaves more of that room to keep, until half of the store is gone."""
+
+    from mtplx.memory_plan import GIB, bank_dynamic_ceiling, plan_memory, transient_reserve_bytes
+
+    mac, _, state = his_mac
+    pack, row = 38 * GIB, 27456
+    plan = state.memory_plan = plan_memory(
+        total_ram_bytes=96 * GIB, model_weights_bytes=pack, kv_bytes_per_token=row, model_max_context=262144)
+    full = bank_dynamic_ceiling(plan, 0)
+
+    def store_after(rows, held):
+        peak = pack + held + int(rows * row + 0.7 * GIB)  # as measured from 49,152 rows on
+        while held > bank_dynamic_ceiling(plan, 0, transient_bytes=transient_reserve_bytes(
+                max(peak, pack + held), pack + held, play_bytes=plan.usable_bytes - pack)):
+            held -= GIB // 2  # one saved chat
+        return held
+
+    sizes = (49152, 65536, 81920, 98304, 114688, 131072)
+    for held, rehearsed in ((0, sizes), (full, sizes[:2])):
+        monkeypatch.setattr("mlx.core.get_active_memory", lambda: pack + held)
+        assert tuple(s["rows"] for s in server._rehearsal_steps(state, sizes)) == rehearsed
+        assert store_after(rehearsed[-1], held) == held
+    assert store_after(sizes[-1], full) < 0.6 * full
+
+
 def test_a_long_chat_finds_a_dozen_sizes_ahead_before_the_prompt_ladder_runs(his_mac, monkeypatch):
     mac, ran, state = his_mac
     mac.available_bytes = 1 << 40

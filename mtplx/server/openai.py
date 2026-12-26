@@ -59909,6 +59909,13 @@ def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
     # The chat, its bank and the drafts' leftovers, out of a quarter of what is free now. A long
     # chat is laid out in its bank and not put away: 1.2 to 1.5 times its rows, as measured.
     room = int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40
+    # And out of what the engine has left. Past its limit the store of saved chats would shrink for an
+    # invented one and stay small: from 31 to 18 GB on a 96 GB Mac (``memory_plan.transient_reserve_bytes``).
+    limit = int(getattr(getattr(state, "memory_plan", None), "usable_bytes", 0) or 0)
+    if limit > 0:
+        import mlx.core as mx
+
+        room = min(room, limit - int(mx.get_active_memory()))
     return [
         {"kind": "rehearsal", "rows": int(rows), "state": "pending", "elapsed_s": 0.0, "yields": 0}
         for rows in sizes
