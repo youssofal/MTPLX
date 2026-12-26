@@ -992,6 +992,23 @@ def test_a_finished_turn_says_what_was_written_beside_it():
     assert "together_tok_s" not in state.last_metrics[-1]
 
 
+def test_the_words_a_stopped_client_never_read_are_nobodys_speed():
+    """Two agents write 100 tokens a second. A third answer ends whose client had stopped reading: its last 3,000
+    tokens stood in the dial as one instant, 700 tokens a second, and as the record until the next start."""
+    state = _fake_state()
+    in_flight = state.dashboard.in_flight
+    agents = _agents_at_work(state, ["one", "two", "asleep"])
+    in_flight.began("one", 10.0)
+    for tenth in range(80):
+        for name, progress in agents.items():
+            if name != "asleep" or tenth < 20:
+                progress.on_tokens(5, 7000.0 + tenth / 10, session_id=None)
+        if tenth == 60:
+            in_flight.deregister("asleep", 3_100)
+    assert in_flight.together_tok_s("one") == pytest.approx(100.0, abs=2.0)
+    assert in_flight.turn_together_tokens("one") == 2 * 80 * 5 + 3_100  # they cost energy all the same
+
+
 def test_the_energy_of_a_token_counts_every_joule_once(monkeypatch):
     """26 Dec: the System page said 4.346 joules a token after five agents; the chip's counter said 0.25."""
     state = _fake_state()

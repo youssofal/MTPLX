@@ -191,6 +191,9 @@ class InFlightRegistry:
         self._handles: dict[str, InFlightHandle] = {}
         self._lock = threading.Lock()
         self._total = 0
+        # Written by answers that ended before the dial was told: a client that has stopped reading.
+        # They cost energy; in the dial they would be the speed of one instant, and a record for good.
+        self._untold = 0
         # Joules and tokens: up to the last reading of the chip's counter (_mark), of the work since
         # an answer was last done (_open), and of all the work before (_used).
         self._mark = self._open = self._used = (0.0, 0)
@@ -207,7 +210,7 @@ class InFlightRegistry:
             handle = self._handles.get(request_id)
             if handle is None:
                 return
-            self._total += max(0, tokens - handle.tokens)  # its last words are on their way to wrote()
+            self._untold += max(0, tokens - handle.tokens)
             if joules and handle.began is not None:
                 self._read_locked(handle.began[0] + joules)
                 self._used = (self._used[0] + self._open[0], self._used[1] + self._open[1])
@@ -286,7 +289,7 @@ class InFlightRegistry:
             handle = self._handles.get(request_id)
             if handle is None or handle.began is None or not handle.wrote_beside_others:
                 return None
-            return self._total - handle.began[1]
+            return self._total + self._untold - handle.began[1]
 
     def began(self, request_id: str, joules: float) -> None:
         """Work on ``request_id`` begins, and the chip's energy counter reads ``joules``."""
@@ -298,10 +301,11 @@ class InFlightRegistry:
 
     def _read_locked(self, joules: float) -> None:
         """The chip's counter reads ``joules``. What came since the last reading counts, once, if anybody was at work."""
+        written = self._total + self._untold
         if any(handle.began is not None for handle in self._handles.values()):
-            used, wrote = max(0.0, joules - self._mark[0]), self._total - self._mark[1]
+            used, wrote = max(0.0, joules - self._mark[0]), written - self._mark[1]
             self._open = (self._open[0] + used, self._open[1] + wrote)
-        self._mark = (max(joules, self._mark[0]), self._total)
+        self._mark = (max(joules, self._mark[0]), written)
 
     def joules_per_token(self) -> float | None:
         """What the chip used while requests were at work, reading their prompts included, for each token they
