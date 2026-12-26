@@ -68973,10 +68973,10 @@ def create_app(state: ServerState) -> FastAPI:
             and _is_hermes_client(headers=headers, metadata=metadata)
         )
         # The cache producer and next-turn reader must normalize exactly what
-        # the wire translator removes. Hermes suppresses these preambles too;
-        # comparing its empty echo to the raw preamble rejected the whole
-        # committed reasoning turn and re-prefilled tens of thousands of tokens.
-        strip_tool_call_preamble_text = opencode_client or suppress_stream_tool_preamble
+        # the wire translator removes. Comparing Hermes' empty echo to the raw
+        # preamble rejected the whole committed reasoning turn and re-prefilled
+        # tens of thousands of tokens.
+        strip_tool_call_preamble_text = suppress_stream_tool_preamble
         no_tools_contract_active = policy.no_tools_contract_active
         post_tool_answer_contract_active = policy.post_tool_answer_contract_active
         pi_convergence_contract_active = policy.pi_convergence_contract_active

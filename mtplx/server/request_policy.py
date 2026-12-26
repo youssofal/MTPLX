@@ -666,7 +666,6 @@ def resolve_request_policy(
             tools_active=agent_transcript_tools_active,
             replace_simple_chitchat_system_prompt=False,
             initial_client_system_prompt=opencode_prompt_contract_system_prompt,
-            strip_tool_call_preamble_text=opencode_client,
         )
     else:
         messages_for_generation, transcript_stats = srv._canonicalize_agent_transcript(
