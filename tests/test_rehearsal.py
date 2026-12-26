@@ -304,6 +304,30 @@ def test_a_moved_slider_leaves_no_chat_without_its_sizes(monkeypatch):
     assert ran == [(4096, 0.8), (8192, 0.8)]
 
 
+def test_a_server_started_with_a_sliders_number_prepares_what_agents_ask_for(monkeypatch):
+    """The app starts the server with 0.9500000000000001, nineteen steps of its slider. A request's numbers are rounded.
+    The idle server's groups read the start's own: every size of a group was proved for a number nobody asks for."""
+
+    from test_client_sampling_controls import _params_state
+
+    from mtplx.batching import group_rehearsal, qwen4_mtp
+
+    args = server.parse_args(["--model", "/no/such/pack", "--temperature", "0.6000000000000001", "--top-p", "0.9500000000000001",
+                              "--draft-temperature", "0.7000000000000001", "--draft-top-p", "0.9500000000000001"])
+    assert (args.temperature, args.top_p, args.draft_temperature, args.draft_top_p) == (0.6, 0.95, 0.7, 0.95)
+    state = _params_state()
+    state.args.temperature, state.args.top_p, state.args.top_k = args.temperature, args.top_p, 20
+    monkeypatch.setattr(qwen4_mtp, "runner_of", lambda driver: SimpleNamespace(disabled=False))
+    state.v3_scheduler = SimpleNamespace(max_lanes=8, scheduler=SimpleNamespace(
+        hooks=SimpleNamespace(qwen4_driver=SimpleNamespace(_has_mtp=lambda: True))))
+    idle = group_rehearsal._lane(state)[4]
+    asked = {"none": (None, None), "the server's": (state.args.temperature, state.args.top_p), "its own": (0.6, 0.95)}
+    for temperature, top_p in asked.values():
+        agent = server._generation_params(
+            state, prompt_token_count=10, max_tokens=None, temperature=temperature, top_p=top_p, top_k=20)[1]
+        assert server._qwen4_sampler_key(idle) == server._qwen4_sampler_key(agent)
+
+
 @pytest.fixture
 def his_mac(monkeypatch):
     """The 35B beside a day's other apps, with 37 GB free. Returns (the Mac, the sizes that ran, a new server's state)."""

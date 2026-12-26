@@ -78051,6 +78051,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ) or argparse.SUPPRESS,
     )
     args = parser.parse_args(raw_args)
+    for name in ("temperature", "top_p", "draft_temperature", "draft_top_p"):  # the app writes its sliders' own numbers
+        if getattr(args, name) is not None:
+            setattr(args, name, _slider(getattr(args, name)))
     if args.launch_agent_client and not release_gates.offered(args.launch_agent_client):
         print(release_gates.arrives_in_v3(args.launch_agent_client))
         raise SystemExit(2)
