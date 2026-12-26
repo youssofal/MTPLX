@@ -233,6 +233,44 @@ def test_m1_checks_read_the_weights_once_with_the_library_bits():
     assert len(out["experts"]) == 8 and all(all(v) for v in out["experts"].values()), out["experts"]
 
 
+M3_CHILD = r"""
+import json, sys
+import mlx.core as mx
+sys.path.insert(0, "tests")
+from test_moe_grouped_verify import _synthetic_layer
+from mtplx.kernels import launch_cuts, moe_grouped_verify as moe
+
+out, widths = {}, (4, 12, 13, 14, 15, 16)
+for name, packing in (("quality", moe.OPTIMIZED_QUALITY), ("speed", moe.OPTIMIZED_SPEED)):
+    layer = _synthetic_layer(packing, 3, dtype=mx.bfloat16, num_experts=128)
+    block, report = layer.mlp, moe.install([layer], rows=widths)
+    x = (mx.random.normal((1, 16, 2048), key=mx.random.key(8)) * 2).astype(mx.bfloat16)
+    stock = lambda a: moe._run_in_context(launch_cuts.COMPILED, lambda a: moe._stock_block_forward(block, a), a)
+    few = lambda at: mx.concatenate([stock(x[:, :at]), stock(x[:, at:])], axis=1)
+    step = moe._run_in_context(launch_cuts.COMPILED, lambda a: moe.forward(block, a, context=launch_cuts.COMPILED), x)
+    out[name] = {"refused": [rows for rows in widths if not moe.serves(block, rows, mx.bfloat16)], "why": str(report.get("partial_rows_declined"))[:200],
+                 "the step keeps a row's bits": all(launch_cuts.bits_equal(step, few(at)) for at in (12, 8, 4)),
+                 "the library keeps them": launch_cuts.bits_equal(stock(x), few(12))}
+print("RESULT" + json.dumps(out))
+"""
+
+
+@metal
+@pytest.mark.parametrize("arch", ["applegpu_g15s", "applegpu_g16s"])
+def test_an_m3_or_m4_runs_the_expert_step_at_13_to_16_rows(arch):
+    """From 13 rows on the library takes a product that rounds otherwise, so the load check refused our step for giving
+    a row the bits it has with fewer rows beside it."""
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MTPLX_")}
+    env.update(MLX_METAL_GPU_ARCH=arch, PYTHONPATH=str(ROOT))
+    run = subprocess.run([sys.executable, "-c", M3_CHILD], env=env, cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stderr[-3000:]
+    out = json.loads(run.stdout.split("RESULT", 1)[1])
+    for name, row in out.items():
+        assert row["refused"] == [] and row["the step keeps a row's bits"], (name, row)
+    assert not out["quality"]["the library keeps them"]
+
+
 @pytest.mark.parametrize("arch, repeats", [("applegpu_g13g", True), ("applegpu_g14d", True), ("applegpu_g15s", False),
                                            ("applegpu_g16s", False), ("applegpu_g17s", False), (None, False)])
 def test_only_m1_and_m2_are_touched(monkeypatch, arch, repeats):

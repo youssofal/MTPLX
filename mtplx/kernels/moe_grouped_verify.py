@@ -80,7 +80,7 @@ import mlx.nn as nn
 
 from mtplx import nax_detect
 from mtplx.engine import builder as _engine_builder
-from mtplx.kernels import launch_cuts, one_read_rows, rotated_rows
+from mtplx.kernels import launch_cuts, one_read_group, one_read_rows, rotated_rows
 from mtplx.kernels.first_use import loading, of_this_load
 from mtplx.kernels import moe_persistent_m27 as _m27
 from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
@@ -9071,19 +9071,26 @@ def _lut4_block_reference(
     return block_out
 
 
-def _as_plain_decode(reference, block: Any, x: mx.array, hyper: Optional[mx.array], inject: Optional[mx.array]) -> mx.array:
-    """``reference`` for ``x [1, rows, H]``; on an M1 or M2 in steps of five rows.
+def _in_steps(reference, block: Any, x: mx.array, hyper: Optional[mx.array], inject: Optional[mx.array]) -> mx.array:
+    """``reference`` for ``x [1, rows, H]``, asked for as many rows at a time as keep each row's bits.
 
-    The library runs up to five rows of any size there one by one, as plain decode does. From 6, 10 or 14 rows on it
-    takes a product that rounds each weight to 16 bits first, and then picks another expert than plain decode now and then.
+    With many rows the library takes a product that rounds each weight to 16 bits first, and then picks another
+    expert than with few now and then. Our step gives a row the same bits whatever rides along. An M3 or M4 changes
+    over after twelve rows, and an M1 or M2 after five, nine or thirteen, by the size of the matrix. The tensor units
+    of an M5 take only larger matrices than these. (Plain experts on an M1 or M2 go through the library's own dense
+    products in our step too, so there it is asked for all rows at once.)
     """
 
     rows = int(x.shape[1])
-    if rows <= 5 or not one_read_rows.library_repeats_reads():
+    if one_read_rows.library_repeats_reads():
+        step = 5 if reference is _lut4_block_reference else rows
+    else:
+        step = rows if nax_detect.nax_available() else one_read_group.ANY
+    if rows <= step:
         return reference(block, x, hyper, inject)
     parts = [
-        reference(block, *(a if a is None else a[:, first : first + 5] for a in (x, hyper, inject)))
-        for first in range(0, rows, 5)
+        reference(block, *(a if a is None else a[:, first : first + step] for a in (x, hyper, inject)))
+        for first in range(0, rows, step)
     ]
     return mx.concatenate(parts, axis=1)
 
@@ -9256,7 +9263,7 @@ def _lut4_check(block, x, hyper, inject, proofs, key):
             nonlocal reference, raised
             try:
                 if reference is None:
-                    ref = _as_plain_decode(_lut4_block_reference, block, x, hyper, inject)
+                    ref = _in_steps(_lut4_block_reference, block, x, hyper, inject)
                     mx.eval(ref)
                     reference = ref
                 error = _lut4_outputs_close(reference, got, x.dtype)
@@ -9534,7 +9541,7 @@ def install(
                     else:
                         want = _run_in_context(
                             launch_cuts.COMPILED,
-                            lambda a, b, c: _stock_block_forward(block, a, b, c),
+                            lambda a, b, c: _in_steps(_stock_block_forward, block, a, b, c),
                             x, hyper, inject,
                         )
                     wide_fused_err: Optional[str] = None
