@@ -14,6 +14,9 @@ by index, which kept both in memory for the whole loop; now a group has one sum,
 
 The unit's step (16 x 32 x 32), the columns of each half of a step, their order and the rounding are those of the walk
 before it, and ``tests/test_prompt_mixer.py`` holds every bit against a plain spelling of that walk.
+
+Only ``hc_prefill_nax`` starts these two, behind ``nax_detect.nax_available()``: a Mac without matrix units never builds
+them.
 """
 
 from __future__ import annotations
