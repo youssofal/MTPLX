@@ -68,7 +68,7 @@ def test_a_chat_alone_stops_once_behind_its_prompt(nano):
 
 
 def test_a_prompt_pauses_between_layers_and_reads_the_same(nano):
-    prompt = [int(t) for t in np.random.default_rng(3).integers(1, 200, 90)]
+    prompt = [int(t) for t in np.random.default_rng(3).integers(1, 96, 90)]
     whole = generation.generate_mtpk(nano, prompt, **_settings(0))
     pauses = []
     slices = LayerSlices(lambda: 1e-9, LayerCosts(1e-5), turn=pauses.append)
