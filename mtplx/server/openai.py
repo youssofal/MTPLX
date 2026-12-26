@@ -60992,6 +60992,12 @@ def _idle_generation(
     )
 
 
+def _mac_is_hot() -> bool:
+    """Whether macOS reports Heavy or worse now: it holds the GPU's clock down (``mtplx/thermal_pressure.py``)."""
+
+    return _thermal_pressure.is_throttling(_thermal_pressure.current_level())
+
+
 class _BackgroundWarmup:
     """Silent post-ready warming plan executed on the idle model lane.
 
@@ -61016,6 +61022,9 @@ class _BackgroundWarmup:
     SAMPLERS = 4
     #: Copied words in one answer that tell a chat which writes files back.
     MANY_COPIED = 100
+    #: While macOS holds the Mac's clock down for its heat, each step is followed by a rest this many times as long.
+    HOT_REST = 2.0
+    WAITING = "pending", "waiting_idle", "yielded"
     NO_ROOM = "the Mac has no room for a chat of this size now"
     NO_DRAFTS = "nothing drafts here now"
 
@@ -61073,6 +61082,8 @@ class _BackgroundWarmup:
             self.steps += [{**step, "sampler": greedy} for step in chats if step["kind"] == "rehearsal"]
             if _copies_wide(state):
                 self.steps += [{**step, "wide": True} for step in chats]
+        for step in self.steps:  # what any next answer can meet: on a hot Mac only this goes on
+            step["needed"] = 1
         # The other groups take most of a minute, and somebody who reads an answer pauses for seconds.
         self.steps += lanes[early:]
         # Few chats open this long, and each size takes gigabytes for a moment: after all the rest.
@@ -61093,6 +61104,8 @@ class _BackgroundWarmup:
         self.started_at_s: float | None = None
         self.finished_at_s: float | None = None
         self._ready_at = time.time()
+        self._rest_until = 0.0
+        self._held_by_heat = False
         self._draft_prewarm_done = False
         self._publish()
 
@@ -61109,6 +61122,7 @@ class _BackgroundWarmup:
             "finished_at_s": self.finished_at_s,
             "elapsed_s": elapsed_s,
             "resubmits": int(self.resubmits),
+            "held_by_heat": self._held_by_heat,
         }
 
     def _publish(self) -> None:
@@ -61214,33 +61228,40 @@ class _BackgroundWarmup:
             self._publish()
 
     def _run_step_inner(self, index: int) -> None:
-        if index >= len(self.steps):
+        # (A chat may have put its sizes in front since this was handed in, and on a hot Mac steps run out of their order.)
+        index, rest, self._held_by_heat = self._next(), 0.0, False
+        if index == len(self.steps):
             self._finish()
             return
-        kind = str(self.steps[index].get("kind"))
+        if _mac_is_hot():
+            # The next answer lacks what this takes from a clock that is held down. So only what that answer can meet, what
+            # a chat that is here needs first of all, and a rest after each. The remainder waits until macOS lets go.
+            needed = [(-step["needed"], i) for i, step in enumerate(self.steps) if step.get("needed") and step["state"] in self.WAITING]
+            self._held_by_heat = not needed
+            index, rest = (min(needed)[1], self._rest_until - time.time()) if needed else (index, _thermal_pressure.DEFAULT_INTERVAL_S)
+        step = self.steps[index]
+        kind = str(step.get("kind"))
         grace = self._idle_grace_s(kind)
         busy = self._foreground_busy()
         quiet = 0.0 if busy else self._foreground_quiet_for_s()
         if kind != "ladder":
             # Who has just seen "ready" is about to write, and a message must not wait for a rehearsal's prompt.
             quiet = min(quiet, time.time() - self._ready_at)
-        if busy or quiet < grace:
+        if busy or quiet < grace or rest > 0.0:
             # Live or recently-served traffic: hold the plan without burning
             # GPU or the resubmit budget, and re-check when the grace can be
             # met. Busy is its own branch, not a zero folded into the grace
             # comparison: MTPLX_WARMUP_IDLE_GRACE_S=0 is how an operator says
             # "do not wait between turns", and it must not also hand a warm
             # rung a request that is still generating.
-            step = self.steps[index]
-            if step.get("state") in ("pending", "yielded", "waiting_idle"):
+            if step.get("state") in self.WAITING:
                 step["state"] = "waiting_idle"
             self._publish()
-            self._defer_step(index, grace - quiet)
+            self._defer_step(index, max(grace - quiet, rest))
             return
         if self.started_at_s is None:
             self.started_at_s = time.time()
         self.state_label = "running"
-        step = self.steps[index]
         step["state"] = "running"
         self._publish()
         started = time.perf_counter()
@@ -61261,7 +61282,8 @@ class _BackgroundWarmup:
                     self._publish()
                     self._defer_step(index, self.IDLE_GRACE_S)
                     return
-            step["elapsed_s"] = round(float(step["elapsed_s"]) + time.perf_counter() - started, 3)
+            took = time.perf_counter() - started
+            step["elapsed_s"], self._rest_until = round(float(step["elapsed_s"]) + took, 3), time.time() + self.HOT_REST * took
             if yielded or (step["kind"] == "lane" and step["state"] == "incomplete" and self._foreground_busy()):
                 # A request came. What was proved stays proved; the rest waits for the next pause.
                 step["state"], step["yields"] = "yielded", int(step["yields"]) + 1
@@ -61269,7 +61291,7 @@ class _BackgroundWarmup:
                 self.submit(index)
                 return
             self._publish()
-            self.submit(index + 1) if index + 1 < len(self.steps) else self._finish()
+            self._go_on()
             return
         if not self._draft_prewarm_done:
             try:
@@ -61336,16 +61358,16 @@ class _BackgroundWarmup:
             self._finish(abandoned=True)
             return
         self._publish()
-        if index + 1 < len(self.steps):
-            self.submit(index + 1)
-        else:
-            self._finish()
+        self._go_on()
+
+    def _go_on(self) -> None:
+        at = self._next()
+        self.submit(at) if at < len(self.steps) else self._finish()
 
     def _next(self, kind: str | None = None) -> int:
         """Where the first step (of this kind) stands that has not run yet: the plan's end when all have."""
 
-        return next((i for i, s in enumerate(self.steps) if s["state"] in ("pending", "waiting_idle", "yielded")
-                     and kind in (None, s["kind"])), len(self.steps))
+        return next((i for i, s in enumerate(self.steps) if s["state"] in self.WAITING and kind in (None, s["kind"])), len(self.steps))
 
     def _shifted(self) -> bool:
         """Whether a round of a chat with a picture is a program of its own: its shift is an input there. It is proved on
@@ -61399,12 +61421,13 @@ class _BackgroundWarmup:
             at == ladder < len(self.steps) and self.steps[at]["state"] != "pending")
         self.steps[ladder:ladder] = steps[near:]  # the prompt ladder waits for a much longer pause
         self.steps[at:at] = steps[:near]  # this chat is here: before a group that may never come
+        here = lambda s: s["kind"] == kind and s.get("sampler") == own and s["rows"] in sizes[:2]  # noqa: E731
+        for step in filter(here, self.steps):
+            step["needed"] = 2
         if sizes[0] > 32768:  # few chats open this long, so the plan may hold these two already, behind all the rest
-            here = lambda s: s["kind"] == kind and s.get("sampler") == own and s["rows"] in sizes[:2]  # noqa: E731
             rest = slice(at, self._next("ladder"))
             self.steps[rest] = sorted(self.steps[rest], key=lambda s: s["rows"] if here(s) and not s.get("wide") else math.inf)
         if own is None and copied >= self.MANY_COPIED:
-            here = lambda s: s["kind"] == kind and "sampler" not in s and s["rows"] in sizes[:2]  # noqa: E731
             rest = slice(at + near, self._next("ladder"))  # nothing in it has run yet
             self.steps[rest] = sorted(self.steps[rest], key=lambda s: s.get("wide", False) if here(s) else 2)
         if resting and steps:
@@ -61418,7 +61441,12 @@ class _BackgroundWarmup:
         step["asked"] = self._asked()
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
-            return bool(lane.run(self.state, stop.is_set))
+            too_hot = lambda: not step.get("needed") and _mac_is_hot()  # noqa: E731  (several agents take a minute)
+            if lane.run(self.state, lambda: stop.is_set() or too_hot()):
+                return True
+            if too_hot():
+                raise _StreamCancelled()
+            return False
         if _effective_generation_mode(self.state) == "ar":  # a slider switched drafting off since the plan was made
             step["error"] = self.NO_DRAFTS
             return False
