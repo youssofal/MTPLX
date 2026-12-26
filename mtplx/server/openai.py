@@ -39912,33 +39912,46 @@ class _Qwen4BatchedExecutionDriver:
             if entry is not None
         )
 
+    def _checkpoint_budget(self, slot: Any, bank: Any, now: int, wanted: int) -> int:
+        """Bytes the chat's checkpoints may hold in the store beside its rows, at most ``wanted``. ``now``: what they hold.
+
+        A store in use is always full. The state this answer leaves takes the place of the chat's last one, chats at rest
+        make room for it, and a new checkpoint that takes an old one's place adds nothing: that one is always allowed.
+        """
+        from mtplx.session_bank import _live_cache_nbytes
+
+        sid = int(slot.slot_id)
+        rows = _live_cache_nbytes(self._slot_single_caches.get(sid) or ())
+        rows += _live_cache_nbytes(self._slot_single_mtp_caches.get(sid) or ())
+        pending = [cost for other, cost in self._pending_retries.items() if other != sid]
+        pending += self._queued_final_checkpoints.values()
+        room = int(bank.effective_max_bytes()) - int(bank.total_nbytes) - rows
+        room -= sum(cost.entry_bytes for cost in pending if cost.bank is bank)
+        if room < wanted and hasattr(bank, "room_a_next_state_makes"):
+            room += bank.room_a_next_state_makes(self._v3_slot_session_id(slot), _in_flight_session_ids(self.state))
+        cap = getattr(bank, "per_session_max_bytes", None)
+        if cap is not None:
+            room = min(room, int(cap) - rows)
+        return min(wanted, max(now, room))
+
     def _retry_cost(
-        self, slot: Any, bank: Any, size: int, *, extra_shared_bytes: int = 0
+        self, slot: Any, bank: Any, size: int, points: int, *, extra_shared_bytes: int = 0
     ) -> _RetryCost | None:
+        """The account of a checkpoint of ``size`` bytes with which the chat's hold ``points``. None: the group or the Mac
+        has no memory for it."""
         from mtplx.session_bank import _live_cache_nbytes
 
         sid = int(slot.slot_id)
         prev = self._pending_retries.get(sid)
         prev_ckpt = prev.checkpoint_bytes if (prev is not None and prev.bank is bank) else 0
         prev_shared = prev.shared_bytes if (prev is not None and prev.bank is bank) else 0
-        total_slot_ckpt = prev_ckpt + max(0, int(size))
+        total_slot_ckpt = min(prev_ckpt + max(0, int(size)), int(points))
         total_slot_shared = prev_shared + max(0, int(extra_shared_bytes))
-
-        budget = getattr(bank, "checkpoint_budget_bytes", None)
-        if budget is not None and (int(budget) <= 0 or total_slot_ckpt > int(budget)):
-            return None
-        # The final entry also has to hold the target and the shifted draft.
         held = _live_cache_nbytes(self._slot_single_caches.get(sid) or ())
         held += _live_cache_nbytes(self._slot_single_mtp_caches.get(sid) or ())
         other_pending = [
             cost for other_sid, cost in self._pending_retries.items() if other_sid != sid
         ] + list(self._queued_final_checkpoints.values())
-        room = int(bank.effective_max_bytes()) - int(bank.total_nbytes)
-        room -= sum(cost.entry_bytes for cost in other_pending if cost.bank is bank)
-        per_session_cap = getattr(bank, "per_session_max_bytes", None)
-        cap = min(int(per_session_cap), room) if per_session_cap is not None else room
-        if held + total_slot_ckpt > cap:
-            return None
         scheduler = getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
         remaining = scheduler.remaining_budget_bytes() if scheduler is not None else None
         # record_nbytes(anchor) already includes the >=4D matrix bytes (shared_bytes);
@@ -39995,6 +40008,7 @@ class _Qwen4BatchedExecutionDriver:
         from mtplx.cache_state import snapshot_untrimmable_cache_lazy
         from mtplx.checkpoint_anchors import (
             AnchorPlan,
+            budget_bytes_for,
             record_nbytes,
             retain_checkpoints,
             system_segment_end,
@@ -40017,8 +40031,23 @@ class _Qwen4BatchedExecutionDriver:
             else 0
         )
         size = int(record_nbytes((pos, anchor, hidden))) + seed_bytes
-        cost = self._retry_cost(slot, bank, size, extra_shared_bytes=shared_bytes)
-        if cost is None:
+        records = [r for r in existing if int(r[0]) != pos]
+        records.append((pos, anchor, hidden))
+        plan = AnchorPlan(
+            budget_bytes=getattr(bank, "checkpoint_budget_bytes", None),
+            prompt_end=int(slot.prompt_len),
+            restore_point=int(getattr(slot, "prefix_restored_tokens", 0) or 0) or None,
+            stable_prefix=self._next_prompt_leaves_at(slot_state, slot) or None,
+            system_end=system_segment_end(slot.prompt_ids),
+            parting=self._parting_places(slot_state, slot),
+        )
+        now = sum(int(record_nbytes(r)) for r in existing)
+        plan = replace(plan, budget_bytes=self._checkpoint_budget(slot, bank, now, budget_bytes_for(records, plan)))
+        kept = retain_checkpoints(records, plan)
+        if not any(int(r[0]) == pos for r in kept):
+            return False
+        points = sum(int(record_nbytes(r)) for r in kept) + seed_bytes
+        if self._retry_cost(slot, bank, size, points, extra_shared_bytes=shared_bytes) is None:
             return False
         for row in getattr(anchor, "states", None) or ():
             if not isinstance(row, list):
@@ -40049,19 +40078,7 @@ class _Qwen4BatchedExecutionDriver:
                 seed = logits_contig
             if extra_leaves is not None:
                 extra_leaves.append(seed)
-        records = [r for r in existing if int(r[0]) != pos]
-        records.append((pos, anchor, hidden_copy))
-        plan = AnchorPlan(
-            budget_bytes=getattr(bank, "checkpoint_budget_bytes", None),
-            prompt_end=int(slot.prompt_len),
-            restore_point=int(getattr(slot, "prefix_restored_tokens", 0) or 0) or None,
-            stable_prefix=self._next_prompt_leaves_at(slot_state, slot) or None,
-            system_end=system_segment_end(slot.prompt_ids),
-            parting=self._parting_places(slot_state, slot),
-        )
-        kept = retain_checkpoints(records, plan)
-        if not any(int(r[0]) == pos for r in kept):
-            return False
+        kept = [(pos, anchor, hidden_copy) if int(r[0]) == pos else r for r in kept]
         # Reconcile pending retry accounting to the exact kept set so pruned
         # checkpoints immediately release their byte charges.
         kept_ckpt_bytes = sum(int(record_nbytes(r)) for r in kept)

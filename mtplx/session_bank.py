@@ -11530,6 +11530,13 @@ class SessionBank:
             total += int(entry.held_nbytes)
         return total
 
+    def room_a_next_state_makes(self, session_id: str | None, busy: Iterable[str]) -> int:
+        """Bytes that go when the next state of ``session_id`` is kept: its earlier ones, and chats at rest. ``busy``:
+        the sessions that are being answered; their states stay."""
+
+        own = self._session_nbytes(session_id) if session_id else 0
+        return own + self.reclaimable_nbytes(keep_session_ids={*busy, session_id})
+
     def has_session_entries(self, session_id: str | None) -> bool:
         """Whether any RAM entry belongs to ``session_id``."""
 

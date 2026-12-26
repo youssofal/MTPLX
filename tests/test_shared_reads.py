@@ -292,6 +292,24 @@ def test_agents_in_other_folders_read_only_their_own_part(machine, monkeypatch):
     assert sum(m.forwards) == size + 3 * own
 
 
+def test_a_full_store_still_takes_a_chats_next_checkpoints(machine, monkeypatch):
+    """A store in use is always full. A checkpoint was recorded only when there was room for the whole chat once more, so
+    with three agents on a 64 GB Mac each chat kept the ones of its first turns, and a compaction or a question beside it
+    read 10,000 to 21,000 tokens again. A new one takes the place of the one that is worth least."""
+    m = machine(width=2048)
+    m.bank.checkpoint_budget_bytes = None
+    chat, others = prompt(2, 600), prompt(9, 600)
+    m.finish(m.ask("busy", others, keep=True))
+    m.finish(m.ask("chat", chat, keep=True, leaves=590))
+    monkeypatch.setattr(server, "_in_flight_session_ids", lambda _state: {"busy", "chat"})
+    for turn in range(3):
+        m.bank.max_bytes = m.bank.total_nbytes  # and nobody at rest
+        chat = chat + prompt(3 + turn, 40)
+        m.finish(m.ask("chat", chat, keep=True, leaves=len(chat) - 10))
+        kept = next(e for e in m.bank._entries.values() if e.token_ids == tuple(chat))
+        assert len(chat) - 10 in [int(record[0]) for record in kept.gdn_boundaries]
+
+
 def test_a_prompt_waits_for_the_single_chat_that_reads_the_same_start(machine):
     """A chat that is alone reads its prompt in a lane of its own, and the group gets turns in between. An agent that came
     in the middle of it found nothing saved and read the common start as well, in turns with it."""
