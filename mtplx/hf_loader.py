@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import urlsplit, urlunsplit
 
+from mtplx import range_download
 from mtplx.artifacts import _hf_repo_id_from_ref
 from mtplx.system_trust import use_system_trust_store
 from mtplx.models.laguna_config import (
@@ -3298,6 +3299,38 @@ def _iter_response_bytes(response: Any) -> Iterator[bytes]:
     raise RuntimeError("Hugging Face response does not support byte streaming")
 
 
+def _range_source(
+    session: Any,
+    response: Any,
+    hub_url: str,
+    hub_headers: dict[str, str],
+    hf_raise_for_status: Callable[[Any], None],
+) -> Callable[[int, int], Iterator[bytes]]:
+    """Reads ranges of the file behind ``response``.
+
+    At the address the hub sent that request on to, which saves asking the hub for every range.
+    Such an address expires: a range it refuses, and those after it, go through the hub again.
+    """
+
+    address = str(getattr(response, "url", None) or hub_url)
+    same_host = urlsplit(address).netloc.lower() == urlsplit(hub_url).netloc.lower()
+    # The token belongs to the hub, never to where it keeps its files.
+    headers = {k: v for k, v in hub_headers.items() if same_host or k.lower() != "authorization"}
+    source = [(address, headers)]
+
+    def read(first: int, last: int) -> Iterator[bytes]:
+        url, headers = source[0]
+        with _open_hub_stream(session, url, {**headers, "Range": f"bytes={first}-{last}"}) as part:
+            served = _parse_content_range(_header_value_ci(part.headers, "Content-Range") or "")
+            if part.status_code != 206 or served is None or served[0] != first:
+                source[0] = (hub_url, hub_headers)
+                hf_raise_for_status(part)
+                raise _RangeMismatchError(f"asked for bytes {first}-{last}, got HTTP {part.status_code}")
+            yield from _iter_response_bytes(part)
+
+    return read
+
+
 def _download_repo_file(
     repo_file: RepoFile,
     *,
@@ -3368,6 +3401,12 @@ def _download_repo_file(
                     seen += len(block)
         digest = new_digest
         hashed_bytes = seen
+
+    ranges: range_download.RangeReader | None = None
+
+    def _measure_with_memory() -> int:
+        on_disk = measure() if measure is not None else directory_size_bytes(destination)
+        return on_disk + (ranges.waiting if ranges is not None else 0)
 
     def _land(landed: Path, *, last_bytes_at: float, attempts: int) -> None:
         actual_size = landed.stat().st_size
@@ -3516,7 +3555,7 @@ def _download_repo_file(
                             last_emit_at=last_emit_at,
                             last_emit_size=last_emit_size,
                             file_path=repo_file.path,
-                            measure=measure,
+                            measure=_measure_with_memory,
                         )
                     partial.unlink(missing_ok=True)
                     existing = 0
@@ -3529,23 +3568,39 @@ def _download_repo_file(
                     hf_raise_for_status(response)
                     raise RuntimeError(f"HTTP {status_code} for {repo_file.path}")
                 hf_raise_for_status(response)
+                ranges = None
+                if (
+                    expected_size is not None
+                    and expected_size - existing >= 2 * range_download.PART_BYTES
+                    # After an error the rest comes over one connection.
+                    and retries_used == 0
+                    and (status_code == 206 or _header_value_ci(resp_headers, "Accept-Ranges") == "bytes")
+                ):
+                    hub_headers = {k: v for k, v in headers.items() if k != "Range"}
+                    ranges = range_download.RangeReader(
+                        _range_source(session, response, canonical_url, hub_headers, hf_raise_for_status),
+                        start=existing,
+                        size=expected_size,
+                    )
+                    response.close()
                 mode = "ab" if existing > 0 else "wb"
-                with partial.open(mode) as handle:
-                    for chunk in _iter_response_bytes(response):
+                chunks = _iter_response_bytes(response) if ranges is None else iter(ranges)
+                with partial.open(mode) as handle, contextlib.closing(chunks):
+                    for chunk in chunks:
                         _check_cancel(
                             cancel_event,
                             phase="download",
                             file_path=repo_file.path,
                             last_bytes_at=last_bytes_at,
                         )
-                        if not chunk:
-                            continue
-                        handle.write(chunk)
-                        if digest is not None:
-                            digest.update(chunk)
-                        hashed_bytes += len(chunk)
                         now = time.monotonic()
-                        last_bytes_at = now
+                        if chunk:
+                            handle.write(chunk)
+                            handle.flush()  # progress reads the size of the file
+                            if digest is not None:
+                                digest.update(chunk)
+                            hashed_bytes += len(chunk)
+                            last_bytes_at = now
                         if now - last_emit_at >= progress_interval_s:
                             last_emit_at, last_emit_size = _emit_current_download_size(
                                 callback,
@@ -3556,7 +3611,7 @@ def _download_repo_file(
                                 last_emit_at=last_emit_at,
                                 last_emit_size=last_emit_size,
                                 file_path=repo_file.path,
-                                measure=measure,
+                                measure=_measure_with_memory,
                             )
             actual_size = partial.stat().st_size if partial.exists() else 0
             effective_expected = (
@@ -3590,7 +3645,7 @@ def _download_repo_file(
                 last_emit_at=last_emit_at,
                 last_emit_size=last_emit_size,
                 file_path=repo_file.path,
-                measure=measure,
+                measure=_measure_with_memory,
             )
         except DownloadCancelledError:
             raise
