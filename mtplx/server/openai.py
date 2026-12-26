@@ -57606,6 +57606,16 @@ def _run_v3_scheduler_generation_dispatched(
     if settled_trim is not None:
         envelope["mlx_cache_cleanup"] = settled_trim
     envelope.update(_mlx_allocator_public_stats())
+    clock = request_spans.clock_from_observability(request_observability)
+    if clock is not None:
+        # The scheduler stamps time.monotonic(). In line behind others until ``admission``; from there to the
+        # first token this chat's own reading (``prompt_eval_time_s``) and what the others ran in between.
+        ahead = time.perf_counter() - time.monotonic()
+        queued_s = getattr(slot, "submitted_s", None)
+        for name, stamp in (("scheduler_queue", queued_s), ("admission", admitted_s), ("engine_first_token", first_token_s)):
+            if stamp is not None:
+                clock.mark(name, float(stamp) + ahead)
+        request_spans.publish(clock, envelope, stats=stats)
     if request_observability:
         envelope.update(request_observability)
     stats.update(envelope)

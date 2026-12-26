@@ -642,3 +642,41 @@ def test_scheduler_queue_wait_is_none_without_a_dispatch():
     clock.mark("scheduler_queue", 1.0)
 
     assert clock.scheduler_queue_wait_s() is None
+
+
+def test_the_log_says_what_a_chat_among_others_waited_for(monkeypatch):
+    """The group's row had one number for the first word: nobody could see whether it waited in line or was read."""
+
+    from concurrent.futures import Future
+
+    from mtplx.engine.contracts import EnergySource
+    from test_server_openai import _fake_state
+
+    sent = time.monotonic() - 2.0
+    clock = request_spans.open_clock("chatcmpl-five", arrival=time.perf_counter() - 2.1, handler_start=time.perf_counter() - 2.05)
+    slot = SimpleNamespace(
+        slot_id=3, submitted_s=sent, admitted_s=sent + 0.25, first_token_s=sent + 1.0, finished_s=sent + 1.5,
+        emitted_tokens=[65, 66], decode_rounds_run=1, accepted_draft_tokens=0,
+        metadata={"token_times": [sent + 1.0, sent + 1.5], "v3_read_s": 0.5},
+    )
+    done = Future()
+    done.set_result(slot)
+    state, rows = _fake_state(), []
+    state.v3_scheduler = SimpleNamespace(
+        model_scheduler=SimpleNamespace(submit_foreground=lambda: None), submit_request=lambda spec: done
+    )
+    monkeypatch.setattr(openai, "detect_energy_telemetry", lambda: (EnergySource.UNAVAILABLE, None))
+    monkeypatch.setattr(openai, "_capture_request_telemetry_baseline", lambda *a, **kw: None)
+    monkeypatch.setattr(openai, "_record_request_metrics", lambda _state, row: rows.append(row) or False)
+
+    openai._run_v3_scheduler_generation_dispatched(
+        state, [1, 2], response_id="chatcmpl-five",
+        kwargs={"generation_mode": "mtp", "request_observability": {"request_id": "chatcmpl-five"}},
+    )
+
+    assert clock.has_mark("engine_first_token")
+    spans = rows[0]["ttft_spans"]
+    assert spans["exclusive_s"]["admission_s"] == pytest.approx(0.25, abs=0.01)
+    assert spans["exclusive_s"]["engine_first_token_s"] == pytest.approx(0.75, abs=0.01)
+    assert spans["details"]["engine"]["prompt_eval_time_s"] == pytest.approx(0.5)
+    assert spans["ttft_s"] == pytest.approx(1.1, abs=0.05)
