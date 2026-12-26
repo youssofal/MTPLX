@@ -294,8 +294,10 @@ def test_a_trial_run_walks_the_sizes_its_answers_take(sizes, monkeypatch, greedy
     from types import SimpleNamespace
 
     from mtplx.block_draft import serve_loop
+    from mtplx.kernels import gdn_commit
     from mtplx.rehearsal import rehearsing
 
+    monkeypatch.setattr(gdn_commit, "prove_any", lambda model: None)  # this model has no layers to prove a kernel on
     taken = tuple(sizes(greedy=greedy))
     drafter = SimpleNamespace(spec=SimpleNamespace(block_size=8, layers=[SimpleNamespace(causal=True)]))
     rt = SimpleNamespace(model=SimpleNamespace(args=SimpleNamespace(hc_count=4, num_experts=256, num_experts_per_tok=8)))
