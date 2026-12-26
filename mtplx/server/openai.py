@@ -61333,7 +61333,7 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 #: message sent at that moment finds them: 1.0 s for the 35B, 1.6 s for Nano on an M5 Max. This
 #: is its limit on a Mac several times slower; what is left then is proved while idle.
 START_REHEARSAL_S = 8.0
-#: And for the sizes a first answer grows through, shared evenly.
+#: And for what a first answer needs beside that, shared evenly.
 GROWTH_REHEARSAL_S = 2.0
 
 
@@ -61374,7 +61374,10 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         rehearse = not inkling and _rehearsal_sizes(state) is not None
         nano = getattr(state.runtime, "backend_id", None) == "nemochonk"
 
-        def warm(seconds: float = START_REHEARSAL_S, context: int = 0, reserve: int = 0, past: int = 0) -> dict[str, Any]:
+        def warm(
+            context: int = 0, reserve: int = 0, past: int = 0, *,
+            seconds: float = START_REHEARSAL_S, temperature: float = state.args.temperature,
+        ) -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
             # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
@@ -61383,7 +61386,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     state,
                     _rehearsal.invented_tokens(256 + 24 if nano else 24) if rehearse else prompt_ids,
                     max_tokens=None if rehearse else warmup_tokens,
-                    temperature=state.args.temperature,
+                    temperature=temperature,
                     top_p=state.args.top_p,
                     top_k=state.args.top_k,
                     seed=0,
@@ -61454,14 +61457,17 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
             receipt["elapsed_s"] = round(time.perf_counter() - step_started, 3)
 
         if rehearse and (nano or _block_drafter_drafts(state, state.runtime)):
-            # People ask the moment the server is ready, before it was ever idle. After a thousand words such a chat goes
-            # over 2,048 tokens and later over 4,096. Its check has a step of its own for each: the bank doubles, Nano's
-            # goes to 16,384 rows at once.
-            sizes, until = (16384,) if nano else (4096, 8192), time.perf_counter() + GROWTH_REHEARSAL_S
-            for rows in [step["rows"] for step in _rehearsal_steps(state, sizes)]:
-                if (left := min(until - time.perf_counter(), GROWTH_REHEARSAL_S / len(sizes))) > 0:
-                    chat = (2696,) if nano else _rehearsal_chat(state, rows)
-                    prove(f"an answer up to {rows} tokens", partial(warm, left, *chat))
+            # People ask the moment the server is ready, before it was ever idle. Coding tools like to send temperature 0,
+            # whose check is a step of its own. And after a thousand words a chat goes over 2,048 tokens and later over
+            # 4,096, with a step of its own for each: the bank doubles, Nano's goes to 16,384 rows at once.
+            ahead = [] if nano or not state.args.temperature else [("an answer at temperature 0", partial(warm, temperature=0.0))]
+            for rows in [step["rows"] for step in _rehearsal_steps(state, (16384,) if nano else (4096, 8192))]:
+                chat = (2696,) if nano else _rehearsal_chat(state, rows)
+                ahead.append((f"an answer up to {rows} tokens", partial(warm, *chat)))
+            until = time.perf_counter() + GROWTH_REHEARSAL_S
+            for left, (name, trial) in zip(range(len(ahead), 0, -1), ahead):
+                if (seconds := (until - time.perf_counter()) / left) > 0:
+                    prove(name, partial(trial, seconds=seconds))
         for step in _rehearsal.STEPS:
             if step.before_ready is not None:
                 prove(step.name, partial(step.before_ready, state))

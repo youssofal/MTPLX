@@ -128,12 +128,14 @@ def test_a_first_start_that_reads_its_prompt_slowly_keeps_its_rehearsals(monkeyp
     assert status["background"]["state"] == "pending"
 
 
-@pytest.mark.parametrize("model, takes, tried", [
-    ("the 35B", 1.2, [0, 2696, 6792]), ("the 35B on an M5", 1.2, [0, 2016, 6792]), ("the 35B", 2.1, [0, 2696]),
-    ("Nano", 0.6, [0, 2696]), ("a smaller pack", 0.6, [0])])
-def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, model, takes, tried):
+@pytest.mark.parametrize("model, takes, tried, seconds", [
+    ("the 35B", 0.6, [0, "T 0", 2696, 6792], [0.667, 0.7, 0.8]), ("the 35B on an M5", 0.6, [0, "T 0", 2016, 6792], [0.667, 0.7, 0.8]),
+    ("the 35B", 1.2, [0, "T 0", 2696], [0.667, 0.4]), ("the 35B", 2.1, [0, "T 0"], [0.667]),  # no slow Mac waits for all of them
+    ("Nano", 0.6, [0, 2696], [2.0]), ("a smaller pack", 0.6, [0], [])])
+def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, model, takes, tried, seconds):
     # Somebody asks the moment the server is ready. The answer went over 2,048 tokens before the server was ever idle,
-    # and stood still for half a second while the check learned its next size.
+    # and stood still for half a second while the check learned its next size. So did a coding tool's first request,
+    # which asks for temperature 0.
     clock, ran = [100.0], []
     monkeypatch.setattr(server, "time", SimpleNamespace(
         perf_counter=lambda: clock[0], time=time.time, monotonic=time.monotonic, sleep=time.sleep))
@@ -143,9 +145,9 @@ def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, mo
     monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda _state: [])
 
-    def generation(_state, _prompt_ids, **_):
+    def generation(_state, _prompt_ids, *, temperature, **_):
         now = rehearsal.active()
-        ran.append((now.context, round(now.seconds, 3)))
+        ran.append((now.context if temperature else "T 0", round(now.seconds, 3)))
         clock[0] += takes
         if now.context in (2016, 2696):
             raise server.HTTPException(status_code=507, detail="insufficient memory")  # may not cost the start anything
@@ -158,10 +160,9 @@ def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, mo
     status = server._run_startup_warmup(state)
     assert [context for context, _ in ran] == tried
     assert ran[0][1] == server.START_REHEARSAL_S
-    first = 2.0 if model == "Nano" else 1.0
-    assert [left for _, left in ran[1:]] == [first, 0.8][: len(tried) - 1]  # no slow Mac waits for all of them
+    assert [left for _, left in ran[1:]] == seconds
     assert status["error"] is None and status["ran"] and status["background"]["state"] == "pending"
-    if len(tried) > 1:
+    if 2016 in tried or 2696 in tried:
         assert "507" in status["before_ready"][f"an answer up to {16384 if model == 'Nano' else 4096} tokens"]["error"]
 
 
