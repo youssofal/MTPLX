@@ -77,6 +77,32 @@ def test_a_limit_runs_the_pack_as_the_smaller_mac_does(monkeypatch):
             assert (limited.mode, limited.slots, limited.speed_percent) == (smaller.mode, smaller.slots, percent), (row.id, gib)
 
 
+@pytest.mark.parametrize("mac", [48, 64, 96, 128, 192, 512])
+def test_the_server_starts_with_every_limit_the_app_offers(mac, monkeypatch):
+    """The menu states a speed for each amount. A 128 GB Mac refused 27, 36 and 48 GB when it came to loading."""
+
+    from types import SimpleNamespace
+
+    from mtplx.server import openai as server
+
+    monkeypatch.setattr(server, "_detect_total_ram_bytes_for_metal_caps", lambda: (mac * GIB, "test"))
+    same = lambda size: size
+    calls = dict(device_info=dict, set_memory_limit=same, set_wired_limit=same, set_cache_limit=same)
+    metal = SimpleNamespace(metal=SimpleNamespace(**calls), **calls)
+    for row in NANO:
+        tier = row.id.removeprefix("mistral5-nano-").removesuffix("-fp16")
+        for gib, percent in row.streamed_speed:
+            if gib > mac:
+                continue
+            monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", f"{gib * 3 // 4}G")
+            placement = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=mac * GIB)
+            assert placement.speed_percent == percent, (row.id, gib)
+            caps = server._apply_metal_memory_caps(
+                mx_module=metal, total_ram_bytes=mac * GIB, minimum_resident_bytes=server._nano_floor_bytes(placement)
+            )
+            assert caps.get("reason") not in {"insufficient_ram", "configured_cap_below_model_minimum"}, (row.id, gib, caps)
+
+
 def test_a_mac_that_holds_the_pack_is_left_alone():
     placement = nano_placement(CONFIG, PACKS["bare-speed"], total_ram_bytes=96 * GIB)
     assert placement.mode == "memory" and placement.streamed_bytes == 0

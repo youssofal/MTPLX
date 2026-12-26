@@ -5216,6 +5216,20 @@ def _resident_floor_margin_bytes(total_ram_bytes: int | None) -> int:
     return int(max(2 * 1024**3, total_ram_bytes // 32))
 
 
+def _nano_floor_bytes(nano: Any) -> int:
+    """What Mistral 5 Nano keeps in memory, with the working margin of the Mac it runs as.
+
+    A limit runs the pack as the Mac does that gives it by itself
+    (``memory_plan.nano_placement``), so the margin is that Mac's too: the 6 GiB
+    of a 128 GB Mac refused 36 GiB, with which a 48 GB Mac loads the same pack.
+    """
+    ram_bytes, _ = _detect_total_ram_bytes_for_metal_caps()
+    limit = _explicit_memory_limit_bytes()
+    if limit and ram_bytes:
+        ram_bytes = min(ram_bytes, limit * 4 // 3)
+    return nano.resident_bytes + _resident_floor_margin_bytes(ram_bytes)
+
+
 def _apply_metal_memory_caps(
     *,
     mx_module: Any | None = None,
@@ -6062,8 +6076,7 @@ class ServerState:
                 # The default wired cap (60% of RAM) is below what this family
                 # keeps in memory on a 96 GB Mac and on every smaller one that
                 # streams: macOS would take back experts the GPU is about to read.
-                ram_bytes, _ = _detect_total_ram_bytes_for_metal_caps()
-                minimum_resident_bytes = nano.resident_bytes + _resident_floor_margin_bytes(ram_bytes)
+                minimum_resident_bytes = _nano_floor_bytes(nano)
                 resident_floor_label = "Mistral 5 Nano"
         self.metal_memory_caps = _apply_metal_memory_caps(
             minimum_resident_bytes=minimum_resident_bytes,
