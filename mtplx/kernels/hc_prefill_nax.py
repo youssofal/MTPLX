@@ -14,14 +14,13 @@ dispatches** (with safe non-NAX fallback for M1-M4 GPUs and CPU):
    same pass (supporting both dense BF16/FP16 and affine Q8/Q4 inject weights).
 2. **Launch 2 (``down_silu``):** Hardware M5 NAX GEMM
    (``mpp::tensor_ops::matmul2d`` with ``execution_simdgroups<4>`` on
-   ``64x64`` / ``128x64`` / ``32x64`` tiles for dense weights, and zero-TG
-   register-dequant ``16x32x32`` NAX for affine Q8/Q4 weights) computing the
-   low-rank ``down`` projection with fused ``/ HC`` scaling + exact ``SiLU``
+   ``64x64`` / ``128x64`` / ``32x64`` tiles for dense weights, and the walk of
+   ``prompt_mixer`` for affine Q8/Q4 weights) computing the low-rank ``down`` projection with fused ``/ HC`` scaling + exact ``SiLU``
    epilogue directly in registers into ``small [L, r]``.
 3. **Launch 3 (``up_tail``):** Hardware M5 NAX GEMM
    (``mpp::tensor_ops::matmul2d`` with ``execution_simdgroups<4>`` holding
    ``64 x 32`` hidden columns across all ``HC`` streams in registers, plus
-   zero-TG register-dequant ``16x32x32`` NAX for Q8/Q4 weights) fusing
+   ``prompt_mixer`` for Q8/Q4 weights) fusing
    ``sigmoid`` + stream-mix weighted mean + ``inj_partials`` reduction directly
    in the epilogue — **NEVER materializing ``[L, HC * H]`` ``up`` output to
    DRAM!**
@@ -41,7 +40,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import os
 from threading import Lock
-from typing import Any
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -188,22 +187,6 @@ def _select_dense_down_tile(rows: int, rank: int) -> tuple[int, int]:
     return 128, bn
 
 
-def _select_quant_down_tile(rows: int, rank: int) -> tuple[int, int]:
-    if rows <= 16:
-        return 16, 32
-    if rows <= 512:
-        return 32, 32
-    return 64, (64 if rank % 64 == 0 else 32)
-
-
-def _select_quant_up_bm(rows: int) -> int:
-    if rows <= 16:
-        return 16
-    if rows <= 32:
-        return 32
-    return 64
-
-
 # ---------------------------------------------------------------------------
 # Pure-Metal Helpers and Kernels (3 Dispatches)
 # ---------------------------------------------------------------------------
@@ -225,80 +208,6 @@ inline T mtplx_hc_exact_sigmoid(T v) {
 template <typename T>
 inline T mtplx_hc_silu(T v) {
     return v * mtplx_hc_exact_sigmoid(v);
-}
-"""
-
-_MPP_QUANT_HEADER = r"""
-#include <metal_stdlib>
-#include <metal_simdgroup>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
-
-#define HC_UNROLL _Pragma("clang loop unroll(full)")
-
-inline short2 hc_nax_coord(ushort lane) {
-    const short quad = short(lane >> 2);
-    const short row = ((quad & 4) | ((short(lane) >> 1) & 3));
-    const short col = ((quad & 2) | (short(lane) & 1)) * 4;
-    return short2{col, row};
-}
-
-template <typename T>
-inline T mtplx_hc_exact_sigmoid(T v) {
-    const T one = static_cast<T>(1.0f);
-    const T yv = one / (one + static_cast<T>(metal::precise::exp(metal::abs(float(v)))));
-    return (v < static_cast<T>(0.0f)) ? yv : (one - yv);
-}
-
-template <typename T>
-inline T mtplx_hc_silu(T v) {
-    return v * mtplx_hc_exact_sigmoid(v);
-}
-
-template <typename T>
-struct HCWide8 {
-    vec<T, 4> lo;
-    vec<T, 4> hi;
-};
-
-template <typename T>
-inline HCWide8<T> hc_load8_dense(const device T* ptr) {
-    HCWide8<T> out;
-    out.lo = *reinterpret_cast<const device vec<T, 4>*>(ptr);
-    out.hi = *reinterpret_cast<const device vec<T, 4>*>(ptr + 4);
-    return out;
-}
-
-template <typename T, int BITS>
-inline HCWide8<T> hc_load8_quant(const device uint8_t* ptr, float sc, float bi) {
-    HCWide8<T> out;
-    if constexpr (BITS == 4) {
-        const uint32_t word = *reinterpret_cast<const device uint32_t*>(ptr);
-        out.lo = vec<T, 4>(
-            static_cast<T>(sc * float(word & 0xFu) + bi),
-            static_cast<T>(sc * float((word >> 4) & 0xFu) + bi),
-            static_cast<T>(sc * float((word >> 8) & 0xFu) + bi),
-            static_cast<T>(sc * float((word >> 12) & 0xFu) + bi));
-        out.hi = vec<T, 4>(
-            static_cast<T>(sc * float((word >> 16) & 0xFu) + bi),
-            static_cast<T>(sc * float((word >> 20) & 0xFu) + bi),
-            static_cast<T>(sc * float((word >> 24) & 0xFu) + bi),
-            static_cast<T>(sc * float((word >> 28) & 0xFu) + bi));
-    } else {
-        const uint32_t w0 = *reinterpret_cast<const device uint32_t*>(ptr);
-        const uint32_t w1 = *reinterpret_cast<const device uint32_t*>(ptr + 4);
-        out.lo = vec<T, 4>(
-            static_cast<T>(sc * float(w0 & 0xFFu) + bi),
-            static_cast<T>(sc * float((w0 >> 8) & 0xFFu) + bi),
-            static_cast<T>(sc * float((w0 >> 16) & 0xFFu) + bi),
-            static_cast<T>(sc * float((w0 >> 24) & 0xFFu) + bi));
-        out.hi = vec<T, 4>(
-            static_cast<T>(sc * float(w1 & 0xFFu) + bi),
-            static_cast<T>(sc * float((w1 >> 8) & 0xFFu) + bi),
-            static_cast<T>(sc * float((w1 >> 16) & 0xFFu) + bi),
-            static_cast<T>(sc * float((w1 >> 24) & 0xFFu) + bi));
-    }
-    return out;
 }
 """
 
@@ -522,161 +431,6 @@ _DOWN_SILU_DENSE_SOURCE = r"""
     out_ct.store(tC);
 """
 
-# Launch 2B (Quantized Q8/Q4): Zero-TG, zero-barrier 16x32x32 NAX GEMM reading
-# normed directly and dequantizing down_w straight into registers + fused /HC + SiLU.
-_DOWN_SILU_QUANT_SOURCE = r"""
-    constexpr int SM = (BM == 16) ? 16 : 32;
-    constexpr int SN = 32;
-    constexpr int TM = SM / 16;
-    constexpr int WN = BN / SN;
-    constexpr int K_DIM = HC * H;
-
-    const int L = int(normed_shape[0]);
-    const int col0 = int(threadgroup_position_in_grid.x) * BN;
-    const int row0 = int(threadgroup_position_in_grid.y) * BM;
-    if (col0 >= R || row0 >= L) {
-        return;
-    }
-
-    const int sg = int(simdgroup_index_in_threadgroup);
-    const ushort lane = ushort(thread_index_in_simdgroup);
-    const short2 sc = hc_nax_coord(lane);
-
-    const int sg_m = sg / WN;
-    const int sg_n = sg % WN;
-    const int m_base = row0 + sg_m * SM;
-    const int n_base = col0 + sg_n * SN;
-    if (m_base >= L || n_base >= R) {
-        return;
-    }
-
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 32, false, true, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm;
-    auto ct_a = mm.get_left_input_cooperative_tensor<T, T, float>();
-    auto ct_b = mm.get_right_input_cooperative_tensor<T, T, float>();
-    auto acc0 = mm.get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(ct_a)>,
-        metal::remove_addrspace_t<decltype(ct_b)>, float>();
-    auto acc1 = mm.get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(ct_a)>,
-        metal::remove_addrspace_t<decltype(ct_b)>, float>();
-
-    HC_UNROLL for (short e = 0; e < 16; ++e) {
-        acc0[e] = 0.0f;
-        if constexpr (TM == 2) {
-            acc1[e] = 0.0f;
-        }
-    }
-
-    const device T* n_ptrs[TM][2];
-    bool row_live[TM][2];
-    HC_UNROLL for (int mf = 0; mf < TM; ++mf) {
-        HC_UNROLL for (int rp = 0; rp < 2; ++rp) {
-            const int gr = m_base + mf * 16 + int(sc.y) + rp * 8;
-            const bool ok = gr < L;
-            row_live[mf][rp] = ok;
-            n_ptrs[mf][rp] = normed + size_t(ok ? gr : 0) * size_t(K_DIM) + size_t(2 * int(sc.x));
-        }
-    }
-
-    const size_t K_groups = size_t(K_DIM / GS);
-    const size_t K_bytes = (size_t(K_DIM) * size_t(BITS)) / 8u;
-    int col_n[4];
-    bool col_live[4];
-    HC_UNROLL for (int p = 0; p < 4; ++p) {
-        const int gc = n_base + (p >> 1) * 16 + int(sc.y) + (p & 1) * 8;
-        col_live[p] = gc < R;
-        col_n[p] = col_live[p] ? gc : 0;
-    }
-
-    const device uint8_t* dw_u8 = reinterpret_cast<const device uint8_t*>(down_w);
-
-    for (int k = 0; k < K_DIM; k += 32) {
-        HC_UNROLL for (int p = 0; p < 4; ++p) {
-            HCWide8<T> w8;
-            if (col_live[p]) {
-                const size_t g_idx = size_t(col_n[p]) * K_groups + size_t(k / GS);
-                const float sc_q = float(down_scales[g_idx]);
-                const float bi_q = float(down_biases[g_idx]);
-                const size_t col_byte = (size_t(k + 2 * int(sc.x)) * size_t(BITS)) / 8u;
-                w8 = hc_load8_quant<T, BITS>(
-                    dw_u8 + size_t(col_n[p]) * K_bytes + col_byte, sc_q, bi_q);
-            } else {
-                w8.lo = vec<T, 4>(T(0));
-                w8.hi = vec<T, 4>(T(0));
-            }
-            HC_UNROLL for (short c = 0; c < 4; ++c) {
-                ct_b[p * 4 + c] = w8.lo[c];
-                ct_b[16 + p * 4 + c] = w8.hi[c];
-            }
-        }
-
-        HC_UNROLL for (int rp = 0; rp < 2; ++rp) {
-            if (row_live[0][rp]) {
-                const HCWide8<T> nv = hc_load8_dense(n_ptrs[0][rp] + k);
-                HC_UNROLL for (short c = 0; c < 4; ++c) {
-                    ct_a[rp * 4 + c] = nv.lo[c];
-                    ct_a[8 + rp * 4 + c] = nv.hi[c];
-                }
-            } else {
-                HC_UNROLL for (short c = 0; c < 4; ++c) {
-                    ct_a[rp * 4 + c] = T(0);
-                    ct_a[8 + rp * 4 + c] = T(0);
-                }
-            }
-        }
-        mm.run(ct_a, ct_b, acc0);
-
-        if constexpr (TM == 2) {
-            HC_UNROLL for (int rp = 0; rp < 2; ++rp) {
-                if (row_live[1][rp]) {
-                    const HCWide8<T> nv = hc_load8_dense(n_ptrs[1][rp] + k);
-                    HC_UNROLL for (short c = 0; c < 4; ++c) {
-                        ct_a[rp * 4 + c] = nv.lo[c];
-                        ct_a[8 + rp * 4 + c] = nv.hi[c];
-                    }
-                } else {
-                    HC_UNROLL for (short c = 0; c < 4; ++c) {
-                        ct_a[rp * 4 + c] = T(0);
-                        ct_a[8 + rp * 4 + c] = T(0);
-                    }
-                }
-            }
-            mm.run(ct_a, ct_b, acc1);
-        }
-    }
-
-    const T inv_hc = T(1.0f / float(HC));
-    #define HC_QDOWN_STORE(MF, ACC)                                                 \
-        HC_UNROLL for (int rp = 0; rp < 2; ++rp) {                                  \
-            if (!row_live[(MF)][rp]) {                                              \
-                continue;                                                           \
-            }                                                                       \
-            const int gr = m_base + (MF) * 16 + int(sc.y) + rp * 8;                 \
-            HC_UNROLL for (int nh = 0; nh < 2; ++nh) {                              \
-                const int gc = n_base + nh * 16 + int(sc.x);                        \
-                if (gc < R) {                                                       \
-                    vec<T, 4> outv;                                                 \
-                    HC_UNROLL for (short c = 0; c < 4; ++c) {                       \
-                        const T raw = static_cast<T>((ACC)[nh * 8 + rp * 4 + c]);   \
-                        const T scaled = T(float(raw) * float(inv_hc));             \
-                        outv[c] = mtplx_hc_silu(scaled);                            \
-                    }                                                               \
-                    *reinterpret_cast<device vec<T, 4>*>(                           \
-                        small_out + size_t(gr) * size_t(R) + size_t(gc)) = outv;    \
-                }                                                                   \
-            }                                                                       \
-        }
-
-    HC_QDOWN_STORE(0, acc0)
-    if constexpr (TM == 2) {
-        HC_QDOWN_STORE(1, acc1)
-    }
-    #undef HC_QDOWN_STORE
-"""
-
 # Launch 3A (Dense BF16/FP16): Hardware execution_simdgroups<4> matmul2d(64, 32, dynamic)
 # streaming all HC streams through cooperative tensor registers, fusing sigmoid + stream-mix
 # weighted mean + inject reduce directly in the epilogue (NEVER writing [L, HC*H] up to DRAM).
@@ -765,198 +519,6 @@ _UP_TAIL_DENSE_SOURCE = r"""
     }
 """
 
-# Launch 3B (Quantized Q8/Q4): Zero-TG, zero-barrier 64x64 NAX GEMM holding 16 hidden cols
-# x all HC streams in registers, reading normed directly and dequantizing up_w in registers.
-_UP_TAIL_QUANT_SOURCE = r"""
-    constexpr int BN_H = 16;
-    constexpr int SM = (BM == 16) ? 16 : 32;
-    constexpr int TM = SM / 16;
-
-    const int L = int(small_shape[0]);
-    const int h_tile = int(threadgroup_position_in_grid.x);
-    const int h0 = h_tile * BN_H;
-    const int row0 = int(threadgroup_position_in_grid.y) * BM;
-    if (h0 >= H || row0 >= L) {
-        return;
-    }
-
-    const int sg = int(simdgroup_index_in_threadgroup);
-    const ushort lane = ushort(thread_index_in_simdgroup);
-    const int lid = sg * 32 + int(lane);
-    const short2 sc = hc_nax_coord(lane);
-    const int m_base = row0 + sg * SM;
-
-    if (m_base < L) {
-        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-            16, 32, 32, false, true, true,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm;
-        auto ct_a0 = mm.get_left_input_cooperative_tensor<T, T, float>();
-        auto ct_a1 = mm.get_left_input_cooperative_tensor<T, T, float>();
-        auto ct_b = mm.get_right_input_cooperative_tensor<T, T, float>();
-
-        auto acc0_01 = mm.get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(ct_a0)>,
-            metal::remove_addrspace_t<decltype(ct_b)>, float>();
-        auto acc0_23 = mm.get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(ct_a0)>,
-            metal::remove_addrspace_t<decltype(ct_b)>, float>();
-        auto acc1_01 = mm.get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(ct_a0)>,
-            metal::remove_addrspace_t<decltype(ct_b)>, float>();
-        auto acc1_23 = mm.get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(ct_a0)>,
-            metal::remove_addrspace_t<decltype(ct_b)>, float>();
-
-        HC_UNROLL for (short e = 0; e < 16; ++e) {
-            acc0_01[e] = 0.0f;
-            if constexpr (HC == 4) {
-                acc0_23[e] = 0.0f;
-            }
-            if constexpr (TM == 2) {
-                acc1_01[e] = 0.0f;
-                if constexpr (HC == 4) {
-                    acc1_23[e] = 0.0f;
-                }
-            }
-        }
-
-        const device T* s_ptrs[TM][2];
-        bool row_live[TM][2];
-        HC_UNROLL for (int mf = 0; mf < TM; ++mf) {
-            HC_UNROLL for (int rp = 0; rp < 2; ++rp) {
-                const int gr = m_base + mf * 16 + int(sc.y) + rp * 8;
-                const bool ok = gr < L;
-                row_live[mf][rp] = ok;
-                s_ptrs[mf][rp] = small + size_t(ok ? gr : 0) * size_t(R) + size_t(2 * int(sc.x));
-            }
-        }
-
-        const size_t R_groups = size_t(R / GS);
-        const size_t R_bytes = (size_t(R) * size_t(BITS)) / 8u;
-        const device uint8_t* uw_u8 = reinterpret_cast<const device uint8_t*>(up_w);
-
-        #define HC_QUP_LOAD_B_PAIR(S_BASE, K_OFF)                                   \
-            HC_UNROLL for (int p = 0; p < 4; ++p) {                                 \
-                const int s_id = (S_BASE) + (p >> 1);                               \
-                const int h_col = h0 + int(sc.y) + (p & 1) * 8;                     \
-                const size_t w_row = size_t(s_id) * size_t(H) + size_t(h_col);      \
-                const size_t g_idx = w_row * R_groups + size_t((K_OFF) / GS);       \
-                const float sc_q = float(up_scales[g_idx]);                         \
-                const float bi_q = float(up_biases[g_idx]);                         \
-                const size_t col_byte =                                             \
-                    (size_t((K_OFF) + 2 * int(sc.x)) * size_t(BITS)) / 8u;          \
-                const HCWide8<T> w8 = hc_load8_quant<T, BITS>(                      \
-                    uw_u8 + w_row * R_bytes + col_byte, sc_q, bi_q);                \
-                HC_UNROLL for (short c = 0; c < 4; ++c) {                           \
-                    ct_b[p * 4 + c] = w8.lo[c];                                     \
-                    ct_b[16 + p * 4 + c] = w8.hi[c];                                \
-                }                                                                   \
-            }
-
-        for (int k = 0; k < R; k += 32) {
-            HC_UNROLL for (int rp = 0; rp < 2; ++rp) {
-                if (row_live[0][rp]) {
-                    const HCWide8<T> sv = hc_load8_dense(s_ptrs[0][rp] + k);
-                    HC_UNROLL for (short c = 0; c < 4; ++c) {
-                        ct_a0[rp * 4 + c] = sv.lo[c];
-                        ct_a0[8 + rp * 4 + c] = sv.hi[c];
-                    }
-                } else {
-                    HC_UNROLL for (short c = 0; c < 4; ++c) {
-                        ct_a0[rp * 4 + c] = T(0);
-                        ct_a0[8 + rp * 4 + c] = T(0);
-                    }
-                }
-            }
-            if constexpr (TM == 2) {
-                HC_UNROLL for (int rp = 0; rp < 2; ++rp) {
-                    if (row_live[1][rp]) {
-                        const HCWide8<T> sv = hc_load8_dense(s_ptrs[1][rp] + k);
-                        HC_UNROLL for (short c = 0; c < 4; ++c) {
-                            ct_a1[rp * 4 + c] = sv.lo[c];
-                            ct_a1[8 + rp * 4 + c] = sv.hi[c];
-                        }
-                    } else {
-                        HC_UNROLL for (short c = 0; c < 4; ++c) {
-                            ct_a1[rp * 4 + c] = T(0);
-                            ct_a1[8 + rp * 4 + c] = T(0);
-                        }
-                    }
-                }
-            }
-
-            HC_QUP_LOAD_B_PAIR(0, k)
-            mm.run(ct_a0, ct_b, acc0_01);
-            if constexpr (TM == 2) {
-                mm.run(ct_a1, ct_b, acc1_01);
-            }
-            if constexpr (HC == 4) {
-                HC_QUP_LOAD_B_PAIR(2, k)
-                mm.run(ct_a0, ct_b, acc0_23);
-                if constexpr (TM == 2) {
-                    mm.run(ct_a1, ct_b, acc1_23);
-                }
-            }
-        }
-        #undef HC_QUP_LOAD_B_PAIR
-
-        const int col0 = h0 + int(sc.x);
-        const T inv_hc = T(1.0f / float(HC));
-        #define HC_QUP_EPILOGUE(MF, A01, A23)                                       \
-            HC_UNROLL for (int rp = 0; rp < 2; ++rp) {                              \
-                if (!row_live[(MF)][rp]) {                                          \
-                    continue;                                                       \
-                }                                                                   \
-                const size_t gr = size_t(m_base + (MF) * 16 + int(sc.y) + rp * 8);  \
-                vec<T, 4> mix_acc;                                                  \
-                HC_UNROLL for (int s = 0; s < HC; ++s) {                            \
-                    const vec<T, 4> nv = *reinterpret_cast<const device vec<T, 4>*>(\
-                        normed + (gr * size_t(HC) + size_t(s)) * size_t(H) + size_t(col0)); \
-                    const short base_e = (s & 1) * 8 + rp * 4;                      \
-                    HC_UNROLL for (short c = 0; c < 4; ++c) {                       \
-                        const float up_f = (s < 2) ? (A01)[base_e + c] : (A23)[base_e + c]; \
-                        const T gate = mtplx_hc_exact_sigmoid(static_cast<T>(up_f));\
-                        const T prod = T(float(gate) * float(nv[c]));               \
-                        const T term = T(float(prod) + 0.0f);                       \
-                        mix_acc[c] = (s == 0) ? term : T(float(term) + float(mix_acc[c])); \
-                    }                                                               \
-                }                                                                   \
-                HC_UNROLL for (short c = 0; c < 4; ++c) {                           \
-                    mix_acc[c] = T(float(mix_acc[c]) * float(inv_hc));              \
-                }                                                                   \
-                *reinterpret_cast<device vec<T, 4>*>(                               \
-                    mixed_out + gr * size_t(H) + size_t(col0)) = mix_acc;           \
-            }
-
-        HC_QUP_EPILOGUE(0, acc0_01, acc0_23)
-        if constexpr (TM == 2) {
-            HC_QUP_EPILOGUE(1, acc1_01, acc1_23)
-        }
-        #undef HC_QUP_EPILOGUE
-    }
-
-    if constexpr (HAS_INJECT) {
-        if (h_tile == 0 && lid < BM) {
-            const int gr = row0 + lid;
-            if (gr < L) {
-                const T inv_hc = T(1.0f / float(HC));
-                HC_UNROLL for (int oc = 0; oc < HC; ++oc) {
-                    float sum = 0.0f;
-                    HC_UNROLL for (int s = 0; s < HC; ++s) {
-                        sum += inj_partials[(size_t(gr) * size_t(HC) + size_t(s)) * size_t(HC) + size_t(oc)];
-                    }
-                    const T logit = static_cast<T>(sum);
-                    const T scaled = T(float(logit) * float(inv_hc));
-                    inject_out[size_t(gr) * size_t(HC) + size_t(oc)] =
-                        T(2.0f * float(mtplx_hc_exact_sigmoid(scaled)));
-                }
-            }
-        }
-    }
-"""
-
-
 @lru_cache(maxsize=2)
 def _norm_inject_kernel():
     return mx.fast.metal_kernel(
@@ -991,18 +553,6 @@ def _down_silu_dense_kernel():
 
 
 @lru_cache(maxsize=2)
-def _down_silu_quant_kernel():
-    return mx.fast.metal_kernel(
-        name="mtplx_hc_prefill_nax_down_silu_quant",
-        input_names=["normed", "down_w", "down_scales", "down_biases"],
-        output_names=["small_out"],
-        header=_MPP_QUANT_HEADER,
-        source=_DOWN_SILU_QUANT_SOURCE,
-        ensure_row_contiguous=True,
-    )
-
-
-@lru_cache(maxsize=2)
 def _up_tail_dense_kernel():
     return mx.fast.metal_kernel(
         name="mtplx_hc_prefill_nax_up_tail_dense",
@@ -1010,18 +560,6 @@ def _up_tail_dense_kernel():
         output_names=["mixed_out", "inject_out"],
         header=_MPP_DENSE_HEADER,
         source=_UP_TAIL_DENSE_SOURCE,
-        ensure_row_contiguous=True,
-    )
-
-
-@lru_cache(maxsize=2)
-def _up_tail_quant_kernel():
-    return mx.fast.metal_kernel(
-        name="mtplx_hc_prefill_nax_up_tail_quant",
-        input_names=["small", "up_w", "up_scales", "up_biases", "normed", "inj_partials"],
-        output_names=["mixed_out", "inject_out"],
-        header=_MPP_QUANT_HEADER,
-        source=_UP_TAIL_QUANT_SOURCE,
         ensure_row_contiguous=True,
     )
 
@@ -1196,144 +734,52 @@ def supported(
     return True
 
 
-def _down_quant_before(normed: mx.array, dw: mx.array, ds: mx.array, db: mx.array, *, hc: int, hidden: int, bits: int, group_size: int) -> mx.array:
-    rows, rank, dtype = int(normed.shape[0]), int(dw.shape[0]), normed.dtype
-    down_bm, down_bn = _select_quant_down_tile(rows, rank)
-    down_sm = 16 if down_bm == 16 else 32
-    down_threads = (down_bm // down_sm) * (down_bn // 32) * 32
-    (small,) = _down_silu_quant_kernel()(
-        inputs=[normed, dw, ds, db],
-        template=[
-            ("T", dtype),
-            ("HC", hc),
-            ("H", hidden),
-            ("R", rank),
-            ("BM", down_bm),
-            ("BN", down_bn),
-            ("BITS", bits),
-            ("GS", group_size),
-        ],
-        grid=(
-            ((rank + down_bn - 1) // down_bn) * down_threads,
-            (rows + down_bm - 1) // down_bm,
-            1,
-        ),
-        threadgroup=(down_threads, 1, 1),
-        output_shapes=[(rows, rank)],
-        output_dtypes=[dtype],
-    )
-    return small
+class _Read(NamedTuple):
+    """What the three launches of one mixer take besides its rows, worked out once for its weights."""
 
+    hc: int
+    hidden: int
+    norm_w: mx.array
+    eps: mx.array
+    down: tuple  # weight, scales, biases, bits, group size
+    up: tuple
+    inject: tuple | None
 
-def _up_quant_before(small, uw, us, ub, normed, inj_partials, *, hc: int, hidden: int, bits: int, group_size: int, inject: bool):
-    rows, rank, dtype = int(small.shape[0]), int(small.shape[1]), small.dtype
-    up_bm = _select_quant_up_bm(rows)
-    up_sm = 16 if up_bm == 16 else 32
-    up_threads = (up_bm // up_sm) * 32
-    return _up_tail_quant_kernel()(
-        inputs=[small, uw, us, ub, normed, inj_partials],
-        template=[
-            ("T", dtype),
-            ("HC", hc),
-            ("H", hidden),
-            ("R", rank),
-            ("BM", up_bm),
-            ("BITS", bits),
-            ("GS", group_size),
-            ("HAS_INJECT", inject),
-        ],
-        grid=(
-            (hidden // 16) * up_threads,
-            (rows + up_bm - 1) // up_bm,
-            1,
-        ),
-        threadgroup=(up_threads, 1, 1),
-        output_shapes=[
-            (rows, hidden),
-            (rows, hc) if inject else (1,),
-        ],
-        output_dtypes=[dtype, dtype],
-    )
-
-
-#: The two products over quantized weights. Same bits either way.
-_down_quant, _up_quant = prompt_mixer.down, prompt_mixer.up
-
-
-def hc_prefill_nax(
-    hyper_input: mx.array,
-    norm_weight: mx.array,
-    down_weight: Any,
-    up_weight: Any,
-    inject_weight: Any = None,
-    *,
-    hc_count: int = 4,
-    hidden_size: int | None = None,
-    eps: float = 1e-6,
-    pending: tuple[mx.array, mx.array] | None = None,
-    down_quant: QuantWeight | None = None,
-    up_quant: QuantWeight | None = None,
-    inject_quant: QuantWeight | None = None,
-    allow_fallback: bool = True,
-) -> mx.array | tuple[mx.array, mx.array, mx.array]:
-    """3-launch M5 NAX Hyper-Connection prefill read+mix with M1-M4 fallback.
-
-    Returns ``(mixed, stream, inject)`` when ``inject_weight`` (or
-    ``inject_quant``) is supplied, or ``mixed`` alone for a final mixer without
-    a combine projection.
-    """
-    if not supported(
-        hyper_input,
-        norm_weight,
-        down_weight,
-        up_weight,
-        inject_weight,
-        hc_count=hc_count,
-        hidden_size=hidden_size,
-        pending=pending,
-        down_quant=down_quant,
-        up_quant=up_quant,
-        inject_quant=inject_quant,
-        check_device=True,
-    ):
-        if not allow_fallback:
-            raise ValueError("hc_prefill_nax cannot serve the given operands or device")
-        _bump("fallback_calls")
-        return hc_prefill_reference(
-            hyper_input,
+    @classmethod
+    def of(cls, norm_weight, down, up, inject, down_quant=None, up_quant=None, inject_quant=None, *, hc: int, eps: float) -> "_Read":
+        has_inject = inject is not None or inject_quant is not None
+        return cls(
+            hc,
+            int(norm_weight.shape[0]) // hc,
             norm_weight,
-            down_weight,
-            up_weight,
-            inject_weight,
-            hc_count=hc_count,
-            hidden_size=hidden_size,
-            eps=eps,
-            pending=pending,
-            down_quant=down_quant,
-            up_quant=up_quant,
-            inject_quant=inject_quant,
+            mx.array([float(eps)], dtype=mx.float32),
+            _extract_weight(down, down_quant),
+            _extract_weight(up, up_quant),
+            _extract_weight(inject, inject_quant) if has_inject else None,
         )
 
-    hc = int(hc_count)
-    width = int(hyper_input.shape[-1])
-    hidden = int(hidden_size) if hidden_size is not None else (width // hc)
-    lead = tuple(int(d) for d in hyper_input.shape[:-1])
-    rows = int(hyper_input.size // width)
-    dtype = hyper_input.dtype
+    def takes(self, hyper_input: mx.array, pending: tuple[mx.array, mx.array] | None) -> bool:
+        """The rows of this call fit; the weights were asked before."""
 
-    dw, ds, db, d_bits, d_gs = _extract_weight(down_weight, down_quant)
-    uw, us, ub, u_bits, u_gs = _extract_weight(up_weight, up_quant)
-    rank = int(dw.shape[0])
+        dtype, lead, width = self.norm_w.dtype, tuple(hyper_input.shape[:-1]), self.hc * self.hidden
+        if hyper_input.dtype != dtype or not lead or hyper_input.shape[-1] != width or not 0 < hyper_input.size // width <= _MAX_ROWS:
+            return False
+        if pending is None:
+            return True
+        block_out, inject = pending
+        return (
+            block_out.dtype == dtype and inject.dtype == dtype
+            and tuple(block_out.shape) == (*lead, self.hidden) and tuple(inject.shape) == (*lead, self.hc)
+        )
 
-    has_inject = inject_weight is not None or inject_quant is not None
-    if has_inject:
-        iw, isc, ibi, i_bits, i_gs = _extract_weight(inject_weight, inject_quant)
-    else:
-        iw, isc, ibi, i_bits, i_gs = _dummy_array(dtype), None, None, 0, 64
 
-    has_pending = pending is not None
+def _launch(read: _Read, hyper_input: mx.array, pending: tuple[mx.array, mx.array] | None):
+    hc, hidden, norm_weight, eps_arr, (dw, ds, db, d_bits, d_gs), (uw, us, ub, u_bits, u_gs), inject = read
+    width, lead, dtype = hc * hidden, hyper_input.shape[:-1], hyper_input.dtype
+    rows, rank = hyper_input.size // width, int(dw.shape[0])
     dummy_t = _dummy_array(dtype)
-    eps_arr = mx.array([float(eps)], dtype=mx.float32)
+    has_inject, has_pending = inject is not None, pending is not None
+    iw, isc, ibi, i_bits, i_gs = inject if has_inject else (dummy_t, None, None, 0, 64)
 
     x_2d = hyper_input.reshape(rows, width)
     p_blk = pending[0].reshape(rows, hidden) if has_pending else dummy_t
@@ -1394,7 +840,7 @@ def hc_prefill_nax(
             output_dtypes=[dtype],
         )
     else:
-        small = _down_quant(normed, dw, ds, db, hc=hc, hidden=hidden, bits=d_bits, group_size=d_gs)
+        small = prompt_mixer.down(normed, dw, ds, db, hc=hc, hidden=hidden, bits=d_bits, group_size=d_gs)
 
     # --- Launch 3: up_tail (NEVER materializes [L, HC*H] up to DRAM!) ---------
     if u_bits == 0:
@@ -1420,7 +866,7 @@ def hc_prefill_nax(
             output_dtypes=[dtype, dtype],
         )
     else:
-        mixed_2d, inject_2d = _up_quant(small, uw, us, ub, normed, inj_partials, hc=hc, hidden=hidden, bits=u_bits, group_size=u_gs, inject=has_inject)
+        mixed_2d, inject_2d = prompt_mixer.up(small, uw, us, ub, normed, inj_partials, hc=hc, hidden=hidden, bits=u_bits, group_size=u_gs, inject=has_inject)
 
     _bump("nax_calls")
     if d_bits != 0 or u_bits != 0 or i_bits != 0:
@@ -1438,6 +884,87 @@ def hc_prefill_nax(
     return mixed, stream, inject_out
 
 
+def hc_prefill_nax(
+    hyper_input: mx.array,
+    norm_weight: mx.array,
+    down_weight: Any,
+    up_weight: Any,
+    inject_weight: Any = None,
+    *,
+    hc_count: int = 4,
+    hidden_size: int | None = None,
+    eps: float = 1e-6,
+    pending: tuple[mx.array, mx.array] | None = None,
+    down_quant: QuantWeight | None = None,
+    up_quant: QuantWeight | None = None,
+    inject_quant: QuantWeight | None = None,
+    allow_fallback: bool = True,
+) -> mx.array | tuple[mx.array, mx.array, mx.array]:
+    """3-launch M5 NAX Hyper-Connection prefill read+mix with M1-M4 fallback.
+
+    Returns ``(mixed, stream, inject)`` when ``inject_weight`` (or
+    ``inject_quant``) is supplied, or ``mixed`` alone for a final mixer without
+    a combine projection.
+    """
+    if not supported(
+        hyper_input,
+        norm_weight,
+        down_weight,
+        up_weight,
+        inject_weight,
+        hc_count=hc_count,
+        hidden_size=hidden_size,
+        pending=pending,
+        down_quant=down_quant,
+        up_quant=up_quant,
+        inject_quant=inject_quant,
+        check_device=True,
+    ):
+        if not allow_fallback:
+            raise ValueError("hc_prefill_nax cannot serve the given operands or device")
+        _bump("fallback_calls")
+        return hc_prefill_reference(
+            hyper_input,
+            norm_weight,
+            down_weight,
+            up_weight,
+            inject_weight,
+            hc_count=hc_count,
+            hidden_size=hidden_size,
+            eps=eps,
+            pending=pending,
+            down_quant=down_quant,
+            up_quant=up_quant,
+            inject_quant=inject_quant,
+        )
+
+    read = _Read.of(norm_weight, down_weight, up_weight, inject_weight, down_quant, up_quant, inject_quant, hc=int(hc_count), eps=eps)
+    return _launch(read, hyper_input, pending)
+
+
+def _read_of(owner: Any) -> _Read | None:
+    """The record of this mixer, or None where the three launches cannot serve its weights. Kept beside the module for as long as it holds
+    the same arrays."""
+
+    norm, down, up, inject = (owner.get(name) for name in ("hc_norm", "input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"))
+    if norm is None or down is None or up is None:
+        return None
+    arrays = [part.get(name) for part in (norm, down, up, inject) if part is not None for name in ("weight", "scales", "biases", "bias")]
+    kept = owner.__dict__.get("_prompt_read")
+    if kept is not None and len(kept[0]) == len(arrays) and all(a is b for a, b in zip(kept[0], arrays)):
+        return kept[1]
+    hc, hidden = int(getattr(owner, "hc_count", 0)), int(getattr(owner, "hidden_size", 0))
+    read = None
+    if (
+        all(part is None or getattr(part, "bias", None) is None for part in (down, up, inject))
+        and getattr(norm, "group_size", hidden) == hidden
+        and supported(mx.zeros((1, hc * hidden), dtype=norm.weight.dtype), norm.weight, down, up, inject, hc_count=hc, hidden_size=hidden, check_device=False)
+    ):
+        read = _Read.of(norm.weight, down, up, inject, hc=hc, eps=float(norm.eps))
+    owner.__dict__["_prompt_read"] = (arrays, read)
+    return read
+
+
 def hc_prefill_nax_read(
     owner: Any,
     hyper_input: mx.array,
@@ -1445,48 +972,17 @@ def hc_prefill_nax_read(
     *,
     allow_fallback: bool = False,
 ) -> mx.array | tuple[mx.array, mx.array, mx.array] | None:
-    """Drop-in ``GatedResidual`` prefill read hook (returns ``None`` if ineligible)."""
-    if not enabled():
+    """The model's prompt read of one mixer (``GatedResidual``), or None where another read serves."""
+    here = available()
+    if not (here or (allow_fallback and enabled())):
         return None
-    hc = int(getattr(owner, "hc_count", 0))
-    hidden = int(getattr(owner, "hidden_size", 0))
-    norm = getattr(owner, "hc_norm", None)
-    down = getattr(owner, "input_mix_weight_down", None)
-    up = getattr(owner, "input_mix_weight_up", None)
-    if norm is None or down is None or up is None:
+    read = _read_of(owner)
+    if read is None or not read.takes(hyper_input, pending):
         return None
-    if getattr(down, "bias", None) is not None or getattr(up, "bias", None) is not None:
-        return None
-    if getattr(norm, "group_size", hidden) != hidden:
-        return None
-
-    has_inject = "block_inject_weight" in owner
-    inject = owner.block_inject_weight if has_inject else None
-    if inject is not None and getattr(inject, "bias", None) is not None:
-        return None
-
-    if not supported(
-        hyper_input,
-        norm.weight,
-        down,
-        up,
-        inject,
-        hc_count=hc,
-        hidden_size=hidden,
-        pending=pending,
-        check_device=not allow_fallback,
-    ):
-        return None
-
-    return hc_prefill_nax(
-        hyper_input,
-        norm.weight,
-        down,
-        up,
-        inject,
-        hc_count=hc,
-        hidden_size=hidden,
-        eps=float(norm.eps),
-        pending=pending,
-        allow_fallback=allow_fallback,
+    if here:
+        return _launch(read, hyper_input, pending)
+    _bump("fallback_calls")
+    return hc_prefill_reference(
+        hyper_input, read.norm_w, owner.input_mix_weight_down, owner.input_mix_weight_up, owner.get("block_inject_weight"),
+        hc_count=read.hc, hidden_size=read.hidden, eps=float(owner.hc_norm.eps), pending=pending,
     )

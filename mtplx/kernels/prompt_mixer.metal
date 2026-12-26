@@ -2,7 +2,34 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The Metal kernels of prompt_mixer.py. Each piece between MARK and END reaches Metal exactly as written.
-// The header of hc_prefill_nax.py stands in front of them (the unit's lanes, the sigmoid, SiLU).
+
+// MARK: - unit.header
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+#define HC_UNROLL _Pragma("clang loop unroll(full)")
+
+inline short2 hc_nax_coord(ushort lane) {
+    const short quad = short(lane >> 2);
+    const short row = ((quad & 4) | ((short(lane) >> 1) & 3));
+    const short col = ((quad & 2) | (short(lane) & 1)) * 4;
+    return short2{col, row};
+}
+
+template <typename T>
+inline T mtplx_hc_exact_sigmoid(T v) {
+    const T one = static_cast<T>(1.0f);
+    const T yv = one / (one + static_cast<T>(metal::precise::exp(metal::abs(float(v)))));
+    return (v < static_cast<T>(0.0f)) ? yv : (one - yv);
+}
+
+template <typename T>
+inline T mtplx_hc_silu(T v) {
+    return v * mtplx_hc_exact_sigmoid(v);
+}
+// END unit.header
 
 // MARK: - lanes.header
 // Four lanes stand side by side on the same rows of a 16 x 16 piece, and each has read another row of weights.
@@ -26,245 +53,200 @@ inline uint4 mtplx_gathered(uint v, bool odd, bool high) {
 }
 // END lanes.header
 
-// MARK: - turn.header
-// What one lane asks memory for in one turn: TURN columns of its own row of weights, and its columns of its rows of activations.
-template <int WORDS, int FACTORS, int TM, int STEPS>
-struct mtplx_mixer_turn {
-    uint4 words[WORDS];
-    uint factors[FACTORS];
-    uint4 rows[TM][2][STEPS];
-};
-
-// The same for one step of 32 columns of the way back, two streams a product.
-template <int WORDS, int PAIRS>
+// MARK: - step.header
+// What one lane asks memory for in one step of 32 columns: its row of weights with scale and bias, and its two rows of activations.
+template <int WORDS>
 struct mtplx_mixer_step {
-    uint4 words[PAIRS][WORDS];
-    uint factors[PAIRS];
+    uint4 words[WORDS];
+    uint factors;
     uint4 rows[2];
 };
-// END turn.header
+
+// Where that lane reads, as 32 bit distances from the start of each buffer. `ask` is one trip to memory: no load waits for another.
+template <int WORDS, int COLUMNS_A_FACTOR>
+struct mtplx_mixer_lane {
+    const device uint* words;
+    const device ushort* scales;
+    const device ushort* biases;
+    const device uint* rows;
+    uint word0, factor0, row0[2];
+
+    mtplx_mixer_step<WORDS> ask(const uint step) const thread {
+        mtplx_mixer_step<WORDS> p;
+        HC_UNROLL for (short j = 0; j < WORDS; ++j) p.words[j] = uint4(*reinterpret_cast<const device packed_uint4*>(words + (word0 + step * uint(4 * WORDS) + uint(4 * j))));
+        const uint g = factor0 + step * 32u / uint(COLUMNS_A_FACTOR);
+        p.factors = uint(scales[g]) | (uint(biases[g]) << 16);
+        HC_UNROLL for (short r = 0; r < 2; ++r) p.rows[r] = uint4(*reinterpret_cast<const device packed_uint4*>(rows + (row0[r] + step * 16u)));
+        return p;
+    }
+};
+
+// The two rows of activations of this lane, eight columns each, in the unit's own registers.
+template <typename T, typename Side>
+inline void mtplx_mixer_rows(thread Side& left, const thread uint4* rows) {
+    HC_UNROLL for (short r = 0; r < 2; ++r) {
+        const vec<T, 4> lo = as_type<vec<T, 4>>(rows[r].xy), hi = as_type<vec<T, 4>>(rows[r].zw);
+        HC_UNROLL for (short c = 0; c < 4; ++c) { left[r * 4 + c] = lo[c]; left[8 + r * 4 + c] = hi[c]; }
+    }
+}
+
+// The four rows of weights this lane feeds, eight columns each. It has read 32 columns of one of them and trades with three others.
+template <typename T, int BITS, typename Side, int WORDS>
+inline void mtplx_mixer_weights(thread Side& right, const mtplx_mixer_step<WORDS> here, const bool odd, const bool high) {
+    uint4 low, top;  // columns 0 to 3 and 16 to 19 of this lane
+    if constexpr (BITS == 8) {
+        const uint4 a = here.words[0], b = here.words[WORDS - 1];
+        low = mtplx_turned(uint4(a.x, a.z, b.x, b.z), odd, high);
+        top = mtplx_turned(uint4(a.y, a.w, b.y, b.w), odd, high);
+    } else {
+        low = mtplx_turned(here.words[0], odd, high);
+        top = low >> 16;
+    }
+    const uint4 f = mtplx_gathered(here.factors, odd, high);
+    HC_UNROLL for (short m = 0; m < 4; ++m) {
+        const float scale = float(as_type<T>(ushort(f[m]))), bias = float(as_type<T>(ushort(f[m] >> 16)));
+        float4 first, second;
+        if constexpr (BITS == 8) {
+            first = scale * float4(as_type<uchar4>(low[m])) + bias;
+            second = scale * float4(as_type<uchar4>(top[m])) + bias;
+        } else {
+            first = scale * float4((ushort4(ushort(low[m])) >> ushort4(0, 4, 8, 12)) & ushort4(15)) + bias;
+            second = scale * float4((ushort4(ushort(top[m])) >> ushort4(0, 4, 8, 12)) & ushort4(15)) + bias;
+        }
+        HC_UNROLL for (short c = 0; c < 4; ++c) {
+            right[m * 4 + c] = static_cast<T>(first[c]);
+            right[16 + m * 4 + c] = static_cast<T>(second[c]);
+        }
+    }
+}
+
+// 16 rows by 32 rows of weights, 32 columns a step, sums in 32 bits.
+constant constexpr auto mtplx_mixer_shape = mpp::tensor_ops::matmul2d_descriptor(
+    16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+// END step.header
 
 // MARK: - down.source
-    // One SIMD group takes 16 * TM rows by 32 outputs of the narrow side of a mixer: 8,192 columns, one after the other, because
-    // the sum has an order. So its time is the number of trips to memory. Everything a turn needs is asked for in one trip,
-    // and that trip starts while the turn before is multiplied.
+    // One SIMD group takes 16 rows by 32 outputs of the narrow side of a mixer: 8,192 columns, one step after the other, because the
+    // sum has an order. So its time is the number of trips to memory: one a step, begun while the step before is multiplied.
     constexpr int KD = HC * H;
-    constexpr int TURNS = KD / TURN;
-    constexpr int STEPS = TURN / 32;
-    constexpr int WORDS = TURN * BITS / 128;
-    constexpr int FACTORS = TURN > GS ? TURN / GS : 1;
 
-    const int row0 = int(threadgroup_position_in_grid.y) * 16 * TM, out0 = int(threadgroup_position_in_grid.x) * 32;
-    const int rows = metal::min(16 * TM, int(normed_shape[0]) - row0);
-    const short2 at = hc_nax_coord(ushort(thread_index_in_simdgroup));  // this lane's first column and first row in a piece
+    const int row0 = int(threadgroup_position_in_grid.y) * 16, out0 = int(threadgroup_position_in_grid.x) * 32;
+    const int rows = metal::min(16, int(normed_shape[0]) - row0);
+    const short2 at = hc_nax_coord(ushort(thread_index_in_simdgroup));  // this lane's first column and first row in a piece of 16 x 16
     const bool odd = (at.x & 4) != 0, high = (at.x & 8) != 0;
 
-    // This lane reads one of the 32 rows of weights and trades with the three beside it.
-    const size_t line = size_t(out0 + int(at.y) + (odd ? 8 : 0) + (high ? 16 : 0));
-    const device packed_uint4* words = reinterpret_cast<const device packed_uint4*>(
-        reinterpret_cast<const device uint8_t*>(down_w) + line * size_t(KD * BITS / 8));
-    const device ushort* scale = reinterpret_cast<const device ushort*>(down_scales) + line * size_t(KD / GS);
-    const device ushort* bias = reinterpret_cast<const device ushort*>(down_biases) + line * size_t(KD / GS);
-    // A row past the last one repeats it: rows do not meet in a product, and only real ones are written.
-    const device packed_uint4* line_of[TM][2];
-    HC_UNROLL for (short i = 0; i < TM; ++i) {
-        HC_UNROLL for (short r = 0; r < 2; ++r) {
-            const int row = row0 + metal::min(int(i * 16 + at.y + r * 8), rows - 1);
-            line_of[i][r] = reinterpret_cast<const device packed_uint4*>(normed + size_t(row) * size_t(KD) + size_t(2 * at.x));
-        }
-    }
-    const auto ask = [&](const int t) {
-        mtplx_mixer_turn<WORDS, FACTORS, TM, STEPS> p;
-        HC_UNROLL for (int i = 0; i < WORDS; ++i) p.words[i] = uint4(words[t * WORDS + i]);
-        HC_UNROLL for (int i = 0; i < FACTORS; ++i) {
-            const int g = t * TURN / GS + i;
-            p.factors[i] = uint(scale[g]) | (uint(bias[g]) << 16);
-        }
-        HC_UNROLL for (short i = 0; i < TM; ++i) {
-            HC_UNROLL for (short r = 0; r < 2; ++r) {
-                HC_UNROLL for (short s = 0; s < STEPS; ++s) p.rows[i][r][s] = uint4(line_of[i][r][4 * (t * STEPS + s)]);
-            }
-        }
-        return p;
-    };
+    const uint line = uint(out0 + int(at.y) + (odd ? 8 : 0) + (high ? 16 : 0));  // one of the 32 rows of weights
+    mtplx_mixer_lane<BITS / 4, GS> lane;
+    lane.words = down_w;
+    lane.scales = reinterpret_cast<const device ushort*>(down_scales);
+    lane.biases = reinterpret_cast<const device ushort*>(down_biases);
+    lane.rows = reinterpret_cast<const device uint*>(normed);
+    lane.word0 = line * uint(KD * BITS / 32);
+    lane.factor0 = line * uint(KD / GS);
+    HC_UNROLL for (short r = 0; r < 2; ++r)  // a row past the last one repeats it: rows do not meet in a product, and only real ones are written
+        lane.row0[r] = uint(row0 + metal::min(int(at.y + r * 8), rows - 1)) * uint(KD / 2) + uint(at.x);
 
-    constexpr auto shape = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<shape, metal::execution_simdgroup> product;
+    mpp::tensor_ops::matmul2d<mtplx_mixer_shape, metal::execution_simdgroup> product;
     auto left = product.template get_left_input_cooperative_tensor<T, T, float>();
     auto right = product.template get_right_input_cooperative_tensor<T, T, float>();
-    auto sum0 = product.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
-    auto sum1 = product.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
-    HC_UNROLL for (short i = 0; i < 16; ++i) { sum0[i] = 0.0f; sum1[i] = 0.0f; }
+    auto sum = product.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    HC_UNROLL for (short i = 0; i < 16; ++i) sum[i] = 0.0f;
 
-    auto next = ask(0);
-    for (int t = 0; t < TURNS; ++t) {
+    auto next = lane.ask(0);
+    for (int step = 0; step < KD / 32; ++step) {
         const auto here = next;
-        if (t + 1 < TURNS) next = ask(t + 1);
-        uint4 factors[FACTORS];
-        HC_UNROLL for (short i = 0; i < FACTORS; ++i) factors[i] = mtplx_gathered(here.factors[i], odd, high);
-        HC_UNROLL for (short s = 0; s < STEPS; ++s) {  // 32 columns
-            uint4 low, top;  // this lane's first and last four columns, in the four rows of weights it feeds
-            if constexpr (BITS == 8) {
-                const uint4 a = here.words[2 * s], b = here.words[2 * s + 1];
-                low = mtplx_turned(uint4(a.x, a.z, b.x, b.z), odd, high);
-                top = mtplx_turned(uint4(a.y, a.w, b.y, b.w), odd, high);
-            } else {
-                low = mtplx_turned(here.words[s], odd, high);
-                top = low >> 16;
-            }
-            const uint4 f = factors[FACTORS > 1 ? s * 32 / GS : 0];
-            HC_UNROLL for (short m = 0; m < 4; ++m) {
-                const float sc = float(as_type<T>(ushort(f[m]))), bi = float(as_type<T>(ushort(f[m] >> 16)));
-                float4 first, second;
-                if constexpr (BITS == 8) {
-                    first = sc * float4(as_type<uchar4>(low[m])) + bi;
-                    second = sc * float4(as_type<uchar4>(top[m])) + bi;
-                } else {
-                    first = sc * float4((ushort4(ushort(low[m])) >> ushort4(0, 4, 8, 12)) & ushort4(15)) + bi;
-                    second = sc * float4((ushort4(ushort(top[m])) >> ushort4(0, 4, 8, 12)) & ushort4(15)) + bi;
-                }
-                HC_UNROLL for (short c = 0; c < 4; ++c) {
-                    right[m * 4 + c] = static_cast<T>(first[c]);
-                    right[16 + m * 4 + c] = static_cast<T>(second[c]);
-                }
-            }
-            HC_UNROLL for (short i = 0; i < TM; ++i) {
-                HC_UNROLL for (short r = 0; r < 2; ++r) {
-                    const uint4 v = here.rows[i][r][s];
-                    const vec<T, 4> lo = as_type<vec<T, 4>>(v.xy), hi = as_type<vec<T, 4>>(v.zw);
-                    HC_UNROLL for (short c = 0; c < 4; ++c) { left[r * 4 + c] = lo[c]; left[8 + r * 4 + c] = hi[c]; }
-                }
-                if (i == 0) product.run(left, right, sum0); else product.run(left, right, sum1);
-            }
-        }
-    }
-
-    const T share = T(1.0f / float(HC));
-    HC_UNROLL for (short i = 0; i < TM; ++i) {
-        HC_UNROLL for (short r = 0; r < 2; ++r) {
-            const int row = i * 16 + at.y + r * 8;
-            if (row >= rows) continue;
-            HC_UNROLL for (short half_ = 0; half_ < 2; ++half_) {
-                vec<T, 4> v;
-                HC_UNROLL for (short c = 0; c < 4; ++c) {
-                    const T raw = static_cast<T>(i == 0 ? sum0[half_ * 8 + r * 4 + c] : sum1[half_ * 8 + r * 4 + c]);
-                    v[c] = mtplx_hc_silu(T(float(raw) * float(share)));
-                }
-                *reinterpret_cast<device vec<T, 4>*>(small_out + size_t(row0 + row) * size_t(R) + size_t(out0 + half_ * 16 + at.x)) = v;
-            }
-        }
-    }
-// END down.source
-
-// MARK: - up.source
-    // The way back: 256 narrow columns into 16 columns of every stream, 16 rows a SIMD group. The gate, the mean over the streams
-    // and the write weights of the row follow in the same launch. Each trip to memory starts one step of 32 columns ahead.
-    constexpr int STEPS = R / 32;
-    constexpr int WORDS = BITS / 4;  // 16 bytes each: 32 columns of a row of weights
-    constexpr int PAIRS = HC / 2;    // a product serves two streams
-    constexpr int TALL = 16;
-
-    const int row0 = int(threadgroup_position_in_grid.y) * TALL, col0 = int(threadgroup_position_in_grid.x) * 16;
-    const int rows = metal::min(TALL, int(small_shape[0]) - row0);
-    const short2 at = hc_nax_coord(ushort(thread_index_in_simdgroup));
-    const bool odd = (at.x & 4) != 0, high = (at.x & 8) != 0;
-
-    const device packed_uint4* words[PAIRS];
-    const device ushort* scale[PAIRS];
-    const device ushort* bias[PAIRS];
-    HC_UNROLL for (short p = 0; p < PAIRS; ++p) {  // of each two streams this lane reads one row of weights
-        const size_t line = size_t(2 * p + (high ? 1 : 0)) * size_t(H) + size_t(col0 + int(at.y) + (odd ? 8 : 0));
-        words[p] = reinterpret_cast<const device packed_uint4*>(reinterpret_cast<const device uint8_t*>(up_w) + line * size_t(R * BITS / 8));
-        scale[p] = reinterpret_cast<const device ushort*>(up_scales) + line * size_t(R / GS);
-        bias[p] = reinterpret_cast<const device ushort*>(up_biases) + line * size_t(R / GS);
-    }
-    const device packed_uint4* line_of[2];
-    size_t row_of[2];
-    HC_UNROLL for (short r = 0; r < 2; ++r) {
-        row_of[r] = size_t(row0 + metal::min(int(at.y + r * 8), rows - 1));
-        line_of[r] = reinterpret_cast<const device packed_uint4*>(small + row_of[r] * size_t(R) + size_t(2 * at.x));
-    }
-    const auto ask = [&](const int s) {
-        mtplx_mixer_step<WORDS, PAIRS> p;
-        HC_UNROLL for (short i = 0; i < PAIRS; ++i) {
-            HC_UNROLL for (int j = 0; j < WORDS; ++j) p.words[i][j] = uint4(words[i][s * WORDS + j]);
-            p.factors[i] = uint(scale[i][s * 32 / GS]) | (uint(bias[i][s * 32 / GS]) << 16);
-        }
-        HC_UNROLL for (short r = 0; r < 2; ++r) p.rows[r] = uint4(line_of[r][4 * s]);
-        return p;
-    };
-
-    constexpr auto shape = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<shape, metal::execution_simdgroup> product;
-    auto left = product.template get_left_input_cooperative_tensor<T, T, float>();
-    auto right = product.template get_right_input_cooperative_tensor<T, T, float>();
-    auto sum0 = product.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
-    auto sum1 = product.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
-    HC_UNROLL for (short i = 0; i < 16; ++i) { sum0[i] = 0.0f; sum1[i] = 0.0f; }
-
-    vec<T, 4> stream[2][HC];  // the normed values this lane's gates are for
-    auto next = ask(0);
-    for (int s = 0; s < STEPS; ++s) {
-        const auto here = next;
-        if (s + 1 < STEPS) {
-            next = ask(s + 1);
-        } else {
-            HC_UNROLL for (short r = 0; r < 2; ++r) {
-                HC_UNROLL for (int h = 0; h < HC; ++h)
-                    stream[r][h] = *reinterpret_cast<const device vec<T, 4>*>(normed + (row_of[r] * size_t(HC) + size_t(h)) * size_t(H) + size_t(col0 + at.x));
-            }
-        }
-        HC_UNROLL for (short r = 0; r < 2; ++r) {
-            const vec<T, 4> lo = as_type<vec<T, 4>>(here.rows[r].xy), hi = as_type<vec<T, 4>>(here.rows[r].zw);
-            HC_UNROLL for (short c = 0; c < 4; ++c) { left[r * 4 + c] = lo[c]; left[8 + r * 4 + c] = hi[c]; }
-        }
-        HC_UNROLL for (short p = 0; p < PAIRS; ++p) {
-            uint4 low, top;
-            if constexpr (BITS == 8) {
-                const uint4 a = here.words[p][0], b = here.words[p][WORDS - 1];
-                low = mtplx_turned(uint4(a.x, a.z, b.x, b.z), odd, high);
-                top = mtplx_turned(uint4(a.y, a.w, b.y, b.w), odd, high);
-            } else {
-                low = mtplx_turned(here.words[p][0], odd, high);
-                top = low >> 16;
-            }
-            const uint4 f = mtplx_gathered(here.factors[p], odd, high);
-            HC_UNROLL for (short m = 0; m < 4; ++m) {
-                const float sc = float(as_type<T>(ushort(f[m]))), bi = float(as_type<T>(ushort(f[m] >> 16)));
-                float4 first, second;
-                if constexpr (BITS == 8) {
-                    first = sc * float4(as_type<uchar4>(low[m])) + bi;
-                    second = sc * float4(as_type<uchar4>(top[m])) + bi;
-                } else {
-                    first = sc * float4((ushort4(ushort(low[m])) >> ushort4(0, 4, 8, 12)) & ushort4(15)) + bi;
-                    second = sc * float4((ushort4(ushort(top[m])) >> ushort4(0, 4, 8, 12)) & ushort4(15)) + bi;
-                }
-                HC_UNROLL for (short c = 0; c < 4; ++c) {
-                    right[m * 4 + c] = static_cast<T>(first[c]);
-                    right[16 + m * 4 + c] = static_cast<T>(second[c]);
-                }
-            }
-            if (p == 0) product.run(left, right, sum0); else product.run(left, right, sum1);
-        }
+        if (step + 1 < KD / 32) next = lane.ask(step + 1);
+        mtplx_mixer_rows<T>(left, here.rows);
+        mtplx_mixer_weights<T, BITS>(right, here, odd, high);
+        product.run(left, right, sum);
     }
 
     const T share = T(1.0f / float(HC));
     HC_UNROLL for (short r = 0; r < 2; ++r) {
         const int row = at.y + r * 8;
         if (row >= rows) continue;
-        vec<T, 4> mean;
-        HC_UNROLL for (int h = 0; h < HC; ++h) {
-            const short base = (h & 1) * 8 + r * 4;
-            HC_UNROLL for (short c = 0; c < 4; ++c) {  // each step rounded as MLX's own chain rounds it
-                const T gate = mtplx_hc_exact_sigmoid(static_cast<T>(h < 2 ? sum0[base + c] : sum1[base + c]));
-                const T term = T(float(T(float(gate) * float(stream[r][h][c]))) + 0.0f);
-                mean[c] = h == 0 ? term : T(float(term) + float(mean[c]));
-            }
+        HC_UNROLL for (short part = 0; part < 2; ++part) {
+            vec<T, 4> v;
+            HC_UNROLL for (short c = 0; c < 4; ++c) v[c] = mtplx_hc_silu(T(float(static_cast<T>(sum[part * 8 + r * 4 + c])) * float(share)));
+            *reinterpret_cast<device vec<T, 4>*>(small_out + size_t(row0 + row) * size_t(R) + size_t(out0 + part * 16 + at.x)) = v;
         }
-        HC_UNROLL for (short c = 0; c < 4; ++c) mean[c] = T(float(mean[c]) * float(share));
-        *reinterpret_cast<device vec<T, 4>*>(mixed_out + size_t(row0 + row) * size_t(H) + size_t(col0 + at.x)) = mean;
+    }
+// END down.source
+
+// MARK: - up.source
+    // The way back: 256 narrow columns into every stream. One product a step gives 16 rows by 32 outputs, WIDE columns of each stream,
+    // so one running sum is enough (two would not fit the registers beside the step that is on its way). The gate, the mean over the
+    // streams and the write weights of the row follow in the same launch.
+    constexpr int STEPS = R / 32;
+    constexpr int WIDE = 32 / HC;
+
+    const int row0 = int(threadgroup_position_in_grid.y) * 16, col0 = int(threadgroup_position_in_grid.x) * WIDE;
+    const int rows = metal::min(16, int(small_shape[0]) - row0);
+    const short2 at = hc_nax_coord(ushort(thread_index_in_simdgroup));
+    const bool odd = (at.x & 4) != 0, high = (at.x & 8) != 0;
+
+    const int output = int(at.y) + (odd ? 8 : 0) + (high ? 16 : 0);  // of the 32, the one whose row of weights this lane reads
+    const uint line = uint((output / WIDE) * H + col0 + output % WIDE);
+    mtplx_mixer_lane<BITS / 4, GS> lane;
+    lane.words = up_w;
+    lane.scales = reinterpret_cast<const device ushort*>(up_scales);
+    lane.biases = reinterpret_cast<const device ushort*>(up_biases);
+    lane.rows = reinterpret_cast<const device uint*>(small);
+    lane.word0 = line * uint(R * BITS / 32);
+    lane.factor0 = line * uint(R / GS);
+    uint row_of[2];
+    HC_UNROLL for (short r = 0; r < 2; ++r) {
+        row_of[r] = uint(row0 + metal::min(int(at.y + r * 8), rows - 1));
+        lane.row0[r] = row_of[r] * uint(R / 2) + uint(at.x);
+    }
+
+    mpp::tensor_ops::matmul2d<mtplx_mixer_shape, metal::execution_simdgroup> product;
+    auto left = product.template get_left_input_cooperative_tensor<T, T, float>();
+    auto right = product.template get_right_input_cooperative_tensor<T, T, float>();
+    auto sum = product.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    HC_UNROLL for (short i = 0; i < 16; ++i) sum[i] = 0.0f;
+
+    auto next = lane.ask(0);
+    for (int step = 0; step < STEPS; ++step) {
+        const auto here = next;
+        if (step + 1 < STEPS) next = lane.ask(step + 1);
+        mtplx_mixer_rows<T>(left, here.rows);
+        mtplx_mixer_weights<T, BITS>(right, here, odd, high);
+        product.run(left, right, sum);
+    }
+
+    // This lane holds four columns of HC / 2 streams for its two rows: gate them. Each step is rounded as MLX's own chain rounds it.
+    const T share = T(1.0f / float(HC));
+    const int column = (at.x % WIDE), first = at.x / WIDE;  // with four streams the lane eight to the right holds the other two
+    vec<T, 4> term[2][2];  // [row][stream first or first + HC / 2]
+    HC_UNROLL for (short r = 0; r < 2; ++r) {
+        HC_UNROLL for (short part = 0; part < 2; ++part) {
+            const vec<T, 4> value = *reinterpret_cast<const device vec<T, 4>*>(normed + ((row_of[r] * uint(HC) + uint(first + part * HC / 2)) * uint(H) + uint(col0 + column)));
+            HC_UNROLL for (short c = 0; c < 4; ++c)
+                term[r][part][c] = T(float(T(float(mtplx_hc_exact_sigmoid(static_cast<T>(sum[part * 8 + r * 4 + c]))) * float(value[c]))) + 0.0f);
+        }
+    }
+    const auto add = [](const vec<T, 4> x, const vec<T, 4> so_far) {
+        vec<T, 4> y;
+        HC_UNROLL for (short c = 0; c < 4; ++c) y[c] = T(float(x[c]) + float(so_far[c]));
+        return y;
+    };
+    const auto store = [&](const int row, const vec<T, 4> total) {
+        if (row >= rows) return;
+        vec<T, 4> mean;
+        HC_UNROLL for (short c = 0; c < 4; ++c) mean[c] = T(float(total[c]) * float(share));
+        *reinterpret_cast<device vec<T, 4>*>(mixed_out + (uint(row0 + row) * uint(H) + uint(col0 + column))) = mean;
+    };
+    if constexpr (HC == 4) {  // it finishes one of the two rows and hands the other over
+        // (Values are chosen with select. Choosing between two places by index would put both in memory.)
+        const uint4 upper = uint4(as_type<uint2>(term[0][0]), as_type<uint2>(term[0][1])), lower = uint4(as_type<uint2>(term[1][0]), as_type<uint2>(term[1][1]));
+        const uint4 mine = select(upper, lower, high), theirs = simd_shuffle_xor(select(lower, upper, high), ushort(8));
+        const uint4 even = select(mine, theirs, high), uneven = select(theirs, mine, high);  // streams 0 and 2, streams 1 and 3
+        const vec<T, 4> total = add(as_type<vec<T, 4>>(uneven.xy), as_type<vec<T, 4>>(even.xy));
+        store(at.y + (high ? 8 : 0), add(as_type<vec<T, 4>>(uneven.zw), add(as_type<vec<T, 4>>(even.zw), total)));
+    } else {
+        store(at.y, add(term[0][1], term[0][0]));
+        store(at.y + 8, add(term[1][1], term[1][0]));
     }
     if constexpr (HAS_INJECT) {  // the first column's group also closes the write weights of its rows
         const int row = int(thread_index_in_simdgroup);
