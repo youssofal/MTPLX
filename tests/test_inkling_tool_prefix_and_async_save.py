@@ -253,6 +253,10 @@ def test_canonical_ssd_save_is_non_blocking_on_decode_hot_path(
             )
             return entry, time.monotonic() - t0
 
+        # The first put() of a process loads these, 0.2 s on a busy Mac. The limit below is about put() itself.
+        import mtplx.models.qwen4_exp  # noqa: F401
+        import mtplx.vision  # noqa: F401
+
         # Run put() on the model owner thread, matching serving thread affinity.
         entry, put_elapsed = scheduler.submit_foreground(do_put).result(timeout=5.0)
         assert put_elapsed < 0.2, f"put() blocked hot path for {put_elapsed:.3f}s"
