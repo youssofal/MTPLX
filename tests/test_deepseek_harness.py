@@ -434,6 +434,23 @@ def test_existing_harness_keeps_its_own_node(monkeypatch, tmp_path):
     assert "PATH" not in dh.launch_env(api_key=None)
 
 
+def test_a_newer_harness_of_the_user_gives_way_to_the_version_mtplx_has_read(monkeypatch, tmp_path):
+    from mtplx import deepseek_install as installer
+
+    entry = tmp_path / "global/node_modules/@deepseek-ai/dsh/lib/bin.js"
+    entry.parent.mkdir(parents=True)
+    entry.touch(mode=0o755)
+    monkeypatch.setattr(dh, "root_dir", lambda: tmp_path / "private")
+    monkeypatch.setattr(shutil, "which", lambda _: str(entry))
+    version = entry.parent.parent / "package.json"
+    version.write_text(json.dumps({"version": installer.HARNESS_VERSION}))
+    assert dh.resolve_executable() == str(entry)
+    version.write_text('{"version": "0.3.0-rc.4"}')
+    assert dh.resolve_executable() is None  # so the first open sets up MTPLX's own copy
+    monkeypatch.setattr(installer, "installed", lambda root: True)
+    assert dh.resolve_executable() == str(installer.executable(tmp_path / "private"))
+
+
 def test_workspace_preset_rejects_broken_npm_pair_and_uses_the_repaired_copy(monkeypatch, tmp_path):
     from mtplx import deepseek_install as installer
 

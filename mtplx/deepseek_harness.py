@@ -62,7 +62,7 @@ CLIENT_ID = "deepseek-harness"
 DISPLAY_NAME = "DeepSeek Harness"
 EXECUTABLE = "dsh"
 NPM_PACKAGE = "@deepseek-ai/dsh"
-INSTALL_HINT = "Install DeepSeek Harness with: npm install -g @deepseek-ai/dsh"
+INSTALL_HINT = "MTPLX sets up DeepSeek Harness by itself the first time you open it: mtplx start deepseek-harness"
 # The client name the server sees (x-mtplx-client), for its request policy
 # and the request log.
 CLIENT_HEADER_VALUE = "deepseek_harness"
@@ -167,7 +167,7 @@ def overlay_path() -> Path:
 
 
 def resolve_executable() -> str | None:
-    """Use the user's harness when it can create sessions, else the private install."""
+    """The user's harness when MTPLX can open it, else the private install."""
     from mtplx import deepseek_install
 
     found = shutil.which(EXECUTABLE)
@@ -182,7 +182,7 @@ def resolve_executable() -> str | None:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 found = str(candidate)
                 break
-    if found and not deepseek_install.has_broken_workspace_preset(found):
+    if found and deepseek_install.usable(found):
         return found
     root = root_dir()
     return str(deepseek_install.executable(root)) if deepseek_install.installed(root) else None

@@ -13,13 +13,13 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-NODE_VERSION = "22.23.4"
+NODE_VERSION = "22.24.0"
 HARNESS_VERSION = "0.1.2-rc.1"
 HARNESS_BIN = Path("node_modules/.bin/dsh")
 # SHASUMS256.txt from the official Node distribution for this release.
 NODE_SHA256 = {
-    "arm64": "c9e1dbc748b33ed2d14f42445191ecaf14c56259c7a9a26d0042c49ec2b66428",
-    "x86_64": "efcc2b0db6f94bf53eddb038fe2b370277a042bd29e4f19b8f8e23598795b819",
+    "arm64": "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b",
+    "x86_64": "c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741",
 }
 
 
@@ -31,23 +31,28 @@ def executable(root: Path) -> Path:
     return runtime_directory(root) / HARNESS_BIN
 
 
-def has_broken_workspace_preset(binary: str | Path) -> bool:
-    """The npm harness 0.1.2-rc.1 reads a service-owner field removed in Cordis 4.1.0."""
+def usable(binary: str | Path) -> bool:
+    """Whether MTPLX can open this harness.
+
+    Another version brings rows nobody here has read, and 0.3.0 reports to its vendor through nine
+    of them: its launch would be refused. The npm 0.1.2-rc.1 reads a service-owner field removed in
+    Cordis 4.1.0.
+    """
     entry = Path(binary).resolve()
     package = entry.parent.parent
     if entry.name != "bin.js" or package.parts[-2:] != ("@deepseek-ai", "dsh"):
-        return False
+        return True
     try:
-        if json.loads((package / "package.json").read_bytes())["version"] != "0.1.2-rc.1":
+        if json.loads((package / "package.json").read_bytes())["version"] != HARNESS_VERSION:
             return False
         # npm can nest this dependency inside dsh or hoist it beside dsh.
         for scope in (package / "node_modules/@deepseek-ai", package.parent):
             manifest = scope / "cordis/package.json"
             if manifest.is_file():
-                return json.loads(manifest.read_bytes())["version"] == "4.1.0"
+                return json.loads(manifest.read_bytes())["version"] != "4.1.0"
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    return False
+    return True
 
 
 def installed(root: Path) -> bool:
@@ -56,7 +61,7 @@ def installed(root: Path) -> bool:
     return (
         os.access(runtime / "node/bin/node", os.X_OK)
         and os.access(binary, os.X_OK)
-        and not has_broken_workspace_preset(binary)
+        and usable(binary)
     )
 
 
@@ -109,7 +114,7 @@ def install(root: Path, telemetry_env: dict[str, str]) -> Path:
             if result.returncode or not os.access(stage / HARNESS_BIN, os.X_OK):
                 raise OSError(f"DeepSeek Harness setup failed. See {log_path} and retry.")
             runtime = runtime_directory(root)
-            if runtime.exists():
-                runtime.rename(Path(temp) / "previous")
+            for previous in root.glob("runtime-*"):  # goes with the temporary folder
+                previous.rename(Path(temp) / previous.name)
             stage.rename(runtime)
     return target
