@@ -6,6 +6,8 @@ continuity, busy/in-flight ownership, racing get_or_create(), or SSD restores.
 """
 from __future__ import annotations
 
+import gc
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -25,7 +27,7 @@ from mtplx.engine_session import (
 )
 from mtplx.server import request_spans
 from mtplx.session_bank import SessionBank, _shared_len_memo, shared_prefix_len
-from mtplx.token_ids import TokenTuple
+from mtplx.token_ids import TokenTuple, as_token_tuple, token_array
 
 _RUNTIME = SimpleNamespace(model_path=Path("models/example"), mtp_enabled=False)
 
@@ -349,3 +351,13 @@ def test_session_bank_clear_flushes_metadata_and_shared_prefix_memo():
     assert bank._oversized_skips == {}
     assert bank._oversized_warned_sessions == set()
     assert bank._session_last_active == {}
+
+
+def test_the_collector_does_not_walk_the_prompts_the_server_keeps():
+    """A full pass of Python's collector holds up everybody who writes, and it took longer with every answer."""
+    ids = as_token_tuple(range(1_000, 51_000))
+    token_array(ids)
+    assert not gc.is_tracked(ids) and not gc.is_tracked(TokenTuple([1, 2]))
+    blocks = sys.getallocatedblocks()
+    del ids
+    assert sys.getallocatedblocks() < blocks - 45_000  # they go as soon as nobody has them

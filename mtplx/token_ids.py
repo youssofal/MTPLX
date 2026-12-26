@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
 from array import array
 from typing import Any, Iterable
+
+_leave_the_collector = ctypes.PYFUNCTYPE(None, ctypes.py_object)(("PyObject_GC_UnTrack", ctypes.pythonapi))
 
 
 class TokenTuple(tuple):
@@ -14,7 +17,17 @@ class TokenTuple(tuple):
     that code receiving a request's prompt ids can tell "already converted"
     in O(1) instead of re-running ``tuple(int(t) for t in ids)`` over
     80K+ tokens at every layer. It keeps its ``token_array`` once made.
+
+    Python's cyclic collector leaves a plain tuple of numbers alone, but not
+    one of a derived class. It walked every id of every prompt the server
+    keeps, 14 million after a quarter of an hour of six agents, and nobody
+    could write meanwhile. Numbers form no cycle, so this one leaves too.
     """
+
+    def __new__(cls, token_ids: Iterable[int] = ()) -> TokenTuple:
+        ids = super().__new__(cls, token_ids)
+        _leave_the_collector(ids)
+        return ids
 
 
 class TokenList(list):
