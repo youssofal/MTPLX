@@ -1932,7 +1932,10 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
     ):
         args.chat_template_profile = "tokenizer"
 
-    from mtplx.launch_lane import adaptive_ev_cli_defaults
+    from mtplx.launch_lane import (
+        DEFAULT_ADAPTIVE_POLICY_BY_FAMILY,
+        adaptive_ev_cli_defaults,
+    )
 
     raw_family_ev = adaptive_ev_cli_defaults(resolved_family)
     family_ev = dict(raw_family_ev)
@@ -1957,7 +1960,13 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
             if getattr(args, attr, None) in (None, generic_ev[attr], raw_family_ev[attr]):
                 setattr(args, attr, family_val)
 
-    if not descriptor.supports("native_adaptive_depth_policy"):
+    # A client table's policy (`mtplx start pi` and `hermes`) stays off the
+    # families that run a fixed depth, as in the app: with any policy the
+    # Qwen 4 round leaves its compiled lane. Only a typed policy stays.
+    if (
+        not descriptor.supports("native_adaptive_depth_policy")
+        or DEFAULT_ADAPTIVE_POLICY_BY_FAMILY.get(resolved_family) == "none"
+    ):
         if (
             "adaptive-policy" not in cli_flags
             and getattr(args, "adaptive_policy", None) == "expected_value"
