@@ -240,7 +240,8 @@ def _stand_in(swap, script):
 
         return run
 
-    for name, ours in {"_sample_single_row": first_word, "_draw_word": first_word, "_accept_verify_step": verdict, "_accept_greedy": verdict}.items():
+    for name, ours in {"_sample_single_row": first_word, "_draw_word": first_word, "_accept_verify_step": verdict, "_accept_greedy": verdict,
+                       "_accept_rows": lambda block, *_a: verdict(block[1:])}.items():  # the last one with a bias, as in Codex's compaction
         if hasattr(loop, name):  # the second and fourth are their names once the samplers are part of the round
             swap(loop, name, lambda _, ours=ours: ours)
     swap(FastBlockDrafterRuntime, "propose_chain", lambda _: drafts)
