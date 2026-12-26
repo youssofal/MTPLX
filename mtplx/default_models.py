@@ -277,7 +277,7 @@ class DefaultModelSelection:
 
     @property
     def label(self) -> str:
-        return f"{self.display_name}. {self.precision}. {self.reason}."
+        return f"{self.display_name}. {self.precision.rstrip('.')}. {self.reason}."
 
     def to_dict(self) -> dict[str, Any]:
         return {

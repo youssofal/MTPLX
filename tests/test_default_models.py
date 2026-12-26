@@ -142,6 +142,7 @@ def test_auto_default_uses_q4_speed_for_newer_and_unknown(monkeypatch, generatio
     assert selection.model == "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed"
     assert selection.display_name == "Qwen 4 35B-A3B Optimized Speed"
     assert "BF16" not in selection.label
+    assert ".." not in selection.label
     assert selection.auto_selected is True
 
 
