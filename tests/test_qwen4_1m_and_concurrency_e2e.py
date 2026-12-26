@@ -911,10 +911,12 @@ def test_gpu_concurrent_batch_throughput_scaling_b2_and_b4_vs_b1() -> None:
         elapsed = max(1e-6, time.perf_counter() - t0)
         return (batch_size * decode_steps) / elapsed
 
-    tps_b1 = _bench_batch(1)
-    tps_b2 = _bench_batch(2)
-    tps_b4 = _bench_batch(4)
-    tps_b8 = _bench_batch(8)
+    # One measurement lasts about 50 ms, and anything else on the GPU in that
+    # moment can halve it. In turns, and each size's best: a disturbance only
+    # ever makes a run slower, so the best is what the size can do.
+    sizes = (1, 2, 4, 8)
+    turns = [[_bench_batch(size) for size in sizes] for _ in range(5)]
+    tps_b1, tps_b2, tps_b4, tps_b8 = (max(turn[i] for turn in turns) for i in range(4))
     print(
         f"[qwen4-batch-scaling] B1={tps_b1:.1f} B2={tps_b2:.1f} ({tps_b2/tps_b1:.2f}x) "
         f"B4={tps_b4:.1f} ({tps_b4/tps_b1:.2f}x) B8={tps_b8:.1f} ({tps_b8/tps_b1:.2f}x) tok/s",
