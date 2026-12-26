@@ -422,9 +422,10 @@ def test_health_carries_the_static_race_and_requests_carry_forward_counts(monkey
     assert _logged_record(state)["launch_cuts"]["priced"] == {"engaged": 1, "declined": {}}
     assert "kernel_proofs" not in _logged_record(state)
     race, = openai._health_degradation_payload(state)["launch_cuts"]["priced"]["races"]
-    assert race["measured_s"] >= 0
-    assert race == {"shape": [16, 2, 256], "stock_gpu_ns": 100, "candidate_gpu_ns": 98,
-                    "decision": "tie", "confirmed": True, "measured_s": race["measured_s"], "from_cache": False}
+    assert race["measured_s"] >= 0 and "not faster on this Mac" in race["why"]
+    said = {"shape": [16, 2, 256], "stock_gpu_ns": 100, "candidate_gpu_ns": 98, "decision": "tie", "confirmed": True,
+            "serves": False, "from_cache": False}
+    assert {key: race[key] for key in said} == said
 
 
 def test_request_vocab_label_tracks_a_real_draft_forward():

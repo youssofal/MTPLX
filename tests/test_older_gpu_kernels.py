@@ -288,7 +288,7 @@ def test_only_m1_and_m2_are_touched(monkeypatch, arch, repeats):
 class Clock:
     """A proof cache that has timed every form: only grouped experts are faster rotated."""
 
-    def decide(self, name, shape, prove, *, race=None):
+    def decide(self, name, shape, prove, *, race=None, idle=True):
         return (True, None) if shape[1] == 4 else (None, "slower")
 
 
