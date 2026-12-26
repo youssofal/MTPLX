@@ -82,6 +82,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr
 
 from mtplx import progress_heartbeat
 from mtplx import rehearsal as _rehearsal
+from mtplx import thread_class
 from mtplx.a3b_mtp_batch import (
     A3B_MTP_BATCH_MAX_CONTEXT_TOKENS,
     A3BMTPBatchCapacityError,
@@ -72501,6 +72502,8 @@ def create_app(state: ServerState) -> FastAPI:
                 generation_future: Future = Future()
 
                 def run_worker_thread() -> None:
+                    # It shares the interpreter with the model's thread: off the processor, it would hold that up.
+                    thread_class.give_this_thread(thread_class.ROUND)
                     try:
                         worker()
                     except BaseException as exc:
@@ -75775,6 +75778,8 @@ def create_app(state: ServerState) -> FastAPI:
                 generation_future: Future = Future()
 
                 def run_worker_thread() -> None:
+                    # It shares the interpreter with the model's thread: off the processor, it would hold that up.
+                    thread_class.give_this_thread(thread_class.ROUND)
                     try:
                         worker()
                     except BaseException as exc:

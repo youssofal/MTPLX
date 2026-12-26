@@ -12,10 +12,9 @@ import contextlib
 import contextvars
 import logging
 import os
-import sys
 from collections import Counter, deque
 
-from . import progress_heartbeat
+from . import progress_heartbeat, thread_class
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from threading import Condition, Event, Thread, get_ident, local
@@ -239,15 +238,6 @@ def _pinned_bytes(item: "_WorkItem") -> int:
         return 0
 
 
-_QOS_CLASSES = {
-    "user_interactive": 0x21,
-    "user_initiated": 0x19,
-    "default": 0x15,
-    "utility": 0x11,
-    "background": 0x09,
-}
-
-
 def _release_mlx_thread_state() -> None:
     """Destroy this thread's MLX streams + thread_local compile cache.
 
@@ -269,35 +259,19 @@ def _release_mlx_thread_state() -> None:
         pass
 
 
-def _pin_owner_thread_qos() -> str | None:
-    """Raise the model owner thread's macOS QoS class (Darwin, best-effort).
+def _give_owner_thread_its_class() -> int | None:
+    """Rank the thread that drives the GPU above the ordinary work beside it.
 
-    Python threads start at QOS_CLASS_DEFAULT, which the scheduler ranks
-    below every user-interactive app thread — on a busy Mac (Electron
-    renderers, WindowServer compositing) the decode loop gets preempted
-    between Metal submissions and 32k decode drops from ~43 to ~27 tok/s
-    (measured 2026-07-16, load 6.7 vs 13). USER_INITIATED marks in-flight
-    generation as work the user is waiting on without competing with UI
-    event handling the way USER_INTERACTIVE would.
+    A user's agents run builds and tests while the model writes. Between two rounds the GPU waits for
+    this thread, so it must not stand in line with the compilers. Returns the priority it really has.
 
-    MTPLX_GENERATION_QOS: user_interactive | user_initiated (default) |
-    default | utility | background | off.
+    MTPLX_GENERATION_QOS: another class (user_initiated, default, utility, background) or off, to
+    compare. Nobody has to set it.
     """
-    raw = os.environ.get("MTPLX_GENERATION_QOS", "user_initiated").strip().lower()
-    if raw in {"off", "none", "0", "false"}:
-        return None
-    qos = _QOS_CLASSES.get(raw)
-    if qos is None or sys.platform != "darwin":
-        return None
-    try:
-        import ctypes
-
-        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-        if int(libsystem.pthread_set_qos_class_self_np(qos, 0)) == 0:
-            return raw
-        return None
-    except Exception:
-        return None
+    name = os.environ.get("MTPLX_GENERATION_QOS", "").strip().lower() or thread_class.ROUND
+    if name not in thread_class.CLASSES:
+        return thread_class.priority()
+    return thread_class.give_this_thread(name)
 
 
 @dataclass
@@ -494,7 +468,7 @@ class ModelWorkScheduler:
         self._preemption_depth: int = 0
         self._prefill_preemptions: int = 0
         self._prefill_preemption_wait_s: float = 0.0
-        self.owner_qos: str | None = None
+        self.owner_priority: int | None = None
         self._thread = Thread(
             target=self._run,
             name=f"{self.name}-owner",
@@ -819,6 +793,7 @@ class ModelWorkScheduler:
                     self._cancellation_latency_samples_s
                 ),
                 "owner_thread_id": self._owner_thread_id,
+                "owner_priority": self.owner_priority,
                 "shutdown": self._shutdown,
             }
 
@@ -1375,7 +1350,7 @@ class ModelWorkScheduler:
 
     def _run_loop(self) -> None:
         self._owner_thread_id = get_ident()
-        self.owner_qos = _pin_owner_thread_qos()
+        self.owner_priority = _give_owner_thread_its_class()
         _OWNER_SCHEDULER.scheduler = self
         try:
             while True:
