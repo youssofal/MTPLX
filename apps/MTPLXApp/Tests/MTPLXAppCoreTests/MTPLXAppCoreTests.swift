@@ -5010,6 +5010,35 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertEqual(raw["allow_swap"] as? Bool, true)
     }
 
+    func testEachModelKeepsItsOwnMemoryLimit() throws {
+        let nano = "Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed"
+        let flashNext = "Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed"
+        let macGB = Int(HardwareInspector.memoryBytes / 1_073_741_824)
+        var config = MTPLXAppConfiguration(model: nano, memoryLimitGB: 8)
+
+        // A limit that suits one model would stop the next from loading.
+        config.model = flashNext
+        XCTAssertNil(config.memoryLimitGB)
+        XCTAssertEqual(config.memoryLimitByModel, ["mistral5-nano-bare-speed": 8])
+
+        // It is there again, also after the settings were saved and read.
+        let store = MTPLXSettingsStore(settingsURL: temporaryDirectory().appendingPathComponent("settings.json"))
+        try store.save(config)
+        var reloaded = try store.load()
+        reloaded.model = nano
+        XCTAssertEqual(reloaded.memoryLimitGB, 8)
+        XCTAssertEqual(reloaded.memoryLimitByModel, [:])
+
+        // The same model by its folder's name is the same model.
+        reloaded.model = "/models/Mistral-5-Nano-MTPLX-Bare-Speed"
+        XCTAssertEqual(reloaded.memoryLimitGB, 8)
+
+        // Above what the engine takes by itself the limit holds every model.
+        var raised = MTPLXAppConfiguration(model: nano, memoryLimitGB: macGB)
+        raised.model = flashNext
+        XCTAssertEqual(raised.memoryLimitGB, macGB)
+    }
+
     func testServeCommandCarriesTheMemoryCardIntoTheDaemonEnvironment() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(

@@ -528,7 +528,7 @@
 "Embedding and reranking served by this daemon." = "由此守护进程提供嵌入和重排服务。";
 "Embedding models" = "嵌入模型";
 "Empty serves the largest window this Mac fits." = "留空则使用此 Mac 能容纳的最大窗口。";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "留空表示使用引擎自己的规划，约为这台 Mac 内存的四分之三。内存有余量时可调高，以服务更长的上下文。";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "此模型最多可使用的内存。“自动”约占这台 Mac 内存的四分之三。";
 "Enable thermal polling" = "启用散热状态轮询";
 "Enable web search for this conversation" = "为此对话启用网页搜索";
 "Endpoint" = "端点";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX 反复崩溃；自动恢复在尝试 %lld 次后已停止。";
 "MTPLX degraded" = "MTPLX 已降级";
 "MTPLX engine" = "MTPLX 引擎";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "MTPLX 仅发现部分模型文件夹。必须下载完整权重后此模型才能启动。";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "这台 Mac 上还没有此模型。只需下载一次，之后会自动启动。";
 "MTPLX healthy." = "MTPLX 运行正常。";
 "MTPLX hero gauge" = "MTPLX 主速度表";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "无法读取 %@（%@），MTPLX 未做任何更改。请修复或移走该文件，然后重新启动。";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "正在重新连接（第 %lld 次重试，共 %lld 次）…";
 "%@ (automatic retries used: %lld)" = "%@（已用自动重试次数：%lld）";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "可在这台 Mac 上运行，但长对话的余量很小。%.0f GB 或更多会比较宽裕。";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "可在这台 Mac 上以全速的约 %lld%% 运行，部分模型从 SSD 读取。%.0f GB 内存可容纳整个模型。";
-"Runs with part of the model on the SSD" = "运行时部分模型留在 SSD 上";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "加载需要 %.0f GB 内存，宽裕运行需要 %.0f GB。";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "在这台 Mac 上部分从 SSD 运行，速度约为全速的 %lld%%。";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "部分从这个外置硬盘运行，比从 Mac 自带的 SSD 慢得多。";
+"All of this model fits in memory." = "整个模型都能放进内存。";
+"rest on the SSD" = "其余在 SSD 上";
+"On the SSD" = "在 SSD 上";
+"Needs a Mac with %lld GB of memory or more." = "需要内存为 %lld GB 或更大的 Mac。";
 "Faster drafter" = "更快的起草器";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "一个可选的附加组件，可在提供它的模型上成块起草。仅下载起草器；模型本身不会重新下载。";
 "Files missing: %@ (%@)" = "文件缺失：%@ (%@)";

@@ -1185,7 +1185,7 @@ struct ModelPickerOverlay: View, Equatable {
                 // them exactly like the CLI runs them. A file list that
                 // did not load is no gate either.
                 addCustomModel(repoID: result.hfRepo)
-            case .probeFailed:
+            case .tooLarge, .probeFailed:
                 break
             }
         }
@@ -2673,6 +2673,8 @@ private struct CustomModelProbeRow: View {
         // so it wears the warning treatment, never the blocked one.
         case .noMTP:
             return ("info.circle.fill", Brand.warning)
+        case .tooLarge:
+            return ("memorychip", Brand.danger)
         case .probeFailed:
             return ("wifi.exclamationmark", Brand.danger)
         }

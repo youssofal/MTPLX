@@ -142,13 +142,90 @@ final class ModelFeasibilityTests: XCTestCase {
                 } else if gib < 96 {
                     let percent = try XCTUnwrap(nano.streamedSpeed?[Int(gib)])
                     XCTAssertEqual(verdict, .streamsFromSSD(speedPercent: percent), "\(id) \(gib)")
-                    let note = try XCTUnwrap(ModelFeasibility.note(for: verdict, model: nano))
-                    XCTAssertTrue(note.contains("\(percent)%") && note.contains("96 GB"), note)
+                    XCTAssertEqual(
+                        ModelFeasibility.note(for: verdict, model: nano),
+                        "Runs partly from the SSD on this Mac, at about \(percent)% of full speed."
+                    )
                 } else {
                     XCTAssertTrue(verdict == .recommended || verdict == .tightFit, "\(id) \(gib): \(verdict)")
                 }
             }
-            XCTAssertTrue(try XCTUnwrap(ModelFeasibility.note(for: .insufficientMemory(needsGiB: smallest), model: nano)).contains(String(format: "%.0f GB", smallest)))
+            XCTAssertEqual(
+                ModelFeasibility.note(for: .insufficientMemory(needsGiB: smallest), model: nano),
+                String(format: "Needs a Mac with %.0f GB of memory or more.", smallest)
+            )
         }
+    }
+
+    // MARK: - A limit on a model's memory
+
+    private func model(_ id: String) throws -> MTPLXModelOption {
+        try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == id })
+    }
+
+    /// 36 GB is what a 48 GB Mac gives a model by itself. With that limit a
+    /// larger Mac runs the model as the 48 GB Mac does, and says the same.
+    /// tests/test_expert_stream.py holds the engine to it.
+    /// A model that came over from a larger Mac: Start knows by its name as
+    /// by its folder that this Mac is too small, and asks no engine.
+    func testStartKnowsAModelThisMacIsTooSmallFor() {
+        func tooLarge(_ model: String, _ mac: Double) -> String? {
+            MTPLXBackendStore.modelTooLarge(for: MTPLXAppConfiguration(model: model), macGiB: mac)?.id
+        }
+        for flash in ["Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed", "/models/Youssofal--Qwen3.8-Flash-Next-MTPLX-Bare-Speed"] {
+            XCTAssertEqual(tooLarge(flash, 48), "flash-next-bare-speed")
+            XCTAssertNil(tooLarge(flash, 128))
+        }
+        XCTAssertEqual(tooLarge("Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed", 32), "mistral5-nano-bare-speed")
+        XCTAssertNil(tooLarge("Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed", 48), "it runs partly from the SSD there")
+        XCTAssertNil(tooLarge("Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed", 16), "a model that starts with a short window is never held back")
+    }
+
+    func testALimitRunsTheModelAsTheSmallerMacDoes() throws {
+        for id in ["mistral5-nano-bare-speed", "mistral5-nano-optimized-speed", "mistral5-nano-optimized-quality"] {
+            let nano = try model(id)
+            for mac in [36, 48, 64, 96] where nano.streamedSpeed?[mac] != nil {
+                XCTAssertEqual(
+                    ModelFeasibility.memoryVerdict(for: nano, ramGiB: 128, limitGB: mac * 3 / 4),
+                    ModelFeasibility.memoryVerdict(for: nano, ramGiB: Double(mac)),
+                    "\(id) \(mac)"
+                )
+            }
+        }
+    }
+
+    func testTheLimitsOfferedAreTheOnesThatRunTheModel() throws {
+        let nano = try model("mistral5-nano-bare-speed")
+        let expected: [Double: [Int]] = [36: [], 48: [27], 64: [27, 36], 96: [27, 36, 48, 80], 128: [27, 36, 48, 72, 80, 96, 112]]
+        for (mac, limits) in expected {
+            XCTAssertEqual(ModelFeasibility.memoryLimitChoices(for: nano, ramGiB: mac), limits, "\(mac)")
+        }
+        // Flash-Next needs 78 GB: nothing below is offered.
+        XCTAssertEqual(ModelFeasibility.memoryLimitChoices(for: try model("flash-next-bare-speed"), ramGiB: 128), [80, 96, 112])
+        // A limit set before, at any amount, stays on the list.
+        XCTAssertEqual(ModelFeasibility.memoryLimitChoices(for: nano, ramGiB: 48, current: 40), [27, 40])
+        // A model the catalog does not know gets every step the Mac allows.
+        XCTAssertEqual(ModelFeasibility.memoryLimitChoices(for: nil, ramGiB: 32), [8, 16])
+    }
+
+    func testOnlyAModelThatStreamsOrIsRefusedHasSomethingToSay() throws {
+        let nano = try model("mistral5-nano-bare-speed"), flashNext = try model("flash-next-bare-speed")
+        XCTAssertEqual(ModelMemoryNote(model: nano, ramGiB: 48)?.runs, true)
+        XCTAssertNil(ModelMemoryNote(model: nano, ramGiB: 128))
+        XCTAssertEqual(ModelMemoryNote(model: nano, ramGiB: 128, limitGB: 36)?.runs, true)
+        XCTAssertEqual(ModelMemoryNote(model: nano, ramGiB: 32)?.runs, false)
+        XCTAssertEqual(ModelMemoryNote(model: flashNext, ramGiB: 64)?.text, "Needs a Mac with 96 GB of memory or more.")
+        XCTAssertEqual(ModelMemoryNote(model: flashNext, ramGiB: 64)?.runs, false)
+        XCTAssertNil(ModelMemoryNote(model: flashNext, ramGiB: 96))
+        // A dense model the Mac is small for still starts, with a short window.
+        XCTAssertNil(ModelMemoryNote(model: quality, ramGiB: 24))
+        XCTAssertNil(ModelMemoryNote(model: flashNext, ramGiB: 0), "nothing is known about the Mac yet")
+        // The speeds are the Mac's own SSD's: from another drive none is promised.
+        XCTAssertEqual(
+            ModelMemoryNote(model: nano, ramGiB: 48, isExternal: true)?.text,
+            "Runs partly from this external drive, much slower than from the Mac's own SSD."
+        )
+        XCTAssertNil(ModelMemoryNote(model: nano, ramGiB: 128, isExternal: true))
+        XCTAssertFalse(ModelStoreVolume.isExternal(NSHomeDirectory()))
     }
 }

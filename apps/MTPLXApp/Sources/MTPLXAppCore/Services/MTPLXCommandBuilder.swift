@@ -1706,12 +1706,7 @@ private struct TargetPreset {
     static func physicalMemoryBytes(
         processEnvironment: [String: String]
     ) -> UInt64 {
-        if let raw = processEnvironment["MTPLX_APP_TEST_PHYSICAL_MEMORY_BYTES"],
-           let value = UInt64(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-           value > 0 {
-            return value
-        }
-        return ProcessInfo.processInfo.physicalMemory
+        HardwareInspector.testMemoryBytes(processEnvironment) ?? ProcessInfo.processInfo.physicalMemory
     }
 
     private static func codingAgentRuntimeEnvironment(

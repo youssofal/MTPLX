@@ -528,7 +528,7 @@
 "Embedding and reranking served by this daemon." = "Embedding dan perankingan ulang dilayani oleh daemon ini.";
 "Embedding models" = "Model embedding";
 "Empty serves the largest window this Mac fits." = "Kosongkan untuk memakai jendela terbesar yang muat di Mac ini.";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "Kosong berarti memakai rencana mesin sendiri, sekitar tiga perempat memori Mac ini. Naikkan untuk melayani konteks lebih panjang di Mac yang punya sisa ruang.";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "Memori terbanyak yang boleh dipakai model ini. Otomatis memakai sekitar tiga perempat memori Mac ini.";
 "Enable thermal polling" = "Aktifkan poling termal";
 "Enable web search for this conversation" = "Aktifkan pencarian web untuk percakapan ini";
 "Endpoint" = "Endpoint";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX mengalami crash berulang kali; pemulihan otomatis berhenti setelah %lld percobaan.";
 "MTPLX degraded" = "MTPLX terdegradasi";
 "MTPLX engine" = "Engine MTPLX";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "MTPLX hanya menemukan sebagian folder model. Bobot lengkap perlu diunduh sebelum model ini dapat dimulai.";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "Model ini belum ada di Mac ini. Model diunduh sekali, lalu dimulai sendiri.";
 "MTPLX healthy." = "MTPLX sehat.";
 "MTPLX hero gauge" = "Indikator utama MTPLX";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "MTPLX membiarkan %@ tanpa perubahan karena file tersebut tidak dapat dibaca (%@). Perbaiki atau pindahkan file itu, lalu mulai lagi.";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "Menyambung ulang (percobaan ulang %lld dari %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (percobaan ulang otomatis terpakai: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Berjalan di Mac ini dengan sedikit ruang untuk obrolan panjang. %.0f GB atau lebih terasa lega.";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Berjalan di Mac ini pada sekitar %lld%% dari kecepatan penuh, dengan membaca sebagian model dari SSD. %.0f GB memuat semuanya.";
-"Runs with part of the model on the SSD" = "Berjalan dengan sebagian model di SSD";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Membutuhkan %.0f GB memori untuk dimuat dan %.0f GB untuk berjalan dengan lega.";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "Di sini berjalan sebagian dari SSD, sekitar %lld%% kecepatan penuh.";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "Berjalan sebagian dari drive eksternal ini, jauh lebih lambat daripada dari SSD Mac sendiri.";
+"All of this model fits in memory." = "Seluruh model ini muat di memori.";
+"rest on the SSD" = "sisanya di SSD";
+"On the SSD" = "Di SSD";
+"Needs a Mac with %lld GB of memory or more." = "Membutuhkan Mac dengan memori %lld GB atau lebih.";
 "Faster drafter" = "Drafter lebih cepat";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Add-on opsional yang membuat draf blok utuh pada model yang menyediakannya. Hanya mengunduh drafter; modelnya sendiri tidak diunduh lagi.";
 "Files missing: %@ (%@)" = "File hilang: %@ (%@)";

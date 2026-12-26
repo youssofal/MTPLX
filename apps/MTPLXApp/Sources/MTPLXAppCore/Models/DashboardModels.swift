@@ -1507,6 +1507,9 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     /// The Metal memory limit the engine configured: the line its memory
     /// guard measures against (`/health` `metal_memory_caps`).
     public var metalMemoryCaps: MetalMemoryCaps?
+    /// Set while part of the model is read from the SSD as it is needed
+    /// (`/health` `expert_stream`).
+    public var expertStream: LenientHealthValue<ExpertStream>?
     /// Native Metal engine live state (`/health` `native_engine_*` and `native_engine`).
     public var nativeEngine: NativeEngineHealthPayload?
     public var nativeEngineActive: Bool?
@@ -1542,6 +1545,26 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var smodeRuntime: SModeRuntimeHealth?
     /// Which drafter it should use and what it does about a missing one.
     public var drafter: DrafterHealth?
+
+    /// The parts of a model that take turns in memory: how many of each
+    /// layer's are there, and what they take.
+    public struct ExpertStream: Codable, Equatable, Sendable {
+        public var residentGb: Double
+        public var slotsPerLayer: Int
+        public var expertsPerLayer: Int
+
+        enum CodingKeys: String, CodingKey {
+            case residentGb = "resident_gb"
+            case slotsPerLayer = "slots_per_layer"
+            case expertsPerLayer = "experts_per_layer"
+        }
+
+        /// What of the model is on the SSD alone.
+        public var bytesOnSSD: Int {
+            guard slotsPerLayer > 0 else { return 0 }
+            return Int(residentGb * Double(expertsPerLayer - slotsPerLayer) / Double(slotsPerLayer) * 1_073_741_824)
+        }
+    }
 
     /// Detailed `/health` `"native_engine"` report from `mtplx/engine/sites.py`.
     public struct NativeEngineHealthPayload: Codable, Equatable, Sendable {
@@ -1978,6 +2001,7 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case vision
         case anthropicToolSearch = "anthropic_tool_search"
         case metalMemoryCaps = "metal_memory_caps"
+        case expertStream = "expert_stream"
         case nativeEngine = "native_engine"
         case nativeEngineActive = "native_engine_active"
         case nativeEngineVersion = "native_engine_version"

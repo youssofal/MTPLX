@@ -77,7 +77,8 @@ public struct HardwareInspector: Sendable {
         let chipName = (raw["chip"] as? String) ?? "Apple Silicon"
         let appleSiliconGeneration = raw["apple_silicon_generation"] as? String
         let modelIdentifier = raw["model_identifier"] as? String
-        let unifiedMemoryBytes = (raw["unified_memory_bytes"] as? Int64)
+        let unifiedMemoryBytes = Self.testMemoryBytes(processEnvironment).map { Int64(clamping: $0) }
+            ?? (raw["unified_memory_bytes"] as? Int64)
             ?? Int64((raw["unified_memory_bytes"] as? Int) ?? 0)
         let gpuCoreCount = raw["gpu_cores"] as? Int
         let cpuCoreCount = raw["cpu_cores"] as? Int
@@ -105,13 +106,25 @@ public struct HardwareInspector: Sendable {
             modelIdentifier: modelIdentifier?.isEmpty == false ? modelIdentifier : nil,
             unifiedMemoryBytes: unifiedMemoryBytes > 0
                 ? unifiedMemoryBytes
-                : Int64(ProcessInfo.processInfo.physicalMemory),
+                : Self.memoryBytes,
             gpuCoreCount: gpuCoreCount,
             cpuCoreCount: cpuCoreCount,
             nativeEngineArchitectures: nativeActive ? nativeServes : [],
             nativeEngineDenseShapes: nativeActive ? (nativeEngine?["dense_shapes"] as? [[Int]] ?? []) : [],
             nativeEngineActive: nativeActive
         )
+    }
+
+    /// This Mac's memory.
+    public static let memoryBytes = Int64(clamping:
+        testMemoryBytes(ProcessInfo.processInfo.environment) ?? ProcessInfo.processInfo.physicalMemory)
+    public static let memoryGiB = Double(memoryBytes) / 1_073_741_824
+
+    /// The memory of the Mac a test plays, when it plays another one.
+    static func testMemoryBytes(_ environment: [String: String]) -> UInt64? {
+        environment["MTPLX_APP_TEST_PHYSICAL_MEMORY_BYTES"]
+            .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .flatMap { $0 > 0 ? $0 : nil }
     }
 
     // MARK: - sysctl fallback
@@ -127,7 +140,7 @@ public struct HardwareInspector: Sendable {
             chipName: chipName,
             appleSiliconGeneration: generation,
             modelIdentifier: Self.sysctlString("hw.model"),
-            unifiedMemoryBytes: Int64(ProcessInfo.processInfo.physicalMemory),
+            unifiedMemoryBytes: memoryBytes,
             gpuCoreCount: nil,
             cpuCoreCount: ProcessInfo.processInfo.activeProcessorCount
         )

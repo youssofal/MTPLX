@@ -240,6 +240,24 @@ final class ForgeV3FixTests: XCTestCase {
         )
     }
 
+    /// Flash-Next is a download of 106 GB. A Mac that cannot run it hears
+    /// that when the name is checked, and nothing is asked of the network.
+    func testAModelThisMacCannotRunIsRefusedWhenItsNameIsChecked() async {
+        let offline = HuggingFaceProbe(macGiB: 32, runner: { url, _ in
+            XCTFail("asked the network: \(url)")
+            throw URLError(.notConnectedToInternet)
+        })
+        for repo in ["Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed", "https://huggingface.co/Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed"] {
+            let result = await offline.probe(repo: repo)
+            XCTAssertEqual(result.verdict, .tooLarge, repo)
+            XCTAssertTrue(result.message.hasPrefix("Needs a Mac with "), result.message)
+            XCTAssertTrue(result.answers(repo))
+            var state = OnboardingFeatureState(step: .modelPick, pick: .other(hfRepo: repo))
+            state.record(result)
+            XCTAssertFalse(state.canAdvance, "the first start must not go on to the download")
+        }
+    }
+
     func testAProbeWithNoSizesSaysNothingInsteadOfZero() async {
         let tree = """
         [

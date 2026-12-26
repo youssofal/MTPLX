@@ -24,10 +24,10 @@ final class OnboardingPolishTests: XCTestCase {
         XCTAssertLessThan(memory.minimum, memory.comfortable)
     }
 
-    func testACardNeverCallsTheComfortableFigureTheMinimum() throws {
+    func testACardNamesTheSmallestMacThatRunsTheModel() throws {
         // The pack loads at its peak (17 GB here) and is comfortable at 1.5x.
         // The card used to say "Needs at least 26 GB of memory." about a
-        // pack a 24 GB Mac runs.
+        // pack an 18 GB Mac loads.
         let verdict = ModelFeasibility().evaluate(
             model: speed,
             chipTier: .modernApple,
@@ -35,11 +35,9 @@ final class OnboardingPolishTests: XCTestCase {
             diskFreeGiB: 500
         )
         let note = try XCTUnwrap(ModelFeasibility.note(for: verdict, model: speed))
-        let minimum = String(format: "%.0f", speed.peakMemoryGiB)
         let comfortable = String(format: "%.0f", speed.peakMemoryGiB * 1.5)
 
-        XCTAssertEqual(note, "Needs \(minimum) GB of memory to load and \(comfortable) GB to run comfortably.")
-        XCTAssertFalse(note.contains("at least \(comfortable)"), note)
+        XCTAssertEqual(note, "Needs a Mac with 18 GB of memory or more.")
 
         // The Mac in between gets the same comfortable figure, as headroom.
         let tight = ModelFeasibility().evaluate(model: speed, chipTier: .modernApple, ramGiB: 24, diskFreeGiB: 500)

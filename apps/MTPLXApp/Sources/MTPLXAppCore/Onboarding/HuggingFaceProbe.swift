@@ -20,6 +20,7 @@ import Foundation
 //   .unverified     arch supports MTP but the tree listing did not come
 //                    back, so nothing is claimed about the weights
 //   .noMTP          architecture does not declare MTP at all
+//   .tooLarge       one of our models that this Mac is too small for
 //   .probeFailed    network / 404 / private-or-gated / malformed config
 
 public struct HuggingFaceProbe: Sendable {
@@ -28,13 +29,19 @@ public struct HuggingFaceProbe: Sendable {
 
     private let runner: HTTPRunner
     private let endpointBase: String
+    private let macGiB: Double
 
     /// `endpoint` is the user's HF download mirror from Settings
     /// (nil/empty = huggingface.co). The probe must follow it: on
     /// networks where huggingface.co is blocked, probing the blocked
     /// host would fail every Check & Add even though downloads work.
-    public init(endpoint: String? = nil, runner: @escaping HTTPRunner = Self.defaultRunner) {
+    public init(
+        endpoint: String? = nil,
+        macGiB: Double = HardwareInspector.memoryGiB,
+        runner: @escaping HTTPRunner = Self.defaultRunner
+    ) {
         self.endpointBase = Self.normalizedEndpoint(endpoint)
+        self.macGiB = macGiB
         self.runner = runner
     }
 
@@ -54,6 +61,15 @@ public struct HuggingFaceProbe: Sendable {
                 message: tr("Paste a Hugging Face repo or link."),
                 diagnostic: "invalid_repo_id"
             )
+        }
+
+        // One of our models on a Mac that is too small for it: said at once,
+        // before anything is asked of Hugging Face or downloaded.
+        let memory = MTPLXModelOption.option(matching: repo).flatMap {
+            ModelMemoryNote(model: $0, ramGiB: macGiB)
+        }
+        if let memory, !memory.runs {
+            return OtherModelProbe(verdict: .tooLarge, hfRepo: repo, message: memory.text)
         }
 
         let configOutcome = await fetchConfig(repo: repo)
@@ -78,7 +94,7 @@ public struct HuggingFaceProbe: Sendable {
             return OtherModelProbe(
                 verdict: .ready,
                 hfRepo: repo,
-                message: tr("MTP heads detected. Ready to download.")
+                message: [tr("MTP heads detected. Ready to download."), memory?.text].compactMap { $0 }.joined(separator: " ")
             )
         case .absent:
             return OtherModelProbe(

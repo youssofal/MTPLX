@@ -526,7 +526,7 @@
 "Embedding and reranking served by this daemon." = "Эмбеддинги и реранжирование, которые обслуживает этот демон.";
 "Embedding models" = "Модели эмбеддингов";
 "Empty serves the largest window this Mac fits." = "Пусто – самое большое окно, которое помещается на этом Mac.";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "Пустое поле означает собственный план движка, примерно три четверти памяти этого Mac. Увеличьте значение, чтобы обслуживать более длинные контексты на Mac с запасом.";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "Сколько памяти может занять эта модель. «Авто» берёт примерно три четверти памяти этого Mac.";
 "Enable thermal polling" = "Включить опрос температуры";
 "Enable web search for this conversation" = "Включить поиск в интернете для этого разговора";
 "Endpoint" = "Эндпоинт";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX неоднократно аварийно завершал работу; автоматическое восстановление остановлено после %lld попыток.";
 "MTPLX degraded" = "MTPLX работает в ограниченном режиме";
 "MTPLX engine" = "Движок MTPLX";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "MTPLX обнаружил только неполную папку модели. Перед запуском модели необходимо загрузить полные веса.";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "Этой модели ещё нет на этом Mac. Она загрузится один раз и запустится сама.";
 "MTPLX healthy." = "MTPLX работает нормально.";
 "MTPLX hero gauge" = "Главный индикатор MTPLX";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "MTPLX оставил %@ без изменений, потому что не удалось прочитать файл (%@). Исправьте или переместите этот файл, затем запустите снова.";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "Переподключение (попытка %lld из %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (автоматических повторов использовано: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Работает на этом Mac, но запаса для длинных диалогов мало. Комфортно от %.0f ГБ.";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Работает на этом Mac примерно на %lld%% полной скорости, читая часть модели с SSD. %.0f ГБ вмещают её целиком.";
-"Runs with part of the model on the SSD" = "Работает, оставляя часть модели на SSD";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Для загрузки нужно %.0f ГБ памяти, для комфортной работы %.0f ГБ.";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "Здесь работает частично с SSD, примерно %lld%% полной скорости.";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "Работает частично с этого внешнего диска, гораздо медленнее, чем с собственного SSD этого Mac.";
+"All of this model fits in memory." = "Модель целиком помещается в памяти.";
+"rest on the SSD" = "остальное на SSD";
+"On the SSD" = "На SSD";
+"Needs a Mac with %lld GB of memory or more." = "Нужен Mac с %lld ГБ памяти или больше.";
 "Faster drafter" = "Ускоренный драфтер";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Необязательное дополнение, которое набрасывает целые блоки на моделях, где оно есть. Загружается только драфтер; сама модель повторно не загружается.";
 "Files missing: %@ (%@)" = "Не хватает файлов: %@ (%@)";

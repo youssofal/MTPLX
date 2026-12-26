@@ -290,6 +290,13 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
         return Double(smallest)..<Double(whole)
     }
 
+    /// The engine does not start the pack on a Mac smaller than it needs, so
+    /// the app says so before the download and offers no start. Every other
+    /// model starts there with a short window.
+    public var refusesSmallerMacs: Bool {
+        streamedSpeed != nil || id.hasPrefix("flash-next")
+    }
+
     /// The least unified memory the pack loads in: the smallest Mac that runs
     /// it with experts on the SSD, else its peak with the n-gram table on the
     /// SSD, else its peak. The recommendation filter and the model

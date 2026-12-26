@@ -721,6 +721,27 @@ final class DaemonReconnectTests: XCTestCase {
         XCTAssertEqual(try daemon.settingsStore.load().streamSnapshotIntervalMs, chosen)
     }
 
+    // MARK: The question before a download, asked over a running model
+
+    /// A model that is not on this Mac yet, picked while another one runs:
+    /// the app asks, and the running model goes on, in the bar too.
+    @MainActor
+    func testTheDownloadQuestionLeavesTheRunningModelRunning() async throws {
+        let daemon = try ReconnectFakeDaemon.make()
+        let store = daemon.makeStore(configuration: daemon.configuration(fanMode: .default), fans: FanCallRecorder())
+        addTeardownBlock { @MainActor in await store.stopDaemon() }
+        await store.startDaemon()
+        XCTAssertEqual(store.daemonState, .running)
+
+        var next = store.configuration
+        next.model = "Example/NewModel"
+        try await store.applyConfiguration(next)
+
+        XCTAssertEqual(store.pendingModelDownload?.repoID, "Example/NewModel")
+        XCTAssertEqual(store.pendingModelDownload?.launchAction, .restart)
+        XCTAssertEqual(store.daemonState, .running)
+    }
+
     // MARK: A second start against the app's own daemon
 
     @MainActor

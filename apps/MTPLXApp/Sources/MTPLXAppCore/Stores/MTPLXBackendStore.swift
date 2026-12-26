@@ -5403,26 +5403,44 @@ public final class MTPLXBackendStore: ObservableObject {
         }.value
     }
 
+    /// The selected model, when this Mac is too small for it. The engine
+    /// would load itself first and then refuse, which reads as a failure.
+    nonisolated static func modelTooLarge(
+        for configuration: MTPLXAppConfiguration,
+        macGiB: Double = HardwareInspector.memoryGiB
+    ) -> MTPLXModelOption? {
+        guard let model = MTPLXModelOption.option(matching: configuration.model),
+              ModelMemoryNote(model: model, ramGiB: macGiB)?.runs == false
+        else { return nil }
+        return model
+    }
+
     private func promptForModelDownloadIfNeeded(
         configuration: MTPLXAppConfiguration,
         target: LaunchTarget?,
         launchAction: PendingModelDownloadLaunchAction
     ) async -> Bool {
         let option: MTPLXModelOption
-        switch await Self.selectedModelFiles(for: configuration) {
-        case .ready(let damage):
-            if let damage { setPackIntegrityReport(damage, forPath: damage.directory) }
-            return false
-        case .installed(let installedPath):
-            // Settings may have changed while the files were read: move the
-            // model alone, and only if it is still the one that was asked.
-            if configuration.model != installedPath, self.configuration.model == configuration.model {
-                self.configuration.model = installedPath
-                try? persistConfiguration(self.configuration)
+        if let tooLarge = Self.modelTooLarge(for: configuration) {
+            // On disk or not: the sheet says which Mac the model needs and
+            // offers no download.
+            option = tooLarge
+        } else {
+            switch await Self.selectedModelFiles(for: configuration) {
+            case .ready(let damage):
+                if let damage { setPackIntegrityReport(damage, forPath: damage.directory) }
+                return false
+            case .installed(let installedPath):
+                // Settings may have changed while the files were read: move the
+                // model alone, and only if it is still the one that was asked.
+                if configuration.model != installedPath, self.configuration.model == configuration.model {
+                    self.configuration.model = installedPath
+                    try? persistConfiguration(self.configuration)
+                }
+                return false
+            case .missing(let missing):
+                option = missing
             }
-            return false
-        case .missing(let missing):
-            option = missing
         }
         let library = configuration.modelLibrary
 
@@ -5443,8 +5461,11 @@ public final class MTPLXBackendStore: ObservableObject {
         modelDownloadProgress = nil
         modelDownloadFailure = nil
         clearStartupFailureTracking()
-        daemonState = .stopped
-        startupPhase = .idle
+        // Asked over a running model, which goes on until the new one is here.
+        if launchAction == .start {
+            daemonState = .stopped
+            startupPhase = .idle
+        }
         return true
     }
 

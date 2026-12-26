@@ -792,6 +792,7 @@ struct ModelPickStep: View {
         // MTP unavailable is informational (the model still runs, AR),
         // so it wears the warning treatment, never the blocked one.
         case .noMTP: return ("info.circle.fill", Brand.warning)
+        case .tooLarge: return ("memorychip", Brand.danger)
         case .probeFailed: return ("wifi.exclamationmark", Brand.danger)
         }
     }

@@ -528,7 +528,7 @@
 "Embedding and reranking served by this daemon." = "Bu arka plan servisinin sunduğu gömme ve yeniden sıralama.";
 "Embedding models" = "Gömme modelleri";
 "Empty serves the largest window this Mac fits." = "Boş bırakılırsa bu Mac'e sığan en büyük pencere kullanılır.";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "Boş bırakılırsa motorun kendi planı kullanılır, yani bu Mac'in belleğinin yaklaşık dörtte üçü. Yeterli alanı olan bir Mac'te daha uzun bağlamlar sunmak için değeri artırın.";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "Bu modelin kullanabileceği en fazla bellek. Otomatik, bu Mac'in belleğinin yaklaşık dörtte üçünü alır.";
 "Enable thermal polling" = "Isı yoklamasını aç";
 "Enable web search for this conversation" = "Bu konuşma için web aramasını aç";
 "Endpoint" = "Uç nokta";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX art arda çöktü; otomatik kurtarma %lld denemeden sonra durdu.";
 "MTPLX degraded" = "MTPLX düşük performansta";
 "MTPLX engine" = "MTPLX motoru";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "MTPLX yalnızca eksik bir model klasörü buldu. Bu model başlayabilmeden önce ağırlıkların tamamı indirilmeli.";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "Bu model henüz bu Mac'te değil. Bir kez indirilir, sonra kendiliğinden başlar.";
 "MTPLX healthy." = "MTPLX sağlıklı.";
 "MTPLX hero gauge" = "MTPLX ana göstergesi";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "%@ okunamadığı için MTPLX dosyayı değiştirmedi (%@). Dosyayı düzeltin veya taşıyın, sonra yeniden başlatın.";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "Yeniden bağlanılıyor (yeniden deneme %lld / %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (kullanılan otomatik yeniden deneme: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Bu Mac'te çalışır ama uzun sohbetler için az yer kalır. %.0f GB veya üzeri rahattır.";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Bu Mac'te tam hızın yaklaşık %%%lld kadarıyla çalışır, modelin bir kısmını SSD'den okur. %.0f GB tamamını sığdırır.";
-"Runs with part of the model on the SSD" = "Modelin bir kısmı SSD'deyken çalışır";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Yüklenmek için %.0f GB, rahat çalışmak için %.0f GB bellek gerekir.";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "Bu Mac'te kısmen SSD'den, tam hızın yaklaşık %%%lld kadarıyla çalışır.";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "Kısmen bu harici sürücüden çalışır, Mac'in kendi SSD'sine göre çok daha yavaştır.";
+"All of this model fits in memory." = "Bu modelin tamamı belleğe sığar.";
+"rest on the SSD" = "kalanı SSD'de";
+"On the SSD" = "SSD'de";
+"Needs a Mac with %lld GB of memory or more." = "%lld GB veya daha fazla belleği olan bir Mac gerekir.";
 "Faster drafter" = "Daha hızlı taslakçı";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Sunan modellerde tüm blokların taslağını çıkaran isteğe bağlı bir eklenti. Yalnızca taslakçıyı indirir; modelin kendisi yeniden indirilmez.";
 "Files missing: %@ (%@)" = "Eksik dosyalar: %@ (%@)";

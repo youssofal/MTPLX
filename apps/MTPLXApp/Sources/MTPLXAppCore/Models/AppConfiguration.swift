@@ -195,7 +195,9 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     public static let defaultStreamStallDeadlineSeconds: Double = 300
 
     public var executablePath: String?
-    public var model: String
+    public var model: String {
+        didSet { if model != oldValue { switchMemoryLimit(from: oldValue) } }
+    }
     public var profile: String
     public var host: String
     public var port: Int
@@ -425,7 +427,12 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// a value is passed down as `--memory-limit <N>G` and
     /// `MTPLX_MEMORY_LIMIT_BYTES` so the launched daemon sizes its allocator
     /// caps and its context fit against the number the user can see in Settings.
+    /// It is the limit of the model in `model`; every other model's waits in
+    /// `memoryLimitByModel`.
     public var memoryLimitGB: Int?
+    /// The limits of the models not in use, in GB by catalog id. 36 GB is
+    /// plenty for one model and too little to load the next.
+    public private(set) var memoryLimitByModel: [String: Int] = [:]
     /// Headless maximum memory limit (`--memory-limit max` /
     /// `MTPLX_MEMORY_LIMIT_BYTES=max`, issue #548): uses everything outside
     /// macOS's own reserve when `memoryLimitGB` is `nil`.
@@ -961,6 +968,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case huggingFaceHandle = "hugging_face_handle"
         case hfEndpoint = "hf_endpoint"
         case memoryLimitGB = "memory_limit_gb"
+        case memoryLimitByModel = "memory_limit_gb_by_model"
         case memoryLimitMax = "memory_limit_max"
         case allowSwap = "allow_swap"
         case hiddenModels = "hidden_models"
@@ -1125,6 +1133,11 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         hfEndpoint = field(String.self, .hfEndpoint)
         let decodedLimitGB = Self.normalizedMemoryLimitGB(field(Int.self, .memoryLimitGB))
         memoryLimitGB = decodedLimitGB
+        memoryLimitByModel = container.lenientDecodeDictionaryIfPresent(
+            of: Int.self,
+            forKey: .memoryLimitByModel,
+            issues: issues
+        ) ?? [:]
         memoryLimitMax = decodedLimitGB == nil
             ? (field(Bool.self, .memoryLimitMax) ?? defaults.memoryLimitMax)
             : false
@@ -1349,7 +1362,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     public func effectiveNgramTableMode(
         modelFamily family: String,
         packBytes: Int64? = nil,
-        macBytes: Int64 = Int64(clamping: ProcessInfo.processInfo.physicalMemory)
+        macBytes: Int64 = HardwareInspector.memoryBytes
     ) -> MTPLXNgramTableMode {
         guard MTPLXNgramTableMode.isOffered(forFamily: family) else { return .ssd }
         let mode = MTPLXNgramTableMode.normalized(ngramTableMode)
@@ -1430,6 +1443,26 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// M3 Ultra so no real Mac is clamped, small enough that a typo cannot
     /// overflow the byte conversion.
     public static let maximumMemoryLimitGB = 2048
+
+    /// Another model is served: the limit so far stays with the old one, and
+    /// the new one gets its own back. A limit above what the engine takes by
+    /// itself comes along: it holds every model, as it did when there was
+    /// one limit for all of them.
+    private mutating func switchMemoryLimit(from previous: String) {
+        guard memoryLimitGB != nil || !memoryLimitByModel.isEmpty else { return }
+        let (old, new) = (Self.memoryLimitKey(previous), Self.memoryLimitKey(model))
+        // The same model by another name: its folder instead of its repo.
+        guard old != new else { return }
+        let limit = memoryLimitGB
+        let automatic = ModelFeasibility.automaticMemoryGiB(macGiB: HardwareInspector.memoryGiB)
+        memoryLimitByModel[old] = limit
+        memoryLimitGB = memoryLimitByModel.removeValue(forKey: new)
+            ?? limit.flatMap { Double($0) > automatic ? $0 : nil }
+    }
+
+    private static func memoryLimitKey(_ model: String) -> String {
+        MTPLXModelOption.option(matching: model)?.id ?? model
+    }
 
     /// A sampler setting as a slider shows it. Steps of 0.05 added up in
     /// binary arrive as 0.9500000000000001, which the engine takes for a

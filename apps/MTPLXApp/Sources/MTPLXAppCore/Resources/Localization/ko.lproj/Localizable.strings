@@ -528,7 +528,7 @@
 "Embedding and reranking served by this daemon." = "이 데몬에서 임베딩 및 리랭킹을 제공합니다.";
 "Embedding models" = "임베딩 모델";
 "Empty serves the largest window this Mac fits." = "비워 두면 이 Mac에 맞는 가장 큰 윈도우를 사용합니다.";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "비워 두면 엔진 자체 계획, 즉 이 Mac 메모리의 약 4분의 3을 사용합니다. 여유가 있는 Mac에서 더 긴 컨텍스트를 서비스하려면 값을 높이세요.";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "이 모델이 사용할 수 있는 최대 메모리입니다. 자동은 이 Mac 메모리의 약 4분의 3을 사용합니다.";
 "Enable thermal polling" = "발열 폴링 활성화";
 "Enable web search for this conversation" = "이 대화에서 웹 검색 활성화";
 "Endpoint" = "엔드포인트";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX가 반복적으로 충돌했습니다. %lld회 시도 후 자동 복구가 중단되었습니다.";
 "MTPLX degraded" = "MTPLX 성능 저하됨";
 "MTPLX engine" = "MTPLX 엔진";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "MTPLX가 일부 모델 폴더만 발견했습니다. 이 모델을 시작하려면 전체 가중치를 다운로드해야 합니다.";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "이 모델은 아직 이 Mac에 없습니다. 한 번 다운로드하면 자동으로 시작됩니다.";
 "MTPLX healthy." = "MTPLX 정상 동작 중.";
 "MTPLX hero gauge" = "MTPLX 히어로 게이지";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "%@ 파일을 읽을 수 없어(%@) MTPLX가 변경하지 않았습니다. 파일을 수정하거나 옮긴 다음 다시 시작하십시오.";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "다시 연결하는 중(재시도 %lld/%lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (자동 재시도 사용 횟수: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "이 Mac에서 실행되지만 긴 대화를 위한 여유가 거의 없습니다. %.0f GB 이상이면 여유롭습니다.";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "모델 일부를 SSD에서 읽으며 이 Mac에서는 최고 속도의 약 %lld%%로 실행됩니다. %.0f GB이면 전부 메모리에 들어갑니다.";
-"Runs with part of the model on the SSD" = "모델 일부를 SSD에 두고 실행됩니다";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "로드에 %.0f GB, 여유롭게 실행하려면 %.0f GB의 메모리가 필요합니다.";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "이 Mac에서는 일부를 SSD에서 읽어 최고 속도의 약 %lld%%로 실행됩니다.";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "일부를 이 외장 드라이브에서 읽어 Mac 자체 SSD보다 훨씬 느립니다.";
+"All of this model fits in memory." = "이 모델 전체가 메모리에 들어갑니다.";
+"rest on the SSD" = "나머지는 SSD에";
+"On the SSD" = "SSD에 있음";
+"Needs a Mac with %lld GB of memory or more." = "메모리가 %lld GB 이상인 Mac이 필요합니다.";
 "Faster drafter" = "더 빠른 드래프터";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "제공하는 모델에서 블록 전체를 드래프트하는 선택형 추가 기능입니다. 드래프터만 다운로드하며 모델 자체는 다시 다운로드하지 않습니다.";
 "Files missing: %@ (%@)" = "파일 누락: %@ (%@)";

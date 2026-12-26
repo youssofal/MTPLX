@@ -528,7 +528,7 @@
 "Embedding and reranking served by this daemon." = "يتم تقديم التضمين وإعادة الترتيب بواسطة هذه العملية الخلفية (daemon).";
 "Embedding models" = "نماذج التضمين";
 "Empty serves the largest window this Mac fits." = "إذا تُرك فارغًا، تُستخدم أكبر نافذة يتسع لها هذا الـMac.";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "اتركه فارغًا لاستخدام خطة المحرك نفسها، أي نحو ثلاثة أرباع ذاكرة هذا الـ Mac. ارفعه لخدمة سياقات أطول على جهاز به متسع.";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "أقصى ذاكرة يمكن لهذا النموذج استخدامها. يأخذ الوضع التلقائي نحو ثلاثة أرباع ذاكرة هذا الـ Mac.";
 "Enable thermal polling" = "تفعيل الاستقصاء الحراري";
 "Enable web search for this conversation" = "تفعيل البحث في الويب لهذه المحادثة";
 "Endpoint" = "نقطة النهاية";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "تعطل MTPLX بشكل متكرر؛ توقف الاسترداد التلقائي بعد %lld محاولات.";
 "MTPLX degraded" = "MTPLX متدهور";
 "MTPLX engine" = "محرك MTPLX";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "عثر MTPLX على مجلد نموذج جزئي فقط. يجب تنزيل الأوزان الكاملة قبل بدء تشغيل هذا النموذج.";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "هذا النموذج ليس على هذا الـ Mac بعد. يُنزَّل مرة واحدة ثم يبدأ من تلقاء نفسه.";
 "MTPLX healthy." = "MTPLX سليم.";
 "MTPLX hero gauge" = "مقياس MTPLX الرئيسي";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "ترك MTPLX الملف %@ دون تغيير لأنه تعذرت قراءته (%@). أصلح هذا الملف أو انقله، ثم ابدأ من جديد.";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "جارٍ إعادة الاتصال (إعادة المحاولة %lld من %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (عدد إعادات المحاولة التلقائية المستخدمة: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "يعمل على هذا الـ Mac مع هامش قليل للمحادثات الطويلة. %.0f GB أو أكثر يمنح راحة.";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "يعمل على هذا الـ Mac بنحو %lld%% من السرعة الكاملة، مع قراءة جزء من النموذج من قرص SSD. %.0f GB تتسع له بالكامل.";
-"Runs with part of the model on the SSD" = "يعمل مع إبقاء جزء من النموذج على قرص SSD";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "يحتاج إلى %.0f GB من الذاكرة للتحميل وإلى %.0f GB للعمل براحة.";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "يعمل على هذا الـ Mac جزئياً من قرص SSD، بنحو %lld%% من السرعة الكاملة.";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "يعمل جزئياً من محرك الأقراص الخارجي هذا، أبطأ بكثير من قرص SSD الخاص بالـ Mac.";
+"All of this model fits in memory." = "يتسع هذا النموذج بالكامل في الذاكرة.";
+"rest on the SSD" = "الباقي على قرص SSD";
+"On the SSD" = "على قرص SSD";
+"Needs a Mac with %lld GB of memory or more." = "يحتاج إلى جهاز Mac بذاكرة %lld GB أو أكثر.";
 "Faster drafter" = "مُصيغ أسرع";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "إضافة اختيارية تصوغ كتلاً كاملة في النماذج التي توفرها. يُنزَّل المُصيغ فقط؛ ولا يُعاد تنزيل النموذج نفسه.";
 "Files missing: %@ (%@)" = "ملفات ناقصة: %@ (%@)";

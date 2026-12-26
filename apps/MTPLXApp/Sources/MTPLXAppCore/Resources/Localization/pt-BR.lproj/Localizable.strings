@@ -526,7 +526,7 @@
 "Embedding and reranking served by this daemon." = "Embedding e reranking servidos por este daemon.";
 "Embedding models" = "Modelos de embedding";
 "Empty serves the largest window this Mac fits." = "Vazio usa a maior janela que cabe neste Mac.";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "Vazio usa o plano do próprio motor, cerca de três quartos da memória deste Mac. Aumente para servir contextos mais longos em um Mac com folga.";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "O máximo de memória que este modelo pode usar. Automático usa cerca de três quartos da memória deste Mac.";
 "Enable thermal polling" = "Ativar monitoramento térmico";
 "Enable web search for this conversation" = "Ativar busca na web para esta conversa";
 "Endpoint" = "Endpoint";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "O MTPLX falhou repetidamente; a recuperação automática parou após %lld tentativas.";
 "MTPLX degraded" = "MTPLX degradado";
 "MTPLX engine" = "Motor do MTPLX";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "O MTPLX encontrou apenas uma pasta de modelo parcial. Os pesos completos precisam ser baixados antes que este modelo possa iniciar.";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "Este modelo ainda não está neste Mac. Ele é baixado uma vez e depois inicia sozinho.";
 "MTPLX healthy." = "MTPLX operando normalmente.";
 "MTPLX hero gauge" = "Medidor principal do MTPLX";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "O MTPLX deixou %@ inalterado porque não foi possível lê-lo (%@). Corrija ou mova esse arquivo e inicie novamente.";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "Reconectando (tentativa %lld de %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (novas tentativas automáticas usadas: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Roda neste Mac com pouca folga para conversas longas. Com %.0f GB ou mais fica confortável.";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Roda neste Mac a cerca de %lld%% da velocidade total, lendo parte do modelo do SSD. Com %.0f GB ele cabe inteiro.";
-"Runs with part of the model on the SSD" = "Roda com parte do modelo no SSD";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Requer %.0f GB de memória para carregar e %.0f GB para rodar com folga.";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "Aqui roda em parte a partir do SSD, a cerca de %lld%% da velocidade.";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "Roda em parte a partir desta unidade externa, bem mais devagar do que pelo SSD do próprio Mac.";
+"All of this model fits in memory." = "O modelo cabe inteiro na memória.";
+"rest on the SSD" = "o resto no SSD";
+"On the SSD" = "No SSD";
+"Needs a Mac with %lld GB of memory or more." = "Requer um Mac com %lld GB de memória ou mais.";
 "Faster drafter" = "Rascunhador mais rápido";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Um complemento opcional que rascunha blocos inteiros nos modelos que oferecem um. Baixa apenas o rascunhador; o modelo em si não é baixado de novo.";
 "Files missing: %@ (%@)" = "Arquivos ausentes: %@ (%@)";

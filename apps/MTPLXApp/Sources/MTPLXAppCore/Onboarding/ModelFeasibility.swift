@@ -57,6 +57,40 @@ public enum ModelFeasibilityVerdict: Equatable, Sendable {
     case insufficientDisk(needsGiB: Double)
 }
 
+/// What has to be said about a model before it is picked, downloaded or
+/// started on this Mac: that it runs partly from the SSD and how fast, or
+/// that this Mac is too small for it. Nil for every other model.
+public struct ModelMemoryNote: Equatable, Sendable {
+    public let text: String
+    /// False when the engine would not start the model here.
+    public let runs: Bool
+
+    /// `isExternal`: the model lies on a drive that is not the Mac's own.
+    /// The speeds are those of the Mac's SSD, so none is promised there.
+    public init?(
+        model: MTPLXModelOption,
+        ramGiB: Double,
+        limitGB: Int? = nil,
+        isExternal: @autoclosure () -> Bool = false
+    ) {
+        guard ramGiB > 0 else { return nil }
+        let verdict = ModelFeasibility.memoryVerdict(for: model, ramGiB: ramGiB, limitGB: limitGB)
+        switch verdict {
+        case .streamsFromSSD where isExternal():
+            runs = true
+            text = tr("Runs partly from this external drive, much slower than from the Mac's own SSD.")
+        case .streamsFromSSD:
+            runs = true
+            text = ModelFeasibility.note(for: verdict, model: model) ?? ""
+        case .insufficientMemory where model.refusesSmallerMacs:
+            runs = false
+            text = ModelFeasibility.note(for: verdict, model: model) ?? ""
+        default:
+            return nil
+        }
+    }
+}
+
 public struct ModelFeasibility: Sendable {
     /// `effectiveResidentMemoryGiB * memorySafetyFactor` is the floor for
     /// `.recommended`. At or above the resident figure but below this floor
@@ -74,11 +108,9 @@ public struct ModelFeasibility: Sendable {
 
     public init() {}
 
-    /// The two memory figures a model card may quote: the least the model
-    /// loads in (below it the card is disabled), and what leaves room for
-    /// long conversations (below it the fit is tight). Two numbers, never
-    /// one called "at least": a card that asked for the comfortable figure
-    /// as a minimum contradicted the Mac next door that ran the same pack.
+    /// The least memory the model loads in (below it the card is disabled),
+    /// and what leaves room for long conversations (below it the fit is
+    /// tight).
     public static func memoryRequirementGiB(
         for model: MTPLXModelOption
     ) -> (minimum: Double, comfortable: Double) {
@@ -88,25 +120,75 @@ public struct ModelFeasibility: Sendable {
         return (model.effectiveResidentMemoryGiB, model.effectiveResidentMemoryGiB * memorySafetyFactor)
     }
 
-    /// The line under a model card for `verdict`, nil when the model simply
-    /// fits.
+    /// The one line that says how a model runs on this Mac, the same on every
+    /// screen: the first start, the model menu, the question before a
+    /// download, the settings. Nil when the model simply fits.
     public static func note(for verdict: ModelFeasibilityVerdict, model: MTPLXModelOption) -> String? {
-        let memory = memoryRequirementGiB(for: model)
-        // Round comfortable headroom up so a fractional floor (e.g. 43 * 1.5 = 64.5)
-        // never prints "64 GB or more is comfortable" on a 64 GB tight-fit Mac.
-        let comfortableGiB = ceil(memory.comfortable)
         switch verdict {
         case .recommended:
             return nil
         case .tightFit:
-            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", comfortableGiB)
+            // Rounded up, so that a fractional floor (43 * 1.5 = 64.5) never
+            // prints "64 GB or more is comfortable" on a 64 GB Mac.
+            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", ceil(memoryRequirementGiB(for: model).comfortable))
         case .streamsFromSSD(let percent):
-            return tr("Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it.", percent, comfortableGiB)
+            return tr("Runs partly from the SSD on this Mac, at about %lld%% of full speed.", percent)
         case .insufficientMemory:
-            return tr("Needs %.0f GB of memory to load and %.0f GB to run comfortably.", memory.minimum, comfortableGiB)
+            return tr("Needs a Mac with %lld GB of memory or more.", smallestMacGiB(for: model))
         case .insufficientDisk(let needs):
             return tr("Needs at least %.0f GB of free disk space.", needs)
         }
+    }
+
+    /// The smallest Mac that runs the model, in GB: a size Macs come in.
+    static func smallestMacGiB(for model: MTPLXModelOption) -> Int {
+        let least = memoryRequirementGiB(for: model).minimum
+        return [8, 16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512].first { Double($0) >= least } ?? Int(least.rounded(.up))
+    }
+
+    /// What the engine takes of a Mac's memory by itself, in GiB
+    /// (`usable_engine_bytes` in mtplx/memory_plan.py).
+    public static func automaticMemoryGiB(macGiB: Double) -> Double {
+        min(macGiB * 0.75, macGiB >= 128 ? macGiB - 38 : macGiB, 192)
+    }
+
+    /// Whether this Mac holds the model: all of it, part of it with the rest
+    /// on the SSD, or not at all. `limitGB` is the most the user lets the
+    /// model use: 36 GB is what a 48 GB Mac gives a model by itself, so with
+    /// that limit any larger Mac runs it the way that one does.
+    public static func memoryVerdict(
+        for model: MTPLXModelOption,
+        ramGiB: Double,
+        limitGB: Int? = nil
+    ) -> ModelFeasibilityVerdict {
+        let memory = memoryRequirementGiB(for: model)
+        if ramGiB < memory.minimum {
+            return .insufficientMemory(needsGiB: model.streamedMemoryGiB == nil ? memory.comfortable : memory.minimum)
+        }
+        let size = limitGB.map { Double($0) / 0.75 } ?? ramGiB
+        if let streamed = model.streamedMemoryGiB, size < streamed.upperBound,
+           let speeds = model.streamedSpeed?.sorted(by: { $0.key < $1.key }),
+           let percent = (speeds.last { Double($0.key) <= size } ?? speeds.first)?.value {
+            return .streamsFromSSD(speedPercent: percent)
+        }
+        // The whole pack is in memory from here on.
+        return size < (model.ssdResidentMemoryGiB ?? model.peakMemoryGiB) * memorySafetyFactor ? .tightFit : .recommended
+    }
+
+    /// The limits offered for a model on this Mac, in GB: those with which it
+    /// runs partly from the SSD at a known speed, then every step from what
+    /// holds all of it up to what macOS can spare. What the engine takes by
+    /// itself is Auto and not listed again; a limit already set always is.
+    public static func memoryLimitChoices(for model: MTPLXModelOption?, ramGiB: Double, current: Int? = nil) -> [Int] {
+        let streamed = model?.streamedSpeed?.filter { $0.value < 100 }.map { $0.key * 3 / 4 } ?? []
+        let whole = model.map { $0.streamedMemoryGiB.map { $0.upperBound * 0.75 } ?? $0.effectiveResidentMemoryGiB } ?? 0
+        let most = ramGiB - (ramGiB >= 128 ? 16 : max(8, ramGiB / 8))
+        let steps = [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448]
+        var choices = Set(streamed.filter { Double($0) < automaticMemoryGiB(macGiB: ramGiB) })
+        choices.formUnion(steps.filter { Double($0) >= whole && Double($0) <= most })
+        choices.remove(Int(automaticMemoryGiB(macGiB: ramGiB)))
+        if let current { choices.insert(current) }
+        return choices.sorted()
     }
 
     public func evaluate(
@@ -116,7 +198,6 @@ public struct ModelFeasibility: Sendable {
         diskFreeGiB: Double,
         downloadedBytes: Int64 = 0
     ) -> ModelFeasibilityVerdict {
-        let memory = Self.memoryRequirementGiB(for: model)
         let diskRequired = Self.requiredFreeDiskGiB(
             sizeBytes: model.sizeBytes,
             downloadedBytes: downloadedBytes
@@ -131,17 +212,9 @@ public struct ModelFeasibility: Sendable {
         // Intel: never recommend any catalog model. The user can
         // proceed via Other with a much smaller bespoke model.
         if chipTier == .intel {
-            return .insufficientMemory(needsGiB: memory.comfortable)
+            return .insufficientMemory(needsGiB: Self.memoryRequirementGiB(for: model).comfortable)
         }
 
-        if ramGiB < memory.minimum {
-            return .insufficientMemory(needsGiB: model.streamedMemoryGiB == nil ? memory.comfortable : memory.minimum)
-        }
-        if model.streamedMemoryGiB?.contains(ramGiB) == true,
-           let percent = model.streamedSpeed?.filter({ Double($0.key) <= ramGiB }).max(by: { $0.key < $1.key })?.value {
-            return .streamsFromSSD(speedPercent: percent)
-        }
-        // The whole pack is in memory from here on.
-        return ramGiB < (model.ssdResidentMemoryGiB ?? model.peakMemoryGiB) * Self.memorySafetyFactor ? .tightFit : .recommended
+        return Self.memoryVerdict(for: model, ramGiB: ramGiB)
     }
 }

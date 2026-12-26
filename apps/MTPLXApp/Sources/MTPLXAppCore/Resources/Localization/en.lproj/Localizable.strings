@@ -528,7 +528,7 @@
 "Embedding and reranking served by this daemon." = "Embedding and reranking served by this daemon.";
 "Embedding models" = "Embedding models";
 "Empty serves the largest window this Mac fits." = "Empty serves the largest window this Mac fits.";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom.";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "The most memory this model may use. Auto takes about three quarters of this Mac's.";
 "Enable thermal polling" = "Enable thermal polling";
 "Enable web search for this conversation" = "Enable web search for this conversation";
 "Endpoint" = "Endpoint";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts.";
 "MTPLX degraded" = "MTPLX degraded";
 "MTPLX engine" = "MTPLX engine";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "MTPLX found only a partial model folder. The full weights need to download before this model can start.";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "This model isn't on this Mac yet. It downloads once, then starts by itself.";
 "MTPLX healthy." = "MTPLX healthy.";
 "MTPLX hero gauge" = "MTPLX hero gauge";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again.";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "Reconnecting (retry %lld of %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (automatic retries used: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it.";
-"Runs with part of the model on the SSD" = "Runs with part of the model on the SSD";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "Needs %.0f GB of memory to load and %.0f GB to run comfortably.";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "Runs partly from the SSD on this Mac, at about %lld%% of full speed.";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "Runs partly from this external drive, much slower than from the Mac's own SSD.";
+"All of this model fits in memory." = "All of this model fits in memory.";
+"rest on the SSD" = "rest on the SSD";
+"On the SSD" = "On the SSD";
+"Needs a Mac with %lld GB of memory or more." = "Needs a Mac with %lld GB of memory or more.";
 "Faster drafter" = "Faster drafter";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again.";
 "Files missing: %@ (%@)" = "Files missing: %@ (%@)";

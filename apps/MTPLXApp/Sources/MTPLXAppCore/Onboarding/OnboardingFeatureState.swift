@@ -99,6 +99,8 @@ public struct OtherModelProbe: Equatable, Sendable {
         /// Architecture has no MTP heads. Loses speculative
         /// decoding entirely; requires user confirmation.
         case noMTP
+        /// This Mac has less memory than the engine needs to start it.
+        case tooLarge
         /// Probe failed (network, 404, auth, malformed config).
         case probeFailed
     }
@@ -463,7 +465,7 @@ public struct OnboardingFeatureState: Equatable, Sendable {
                     // list is no gate either: the download checks every
                     // file it fetches.
                     return true
-                case .probeFailed:
+                case .tooLarge, .probeFailed:
                     return false
                 }
             case .local:

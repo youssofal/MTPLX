@@ -528,7 +528,7 @@
 "Embedding and reranking served by this daemon." = "このデーモンが提供する埋め込みとリランキング。";
 "Embedding models" = "埋め込みモデル";
 "Empty serves the largest window this Mac fits." = "空欄にすると、この Mac に収まる最大のウインドウを使います。";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "空欄ならエンジン自身の計画、つまりこの Mac のメモリの約 4 分の 3 を使います。余裕のある Mac でより長いコンテキストを扱うには引き上げてください。";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "このモデルが使えるメモリの上限です。自動では、このMacのメモリの約4分の3を使います。";
 "Enable thermal polling" = "温度ポーリングを有効にする";
 "Enable web search for this conversation" = "この会話でWeb検索を有効にする";
 "Endpoint" = "エンドポイント";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLXが繰り返しクラッシュしました。自動復旧は%lld回の試行後に停止しました。";
 "MTPLX degraded" = "MTPLX機能低下";
 "MTPLX engine" = "MTPLXエンジン";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "MTPLXは不完全なモデルフォルダのみを検出しました。このモデルを開始する前に完全な重みをダウンロードする必要があります。";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "このモデルはまだこのMacにありません。一度ダウンロードすると、自動的に開始します。";
 "MTPLX healthy." = "MTPLXは正常です。";
 "MTPLX hero gauge" = "MTPLXヒーローゲージ";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "%@ を読み取れなかったため（%@）、MTPLX は変更していません。ファイルを修正するか移動してから、もう一度開始してください。";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "再接続中（再試行 %lld/%lld）…";
 "%@ (automatic retries used: %lld)" = "%@（自動再試行の使用回数: %lld）";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "このMacで動作しますが、長いチャットには余裕がほとんどありません。%.0f GB以上あると快適です。";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "モデルの一部をSSDから読み込みながら、このMacでは本来の約%lld%%の速度で動作します。%.0f GBあればすべてメモリに収まります。";
-"Runs with part of the model on the SSD" = "モデルの一部をSSDに置いて動作します";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "読み込みに%.0f GB、快適に動かすには%.0f GBのメモリが必要です。";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "このMacでは一部をSSDから読み込み、本来の約%lld%%の速度で動作します。";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "一部をこの外付けドライブから読み込むため、Mac本体のSSDよりかなり遅くなります。";
+"All of this model fits in memory." = "モデル全体がメモリに収まります。";
+"rest on the SSD" = "残りはSSD上";
+"On the SSD" = "SSD上";
+"Needs a Mac with %lld GB of memory or more." = "%lld GB以上のメモリを搭載したMacが必要です。";
 "Faster drafter" = "高速ドラフター";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "対応モデルでブロック単位にドラフトするオプションのアドオンです。ドラフターのみをダウンロードし、モデル本体は再ダウンロードされません。";
 "Files missing: %@ (%@)" = "ファイルが不足: %@ (%@)";

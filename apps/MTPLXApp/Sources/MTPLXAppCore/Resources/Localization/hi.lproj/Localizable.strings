@@ -528,7 +528,7 @@
 "Embedding and reranking served by this daemon." = "इस डेमन द्वारा एम्बेडिंग और रीरैंकिंग प्रदान की जाती है।";
 "Embedding models" = "एम्बेडिंग मॉडल";
 "Empty serves the largest window this Mac fits." = "खाली छोड़ने पर वह सबसे बड़ी विंडो मिलती है जो इस Mac में समाती है।";
-"Empty uses the engine's own plan, about three quarters of this Mac's memory. Raise it to serve longer contexts on a Mac with headroom." = "खाली छोड़ने पर इंजन की अपनी योजना चलती है, यानी इस Mac की लगभग तीन-चौथाई मेमोरी। गुंजाइश वाले Mac पर लंबे कॉन्टेक्स्ट चलाने के लिए इसे बढ़ाएं।";
+"The most memory this model may use. Auto takes about three quarters of this Mac's." = "यह मॉडल अधिकतम कितनी मेमोरी ले सकता है। स्वचालित इस Mac की लगभग तीन-चौथाई मेमोरी लेता है।";
 "Enable thermal polling" = "थर्मल पोलिंग सक्षम करें";
 "Enable web search for this conversation" = "इस बातचीत के लिए वेब खोज सक्षम करें";
 "Endpoint" = "एंडपॉइंट";
@@ -865,7 +865,7 @@
 "MTPLX crashed repeatedly; automatic recovery stopped after %lld attempts." = "MTPLX बार-बार क्रैश हुआ; %lld प्रयासों के बाद स्वचालित पुनर्प्राप्ति रुक गई।";
 "MTPLX degraded" = "MTPLX क्षीण है";
 "MTPLX engine" = "MTPLX इंजन";
-"MTPLX found only a partial model folder. The full weights need to download before this model can start." = "MTPLX को केवल एक आंशिक मॉडल फ़ोल्डर मिला। इस मॉडल को शुरू करने से पहले पूर्ण वज़न डाउनलोड करने की आवश्यकता है।";
+"This model isn't on this Mac yet. It downloads once, then starts by itself." = "यह मॉडल अभी इस Mac पर नहीं है। यह एक बार डाउनलोड होता है, फिर अपने आप शुरू हो जाता है।";
 "MTPLX healthy." = "MTPLX स्वस्थ है।";
 "MTPLX hero gauge" = "MTPLX हीरो गेज";
 "MTPLX left %@ unchanged because it could not be read (%@). Fix or move that file, then start again." = "%@ पढ़ी नहीं जा सकी (%@), इसलिए MTPLX ने इसे नहीं बदला। फ़ाइल ठीक करें या कहीं और ले जाएँ, फिर दोबारा शुरू करें।";
@@ -2006,9 +2006,12 @@
 "Reconnecting (retry %lld of %lld)…" = "फिर से कनेक्ट हो रहा है (पुनः प्रयास %lld / %lld)…";
 "%@ (automatic retries used: %lld)" = "%@ (स्वचालित पुनः प्रयास उपयोग हुए: %lld)";
 "Runs on this Mac with little room for long chats. %.0f GB or more is comfortable." = "इस Mac पर चलता है, पर लंबी चैट के लिए जगह कम रहती है। %.0f GB या अधिक आरामदायक है।";
-"Runs on this Mac at about %lld%% of full speed, reading part of the model from the SSD. %.0f GB holds all of it." = "यह इस Mac पर पूरी गति के लगभग %lld%% पर चलता है और मॉडल का एक हिस्सा SSD से पढ़ता है। %.0f GB में पूरा मॉडल आ जाता है।";
-"Runs with part of the model on the SSD" = "मॉडल का एक हिस्सा SSD पर रखकर चलता है";
-"Needs %.0f GB of memory to load and %.0f GB to run comfortably." = "लोड होने के लिए %.0f GB और आराम से चलने के लिए %.0f GB मेमोरी चाहिए।";
+"Runs partly from the SSD on this Mac, at about %lld%% of full speed." = "इस Mac पर आंशिक रूप से SSD से चलता है, पूरी गति के लगभग %lld%% पर।";
+"Runs partly from this external drive, much slower than from the Mac's own SSD." = "आंशिक रूप से इस बाहरी ड्राइव से चलता है, Mac के अपने SSD की तुलना में बहुत धीमा।";
+"All of this model fits in memory." = "यह पूरा मॉडल मेमोरी में आ जाता है।";
+"rest on the SSD" = "बाकी SSD पर";
+"On the SSD" = "SSD पर";
+"Needs a Mac with %lld GB of memory or more." = "%lld GB या अधिक मेमोरी वाला Mac चाहिए।";
 "Faster drafter" = "तेज़ ड्राफ़्टर";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "एक वैकल्पिक ऐड-ऑन जो इसे देने वाले मॉडलों पर पूरे ब्लॉक ड्राफ़्ट करता है। केवल ड्राफ़्टर डाउनलोड होता है; मॉडल दोबारा डाउनलोड नहीं होता।";
 "Files missing: %@ (%@)" = "फ़ाइलें गायब: %@ (%@)";

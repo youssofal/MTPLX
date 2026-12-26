@@ -25,6 +25,13 @@ public enum ModelStoreVolume {
         return url.resolvingSymlinksInPath()
     }
 
+    /// Whether `path` lies on a drive other than the Mac's own SSD, links
+    /// followed. Can wait for a drive that sleeps.
+    public static func isExternal(_ path: String) -> Bool {
+        let values = try? measurementURL(for: URL(fileURLWithPath: path)).resourceValues(forKeys: [.volumeIsInternalKey])
+        return values?.volumeIsInternal == false
+    }
+
     /// Free space, in GiB, on the volume that holds the model store. Zero
     /// when that store is on a drive that is not plugged in: walking up from
     /// `/Volumes/<drive>` would otherwise measure the startup disk, which no
