@@ -63,11 +63,6 @@ def secondary_long_width(bound: int, rows: int, primary: int | None) -> bool:
     return bound >= LONG_ROWS and primary is not None and rows != primary
 
 
-# The route a verify takes in that cell: the compiled bank's eager fallback reason, the
-# dense admission record's reason, and the ledger's ``dense_older_fp16_long_eager``.
-OLDER_FP16_LONG = "older_fp16_long"
-
-
 def older_fp16_long(heads: int, kv_heads: int, dim: int, dtype, rows: int) -> bool:
     """The measured older-family FP16 cell: 16 query heads over 4 KV heads of 256 dims, FP16,
     no tensor units, a view of ``LONG_ROWS`` or more. Naming this cut in the switch measures it

@@ -3862,11 +3862,6 @@ class CompiledVerifyBank:
         # The fixed-M4 lane instead performs explicit capacity-generation
         # transitions while keeping its installed direct route.
         self._growth_demoted = False
-        # The measured older-family FP16 cell (``dense_causal_attention.older_fp16_long``):
-        # None until the first dense call reads the geometry, then whether this bank is in it;
-        # ``_older_fp16_long`` once a call reached 64K there and the request went eager.
-        self._older_fp16_cell: bool | None = None
-        self._older_fp16_long = False
         # Per-call dispatch receipt.  Aggregate counters answer "how often";
         # these fields answer the more important Route Tape question: which
         # path served the most recent call.  Keep this on the bank so callers
@@ -8116,12 +8111,6 @@ class CompiledVerifyBank:
             # Cache was demoted back to stock entries when the growth budget
             # tripped; the plain eager path owns the rest of this request.
             return "growth_budget_exhausted"
-        if self._older_fp16_long:
-            # This request reached 64K in the older-family FP16 cell: the
-            # shipped eager route owns the rest of it.
-            from .kernels.dense_causal_attention import OLDER_FP16_LONG
-
-            return OLDER_FP16_LONG
         if self._post_restore_eager_remaining > 0:
             # Keep the restored cache unpromoted for the first round(s) so the
             # O(context) ensure_capacity copy lands after the first token is
@@ -8135,7 +8124,7 @@ class CompiledVerifyBank:
         if dry_run:
             # Non-mutating preflight for speculative prewarm probes: never
             # demote, grow dense buffers, or promote a cache that would trip a
-            # capacity or 64K older-FP16 handoff limit on a hypothetical width.
+            # capacity limit on a hypothetical width.
             pending_offsets = [
                 entry.cache[2]
                 for entry in cache
@@ -8144,17 +8133,13 @@ class CompiledVerifyBank:
             ]
             if len(pending_offsets) > 1:
                 mx.eval(*pending_offsets)
-            first_dense = None
             for entry in cache:
                 if isinstance(entry, TensorOffsetKVCache):
                     if entry.growth_after_grant:
                         return "growth_budget_exhausted"
                     keys = entry.keys
                     if keys is not None and len(getattr(keys, "shape", ())) == 4:
-                        offset = entry.size()
-                        if first_dense is None:
-                            first_dense = (keys, offset)
-                        if offset + length > int(keys.shape[2]):
+                        if entry.size() + length > int(keys.shape[2]):
                             if extended_window and length > self.max_verify_len:
                                 return "block_window_capacity"
                             if not self.dense_capacity_step and entry._granted:
@@ -8175,8 +8160,6 @@ class CompiledVerifyBank:
                         and len(getattr(values, "shape", ())) == 4
                     ):
                         offset = int(entry.offset)
-                        if first_dense is None:
-                            first_dense = (keys, offset)
                         if (
                             extended_window
                             and length > self.max_verify_len
@@ -8185,32 +8168,6 @@ class CompiledVerifyBank:
                             and offset + length > int(keys.shape[2])
                         ):
                             return "block_window_capacity"
-            if dense and first_dense is not None:
-                from .kernels import dense_causal_attention, launch_cuts
-
-                keys, offset = first_dense
-                older_cell = self._older_fp16_cell
-                if older_cell is None:
-                    rt_model = getattr(self.runtime, "model", None)
-                    model = getattr(rt_model, "language_model", rt_model)
-                    heads = int(
-                        getattr(getattr(model, "args", None), "num_attention_heads", 0)
-                        or 0
-                    )
-                    _, kv_heads, _, dim = keys.shape
-                    older_cell = dense_causal_attention.older_fp16_long(
-                        heads,
-                        int(kv_heads),
-                        int(dim),
-                        keys.dtype,
-                        dense_causal_attention.LONG_ROWS,
-                    )
-                if (
-                    older_cell
-                    and offset + length >= dense_causal_attention.LONG_ROWS
-                    and not launch_cuts.named(dense_causal_attention.CUT)
-                ):
-                    return dense_causal_attention.OLDER_FP16_LONG
         answer_rows = (
             self.request_max_tokens + self.speculative_headroom
             if dense and self.request_max_tokens is not None else None
@@ -8233,29 +8190,8 @@ class CompiledVerifyBank:
             self._dense_view_rows = tuple(entry.attention_rows for entry in dense_entries)
             self._dense_causal_plan = None
             if dense_entries:
-                from .kernels import dense_causal_attention, launch_cuts
+                from .kernels import dense_causal_attention
 
-                first = dense_entries[0]
-                if self._older_fp16_cell is None:
-                    model = getattr(self.runtime.model, "language_model", self.runtime.model)
-                    heads = int(getattr(getattr(model, "args", None), "num_attention_heads", 0) or 0)
-                    _, kv_heads, _, dim = first.keys.shape
-                    self._older_fp16_cell = dense_causal_attention.older_fp16_long(
-                        heads, int(kv_heads), int(dim), first.keys.dtype, dense_causal_attention.LONG_ROWS)
-                if (self._older_fp16_cell and first.size() + length >= dense_causal_attention.LONG_ROWS
-                        and not launch_cuts.named(dense_causal_attention.CUT)):
-                    if dry_run:
-                        return dense_causal_attention.OLDER_FP16_LONG
-                    # A request that started below 64K grew past it in the measured
-                    # older-family FP16 cell (a long agent turn). Hand it to the shipped
-                    # eager route here, once, the way growth demotion does: settle the
-                    # compiled state, restore stock containers (same buffers, no copy).
-                    self._older_fp16_long = True
-                    self.stats["older_fp16_long_handoffs"] = int(self.stats.get("older_fp16_long_handoffs", 0)) + 1
-                    if self._spec is not None:
-                        self._materialize_growth_handoff_state(cache)
-                    self.demote(cache)
-                    return dense_causal_attention.OLDER_FP16_LONG
                 self._dense_causal_plan = dense_causal_attention.prepare(self, dense_entries, length)
         self.stats["promoted"] += promoted
         self._stamp_rope_delta(cache)

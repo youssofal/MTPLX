@@ -195,6 +195,22 @@ def _long_cache(model, rows, capacity, dtype=mx.bfloat16):
     return cache
 
 
+def test_an_fp16_answer_that_grows_past_64k_without_tensor_units_stays_compiled(tmp_path, monkeypatch):
+    from mtplx import graphbank
+
+    model, rt = _dense_runtime(tmp_path, mx.float16)
+    # The cell that once went back to the uncompiled round; its geometry and GPU are pinned here.
+    monkeypatch.setattr(lane, "older_fp16_long", lambda heads, kv_heads, dim, dtype, rows: rows >= lane.LONG_ROWS)
+    monkeypatch.setenv(launch_cuts.ENV, "a")
+    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=256)
+    cache = _long_cache(model, 65530, 65792, mx.float16)
+    ids = mx.array([[4, 5, 6, 7]], dtype=mx.int32)
+    for calls in (1, 2, 3):  # 65,534 rows, then 65,538 and 65,542
+        mx.eval(bank.forward_ar_capture(ids, cache=cache)[:2])
+        assert bank.stats["compiled_calls"] == calls and bank.stats["fallback_calls"] == 0, bank.stats["fallback_reasons"]
+        assert all(entry.size() == 65530 + 4 * calls for entry in cache if hasattr(entry, "keys"))
+
+
 def test_the_packed_read_serves_a_long_check_with_the_library_bits_and_no_race_inside_the_answer(tmp_path, monkeypatch):
     from mtplx import graphbank
     from mtplx.attention_split import configure_split_full_attention
@@ -252,150 +268,10 @@ def test_a_profile_own_read_serves_where_the_view_ends_before_the_bank(tmp_path,
         assert mx.linalg.norm(got - want).item() < 0.02 * mx.linalg.norm(want).item()
 
 
-def test_a_request_starting_in_the_long_older_fp16_cell_keeps_the_shipped_route(monkeypatch):
-    from types import SimpleNamespace
-
-    from mtplx import demotions, generation, nax_detect
-
-    keys = SimpleNamespace(shape=(1, 4, 65536, 256), dtype=mx.float16)
-    cache = [SimpleNamespace(), SimpleNamespace(keys=None), SimpleNamespace(keys=(keys, keys)), SimpleNamespace(keys=keys)]
-    args = SimpleNamespace(num_attention_heads=16)
-    rt = SimpleNamespace(dense_verify_default=True, model=SimpleNamespace(args=args))
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    monkeypatch.setenv(launch_cuts.ENV, "a")
-    # 9B FP16 on the older-family path, restored greedy at 64K: 60.97 tok/s eager
-    # against 53.69 compiled (20 Nov). Its first verify reads 64K rows: no bank.
-    assert generation._dense_older_fp16_long(rt, cache, 65535)
-    assert "dense_older_fp16_long_eager" in demotions.KINDS
-    # A shorter start, tensor units, BF16, another geometry or another trunk keep the bank.
-    assert not generation._dense_older_fp16_long(rt, cache, 65534)
-    keys.dtype = mx.bfloat16
-    assert not generation._dense_older_fp16_long(rt, cache, 65535)
-    keys.dtype = mx.float16
-    args.num_attention_heads = 32
-    assert not generation._dense_older_fp16_long(rt, cache, 65535)
-    args.num_attention_heads = 16
-    rt.dense_verify_default = False
-    assert not generation._dense_older_fp16_long(rt, cache, 65535)
-    rt.dense_verify_default = True
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
-    assert not generation._dense_older_fp16_long(rt, cache, 65535)
-    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    # Naming the attention cut measures the native path in that cell again.
-    monkeypatch.setenv(launch_cuts.ENV, "a,+dense_causal_attention")
-    assert not generation._dense_older_fp16_long(rt, cache, 65535)
-    # A quantized bank is not this cell.
-    monkeypatch.setenv(launch_cuts.ENV, "a")
-    assert not generation._dense_older_fp16_long(rt, cache[:3], 65535)
-
-
-def test_a_request_growing_past_64k_in_the_older_fp16_cell_hands_over_to_the_shipped_route(tmp_path, monkeypatch):
-    from mlx_lm.models.cache import KVCache
-
+def test_speculative_prewarm_probes_do_not_demote_at_capacity_edges(tmp_path):
     from mtplx import graphbank
-    from mtplx.attention_split import configure_split_full_attention
-    from mtplx.mtp_patch import MTPContract
-    from mtplx.runtime import MTPLXRuntime
-    from tests.a3b_tiny_synth import tiny_model_with_draft_head
-    from tests.test_dense_mrope_generation import _Tokenizer
 
-    model = tiny_model_with_draft_head(tmp_path, dense=True)
-    model.set_dtype(mx.bfloat16)
-    configure_split_full_attention(model, enabled=False)
-    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
-    # The cell's geometry, precision and GPU class are pinned above; here only the live end counts.
-    monkeypatch.setattr(lane, "older_fp16_long", lambda heads, kv_heads, dim, dtype, rows: rows >= lane.LONG_ROWS)
-    monkeypatch.setenv(launch_cuts.ENV, "a")
-    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=256)
-    cache = model.make_cache()
-    mx.eval(model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=cache), [entry.state for entry in cache])
-    for entry in cache:
-        if hasattr(entry, "keys"):
-            shape = (*entry.keys.shape[:2], 65792, entry.keys.shape[-1])
-            entry.keys = mx.random.normal(shape, key=mx.random.key(73)).astype(mx.bfloat16)
-            entry.values = mx.random.normal(shape, key=mx.random.key(74)).astype(mx.bfloat16)
-            entry.offset = 65530
-    ids = mx.array([[4, 5, 6, 7]], dtype=mx.int32)
-    # 65,530 + 4 rows: below 64K the bank compiles as before.
-    mx.eval(bank.forward_ar_capture(ids, cache=cache)[:2])
-    assert bank.stats["compiled_calls"] == 1 and bank.stats["fallback_calls"] == 0
-    assert any(isinstance(entry, graphbank.TensorOffsetKVCache) for entry in cache)
-    # 65,534 + 4 rows reaches 64K: one handoff to stock containers, then eager for the rest.
-    for calls in (1, 2):
-        mx.eval(bank.forward_ar_capture(ids, cache=cache)[:2])
-        assert bank.stats["fallback_reasons"] == {lane.OLDER_FP16_LONG: calls}
-        assert bank.stats["older_fp16_long_handoffs"] == 1 and bank.stats["compiled_calls"] == 1
-        kv = [entry for entry in cache if hasattr(entry, "keys")]
-        assert kv and all(type(entry) is KVCache for entry in kv)
-        # Every written row stays: 65,534 + 4 after the handoff, 4 more after the next round.
-        assert all(entry.offset == 65534 + 4 * calls for entry in kv)
-
-
-def test_speculative_prewarm_probes_do_not_demote_before_64k_or_capacity_edges(tmp_path, monkeypatch):
-    from mlx_lm.models.cache import KVCache
-
-    from mtplx import graphbank
-    from mtplx.attention_split import configure_split_full_attention
-    from mtplx.mtp_patch import MTPContract
-    from mtplx.runtime import MTPLXRuntime
-    from tests.a3b_tiny_synth import tiny_model_with_draft_head
-    from tests.test_dense_mrope_generation import _Tokenizer
-
-    monkeypatch.setattr(graphbank, "_PREWARM_DONE", False)
-    monkeypatch.setattr(graphbank, "_PREWARM_DONE_TOKEN", None)
-    monkeypatch.setattr(graphbank, "_PREWARMED_BUCKETS", set())
-    monkeypatch.delenv("MTPLX_COMPILED_VERIFY_PREWARM", raising=False)
-    monkeypatch.setenv("MTPLX_CCOPY_BANK_PREWARM", "1")
-    monkeypatch.setenv(launch_cuts.ENV, "a")
-
-    model = tiny_model_with_draft_head(tmp_path, dense=True)
-    model.set_dtype(mx.bfloat16)
-    configure_split_full_attention(model, enabled=False)
-    rt = MTPLXRuntime(model, _Tokenizer(), tmp_path, True, MTPContract(), dense_verify_default=True)
-    monkeypatch.setattr(lane, "older_fp16_long", lambda heads, kv_heads, dim, dtype, rows: rows >= lane.LONG_ROWS)
-    bank = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=256)
-    cache = model.make_cache()
-    mx.eval(model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=cache), [entry.state for entry in cache])
-    for entry in cache:
-        if hasattr(entry, "keys"):
-            shape = (*entry.keys.shape[:2], 65792, entry.keys.shape[-1])
-            entry.keys = mx.random.normal(shape, key=mx.random.key(73)).astype(mx.bfloat16)
-            entry.values = mx.random.normal(shape, key=mx.random.key(74)).astype(mx.bfloat16)
-            entry.offset = 65530
-
-    # Direct prewarm probes at 65,530 (m=9, 13 >= 65,536) must skip without promoting or demoting.
-    pre = bank.prewarm_extended_lengths(cache, [9, 13])
-    assert pre["lengths"] == []
-    assert pre["skipped"] == ["m9:older_fp16_long", "m13:older_fp16_long"]
-    assert bank._older_fp16_long is False
-    assert bank.stats.get("older_fp16_long_handoffs", 0) == 0
-    assert bank.stats["promoted"] == 0
-    assert all(type(entry) is KVCache for entry in cache if hasattr(entry, "keys"))
-
-    # Startup prewarm with MTPLX_CCOPY_BANK_PREWARM=1 still keeps the live 65,530+4 call compiled.
-    ids = mx.array([[4, 5, 6, 7]], dtype=mx.int32)
-    mx.eval(bank.forward_ar_capture(ids, cache=cache)[:2])
-    assert bank.stats["compiled_calls"] == 1 and bank.stats["fallback_calls"] == 0
-    assert bank._older_fp16_long is False
-    assert bank.stats["prewarm"]["copy_windows"]["skipped"] == ["m9:older_fp16_long", "m13:older_fp16_long"]
-    assert any(isinstance(entry, graphbank.TensorOffsetKVCache) for entry in cache)
-
-    # Dry-run probes after promotion at 65,534 (including prewarm_ladder at 65,534+4 >= 65,536) keep the cache intact.
-    assert bank.prewarm_extended_lengths(cache, [9, 13])["skipped"] == ["m9:older_fp16_long", "m13:older_fp16_long"]
-    assert bank.prewarm_ladder(cache, ids)["skipped"] == ["older_fp16_long"]
-    assert bank._older_fp16_long is False
-    assert bank.stats.get("older_fp16_long_handoffs", 0) == 0
-    assert all(isinstance(entry, graphbank.TensorOffsetKVCache) for entry in cache if hasattr(entry, "keys"))
-
-    # The real live call at 65,534 + 4 still performs the single handoff to stock containers.
-    mx.eval(bank.forward_ar_capture(ids, cache=cache)[:2])
-    assert bank._older_fp16_long is True
-    assert bank.stats["older_fp16_long_handoffs"] == 1
-    assert bank.stats["fallback_reasons"] == {lane.OLDER_FP16_LONG: 1}
-    kv = [entry for entry in cache if hasattr(entry, "keys")]
-    assert kv and all(type(entry) is KVCache and entry.offset == 65538 for entry in kv)
-
-    # Sibling capacity-edge dry-run probes (unstepped grant + stepped dense leaf) never demote or grow.
+    _, rt = _dense_runtime(tmp_path)
     tight = graphbank.CompiledVerifyBank(rt, max_verify_len=4, request_max_tokens=16)
     tight.dense_capacity_step = 0
     adapter = graphbank.TensorOffsetKVCache(
