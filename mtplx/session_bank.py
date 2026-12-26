@@ -1205,6 +1205,26 @@ def _snapshot_nbytes(snapshot: CacheSnapshot) -> int:
     return snapshot.nbytes
 
 
+def _with_the_state_at_its_end(
+    snapshot: CacheSnapshot, cache: Sequence[Any], records: Iterable[Any], end: int
+) -> tuple[CacheSnapshot, Any | None]:
+    """``snapshot`` with the recurrent layers of the caller's checkpoint at ``end``, and that checkpoint.
+
+    A prompt is saved together with a checkpoint at its last token, which is the very state ``cache`` has now. The
+    entry reads that one: a copy of its own was 64 MB on Qwen4 35B for every saved prompt.
+    """
+
+    point = next((record[1] for record in records if int(record[0]) == end), None)
+    theirs = tuple(getattr(point, "states", None) or ())
+    if len(theirs) != len(snapshot.states):
+        return snapshot, None
+    states = tuple(
+        own if state is None or _is_trimmable(layer) else _lazy_state_view(state)
+        for layer, own, state in zip(cache, snapshot.states, theirs)
+    )
+    return replace(snapshot, states=states), point
+
+
 def _live_cache_nbytes(cache: list[Any] | None) -> int:
     """Bytes a list of LIVE cache objects keeps allocated (0 when unknown).
 
@@ -4952,7 +4972,9 @@ class SessionBank:
                 }
             )
             return None
+        end_point = None
         if cache_has_recurrent:
+            snapshot, end_point = _with_the_state_at_its_end(snapshot, cache, gdn_boundaries or (), len(tokens))
             # Materialize cloned recurrent leaves now (leaving trimmable lazy KV
             # views untouched) so unevaluated ``value + 0`` graph edges never pin
             # the live GDN buffers as non-donatable during native verify.
@@ -5002,6 +5024,7 @@ class SessionBank:
                 _snapshot_nbytes(r[1]) + _tree_nbytes(r[2])
                 for r in normalized_boundaries
             )
+            - sum(_snapshot_nbytes(r[1]) for r in normalized_boundaries if r[1] is end_point)
         )
         entry_nbytes = int(nbytes_override if nbytes_override is not None else computed_nbytes)
         # The budget an entry must fit to stay in RAM: its session's cap, and
@@ -5022,12 +5045,14 @@ class SessionBank:
             and normalized_boundaries
             and entry_nbytes > shed_budget
         ):
+            # The checkpoint at the end is the entry's own state: letting go of it frees nothing.
             kept, shed_nbytes, shed = self._shed_boundaries_to_fit(
-                normalized_boundaries,
+                [r for r in normalized_boundaries if r[1] is not end_point],
                 entry_nbytes,
                 budget=shed_budget,
                 pinned_positions=pinned_set | rollback_positions,
             )
+            kept += [r for r in normalized_boundaries if r[1] is end_point]
             # Only apply a shed that actually rescues the entry. When the BASE
             # snapshot alone is over budget, dropping records changes nothing
             # about the outcome, so leave the entry exactly as it was and let
