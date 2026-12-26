@@ -1357,8 +1357,10 @@ def load(
     _load_native_engine_early()
     # M1 and M2 only: a check of several rows reads the weights once, not once per row.
     from .kernels.one_read_rows import install as _install_one_read_rows
+    from .kernels.prompt_rows import install as _install_prompt_rows
 
     _install_one_read_rows()
+    _install_prompt_rows()  # and a prompt's packed products run in tiles that never wait
     # Before any model can run a forward: mlx-lm's switch layers get the
     # sorted-rows guard and, on tensor-unit GPUs, the row-map SwiGLU route
     # (mtplx.moe_sorted_gather; each a no-op where it cannot apply).

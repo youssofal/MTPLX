@@ -17,7 +17,7 @@ from pathlib import Path
 import mlx.core as mx
 import pytest
 
-from mtplx.kernels import one_read_rows, rotated_rows
+from mtplx.kernels import one_read_rows, prompt_rows, rotated_rows
 
 ROOT = Path(__file__).resolve().parents[1]
 metal = pytest.mark.skipif(not mx.metal.is_available(), reason="runs Metal kernels")
@@ -311,27 +311,33 @@ def test_an_m1_or_m2_keeps_the_faster_expert_read(monkeypatch):
     assert [rotated_rows.serves(rows) for rows in (1, 2, 3, 4, 8)] == [False, False, False, True, True]
 
 
-def test_a_refused_product_shows_in_health_and_in_every_request_row(monkeypatch, tmp_path):
+@pytest.mark.parametrize("products", [one_read_rows, prompt_rows], ids=["a check", "a prompt"])
+def test_a_refused_product_shows_in_health_and_in_every_request_row(monkeypatch, tmp_path, products):
     from mtplx.kernels import launch_cuts
     from mtplx.server import openai
     from tests.test_request_log_privacy import _logged_record, _state_with_log
 
-    state = _state_with_log(tmp_path)
-    if one_read_rows.CUT not in launch_cuts.CUTS:  # an M3 or newer lists nothing
-        assert one_read_rows.report() == {} and one_read_rows.CUT not in openai._health_launch_cuts_payload()
-        monkeypatch.setitem(launch_cuts.CUTS, one_read_rows.CUT, ("A", "one read"))
+    state, name = _state_with_log(tmp_path), products.CUT
+    if name not in launch_cuts.CUTS:  # an M3 or newer lists nothing
+        assert products.report() == {} and name not in openai._health_launch_cuts_payload()
+        monkeypatch.setitem(launch_cuts.CUTS, name, ("A", "one read"))
     monkeypatch.setattr(launch_cuts, "_VERDICT", {})
     monkeypatch.setattr(launch_cuts, "_DECLINED", {})
-    monkeypatch.setattr(one_read_rows, "_PROVEN", {})
-    monkeypatch.setattr(one_read_rows, "_differs", lambda bits, *_: "sharp rows give other bits than the library" if bits == 8 else None)
-    assert not one_read_rows.serves(8, 64, 2048, 768, mx.float16) and one_read_rows.serves(4, 64, 2048, 768, mx.float16)
+    monkeypatch.setattr(products, "_PROVEN", {})
+    monkeypatch.setattr(products, "_differs", lambda bits, *_: "sharp rows give other bits than the library" if bits == 8 else None)
+    monkeypatch.setattr(prompt_rows, "_TIMED", {(4, 64, mx.float16): (2.0, 1.0)})
+    asked = {
+        one_read_rows: lambda bits: one_read_rows.serves(bits, 64, 2048, 768, mx.float16),
+        prompt_rows: lambda bits: prompt_rows.serves(2048, 2048, 768, bits, 64, mx.float16),
+    }[products]
+    assert not asked(8) and asked(4)
 
     why = "8-bit g64 float16: sharp rows give other bits than the library"
-    assert openai._health_launch_cuts_payload()[one_read_rows.CUT]["declined"] == {why: 1}
-    openai._record_request_metrics(state, {"request_id": "one", "decline_counters": {"other": 2}})
+    assert openai._health_launch_cuts_payload()[name]["declined"] == {why: 1}
+    openai._record_request_metrics(state, {"request_id": name, "decline_counters": {"other": 2}})
     row = _logged_record(state)
-    assert row["one_read_rows"]["refused"] == [why] and row["one_read_rows"]["proven"] == 1
-    assert row["decline_counters"] == {"other": 2, "one_read_rows_refused": 1}
+    assert row[name]["refused"] == [why] and row[name]["proven"] == 1
+    assert row["decline_counters"] == {"other": 2, f"{name}_refused": 1}
 
 
 def test_the_owners_check_stops_where_both_ways_are_the_same_run(monkeypatch):

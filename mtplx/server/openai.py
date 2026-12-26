@@ -23445,13 +23445,14 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     except Exception:
         pass
     try:
-        # M1 and M2: a class of product this GPU refused is read once per row in every check of this request.
-        from ..kernels.one_read_rows import report as _one_read_rows
+        # M1 and M2: a class of product this GPU refused goes the library's slower way in every check, or every prompt.
+        from ..kernels import one_read_rows as _checks, prompt_rows as _prompts
 
-        if one_read := _one_read_rows():
-            record["one_read_rows"] = one_read
-            if refused := len(one_read["refused"]):
-                record["decline_counters"] = {**(record.get("decline_counters") or {}), "one_read_rows_refused": refused}
+        for products in (_checks, _prompts):
+            if served := products.report():
+                record[products.CUT] = served
+                if refused := len(served["refused"]):
+                    record["decline_counters"] = {**(record.get("decline_counters") or {}), f"{products.CUT}_refused": refused}
     except Exception:
         pass
     try:
