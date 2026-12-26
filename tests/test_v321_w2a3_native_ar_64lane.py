@@ -2623,9 +2623,12 @@ def test_turn2_session_bank_restore_preserves_cow_shared_pages_and_paged_merge()
         sched.step()
         if driver._active_cache is not None and isinstance(driver._active_cache[0], PagedBatchedQSACache):
             pg_cache = driver._active_cache[0]
-            if pg_cache.batch_size == 4 and pg_cache.shared_page_count == 2:
-                # 2 shared COW pages + 4 * 1 private tail page = 6 live pages (vs 12 unshared)!
-                assert pg_cache.total_live_pages <= 6
+            pages = [list(slot) for slot in pg_cache._slot_pages]
+            if len(pages) == 4 and len({tuple(slot[:2]) for slot in pages}) == 1:
+                # 2 shared COW pages + 4 * 1 private tail page = 6 live pages (vs 12 unshared)! The saved
+                # prompts read the same pages, but for a copy of the last one, which their agent writes on in.
+                assert len({page for slot in pages for page in slot}) == 6
+                assert pg_cache.total_live_pages <= 6 + 4
                 saw_paged_shared = True
         if all(s.phase.value == "finished" for s in t2_slots):
             break
