@@ -13,6 +13,7 @@ import shutil
 import subprocess
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 
 from mtplx import nax_detect
@@ -60,10 +61,13 @@ SHAPES = {
     "27B gate and up": (5120, 1024, 4, 32),
     "27B down": (17408, 1024, 4, 32),
     "27B attention out": (6144, 1024, 8, 64),
-    "9B gate and up": (4096, 1024, 4, 64),
+    "9B gate and up": (4096, 1024, 6, 64),
+    "9B down": (12288, 1024, 6, 64),
     "4B gate and up": (2560, 1024, 4, 64),
     "Nano gate and up": (3072, 1024, 8, 64),
     "wide groups": (4096, 1024, 4, 128),
+    "six bits, narrow groups": (2048, 1024, 6, 32),
+    "six bits, wide groups": (4096, 1024, 6, 128),
 }
 
 
@@ -183,3 +187,25 @@ constant constexpr int BITS = 4, GS = 32, ROW_BLOCKS = 8, COLUMN_BLOCKS = 4;
         input=source.encode(), capture_output=True, check=False,
     )
     assert build.returncode == 0, build.stderr.decode()[:2000]
+
+
+@m1_or_m2
+def test_the_load_proves_and_times_it_so_no_first_prompt_waits(monkeypatch):
+    class Trunk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [nn.QuantizedLinear(512, 1024, bias=False, bits=6), nn.Linear(8, 8), nn.QuantizedLinear(512, 1024, bias=False, bits=2)]
+
+    trunk = Trunk()
+    trunk.set_dtype(mx.float16)
+    prompt_rows.prove_at_load(trunk)
+    assert not prompt_rows._PROVEN  # nothing is installed yet, as on an M3 or later
+    assert prompt_rows.install()
+    prompt_rows.prove_at_load(trunk)
+    assert set(prompt_rows._PROVEN) == set(prompt_rows._TIMED) == {(6, 64, mx.float16)}
+    monkeypatch.setattr(prompt_rows, "_differs", None)
+    pack = _pack(4096, 1024, 6, 64, mx.float16)
+    x = mx.random.normal((700, 4096), key=mx.random.key(1)).astype(mx.float16)
+    with attention_phase("prefill"):
+        got = mx.quantized_matmul(x, *pack, transpose=True, group_size=64, bits=6)
+    assert launch_cuts.bits_equal(got, _library(x, pack, 6, 64))

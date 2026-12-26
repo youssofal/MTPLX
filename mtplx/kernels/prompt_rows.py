@@ -45,7 +45,7 @@ _NAME = "mtplx_prompt_rows"
 _ROW_BLOCKS, _COLUMN_BLOCKS = 8, 3
 _ROWS, _COLUMNS = 8 * _ROW_BLOCKS, 8 * _COLUMN_BLOCKS
 _LIBRARY_TILE = 32
-_BITS = (4, 8)
+_BITS = (4, 6, 8)
 _GROUPS = (32, 64, 128)
 _DTYPES = (mx.float16, mx.bfloat16)
 
@@ -73,15 +73,28 @@ struct Packs {
 // integer at a quarter of the rate of an add.
 inline half2 codes(uint two) { return as_type<half2>(two | 0x64006400u) - 1024.0h; }
 
+// The codes one input has in two neighbouring rows of weights, one in each half of a word.  Of 8 bits: a byte.  Of 6: in
+// two bytes, `shift` bits in.
+template <int BITS>
+inline uint pair(const device uint8_t* w, int row_bytes, uint shift) {
+    if (BITS == 8) return as_type<uint>(ushort2(w[0], w[row_bytes]));
+    const uchar2 one = *reinterpret_cast<const device packed_uchar2*>(w);
+    const uchar2 other = *reinterpret_cast<const device packed_uchar2*>(w + row_bytes);
+    return (as_type<uint>(uchar4(one, other)) >> shift) & 0x003f003fu;
+}
+
 // Adds rows[8 F, K] @ W[8 C, K].T to `acc`, all of it in this simdgroup.  LEVELS: a 4-bit code names one of 16 levels,
 // a pair of them is read from `levels`, and there is no bias.
 template <typename T, typename ST, int BITS, int GS, bool LEVELS, int F, int C>
 inline void product(int K, ushort2 at, Rows<T, F> row, Packs<T, ST, C> pack, constant half2* levels, thread frag2 (&acc)[F][C]) {
     const int row_bytes = K * BITS / 8;
     const int groups = K / GS;
+    // Of the 8 codes of a step, this lane's starts in this byte.  Of 6 bits it reads two bytes, never past the step.
+    const int start = BITS == 8 ? int(at.y) : BITS == 6 ? min(int(at.y) * 6 / 8, 4) : 0;
+    const uint shift = uint(at.y) * 6 - 8 * start;
     #pragma unroll
     for (int c = 0; c < C; ++c) {
-        pack.w[c] += int(at.x) * row_bytes + (BITS == 8 ? int(at.y) : 0);
+        pack.w[c] += int(at.x) * row_bytes + start;
         pack.s[c] += int(at.x) * groups;
         if (!LEVELS) pack.b[c] += int(at.x) * groups;
     }
@@ -114,7 +127,7 @@ inline void product(int K, ushort2 at, Rows<T, F> row, Packs<T, ST, C> pack, con
                         const float2 v = s[c] * float2(levels[pairs[c][k]]);
                         w[c] = frag2(float(static_cast<T>(v.x)), float(static_cast<T>(v.y)));
                     } else {
-                        const uint two = BITS == 4 ? pairs[c][k] : as_type<uint>(ushort2(pack.w[c][8 * k], pack.w[c][row_bytes + 8 * k]));
+                        const uint two = BITS == 4 ? pairs[c][k] : pair<BITS>(pack.w[c] + BITS * k, row_bytes, shift);
                         const float2 v = s[c] * float2(codes(two)) + b[c];
                         w[c] = frag2(float(static_cast<T>(v.x)), float(static_cast<T>(v.y)));
                     }
@@ -325,6 +338,21 @@ def install() -> bool:
         _LIBRARY = mx.quantized_matmul
         mx.quantized_matmul = _quantized_matmul
     return True
+
+
+def prove_at_load(model) -> None:
+    """Prove and time what this model's packed products need, so that the first prompt does not wait for it."""
+
+    if CUT not in launch_cuts.CUTS or not launch_cuts.requested(CUT):
+        return
+    classes = set()
+    for _name, layer in model.named_modules():
+        w, scales, bits = (getattr(layer, name, None) for name in ("weight", "scales", "bits"))
+        if isinstance(w, mx.array) and w.ndim == 2 and isinstance(scales, mx.array) and isinstance(bits, int) and getattr(layer, "mode", "affine") == "affine":
+            classes.add((bits, int(layer.group_size), scales.dtype))
+    for bits, group, dtype in classes:
+        if bits in _BITS and group in _GROUPS and dtype in _DTYPES and proven(bits, group, dtype):
+            timed(bits, group, dtype)
 
 
 def report() -> dict[str, Any]:

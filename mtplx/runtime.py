@@ -2096,6 +2096,9 @@ def load(
             install_qwen3_next_packed_concats(model)
     except ImportError:
         pass
+    from .kernels.prompt_rows import prove_at_load as _prove_prompt_rows
+
+    _prove_prompt_rows(runtime.model)  # M1 and M2
     return runtime
 
 
