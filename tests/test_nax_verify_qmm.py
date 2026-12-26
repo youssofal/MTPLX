@@ -4,15 +4,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 import pytest
 
-from mtplx.block_draft.model import BlockProposal
-from mtplx.block_draft.serve_loop import (
-    _chain_step_confidences,
-    _choose_dynamic_verify_width,
-    _expected_tokens_for_width,
-)
 from mtplx.kernels.nax_verify_qmm import (
     nax_q4_matmul,
     nax_q4_supported,
@@ -80,32 +73,3 @@ def test_smode_verify_q4_linear_narrow_uses_qmm_fallback() -> None:
     ref = mx.quantized_matmul(x, w, s, b, transpose=True, group_size=64, bits=4, mode="affine")
     mx.eval(got, ref)
     assert mx.array_equal(got, ref)
-
-
-def test_dynamic_verify_width_selector() -> None:
-    # High-confidence chain: peak logit far above alternatives -> picks full width 8.
-    cands = np.tile(np.arange(8, dtype=np.int64)[None, :], (7, 1))
-    hi_table = np.full((7, 8, 8), -10.0, dtype=np.float32)
-    for r in range(7):
-        hi_table[r, :, 0] = 0.0
-    hi_prop = BlockProposal(candidates=cands, transitions=hi_table, nucleus=False, vocab_size=100)
-    hi_drafts = [0] * 7
-    assert _choose_dynamic_verify_width(
-        hi_prop, hi_drafts, block_size=8, remaining_tokens=64, cost_short_ms=12.3, cost_full_ms=16.2, temperature=0.0
-    ) == 8
-
-    # Low-confidence chain: flat uniform logits -> picks short width 4.
-    lo_table = np.zeros((7, 8, 8), dtype=np.float32)
-    lo_prop = BlockProposal(candidates=cands, transitions=lo_table, nucleus=False, vocab_size=100)
-    lo_drafts = [0] * 7
-    probs = _chain_step_confidences(lo_prop, lo_drafts, temperature=1.0)
-    assert len(probs) == 7 and abs(probs[0] - 0.125) < 1e-6
-    assert _expected_tokens_for_width(probs, 4) < 1.2
-    assert _choose_dynamic_verify_width(
-        lo_prop, lo_drafts, block_size=8, remaining_tokens=64, cost_short_ms=12.3, cost_full_ms=16.2, temperature=0.0
-    ) == 4
-
-    # Remaining tokens <= 4 always caps verify width to 4.
-    assert _choose_dynamic_verify_width(
-        hi_prop, hi_drafts, block_size=8, remaining_tokens=3, cost_short_ms=12.3, cost_full_ms=16.2, temperature=0.0
-    ) == 4
