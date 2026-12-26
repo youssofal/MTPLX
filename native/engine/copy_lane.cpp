@@ -425,36 +425,45 @@ constexpr double kWayBack = 0.10;      // what the first ordinary round after a 
 constexpr double kUsualSlope = 0.40;   // how much of what a passage promises an ordinary round brings as well
 constexpr size_t kOrdinaryWords = 7;   // as many words of the passage are looked at for that
 
-double Price::Median::get(double otherwise) const {
+double Price::Timed::get(double otherwise) const {
   if (!count) return otherwise;
   std::array<double, kSamples> sorted = last;
-  const auto end = sorted.begin() + std::min(count, kSamples);
-  std::nth_element(sorted.begin(), sorted.begin() + (end - sorted.begin()) / 2, end);
-  return sorted[(end - sorted.begin()) / 2];
+  const int all = std::min(count, kSamples), low = (all - 1) / 3;
+  std::nth_element(sorted.begin(), sorted.begin() + low, sorted.begin() + all);
+  return sorted[low];
 }
+
+// Not a time: none was taken, or the clock jumped.
+bool timed(const std::optional<double>& ms) { return ms && std::isfinite(*ms) && *ms > 0; }
+
+// What a round of so many rows usually costs, in ordinary rounds.
+double usual(int rows) { return 0.7 + 0.025 * rows; }
 
 Price::Price(std::vector<int> widths, const std::map<int, double>& costs_ms, bool steady)
     : widths_(std::move(widths)), steady_(steady) {
   std::sort(widths_.begin(), widths_.end());
   const auto plain = costs_ms.find(0);
   if (plain == costs_ms.end() || plain->second <= 0) return;
-  ordinary_ms_.add(plain->second);
+  told_ms_ = plain->second;
   for (const auto& [rows, ms] : costs_ms)
-    if (rows > 0 && ms > 0) ratios_[rows].add(ms / plain->second);
+    if (rows > 0 && ms > 0)
+      for (int i = 0; i < 2; ++i) costs_[rows].add(ms / told_ms_);
 }
 
-// What a copied round costs in ordinary rounds. A width that has not run yet costs what its nearest neighbour does,
-// and as much more or less as rows usually make.
+// What a copied round costs in ordinary rounds. A width that has not run yet costs what its nearest neighbour does, and as
+// much more or less as rows usually make. One slow round alone may be bad luck: a second one confirms it.
 double Price::ratio(int rows) const {
-  const auto usual = [](int n) { return 0.7 + 0.025 * n; };
-  const auto known = ratios_.find(rows);
-  if (known != ratios_.end() && known->second.count) return known->second.get(1);
+  const auto known = costs_.find(rows);
+  if (known != costs_.end()) {
+    const double low = known->second.get(1);
+    return known->second.count > 1 ? low : std::min(low, 3 * usual(rows));
+  }
   double best = usual(rows);
   int nearest = INT32_MAX;
-  for (const auto& [n, median] : ratios_) {
-    if (!median.count || std::abs(n - rows) >= nearest) continue;
+  for (const auto& [n, times] : costs_) {
+    if (times.count < 2 || std::abs(n - rows) >= nearest) continue;
     nearest = std::abs(n - rows);
-    best = median.get(1) * usual(rows) / usual(n);
+    best = times.get(1) * usual(rows) / usual(n);
   }
   return best;
 }
@@ -476,25 +485,41 @@ int Price::choose(std::span<const double> stands, int most_rows) {
   double kept = 1, best = ordinary_words(expected_) * (after_copy_ ? kStayBar : kStartBar);
   int choice = 0;
   size_t counted = 0;
+  looks_.clear();
   for (const int rows : widths_) {
     if (rows > most_rows || rows < 2) continue;
     const size_t words = size_t(rows) - 1;
     for (; counted < std::min(words, stands.size()); ++counted) kept += stands[counted];
-    const double whole = words <= stands.size() ? stands[words - 1] : 0;
-    const double rate = kept / (ratio(rows) + way_back * (1 - whole));
-    if (rate > best) best = rate, choice = rows;
+    const double breaks = way_back * (1 - (words <= stands.size() ? stands[words - 1] : 0));
+    looks_.push_back({rows, kept / (ratio(rows) + breaks), kept / (usual(rows) + breaks)});
+    if (looks_.back().rate > best) best = looks_.back().rate, choice = rows;
+  }
+  for (const Look& look : looks_) {
+    if (look.rows == choice || look.hoped <= best || look.rate * 4 <= best) continue;
+    if (++passed_over_ < wait_) break;
+    passed_over_ = 0;
+    wait_ *= 2;
+    seemed_ = ratio(look.rows);
+    return look.rows;
   }
   return choice;
 }
 
-void Price::copied(int rows, int kept, double ms) {
+void Price::copied(int rows, int kept, std::optional<double> ms) {
   const double plain = ordinary_ms_.get(0), alone = ordinary_words(expected_);
-  if (plain > 0 && ms > 0) {
-    if (!steady_) ratios_[rows].add(ms / plain);
-    if (alone > 0) saved_ms_ += (kept + 1) / alone * plain - ms;
-  }
   after_copy_ = true;
   expected_ = 0;
+  if (!timed(ms) || plain <= 0) return;
+  if (!steady_) {
+    const double cost = *ms / plain;
+    if (cost < 0.7 * seemed_) {  // the prices are those of a busy time
+      costs_.clear();
+      wait_ = kFirstWait;
+    }
+    costs_[rows].add(cost);
+  }
+  seemed_ = 0;
+  if (alone > 0) saved_ms_ += (kept + 1) / alone * plain - *ms;
 }
 
 void Price::ordinary(int words, std::optional<double> ms) {
@@ -510,22 +535,19 @@ void Price::ordinary(int words, std::optional<double> ms) {
   beside_ = beside_ * kKeep + beside;
   beside_squared_ = beside_squared_ * kKeep + beside * beside;
   beside_words_ = beside_words_ * kKeep + beside * words;
-  if (!ms || *ms <= 0 || steady_) return;
+  if (!timed(ms)) return;
   // The first round after a copy also pays for the way back: the drafter reads the passage, and nothing was begun ahead.
-  if (after && ordinary_ms_.count) {
-    way_back_.add(std::max(0.0, *ms / ordinary_ms_.get(*ms) - 1));
-  } else if (!after) {
-    ordinary_ms_.add(*ms);
-  }
+  if (!after) return ordinary_ms_.add(*ms);
+  if (ordinary_ms_.count && !steady_) way_back_.add(std::max(0.0, *ms / ordinary_ms_.get(*ms) - 1));
 }
 
 std::map<int, double> Price::costs_ms() const {
   std::map<int, double> out;
-  const double plain = ordinary_ms_.get(0);
+  const double plain = ordinary_ms_.get(told_ms_);
   if (plain <= 0) return out;
   out[0] = plain;
-  for (const auto& [rows, median] : ratios_)
-    if (median.count) out[rows] = median.get(1) * plain;
+  for (const auto& [rows, times] : costs_)
+    if (times.count > 1) out[rows] = times.get(1) * plain;
   return out;
 }
 
@@ -993,6 +1015,7 @@ std::pair<Odds::Kind, int> Lane::standing(size_t ahead) const {
 std::optional<Draft> Lane::propose(int most_rows) {
   forecast_.clear();
   forecast_next_ = 0;
+  if (size() == dud_at_) return std::nullopt;
   if (!on_) find();
   if (!on_) return std::nullopt;
   int widest = 8;
@@ -1018,6 +1041,7 @@ std::optional<Draft> Lane::propose(int most_rows) {
   draft.words.resize(size_t(rows) - 1, draft.words.back());
   draft.at = forecast_at_;
   draft.own = forecast_at_ >= answer_from_;
+  offered_at_ = size();
   return draft;
 }
 
@@ -1035,11 +1059,12 @@ void Lane::wrote(std::span<const Word> words) {
   }
 }
 
-void Lane::result(int rows, int kept, double ms) {
+void Lane::result(int rows, int kept, std::optional<double> ms) {
   const bool own = forecast_at_ >= answer_from_;
   ++counts_.rounds;
   counts_.drafted += rows - 1;
   counts_.kept += kept;
+  if (!kept) dud_at_ = offered_at_;
   counts_.own_rounds += own;
   counts_.own_kept += own ? kept : 0;
   counts_.rewritten_rounds += rewritten_;

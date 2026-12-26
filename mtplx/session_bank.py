@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 import mlx.core as mx
 import numpy as np
 
+from . import copied_text
 from .cache_state import (
     CacheSnapshot,
     _clone_tree,
@@ -2861,6 +2862,8 @@ class SessionBankEntry:
     leaving: tuple[str, float] | None = None
     # The SSD had no room for it, or its write failed.
     save_refused: bool = False
+    # The index of its words for copied text: shared by every chat that begins the same way, gone with the last of them.
+    copied_index: Any = field(default=None, repr=False, compare=False)
 
     @property
     def leaves(self) -> bool:
@@ -4804,6 +4807,7 @@ class SessionBank:
             )
             entry = SessionBankEntry(
                 token_ids=tokens,
+                copied_index=copied_text.index_of(runtime, tokens),
                 token_hash=token_prefix_hash(tokens),
                 model_path=str(runtime.model_path),
                 mtp_enabled=bool(runtime.mtp_enabled),
@@ -5103,6 +5107,7 @@ class SessionBank:
         )
         entry = SessionBankEntry(
             token_ids=tokens,
+            copied_index=copied_text.index_of(runtime, tokens),
             token_hash=token_prefix_hash(tokens),
             model_path=str(runtime.model_path),
             mtp_enabled=bool(runtime.mtp_enabled),

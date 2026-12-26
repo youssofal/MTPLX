@@ -8739,91 +8739,50 @@ def _choose_adaptive_round_width(
     return 4 if gain < ratio * (1.0 - h) else 8
 
 
-@dataclass
-class _PromptCopy:
-    """Request-private lookup over the original prompt, including a restored prefix."""
+def _copy_lane(
+    rt: Any, adapter: Any, chat: Sequence[int], widths: Sequence[int], *, mode: str, steady: bool
+) -> tuple[Any, str | None]:
+    """The lane that drafts this answer's copied text, or None and why not. ``widths``: rows of the compiled checks."""
 
-    factory: Any
-    limit: int
-    support: int
-    shadow: bool
-    allow_wide: bool
-    index: Any = None
-    continue_at: int = -1
-    promotions: int = 0
-    probes: int = 0
-    hits: int = 0
-    rounds: int = 0
-    drafted: int = 0
-    accepted: int = 0
-    full: int = 0
-    native_verify: int = 0
-    compiled_observe: int = 0
-
-    def propose(self, prompt, tokens, width, remaining):
-        if len(tokens) < 10 or width not in (4, 8):
-            return None
-        if self.index is None:
-            self.index = self.factory(tuple(prompt))
-        self.probes += 1
-        # Widen only an uninterrupted, fully accepted run. A new ten-token
-        # match must cover all seven proposals. Keep the neural policy intact.
-        block = None
-        if width == 4 and self.allow_wide and remaining >= 8 and self.continue_at == len(tokens):
-            block = self.index.block(tokens, 8, self.limit, self.support)
-            self.promotions += int(block is not None)
-        if block is None:
-            block = self.index.block(tokens, width, self.limit, self.support)
-        self.hits += int(block is not None)
-        return None if self.shadow else block
-
-    def record(self, width, accepted, emitted, route, token_count):
-        # Do not credit a stop token, discarded suffix, correction or bonus.
-        retained = min(accepted, emitted)
-        self.continue_at = token_count if retained == width - 1 else -1
-        self.rounds += 1
-        self.drafted += width - 1
-        self.accepted += retained
-        self.full += int(retained == width - 1)
-        self.native_verify += int(route == "native")
-
-    def stats(self):
-        return {
-            "context_copy_active": self.rounds > 0,
-            "context_copy_probes": self.probes,
-            "context_copy_rounds": self.rounds,
-            "context_copy_drafted_tokens": self.drafted,
-            "context_copy_accepted_tokens": self.accepted,
-            "context_copy_accepted_blocks": self.full,
-            "context_copy_verify_rows": {
-                "prompt_matches": self.hits,
-                "shadow": int(self.shadow),
-                "width_8_promotions": self.promotions,
-                "native_verify_rounds": self.native_verify,
-                "compiled_ring_observations": self.compiled_observe,
-            },
-        }
-
-
-def _linear_prompt_copy(rt, adapter, support, allow_wide):
-    from ..context_copy import context_copy_batched_enabled, context_copy_enabled
+    from .. import copied_text
     from ..generation import _default_lossless_block_drafter_family
 
     if not _default_lossless_block_drafter_family(rt):
         return None, "model"
-    if not context_copy_enabled() or not context_copy_batched_enabled():
+    if not copied_text.enabled():
         return None, "disabled"
-    # The Qwen4 control/media range starts at EOS. Do not cross a boundary.
-    limit = int(getattr(adapter.text_model.args, "eos_id", 0) or 0)
-    if not limit or limit < support:
+    # The Qwen4 control and media tokens start at its end-of-text token. No passage crosses one.
+    control = int(getattr(adapter.text_model.args, "eos_id", 0) or 0)
+    if not control:
         return None, "token_range"
-    native = _engine_runtime.native_module() if _engine_runtime.enabled() else None
-    factory = getattr(native, "BatchMtpPromptIndex", None)
-    if factory is None or not hasattr(factory, "block"):
-        logging.getLogger(__name__).warning("Qwen4 copy lookup unavailable in the loaded native build")
-        return None, "native_index_unavailable"
-    shadow = os.getenv("MTPLX_CONTEXT_COPY_BATCHED", "").lower() == "shadow"
-    return _PromptCopy(factory, limit, support, shadow, allow_wide), None
+    if not hasattr(_engine_runtime.native_module() if _engine_runtime.enabled() else None, "CopyLane"):
+        logging.getLogger(__name__).warning("Copied text is not looked up: the native engine is off or has no copy lane")
+        return None, "native_lane_unavailable"
+    return copied_text.lane(rt, chat, widths, control=control, mode=mode, steady=steady), None
+
+
+@dataclass
+class _CopiedRounds:
+    """An answer's copied rounds that the engine ran, and those that stood whole, beside the lane's own figures."""
+
+    native: int = 0
+    full: int = 0
+
+    def stats(self, lane: Any) -> dict[str, Any]:
+        seen = lane.stats()
+        return {
+            "context_copy_active": seen["rounds"] > 0,
+            "context_copy_probes": seen["offers"],
+            "context_copy_rounds": seen["rounds"],
+            "context_copy_drafted_tokens": seen["drafted"],
+            "context_copy_accepted_tokens": seen["kept"],
+            "context_copy_accepted_blocks": self.full,
+            "context_copy_own_tokens": seen["own_kept"],
+            "context_copy_rewritten_rounds": seen["rewritten_rounds"],
+            "context_copy_native_rounds": self.native,
+            "context_copy_saved_ms": round(seen["ms_saved"], 1),
+            "context_copy_verify_rows": {str(rows): rounds for rows, (rounds, _) in sorted(seen["by_rows"].items())},
+        }
 
 
 def generate_block_draft(
@@ -8834,6 +8793,7 @@ def generate_block_draft(
     sampler: Sampler | SamplerConfig,
     max_tokens: int,
     seed: int = 0,
+    seed_explicit: bool = True,
     stop_token_ids: Sequence[int] | set[int] | frozenset[int] | None = None,
     token_callback: Callable[[list[int]], None] | None = None,
     vision_splice: Any | None = None,
@@ -9529,7 +9489,8 @@ def generate_block_draft(
     tree_lookup_hits = 0
     tree_lookup_accepted = 0
     tree_skipped_propose_rounds = 0
-    prompt_copy = None
+    copy_lane: Any = None
+    copied_rounds = _CopiedRounds()
     copy_disabled = "tree" if tree_active else "proposal_route"
     tree_last_retained_mask_u32: int | None = None
     history_tail: list[int] = (
@@ -10534,8 +10495,13 @@ def generate_block_draft(
                     and exactness != "smode_extreme"
                     and walk is None
                 ):
-                    prompt_copy, copy_disabled = _linear_prompt_copy(
-                        rt, adapter, int(resolved_cand_width or 0), 8 in early_depth_candidates
+                    copy_lane, copy_disabled = _copy_lane(
+                        rt,
+                        adapter,
+                        prompt_ids,
+                        early_depth_candidates,
+                        mode=exactness,
+                        steady=seed_explicit and not draft_sampler.greedy,
                     )
                 if can_gpu_chain_propose and not draft_sampler.greedy:
                     _nf_nuc = 1.0 if (spec.head is not ProposalHead.PAIRWISE) else 0.0
@@ -10693,6 +10659,13 @@ def generate_block_draft(
                         )
 
                         t0 = time.perf_counter()
+                        copied = None
+                        if copy_lane is not None:
+                            # Before anything is drafted: whatever wrote a word since the last look, the lane has it now.
+                            words_before = len(copy_lane) - len(prompt_ids)
+                            copy_lane.wrote(tokens[words_before:])
+                            if not is_depth_probe:
+                                copied = copy_lane.propose(max_tokens - len(tokens))
                         proposes_native = drafter_rt.propose_native if walk is not None else 0
                         want_anchor_prefetch = bool(adapter._has_ssd_ple)
                         anchor_prefetched = False
@@ -10753,11 +10726,6 @@ def generate_block_draft(
                         gpu_q_probs_mx: mx.array | None = None
                         u_acc_round: mx.array | None = None
                         u_smp_round: mx.array | None = None
-                        copied = (
-                            prompt_copy.propose(prompt_ids, tokens, verify_width, max_tokens - len(tokens))
-                            if prompt_copy is not None and not is_depth_probe
-                            else None
-                        )
                         used_root_lookup = copied is not None
                         if copied is not None:
                             # Commit before starting any SSD work. A skipped
@@ -10766,22 +10734,15 @@ def generate_block_draft(
                             if pending_obs is not None:
                                 p_taps, p_pos, p_keep = pending_obs
                                 pending_obs = None
-                                before = drafter_rt.observe_compiled
                                 drafter_rt.observe(ring, p_taps[:p_keep], position=p_pos, sync=False)
-                                prompt_copy.compiled_observe += drafter_rt.observe_compiled - before
-                            active_drafts, gpu_block_ids_mx, gpu_cand_ids_mx, gpu_q_probs_mx = copied
-                            verify_width = propose_width = len(active_drafts) + 1
+                            active_drafts = copied.tokens
+                            gpu_block_ids_mx = copied.ids(anchor)
+                            verify_width = propose_width = copied.rows
                             active_q_rows = []
                             extra_draft_tok_nf = None
                             if not draft_sampler.greedy:
-                                # Keep the seeded draw positions. Never inspect
-                                # a draft or acceptance draw to choose a source.
-                                if nf_prefetched_rng is not None and nf_prefetched_rng[:3] == (
-                                    propose_width, verify_width, True
-                                ):
-                                    u_acc_round, u_smp_round = nf_prefetched_rng[4:]
-                                else:
-                                    rng.random(propose_width - 1)
+                                # A copied word is a proposal with certainty: the check reads it like the drafter's own.
+                                gpu_cand_ids_mx, gpu_q_probs_mx = copied.mass(int(resolved_cand_width or 1))
                                 nf_prefetched_rng = None
                             progress_heartbeat.tick()
                         if tree_active:
@@ -11359,7 +11320,8 @@ def generate_block_draft(
                         else:
                             correction_tokens += 1
                         if copied is not None:
-                            prompt_copy.record(verify_width, acc_int, len(emitted_chunk), step.route, len(tokens))
+                            copied_rounds.native += step.route == "native"
+                            copied_rounds.full += min(acc_int, len(emitted_chunk)) == verify_width - 1
                         elif rounds == 1 and verify_width == int(spec.block_size):
                             acc0 = acc_int
                             if acc0 >= 5:
@@ -11480,6 +11442,13 @@ def generate_block_draft(
                                         0.85 * float(width_ema.get("p8", 2.20)) + 0.15 * fixed_ms
                                     )
                         anchor = int(tokens[-1])
+                        if copy_lane is not None:
+                            # A round outside the engine is not what the next one will cost.
+                            round_ms = (time.perf_counter() - t0) * 1e3 if step.route == "native" else None
+                            if copied is not None:
+                                copy_lane.result(verify_width, min(acc_int, len(emitted_chunk)), round_ms)
+                            else:
+                                copy_lane.ordinary(added, round_ms)
                         if _nf_delay_ms > 0.0 and _sleep_pacing_delay(_nf_delay_ms, abort_check):
                             aborted = True
                             break
@@ -11506,6 +11475,10 @@ def generate_block_draft(
 
     adapter.flush_deferred_gdn()
     decode_s = time.perf_counter() - decode_started
+    if copy_lane is not None:
+        from ..copied_text import remember
+
+        remember(rt, copy_lane, exactness)
     if smode_session is not None:
         compress_gdn = getattr(smode_session, "compress_gdn_states_dv", None)
         if callable(compress_gdn):
@@ -11526,6 +11499,8 @@ def generate_block_draft(
             kept = int(adapter.length)
             demoted_cache = adapter.demote_final_cache()
             mx.async_eval([entry.state for entry in demoted_cache if hasattr(entry, "state")])
+            if copy_lane is not None:
+                final_state_out["copied_index"] = copy_lane.chat()
             final_state_out["trunk_cache"] = demoted_cache
             # The scores belong to the prompt's end. No round is not enough to be there: a forced
             # end of thinking writes word by word and counts none.
@@ -11726,7 +11701,7 @@ def generate_block_draft(
                 t_last_mask=tree_last_retained_mask_u32,
             ),
             "deferred_gdn_rounds": int(adapter.deferred_gdn_rounds),
-            "prompt_copy": prompt_copy.stats() if prompt_copy is not None else {
+            "prompt_copy": copied_rounds.stats(copy_lane) if copy_lane is not None else {
                 "context_copy_disabled_reason": copy_disabled,
             },
             "fused_round_rounds": int(adapter.fused_round_rounds),
@@ -11802,8 +11777,11 @@ def bank_rows(
 
 def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal) -> Walk:
     """Give a rehearsal its walk: the widths ``generate_block_draft`` takes for this model
-    on this Mac, the widest first, as a fresh answer does."""
+    on this Mac, the widest first, as a fresh answer does. The words the first answer copies are spelled from here on too."""
 
+    from ..copied_text import speller
+
+    speller(getattr(rt, "tokenizer", None))
     block_size = int(drafter_rt.spec.block_size)
     chosen = resolve_explicit_draft_width(block_size, warn=False)
     if chosen is not None:

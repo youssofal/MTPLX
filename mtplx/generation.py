@@ -6540,6 +6540,13 @@ class GenerationStats:
     context_copy_declines: dict[str, int] = field(default_factory=dict, kw_only=True)
     context_copy_limits: dict[str, int] = field(default_factory=dict, kw_only=True)
     context_copy_verify_rows: dict[str, int] = field(default_factory=dict, kw_only=True)
+    # Of the copied rounds: how many the engine ran, how many went into another writing than their
+    # source (a JSON string, a diff, a file without its line numbers), the words that came from this
+    # same answer, and the time all of them saved against ordinary rounds.
+    context_copy_native_rounds: int = field(default=0, kw_only=True)
+    context_copy_rewritten_rounds: int = field(default=0, kw_only=True)
+    context_copy_own_tokens: int = field(default=0, kw_only=True)
+    context_copy_saved_ms: float = field(default=0.0, kw_only=True)
     context_copy_timing_s: dict[str, float] = field(default_factory=dict, kw_only=True)
     # MTPLX_QWEN4_SAMPLED_DRAFT_CHAIN: rounds drafted with one eval, rounds whose
     # device prediction the host did not confirm (finished serially), and why
@@ -7078,6 +7085,8 @@ class GenerationFinalState:
     prompt_gdn_boundaries: tuple = ()
     reply_fold_snapshot: Any | None = None
     final_block_draft_ring: dict[str, Any] | None = None
+    # The index of the chat's words (mtplx/copied_text.py), until the saved chat has taken it over.
+    copied_index: Any = None
     prompt_block_draft_ring: dict[str, Any] | None = None
     # Exact content-keyed token sequence and verified physical cache offset
     # covered by ``final_trunk_cache``, plus optional pre-stop state captured
@@ -18682,6 +18691,7 @@ def _maybe_generate_block_draft(
     max_tokens: int,
     sampler: SamplerConfig,
     seed: int,
+    seed_explicit: bool = True,
     stop_token_ids: set[int] | None,
     token_callback: Callable[[list[int]], None] | None,
     prefill_callback: Callable[[dict[str, Any]], None] | None,
@@ -19767,6 +19777,7 @@ def _maybe_generate_block_draft(
             sampler=sampler,
             max_tokens=max_tokens,
             seed=seed,
+            seed_explicit=seed_explicit,
             stop_token_ids=effective_stops,
             token_callback=token_callback,
             vision_splice=vision_splice,
@@ -19881,6 +19892,7 @@ def _maybe_generate_block_draft(
                 ),
                 unread_tail_tokens=1,
                 vision_pad_count=int(_bd_vision_pad_count),
+                copied_index=final_state_sink.get("copied_index"),
             )
             final_ring = final_state_sink.get("ring")
             if final_ring is not None:
@@ -20007,8 +20019,7 @@ def _maybe_generate_block_draft(
     _bd_draft_eager = int(bd.eager_propose_rounds)
     _bd_draft_total = _bd_draft_native + _bd_draft_compiled + _bd_draft_eager
     _bd_copy = _bd_extra.get("prompt_copy") or {}
-    _copy_rows = _bd_copy.get("context_copy_verify_rows") or {}
-    _copy_native = int(_copy_rows.get("native_verify_rounds") or 0)
+    _copy_native = int(_bd_copy.get("context_copy_native_rounds") or 0)
     _bd_verify_native = int(bd.native_verify_rounds)
     _bd_verify_compiled = int(bd.compiled_verify_rounds)
     _bd_verify_eager = int(bd.eager_verify_rounds)
@@ -21926,6 +21937,7 @@ def generate_mtpk(
     sampler: SamplerConfig,
     speculative_depth: int,
     seed: int = 0,
+    seed_explicit: bool = True,
     stop_token_ids: set[int] | None = None,
     base_hidden_variant: str | None = None,
     mtp_hidden_variant: str | None = None,
@@ -22136,6 +22148,7 @@ def generate_mtpk(
         max_tokens=max_tokens,
         sampler=sampler,
         seed=seed,
+        seed_explicit=seed_explicit,
         stop_token_ids=stop_token_ids,
         token_callback=token_callback,
         prefill_callback=prefill_callback,

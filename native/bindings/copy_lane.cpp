@@ -164,6 +164,10 @@ void bind_copy_lane(nb::module_& m) {
       .def_prop_ro("nbytes", &Speller::bytes);
 
   nb::class_<PyDraft>(m, "CopyDraft")
+      // Any words as a draft: a rehearsal proves the copied rounds before an answer needs them.
+      .def("__init__", [](PyDraft* self, nb::handle tokens, Word control) {
+        new (self) PyDraft{Draft{words_of(tokens)}, control};
+      }, "tokens"_a, "control"_a)
       .def_prop_ro("tokens", [](const PyDraft& d) { return d.draft.words; })
       .def_prop_ro("rows", [](const PyDraft& d) { return d.draft.words.size() + 1; })
       .def_prop_ro("at", [](const PyDraft& d) { return d.draft.at; })
@@ -212,7 +216,7 @@ void bind_copy_lane(nb::module_& m) {
         if (!draft) return std::nullopt;
         return PyDraft{std::move(*draft), self.control};
       }, "max_rows"_a)
-      .def("result", [](PyLane& self, int rows, int kept, double ms) { self.lane.result(rows, kept, ms); }, "rows"_a, "kept"_a, "ms"_a)
+      .def("result", [](PyLane& self, int rows, int kept, std::optional<double> ms) { self.lane.result(rows, kept, ms); }, "rows"_a, "kept"_a, "ms"_a = nb::none())
       .def("ordinary", [](PyLane& self, int tokens, std::optional<double> ms) { self.lane.ordinary(tokens, ms); }, "tokens"_a, "ms"_a = nb::none())
       .def("rewind", [](PyLane& self, size_t words) { self.lane.rewind(words); }, "words"_a)
       .def("chat", [](const PyLane& self) { return PyChat{self.lane.chat()}; })

@@ -416,19 +416,68 @@ def test_the_same_words_get_the_same_choice_when_the_clock_must_not_count():
     assert chosen[0] == chosen[1]
 
 
+def test_a_copied_round_that_wrote_nothing_is_not_tried_again_there():
+    chat = list(range(100, 1100))
+    lane = lane_of((8,), control=5000)
+    lane.read(chat)
+    write(lane, chat[:40])
+    settle(lane)
+    assert lane.propose(8).rows == 8
+    lane.result(8, 0, 12.0)  # and the word of the check itself was not allowed either
+    assert lane.propose(8) is None
+    lane.wrote(chat[40:41])
+    assert lane.propose(8).rows == 8
+
+
 def test_figures_add_up():
     chat = list(range(100, 1100))
     lane = lane_of((8,), control=5000)
     lane.read(chat)
     write(lane, chat[:40])
     settle(lane)
+    lane.wrote(lane.propose(8).tokens)
+    lane.result(8, 7, 12.0)
+    assert 8 not in lane.stats()["costs_ms"]  # one time alone says little
     draft = lane.propose(8)
     lane.wrote([*draft.tokens[:5], 7])
     lane.result(8, 5, 12.0)
     stats = lane.stats()
-    assert (stats["rounds"], stats["drafted"], stats["kept"], stats["by_rows"]) == (1, 7, 5, {8: (1, 5)})
+    assert (stats["rounds"], stats["drafted"], stats["kept"], stats["by_rows"]) == (2, 14, 12, {8: (2, 12)})
     assert stats["costs_ms"][0] == 10.0 and stats["costs_ms"][8] == pytest.approx(12.0)
-    assert -12 < stats["ms_saved"] < 6 / 3 * 10 - 12  # beside a passage an ordinary round brings more than its three words
+    assert -24 < stats["ms_saved"] < 14 / 3 * 10 - 24  # beside a passage an ordinary round brings more than its three words
+
+
+@pytest.mark.parametrize("odd", [None, 0.0, -5.0, float("nan"), float("inf")])
+def test_a_time_that_is_none_changes_no_price(odd):
+    chat = list(range(100, 1100))
+    lane = lane_of((8,), costs_ms={0: 10.0, 8: 12.0}, control=5000)
+    lane.read(chat)
+    write(lane, chat[:40])
+    settle(lane)
+    for at in (40, 48):
+        assert lane.propose(8).rows == 8
+        lane.wrote(chat[at : at + 8])
+        lane.result(8, 7, odd)
+    lane.ordinary(3, odd)
+    assert lane.propose(8).rows == 8
+
+
+def test_a_width_that_looked_dear_on_a_busy_mac_is_tried_again():
+    chat = list(range(100, 4100))
+    lane = lane_of((8,), control=5000)
+    lane.read(chat)
+    settle(lane)
+    write(lane, chat[:40])
+    at, copied = 40, []
+    for _ in range(80):
+        draft = lane.propose(8)
+        step = draft.rows if draft else 3
+        copied.append(draft is not None)
+        lane.wrote(chat[at : at + step])
+        at += step
+        lane.result(8, 7, 50.0 if len(copied) < 10 else 9.0) if draft else lane.ordinary(3, 10.0)
+    assert copied[0] and not any(copied[1:20])  # five times as slow as usual: not worth it
+    assert copied.index(True, 1) < 30 and all(copied[30:])  # looked at again, quick again, and it stays
 
 
 def test_the_draft_as_the_check_reads_it():
@@ -443,3 +492,6 @@ def test_the_draft_as_the_check_reads_it():
     assert ids.shape == mass.shape == (7, 4)
     assert ids[:, 0].tolist() == draft.tokens and mass.tolist() == [[1.0, 0.0, 0.0, 0.0]] * 7
     assert all(len(set(row)) == 4 for row in ids.tolist())
+    invented = _engine.CopyDraft([5, 6, 4999], 5000)
+    assert (invented.rows, len(invented)) == (4, 3) and invented.ids(1).tolist() == [[1, 5, 6, 4999]]
+    assert invented.mass(2)[0].tolist() == [[5, 6], [6, 7], [4999, 0]]

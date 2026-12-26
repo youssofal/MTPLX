@@ -136,13 +136,14 @@ class Price {
   Price(std::vector<int> widths, const std::map<int, double>& costs_ms, bool steady);
   // Rows of the copied round to run, or 0. `stands[k]` is the chance that the first k+1 words of the draft all stand.
   int choose(std::span<const double> stands, int most_rows);
-  void copied(int rows, int kept, double ms);
+  void copied(int rows, int kept, std::optional<double> ms);
   void ordinary(int words, std::optional<double> ms);
   std::map<int, double> costs_ms() const;
   double saved_ms() const { return saved_ms_; }
 
  private:
-  struct Median {
+  // The last few times of one kind of round. None is shorter than the round costs and many are longer, so a low one counts.
+  struct Timed {
     static constexpr int kSamples = 7;
     std::array<double, kSamples> last{};
     int count = 0;
@@ -152,9 +153,22 @@ class Price {
   double ratio(int rows) const;
   double ordinary_words(double beside) const;
 
+  // What a width is expected to bring, in words an ordinary round's time: at its cost so far, and at the usual one.
+  struct Look {
+    int rows;
+    double rate, hoped;
+  };
+
   std::vector<int> widths_;
-  std::map<int, Median> ratios_;  // a copied round's time over an ordinary round's
-  Median ordinary_ms_, way_back_;
+  std::map<int, Timed> costs_;  // a copied round's time over an ordinary round's
+  std::vector<Look> looks_;
+  Timed ordinary_ms_, way_back_;
+  double told_ms_ = 0;  // an ordinary round as the caller knows it: only the ratios to it count
+  // A busy Mac can make every width look dear, and while none is taken nothing says otherwise. After `wait_` rounds in
+  // which one would have paid at its usual cost it is timed again; twice as many after each that changed nothing.
+  static constexpr int kFirstWait = 24;
+  int passed_over_ = 0, wait_ = kFirstWait;
+  double seemed_ = 0;  // what the width that is timed again seemed to cost
   // The words of ordinary rounds as a line over how many of the passage beside them were expected to stand: the
   // drafter, too, does better where the text repeats.
   double rounds_ = 0, words_ = 0, beside_ = 0, beside_squared_ = 0, beside_words_ = 0;
@@ -172,7 +186,7 @@ class Lane {
   void read(std::span<const Word> chat);
   void wrote(std::span<const Word> words);
   std::optional<Draft> propose(int most_rows);
-  void result(int rows, int kept, double ms);
+  void result(int rows, int kept, std::optional<double> ms);
   void ordinary(int words, std::optional<double> ms);
   void rewind(size_t words);
   Chat chat() const { return shared_; }
@@ -282,6 +296,9 @@ class Lane {
   int forecast_agreed_ = 0, forecast_again_ = -1;
   bool forecast_again_long_ = false, rewritten_ = false;
   std::vector<double> stands_;
+  // A copied round may write nothing at all, when a grammar throws the model's own word away as well. The same draft
+  // would come again for ever: not again at that place.
+  size_t offered_at_ = 0, dud_at_ = SIZE_MAX;
 
   Odds odds_;
   Price price_;

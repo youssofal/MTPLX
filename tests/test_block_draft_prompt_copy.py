@@ -1,58 +1,47 @@
 # Copyright 2026 MTPLX Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Solo prompt substitutions preserve width pins and neural accounting."""
+"""Copied rounds in the figures of a request: counted as the engine's, never as the draft head's."""
 
 from types import SimpleNamespace
 
-from mtplx import block_draft, generation
-from mtplx.block_draft.serve_loop import _PromptCopy
+import pytest
+
+from mtplx import _engine, block_draft, copied_text, generation
+from mtplx.block_draft.serve_loop import _CopiedRounds, _copy_lane
 from mtplx.sampling import SamplerConfig
 from test_block_draft_memory_lease import _make_fake_bd_result, _make_stub_runtime
 
 
-def test_only_a_live_full_match_can_widen():
-    attempts = []
+def _lane_after_copied_rounds(rounds=1):
+    chat = list(range(100, 400))
+    lane = _engine.CopyLane((4, 8), control=5000)
+    lane.read(chat)
+    lane.ordinary(3, 20.0)
+    lane.ordinary(3, 20.0)
+    for i in range(0, 40, 4):
+        lane.propose(8)
+        lane.wrote(chat[i : i + 4])
+    for _ in range(rounds):
+        draft = lane.propose(8)
+        lane.wrote([*draft.tokens, chat[len(lane) - len(chat) + len(draft)]])
+        lane.result(draft.rows, len(draft), 18.0)
+    return lane, draft
 
-    class Index:
-        def __init__(self, prompt):
-            assert prompt == tuple(range(100))
 
-        def block(self, tokens, width, limit, support):
-            attempts.append(width)
-            if len(tokens) == 22 and width == 8:
-                return None  # Prompt boundary, only the short block fits.
-            return width
-
-    lane = _PromptCopy(Index, limit=120, support=20, shadow=False, allow_wide=True)
-
-    def choose(n, remaining=100):
-        return lane.propose(range(100), list(range(n)), 4, remaining)
-
-    assert not lane.stats()["context_copy_active"]
-    assert choose(10) == 4
-    lane.record(4, 3, 4, "native", 14)
-    assert choose(14) == 8
-    lane.record(8, 7, 8, "native", 22)
-    assert choose(22) == 4 and attempts[-2:] == [8, 4]
-    lane.record(4, 1, 2, "native", 24)
-    assert choose(24) == 4
-    lane.record(4, 3, 4, "native", 28)
-    assert choose(28, remaining=7) == 4
-    assert choose(30) == 4  # Intervening neural step.
-    lane.allow_wide = False
-    lane.record(4, 3, 4, "native", 34)
-    assert choose(34) == 4
-    lane.record(4, 3, 1, "native", 36)  # Stop within a verified block.
-    stats = lane.stats()
-    assert stats["context_copy_accepted_tokens"] == 18
-    assert stats["context_copy_accepted_blocks"] == 4
-    assert stats["context_copy_verify_rows"]["width_8_promotions"] == 1
+def test_a_copied_round_is_shown_under_the_names_the_app_and_the_log_read():
+    lane, draft = _lane_after_copied_rounds()
+    seen = _CopiedRounds(native=1, full=1).stats(lane)
+    assert seen["context_copy_active"] and seen["context_copy_rounds"] == seen["context_copy_native_rounds"] == 1
+    assert seen["context_copy_drafted_tokens"] == seen["context_copy_accepted_tokens"] == len(draft)
+    assert seen["context_copy_accepted_blocks"] == 1 and seen["context_copy_own_tokens"] == 0
+    assert seen["context_copy_verify_rows"] == {str(draft.rows): 1}
+    known = generation.GenerationStats.__dataclass_fields__
+    assert set(seen) <= set(known), "a figure the request log would drop"
 
 
 def test_copy_only_is_not_a_neural_replay(monkeypatch):
-    lane = _PromptCopy(None, limit=120, support=20, shadow=False, allow_wide=True)
-    lane.record(4, 3, 4, "native", 4)
-    result = _make_fake_bd_result(20, tokens=[1, 2, 3, 4], extra={"prompt_copy": lane.stats()})
+    lane, _ = _lane_after_copied_rounds()
+    result = _make_fake_bd_result(20, tokens=[1, 2, 3, 4], extra={"prompt_copy": _CopiedRounds(native=1).stats(lane)})
     result.native_verify_rounds = 1
     result.eager_verify_rounds = 0
     monkeypatch.setattr(block_draft, "resolve_block_drafter_path", lambda p: "/fake/drafter")
@@ -68,3 +57,47 @@ def test_copy_only_is_not_a_neural_replay(monkeypatch):
     assert stats.native_rounds == stats.draft_total_rounds == 0
     assert stats.draft_native_pct is stats.native_round_pct is None
     assert stats.verify_native_pct == 100.0
+
+
+def _qwen4(eos=248044):
+    adapter = SimpleNamespace(text_model=SimpleNamespace(args=SimpleNamespace(eos_id=eos)))
+    return SimpleNamespace(tokenizer=SimpleNamespace()), adapter
+
+
+@pytest.mark.parametrize("why, switch, family, eos", [
+    ("disabled", "0", True, 248044), ("model", "1", False, 248044), ("token_range", "1", True, None), (None, "1", True, 248044),
+])
+def test_a_lane_is_made_or_says_why_not(monkeypatch, why, switch, family, eos):
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", switch)
+    monkeypatch.setattr(generation, "_default_lossless_block_drafter_family", lambda rt: family)
+    rt, adapter = _qwen4(eos)
+    lane, reason = _copy_lane(rt, adapter, [1, 2, 3], (4, 8), mode="lossless", steady=False)
+    assert reason == why and (lane is None) == (why is not None)
+
+
+def test_the_next_answer_starts_with_the_prices_of_the_last_and_a_chosen_seed_never_does():
+    rt, _ = _qwen4()
+    lane, _draft = _lane_after_copied_rounds(2)
+    copied_text.remember(rt, lane, "lossless")
+    known = lane.stats()["costs_ms"]
+    assert copied_text.lane(rt, [1, 2], (4, 8), control=5000, mode="lossless").stats()["costs_ms"] == pytest.approx(known)
+    assert copied_text.lane(rt, [1, 2], (4, 8), control=5000, mode="s-mode").stats()["costs_ms"] == {}
+    assert copied_text.lane(rt, [1, 2], (4, 8), control=5000, mode="lossless", steady=True).stats()["costs_ms"] == {}
+
+
+def test_a_saved_chat_keeps_the_index_and_takes_it_along_when_it_goes():
+    import gc
+
+    rt, _ = _qwen4()
+    chat = [100 + i * 7 % 4000 for i in range(3 * 2048 + 50)]
+    before = _engine.copy_blocks()
+    assert copied_text.index_of(rt, chat) is None  # nothing stands yet, and nothing is made for it
+    lane = copied_text.lane(rt, chat, (4, 8), control=5000)
+    kept = copied_text.index_of(rt, chat)
+    assert len(kept) == 3 * 2048
+    del lane
+    gc.collect()
+    assert _engine.copy_blocks() - before == 3
+    del kept
+    gc.collect()
+    assert _engine.copy_blocks() == before

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .engine import runtime as _engine
 from .token_ids import kept_token_array
@@ -74,14 +74,20 @@ def lane(
     control: int,
     mode: str = "",
     steady: bool = False,
+    first: Mapping[int, float] | None = None,
 ) -> Any:
     """A lane that has read ``chat``. ``widths`` are the rows of the rounds this model has compiled, ``control`` the first
-    token id that is never copied. ``steady``: the clock never decides, so a chosen seed gives the same answer again."""
+    token id that is never copied. ``steady``: the clock never decides, so a chosen seed gives the same answer again.
+    ``first``: what a round of so many rows costs in ordinary rounds where none was timed on this Mac yet."""
 
+    costs = None if steady else getattr(rt, _COSTS, {}).get(mode)
+    if first:
+        usual = costs[0] if costs else 40.0  # only the ratios count
+        costs = {0: usual, **{rows: usual * cost for rows, cost in first.items()}, **(costs or {})}
     made = _engine.native_module().CopyLane(
         tuple(widths),
-        None if steady else getattr(rt, _COSTS, {}).get(mode),
-        speller=speller(rt.tokenizer),
+        costs,
+        speller=speller(getattr(rt, "tokenizer", None)),
         control=control,
         steady=steady,
     )

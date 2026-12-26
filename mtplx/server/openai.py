@@ -25151,6 +25151,16 @@ def _metrics_envelope(
         **({"context_copy_limits": stats["context_copy_limits"]} if stats.get("context_copy_limits") else {}),
         **({"context_copy_verify_rows": stats["context_copy_verify_rows"]} if stats.get("context_copy_verify_rows") else {}),
         **({"context_copy_timing_s": stats["context_copy_timing_s"]} if stats.get("context_copy_timing_s") else {}),
+        **{
+            key: stats[key]
+            for key in (
+                "context_copy_native_rounds",
+                "context_copy_rewritten_rounds",
+                "context_copy_own_tokens",
+                "context_copy_saved_ms",
+            )
+            if stats.get("context_copy_rounds") and stats.get(key) is not None
+        },
         "context_copy_suspended": bool(stats.get("context_copy_suspended") or False),
         "context_copy_backoff_tokens": int(stats.get("context_copy_backoff_tokens") or 0),
         "context_copy_index_reused_tokens": int(stats.get("context_copy_index_reused_tokens") or 0),
@@ -48519,6 +48529,10 @@ PUBLIC_MTPLX_STATS_KEYS = (
     "context_copy_limits",
     "context_copy_verify_rows",
     "context_copy_timing_s",
+    "context_copy_native_rounds",
+    "context_copy_rewritten_rounds",
+    "context_copy_own_tokens",
+    "context_copy_saved_ms",
     "context_copy_index_reused_tokens",
     "sampled_draft_chain_rounds",
     "sampled_draft_chain_cuts",
@@ -59286,6 +59300,7 @@ def _run_generation_steps(
                         draft_sampler=effective_draft_sampler,
                         speculative_depth=None if inkling_auto_depth else effective_depth,
                         seed=generation_seed,
+                        seed_explicit=seed_is_explicit,
                         mtp_hidden_variant="post_norm",
                         mtp_cache_policy="persistent",
                         mtp_history_policy=_bank_history_policy(state),
