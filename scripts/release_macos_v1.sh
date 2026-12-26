@@ -355,6 +355,13 @@ if [[ "$ENTITLED" != "1" ]]; then
   exit 1
 fi
 
+# With the archive's one date an update runs the compiled files of the Python before it (build_and_run.sh).
+OLD_DATE="$(/usr/bin/find "$PYTHON_BIN_DIR/.." -type f -name '*.py' -mtime +1 -print -quit)"
+if [[ -n "$OLD_DATE" ]]; then
+  echo "error: $OLD_DATE carries the date of the Python archive, not of this build; an update from an older app would get no engine" >&2
+  exit 1
+fi
+
 if /usr/bin/grep -R -I -E '/Users/youssof|[0-9a-f]+-dirty|MTPLXLocalRuntimeWrapperPath' "$APP_BUNDLE" >/dev/null 2>&1; then
   echo "error: signed app contains a local path, dirty marker, or local runtime wrapper key" >&2
   exit 1

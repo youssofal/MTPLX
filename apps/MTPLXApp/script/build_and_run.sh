@@ -408,6 +408,11 @@ if [[ -n "$BUNDLED_PYTHON_DIR" && -x "$BUNDLED_PYTHON_DIR/bin/python3" ]]; then
   /usr/bin/ditto --norsrc \
     "$BUNDLED_PYTHON_DIR" \
     "$BUNDLE_DIR/Contents/Resources/PythonRuntime"
+  # The archive gives every file one date, the same in every version of Python. The compiled copies
+  # (~/Library/Caches/MTPLX/PythonBytecode) outlive an app update, and Python knows an old one by date
+  # and size alone. So the sources get the date of this build: with the archive's date the `ensurepip`
+  # of 3.14.5 ran inside 3.14.11, looked for its own pip, and an update from 3.1.0 had no engine.
+  /usr/bin/find "$BUNDLE_DIR/Contents/Resources/PythonRuntime" -type f -name '*.py' -exec /usr/bin/touch {} +
 elif [[ "$REQUIRE_BUNDLED_PYTHON_RESOURCE" == "1" ]]; then
   echo "error: bundled Python runtime missing at $BUNDLED_PYTHON_DIR" >&2
   echo "set MTPLX_BUNDLED_PYTHON_DIR to an extracted python-build-standalone tree (bin/python3) before building the release app" >&2
