@@ -28540,48 +28540,19 @@ def _release_engine_idle_temporaries(state: Any | None = None) -> int:
         return 0
 
 
-def _should_write_out_before_release(
-    state: Any | None,
-    *,
-    reading: Any | None = None,
-    urgent: bool = False,
-) -> bool:
-    """Whether a memory-guard release should synchronously spill entries to SSD first.
+def _should_write_out_before_release(*, reading: Any | None = None, urgent: bool = False) -> bool:
+    """Whether a memory-guard release writes a chat the SSD does not have yet before it lets go of it.
 
-    Under urgent mid-prefill pressure (``_PrefillSystemGuard``), on tight Macs
-    (<= 36 GiB effective RAM or ``tight_machine`` plans), or when macOS free
-    memory is already below its proactive shed floor, blocking the request on
-    synchronous SSD encoding risks swap thrash or multi-second stalls. Release
-    RAM immediately instead.
+    The request that needs the memory waits for the write, about a second per GB, and nothing grows meanwhile.
+    Reading the chat again takes ten times as long, and longer the smaller the Mac. Only memory that is needed this
+    moment comes first: in the middle of a prefill (``_PrefillSystemGuard``) and under the Mac's abort floor.
     """
     raw = os.environ.get("MTPLX_RELEASE_WRITE_OUT_BEFORE_RELEASE")
     if raw is not None and str(raw).strip():
         return str(raw).strip().lower() not in {"0", "false", "no", "off"}
     if urgent:
         return False
-    plan = getattr(state, "memory_plan", None) if state is not None else None
-    if plan is not None and bool(getattr(plan, "tight_machine", False)):
-        return False
-    effective_ram: int | None = None
-    budget = getattr(state, "memory_budget_bytes", None) if state is not None else None
-    if isinstance(budget, int) and budget > 0:
-        effective_ram = budget
-    if reading is not None and getattr(reading, "total_bytes", None):
-        total = int(reading.total_bytes)
-        effective_ram = total if effective_ram is None else min(effective_ram, total)
-    elif plan is not None and getattr(plan, "total_ram_bytes", None):
-        total = int(plan.total_ram_bytes)
-        effective_ram = total if effective_ram is None else min(effective_ram, total)
-    if effective_ram is not None and effective_ram <= 36 * 1024**3:
-        return False
-    if reading is not None:
-        try:
-            shed_floor, _abort = _system_admission_floors(reading, 0)
-            if int(reading.available_bytes) < int(shed_floor):
-                return False
-        except Exception:  # noqa: BLE001
-            pass
-    return True
+    return reading is None or int(reading.available_bytes) >= int(_system_reading_floors(reading)[1])
 
 
 def _settle_released_memory(steady_overhang: int | None) -> dict[str, Any] | None:
@@ -29227,9 +29198,7 @@ class _PrefillSystemGuard:
                     target,
                     keep_session_ids=_in_flight_session_ids(self.state),
                     reason="prefill_shed_before_abort",
-                    write_out_before_release=_should_write_out_before_release(
-                        self.state, reading=reading, urgent=True
-                    ),
+                    write_out_before_release=_should_write_out_before_release(urgent=True),
                 )
             except Exception as exc:  # noqa: BLE001
                 released = getattr(exc, "receipt", None)
@@ -32220,9 +32189,7 @@ def _run_prefill_admission(
         write_out = (
             cold_enabled
             and cold_budget_ok
-            and _should_write_out_before_release(
-                state, reading=now["system"], urgent=False
-            )
+            and _should_write_out_before_release(reading=now["system"])
         )
         # Never drop undurable peers (write_out_before_release=False) on the
         # optional proactive pass; emergency admission shedding handles real OOM.
@@ -33101,9 +33068,7 @@ def _run_prefill_admission(
                         protect_tokens=probe_ids,
                         restore_identity=identity,
                         reason="prefill_admission_idle_release",
-                        write_out_before_release=_should_write_out_before_release(
-                            state, reading=now["system"], urgent=False
-                        ),
+                        write_out_before_release=_should_write_out_before_release(reading=now["system"]),
                     )
                 )
                 clear_pool()
@@ -33145,9 +33110,7 @@ def _run_prefill_admission(
                 "protect_tokens": probe_ids,
                 "restore_identity": identity,
                 "reason": "prefill_admission_own_session",
-                "write_out_before_release": _should_write_out_before_release(
-                    state, reading=now["system"], urgent=False
-                ),
+                "write_out_before_release": _should_write_out_before_release(reading=now["system"]),
             }
             if kept_keys:
                 # The same-conversation entries and their SSD writes stay.
@@ -58514,9 +58477,7 @@ def _run_generation_steps(
                     vision_splice=vision_splice,
                     restore_identity=admission_restore_identity,
                     reason=reason,
-                    write_out_before_release=_should_write_out_before_release(
-                        state, urgent=True
-                    ),
+                    write_out_before_release=_should_write_out_before_release(urgent=True),
                 )
 
             prefill_system_guard = make_prefill_system_guard(

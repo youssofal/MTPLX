@@ -876,24 +876,15 @@ DEFAULT_ACTIVE_SESSION_PIN_TTL_S = 600.0
 DEFAULT_ANON_ACTIVE_SESSION_PIN_TTL_S = 60.0
 DEFAULT_PER_SESSION_MAX_ENTRIES = 3
 EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES = 256 * 1024 * 1024
-# The memory guard's release may write an idle session's unwritten entry to the
-# SSD cache before letting it go (release_sessions, write_out_before_release)
-# when memory is not urgently low. Bounded tightly to 2.0 s so a slow or busy
-# disk never stalls a request for 30 s while holding RAM; slower writes give up
-# here and the entry is dropped immediately.
-RELEASE_WRITE_OUT_MAX_S = 2.0
+# A release writes a chat the SSD does not have yet before it lets go of it
+# (release_sessions, write_out_before_release). A Mac's own SSD takes 0.86 GB/s
+# of it, hashing included (#795). A disk that is not half as fast is given up on
+# and the chat dropped, so none holds a request for long.
+RELEASE_WRITE_OUT_BYTES_PER_S = 430_000_000
 
 
-def _release_write_out_max_s(override: float | None = None) -> float:
-    if override is not None:
-        return float(override)
-    raw = os.environ.get("MTPLX_RELEASE_WRITE_OUT_MAX_S")
-    if raw is not None and str(raw).strip():
-        try:
-            return max(0.0, float(str(raw).strip()))
-        except (TypeError, ValueError):
-            pass
-    return float(RELEASE_WRITE_OUT_MAX_S)
+def _release_write_out_max_s(entry: "SessionBankEntry") -> float:
+    return 1.0 + int(entry.held_nbytes or entry.nbytes) / RELEASE_WRITE_OUT_BYTES_PER_S
 
 
 def _per_session_max_entries() -> int:
@@ -11494,9 +11485,7 @@ class SessionBank:
             return True
         return self._live_ref_can_spill(entry)
 
-    def _write_out_before_release(
-        self, entry: SessionBankEntry, *, give_up_at_s: float, reason: str
-    ) -> bool:
+    def _write_out_before_release(self, entry: SessionBankEntry, *, reason: str) -> bool:
         """Write ``entry`` to the SSD cache now, on the caller's (model-owner)
         thread, before a release lets it go. Returns whether it is published.
 
@@ -11510,7 +11499,7 @@ class SessionBank:
         time, never the payload staged in RAM, so it adds little to the
         memory the release is about to give back. Live-reference leases
         (one-copy / oversized sessions) derive a lazy COW view just like
-        ``run_live_ref_spill``. It stops at ``give_up_at_s``; a tier that
+        ``run_live_ref_spill``. It stops after ``_release_write_out_max_s``; a tier that
         refuses the write (hourly budget, disk room) or stops leaves the
         entry to be dropped as before."""
 
@@ -11518,7 +11507,7 @@ class SessionBank:
         spill = getattr(tier, "spill_entry", None) if tier is not None else None
         if not callable(spill) or not getattr(tier, "SUPPORTS_SPILL_DEADLINE", False):
             return False
-        deadline = float(give_up_at_s)
+        deadline = time.monotonic() + _release_write_out_max_s(entry)
 
         def should_abort() -> bool:
             return time.monotonic() >= deadline
@@ -11690,7 +11679,7 @@ class SessionBank:
         (e.g. a multi-GiB banked conversation matching only a tiny shared
         system prefix). Never evicts entries owned by ``keep_session_ids``
         (in-flight sessions). Optionally writes unwritten entries out to the
-        SSD tier within ``RELEASE_WRITE_OUT_MAX_S`` before freeing RAM.
+        SSD tier (``_release_write_out_max_s``) before freeing RAM.
         """
 
         kept = {str(sid) for sid in (keep_session_ids or ()) if sid}
@@ -11709,14 +11698,9 @@ class SessionBank:
         held = 0
         written_out = 0
         longest = 0
-        write_out_deadline: float | None = None
         for entry in targets:
             if write_out_before_release and self._awaits_queued_write(entry):
-                if write_out_deadline is None:
-                    write_out_deadline = time.monotonic() + RELEASE_WRITE_OUT_MAX_S
-                if self._write_out_before_release(
-                    entry, give_up_at_s=float(write_out_deadline), reason=reason
-                ):
+                if self._write_out_before_release(entry, reason=reason):
                     written_out += 1
             if self._entries.get(entry.token_ids) is not entry:
                 continue
@@ -12259,7 +12243,6 @@ class SessionBank:
         protect_keys: Any = (),
         protected_donor_keys: Any = (),
         write_out_before_release: bool = False,
-        write_out_max_s: float | None = None,
         durable_only: bool = False,
         max_session_bytes: int | None = None,
     ) -> dict[str, Any]:
@@ -12288,7 +12271,7 @@ class SessionBank:
         admission's and the prefill shed's, of idle conversations and of the
         request's own siblings) that entry is first written to the SSD cache
         on this thread, streamed one tensor at a time and bounded by
-        ``RELEASE_WRITE_OUT_MAX_S``, so the conversation restores from disk
+        ``_release_write_out_max_s``, so the conversation restores from disk
         when it comes back instead of being re-read
         (``_write_out_before_release``); a write that fails or runs out of
         time leaves the drop as it was. When a kept entry of the same session
@@ -12367,7 +12350,6 @@ class SessionBank:
 
         released_bytes = 0
         rows: list[dict[str, Any]] = []
-        write_out_deadline: float | None = None
         write_out_s = 0.0
         skipped_busy: list[str] = []
         released_ids: set[int] = set()
@@ -12402,27 +12384,16 @@ class SessionBank:
             try:
                 written_out = 0
                 if write_out_before_release:
-                    max_write_out_s = _release_write_out_max_s(write_out_max_s)
-                    if max_write_out_s != 0.0:
-                        # While this release holds the session: no request of it
-                        # can start and extend the entry being written.
-                        unwritten = [
-                            entry
-                            for entry in list(members) + held_by_queue
-                            if self._awaits_queued_write(entry)
-                        ]
-                        if unwritten and write_out_deadline is None:
-                            write_out_deadline = time.monotonic() + max_write_out_s
-                        for entry in unwritten:
-                            started = time.perf_counter()
-                            if self._write_out_before_release(
-                                entry,
-                                give_up_at_s=float(write_out_deadline),
-                                reason=reason,
-                            ):
-                                durable[id(entry)] = True
-                                written_out += 1
-                            write_out_s += time.perf_counter() - started
+                    # While this release holds the session: no request of it
+                    # can start and extend the entry being written.
+                    for entry in list(members) + held_by_queue:
+                        if not self._awaits_queued_write(entry):
+                            continue
+                        started = time.perf_counter()
+                        if self._write_out_before_release(entry, reason=reason):
+                            durable[id(entry)] = True
+                            written_out += 1
+                        write_out_s += time.perf_counter() - started
                 row = {
                     "session_id": session_id,
                     "entries": 0,

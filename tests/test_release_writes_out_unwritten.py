@@ -243,7 +243,7 @@ class TestTheRelease:
         assert "ssd_cold:new" in lane.pending
 
     def test_out_of_time_the_entry_is_dropped_as_before(self, cold, monkeypatch):
-        monkeypatch.setattr(session_bank_module, "RELEASE_WRITE_OUT_MAX_S", -1.0)
+        monkeypatch.setattr(session_bank_module, "_release_write_out_max_s", lambda entry: -1.0)
         lane = _Lane()
         bank = _bank(cold, lane)
         entry = _put(bank, range(1, 9), session_id="idle")
@@ -511,9 +511,7 @@ class TestTheSideRequest:
                 vision_splice=None,
                 restore_identity=None,
                 reason=reason,
-                write_out_before_release=srv._should_write_out_before_release(
-                    state, urgent=True
-                ),
+                write_out_before_release=srv._should_write_out_before_release(urgent=True),
             )
 
         guard = srv._PrefillSystemGuard(state, own_session_shed=own_session_shed)

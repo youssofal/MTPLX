@@ -844,7 +844,7 @@ def test_proactive_85_trim_skips_without_deficit_and_never_evicts_undurable_or_a
         monkeypatch.setattr(
             srv,
             "_should_write_out_before_release",
-            lambda _s, urgent=False, **_kw: write_out,
+            lambda **_kw: write_out,
         )
         return srv._prefill_admission_shed(
             state,
@@ -949,7 +949,7 @@ def test_proactive_85_trim_skips_without_deficit_and_never_evicts_undurable_or_a
         )
         monkeypatch.setattr(srv, "phys_footprint_bytes", lambda: int(78 * GIB))
         monkeypatch.setattr(
-            srv, "_should_write_out_before_release", lambda _s, urgent=False, **_kw: True
+            srv, "_should_write_out_before_release", lambda **_kw: True
         )
         shed_deficit_box[0] = 0
         srv._prefill_admission_shed(

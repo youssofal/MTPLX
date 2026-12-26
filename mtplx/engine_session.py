@@ -3362,7 +3362,6 @@ class EngineSessionManager:
         restore_identity: dict[str, Any] | None = None,
         reason: str = "idle_session_release",
         write_out_before_release: bool = False,
-        write_out_max_s: float | None = None,
         durable_only: bool = False,
         max_session_bytes: int | None = None,
     ) -> dict[str, Any]:
@@ -3430,7 +3429,6 @@ class EngineSessionManager:
                 hold_session=hold,
                 reason=reason,
                 write_out_before_release=write_out_before_release,
-                write_out_max_s=write_out_max_s,
                 durable_only=durable_only,
                 max_session_bytes=max_session_bytes,
             )
