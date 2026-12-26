@@ -1085,6 +1085,7 @@ def test_mtp_deferred_gdn_flushed_before_pre_stop_capture_marker_exact(
             self.stats = {"traces": 0, "compiled_calls": 0, "fallback_calls": 0}
             self.is_fixed_m4 = False
             self.fixed_m4_capacity_bucket = 0
+            self.dense_capacity_step = 0
             self.parity = False
             self.parity2 = False
             self.last_fallback_reason = None
