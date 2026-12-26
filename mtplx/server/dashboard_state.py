@@ -373,15 +373,19 @@ class _TPSPoint:
     session_id: str | None
 
 
+#: Stands for the session in a live sample of what several requests write together.
+TOGETHER = "together"
+
+
 class RollingMetrics:
     """5-minute window of decode TPS with per-session and all-time maxes.
 
     ``append`` is called once per completed generation. ``observe_progress``
     is called from ``on_tokens`` mid-generation so the live TPS gauge has
     sub-second freshness without waiting for the request to finish. Progress
-    samples intentionally do not update the sticky all-time max: early
-    short-window bursts are useful for a live gauge, but they are not a
-    truthful completed-request record.
+    samples of one request intentionally do not update the sticky all-time
+    max: early short-window bursts are useful for a live gauge, but they are
+    not a truthful completed-request record.
 
     ``sticky_all_time_max`` survives session resets but resets when the
     server restarts; we accept that as the "live dashboard" contract.
@@ -408,6 +412,7 @@ class RollingMetrics:
         self._all_time_min: float | None = None
         self._last_live_sample_s: float = 0.0
         self._last_live_sample_session_id: str | None = None
+        self._together_since_s: float | None = None
 
     def append(self, tok_s: float, session_id: str | None) -> bool:
         """Record a completed request's decode TPS. Returns True iff this
@@ -415,7 +420,6 @@ class RollingMetrics:
 
         if tok_s is None or not math.isfinite(tok_s) or tok_s <= 0:
             return False
-        is_new_max = False
         now = time.time()
         with self._lock:
             self._points.append(_TPSPoint(when_s=now, tok_s=float(tok_s), session_id=session_id))
@@ -427,14 +431,17 @@ class RollingMetrics:
                 self._max_per_session.move_to_end(session_id)
                 while len(self._max_per_session) > self.MAX_PER_SESSION_ENTRIES:
                     self._max_per_session.popitem(last=False)
-            if float(tok_s) > self._sticky_all_time_max:
-                self._sticky_all_time_max = float(tok_s)
-                self._sticky_all_time_max_when_s = now
-                self._sticky_all_time_max_session_id = session_id
-                is_new_max = True
             if self._all_time_min is None or float(tok_s) < self._all_time_min:
                 self._all_time_min = float(tok_s)
-        return is_new_max
+            return self._raise_max_locked(float(tok_s), now, session_id)
+
+    def _raise_max_locked(self, tok_s: float, now: float, session_id: str | None) -> bool:
+        if tok_s <= self._sticky_all_time_max:
+            return False
+        self._sticky_all_time_max = tok_s
+        self._sticky_all_time_max_when_s = now
+        self._sticky_all_time_max_session_id = session_id
+        return True
 
     def observe_progress(self, tok_s: float, session_id: str | None) -> bool:
         """Record a mid-generation TPS sample.
@@ -442,6 +449,10 @@ class RollingMetrics:
         These samples stay on the separate live deque so the dashboard can
         render a fresh gauge without polluting completed-request records or
         firing "new speed record" toasts from a transient early burst.
+
+        What several requests write together (``TOGETHER``) does raise the
+        record once it covers the whole five seconds it is measured over: that
+        is no burst, and the first of them may finish minutes later.
         """
 
         if tok_s is None or not math.isfinite(tok_s) or tok_s <= 0:
@@ -457,6 +468,12 @@ class RollingMetrics:
             self._live_points.append(_TPSPoint(when_s=now, tok_s=float(tok_s), session_id=session_id))
             self._last_live_sample_s = now
             self._last_live_sample_session_id = session_id
+            if session_id != TOGETHER:
+                self._together_since_s = None
+            elif self._together_since_s is None:
+                self._together_since_s = now
+            elif now - self._together_since_s >= InFlightRegistry.TOTAL_WINDOW_S:
+                self._raise_max_locked(float(tok_s), now, None)
             # Live deque is much chattier than completed appends; keep a
             # bounded window so snapshots, Swift decoding, and Apple Charts
             # stay constant-cost across long benchmark runs.

@@ -31,7 +31,7 @@ struct NewMaxToast: View {
             }
         }
         .allowsHitTesting(false)
-        .onChange(of: backend.rolling?.stickyAllTimeMax) { _, newValue in
+        .onChange(of: Self.record(backend.rolling, inFlight: backend.inFlight)) { _, newValue in
             guard let max = newValue, max > lastSeen, max > 0 else {
                 if let v = newValue, v > lastSeen { lastSeen = v }
                 return
@@ -43,6 +43,12 @@ struct NewMaxToast: View {
             lastSeen = max
             present(value: max)
         }
+    }
+
+    /// The record to announce. While several requests write it climbs with
+    /// the dial, and is announced once, when they are done.
+    static func record(_ rolling: RollingMetrics?, inFlight: [InFlightRequest]) -> Double? {
+        inFlight.writing > 1 ? nil : rolling?.stickyAllTimeMax
     }
 
     private func toastView(info: ToastInfo) -> some View {

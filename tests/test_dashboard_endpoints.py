@@ -33,6 +33,7 @@ from mtplx.server.dashboard_state import (
     InFlightHandle,
     PrefillHistory,
     ProgressEventGate,
+    TOGETHER,
     RollingMetrics,
 )
 from mtplx.server.openai import (
@@ -1052,6 +1053,32 @@ def test_the_energy_of_a_token_counts_every_joule_once(monkeypatch):
     finish("j-reader")
     assert average() == pytest.approx((300 + 360 + 600 + 180) / (125 + 540 + 300 + 90))
     assert openai._mtplx_dashboard_snapshot(state)["lifetime"]["joules_per_token"] == average()
+
+
+def test_the_record_follows_what_several_write_together(monkeypatch):
+    """26 Dec: "ALL-TIME MAX 115" stood under a dial at 174 for as long as five agents wrote."""
+    clock = [50.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    rolling = RollingMetrics()
+    assert rolling.append(115.0, "sess-a") is True
+
+    def write(tok_s, session_id, seconds):
+        for _ in range(seconds):
+            clock[0] += 1.0
+            assert rolling.observe_progress(tok_s, session_id) is False  # nothing is announced meanwhile
+        return rolling.snapshot()["sticky_all_time_max"]
+
+    # One answer's burst is not a record, and neither are the first seconds of several.
+    assert write(300.0, "sess-a", 20) == 115.0
+    assert write(200.0, TOGETHER, 5) == 115.0
+    assert write(90.0, "sess-a", 1) == 115.0
+    assert write(200.0, TOGETHER, 5) == 115.0
+    assert write(174.0, TOGETHER, 1) == 174.0
+    assert write(160.0, TOGETHER, 3) == 174.0
+    assert write(191.0, TOGETHER, 1) == 191.0
+    snapshot = rolling.snapshot()
+    assert (snapshot["sticky_all_time_max_session_id"], snapshot["max"]) == (None, 115.0)
+    assert rolling.append(165.0, "sess-b") is False
 
 
 def test_dashboard_live_history_is_bounded_and_downsampled():

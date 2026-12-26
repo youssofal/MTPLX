@@ -108,6 +108,18 @@ final class SeveralAgentsTests: XCTestCase {
         XCTAssertNil(menuBar.prefillPercent)
     }
 
+    /// The record climbs with the dial while they write. One toast at the end, not one a second.
+    func testARecordTheySetTogetherIsAnnouncedOnce() throws {
+        let rolling = try JSONDecoder().decode(RollingMetrics.self, from: Data(
+            #"{"window_s":300,"count":1,"max":165,"history":[],"live_history":[],"sticky_all_time_max":191}"#.utf8
+        ))
+        let two = try ["a", "b"].map { try request($0, writing: true, tokens: 200) }
+        XCTAssertNil(NewMaxToast.record(rolling, inFlight: two))
+        XCTAssertEqual(NewMaxToast.record(rolling, inFlight: [two[0], try request("b", writing: false, tokens: 200)]), 191)
+        XCTAssertEqual(NewMaxToast.record(rolling, inFlight: []), 191)
+        XCTAssertEqual(DecodeChartSummary(rolling: rolling).allTimeMax, 191)
+    }
+
     /// Five prompts read at once: the dial went 18%, 41%, 24%, 46%, 35%.
     func testTheDialFollowsOnePromptUntilItIsRead() throws {
         func reads(_ id: String, _ done: Double, phase: String = "chunk") {

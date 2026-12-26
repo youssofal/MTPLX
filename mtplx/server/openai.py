@@ -271,7 +271,7 @@ from mtplx.tool_calling import (
     MISTRAL_TOOL_CALLS,
     parse_mistral_tool_calls,
 )
-from mtplx.server.dashboard_state import DashboardState, InFlightHandle
+from mtplx.server.dashboard_state import TOGETHER, DashboardState, InFlightHandle
 from mtplx.server.flight_recorder import FlightRecorder, resolve_flight_recorder
 from mtplx.decode_timing import decode_rate, decode_timing, initial_batch_size, token_span_rate
 from mtplx.version import __version__ as _mtplx_version
@@ -25945,7 +25945,7 @@ def _dashboard_publish_progress(
             is_new_max = dashboard.rolling.observe_progress(
                 float(live_tok_s),
                 # One line in the chart for all of them, not a point from each.
-                "together" if together_tok_s else payload.get("session_id") or request_id,
+                TOGETHER if together_tok_s else payload.get("session_id") or request_id,
             )
             rolling_update_time_s = time.perf_counter() - rolling_started_s
         bus_started_s = time.perf_counter()
