@@ -24248,7 +24248,7 @@ def generate_mtpk(
     # request-invariant, so it is decided once — the decode loop's prebound-
     # policy-surface contract (test_decode_loop_uses_prebound_policy_surfaces)
     # and one boolean per cycle instead of ~20 reads. Per-cycle terms
-    # (used_device_core, cycle_depth, _steer_active —
+    # (used_device_core, cycle_depth, _steer_active:
     # guards can arm mid-generation) stay in the loop.
     _qwen4_draft_prog_enabled = _qwen4_draft_program.enabled()
     _policy_chain_supported = isinstance(

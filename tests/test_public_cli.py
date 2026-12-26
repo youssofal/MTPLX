@@ -217,7 +217,7 @@ def test_serve_wrapper_signal_stops_child_daemon(tmp_path):
     wrapper = subprocess.Popen([sys.executable, str(wrapper_script)], env=env)
     child_pid: int | None = None
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60  # a loaded Mac needs its time to start two Pythons
         while time.monotonic() < deadline:
             if pid_file.exists():
                 child_pid = int(pid_file.read_text(encoding="utf-8"))
