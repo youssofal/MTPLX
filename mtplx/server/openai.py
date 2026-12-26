@@ -195,6 +195,7 @@ from mtplx.server.request_policy import (
     resolve_request_policy,
 )
 from mtplx.server.response_envelope import build_generation_result
+from mtplx.server.whole_text import WholeTextRoute
 from mtplx.profiles import (
     DEFAULT_HF_MODEL_ID,
     DEFAULT_PROFILE_NAME,
@@ -66712,6 +66713,7 @@ def create_app(state: ServerState) -> FastAPI:
             await asyncio.to_thread(_flight(state).close)
 
     app = FastAPI(title="MTPLX OpenAI-compatible server", lifespan=lifespan)
+    app.router.route_class = WholeTextRoute
     app.state.mtplx = state
     # Registered before the auth middleware below so auth stays outermost
     # (the most recently added Starlette middleware runs first): fans only
