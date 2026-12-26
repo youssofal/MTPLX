@@ -54,6 +54,7 @@ class Forced(copied_rounds.CopiedRounds):
 
     script: list[tuple[int, int]] = []  # (words to check, how many of them are right)
     answer: list[int] = []
+    most = 0  # the longest copy this model takes at this temperature; a longer one is cut to it
 
     def next(self, tokens, room, checks):
         super().next(tokens, room, checks)  # books the round before, as always
@@ -64,6 +65,7 @@ class Forced(copied_rounds.CopiedRounds):
             if right < words:
                 block[right] = (block[right] + 1) % 100
             self._rows = words + 1 if words else 0
+        self._draft, Forced.most = block, self.widths[-1] - 1
         return block
 
 
@@ -75,9 +77,11 @@ def test_a_copied_round_of_any_width_and_break_leaves_the_greedy_answer_as_it_wa
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
     monkeypatch.setattr(copied_rounds, "CopiedRounds", Forced)
     Forced.answer = list(alone.tokens)
+    right = [7, 0, 3, 6, 7, 7, 1, 5]
     Forced.script = [(7, 7), (0, 0), (7, 0), (7, 3), (0, 0), (0, 0), (7, 6), (7, 7), (7, 7), (0, 0), (7, 1), (0, 0), (7, 5)]
     copied = write(pack, greedy, 150)
-    assert Forced.script == [] and copied.stats.context_copy_rounds == 8 and copied.stats.context_copy_accepted_tokens == 36
+    assert Forced.script == [] and copied.stats.context_copy_rounds == 8
+    assert copied.stats.context_copy_accepted_tokens == sum(min(words, Forced.most) for words in right)
     assert list(copied.tokens) == list(alone.tokens)
 
 
