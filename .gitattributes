@@ -9,3 +9,7 @@
 *.jsonl text eol=lf
 # Borrowed from vllm-metal (see NOTICE), so GitHub does not count it as ours.
 vllm_metal/** linguist-vendored
+# What people install, not what checks it: GitHub's language bar leaves the tests out.
+tests/** linguist-detectable=false
+apps/MTPLXApp/Tests/** linguist-detectable=false
+dashboard/tests/** linguist-detectable=false
