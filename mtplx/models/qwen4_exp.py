@@ -3833,7 +3833,8 @@ class _FusedGateUpSwitchGLU(nn.Module):
             # set (mtplx.kernels.prefill_moe_tiles; None, the shipped call, otherwise).
             h = prefill_moe_tiles.switch_gate_up(self, tokens, row_map, idx, verify_schedule=schedule)
         # Below four rows an expert MLX adds every row up by itself; the same sums, several rows at a time.
-        few = prompt_expert_rows.stretches_of(idx, int(self.down_proj.num_experts))
+        plain = self.mode != "lut4_lm" or str(getattr(self.down_proj, "mode", "affine")) != "lut4_lm"
+        few = prompt_expert_rows.stretches_of(idx, int(self.down_proj.num_experts)) if plain else None
         if h is None and self.mode != "lut4_lm":
             h = prompt_expert_rows.gate_up(self, tokens, row_map, idx, few, sorted_scores)
         if h is None:
