@@ -105,10 +105,9 @@ def test_the_plain_form_for_m1_to_m4_outer_passes_past_8192_keys(rows, keys, gat
     monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
     monkeypatch.setenv(F.SIMD_ENV, "1")
     monkeypatch.delenv(F.PASS_KEYS_ENV, raising=False)
-    monkeypatch.delenv(F.KEY_SPLIT_ENV, raising=False)
+    monkeypatch.setenv(F.KEY_SPLIT_ENV, "0")  # M1 and M2 split a prompt this long by keys before it comes to passes
     assert F.form() == "simd"
     assert F._use_tg_kv("simd", 3, True, None, None)
-    assert len(F.key_split_plan(rows, keys, 0, launch_form="simd")) == 1
     assert len(F.outer_pass_plan(keys, 0)) > 1
 
     ops = _call(rows, keys, rows * 13 + keys + int(gated), dtype)
@@ -221,10 +220,14 @@ def test_a_row_gets_the_same_bits_whichever_threadgroup_holds_it():
     # The arithmetic of a row does not depend on which block or threadgroup holds it, nor on the
     # barrier that keeps a threadgroup's blocks on one tile.
     ops = _call(200, 2248, 21)
-    a = F.flash_attention(*ops, 0, tg_m=3)
-    for kw in (dict(tg_m=6), dict(tg_m=12), dict(tgbar=False)):
-        b = F.flash_attention(*ops, 0, **kw)
-        assert bool(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()), kw
+    kernels = [[dict(tg_m=3), dict(tg_m=6), dict(tg_m=12), dict(tgbar=False)]]
+    if F.form() == "simd":  # M1 to M4 have two: the one that serves (no size asked for, or 6) and the one before it
+        kernels = [[dict(), dict(tg_m=6)], [dict(tg_m=3), dict(tg_m=12), dict(tgbar=False)]]
+    for first, *others in kernels:
+        a = F.flash_attention(*ops, 0, **first)
+        for kw in others:
+            b = F.flash_attention(*ops, 0, **kw)
+            assert bool(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()), kw
 
 
 def test_the_products_come_from_the_installed_library():
@@ -235,8 +238,9 @@ def test_the_products_come_from_the_installed_library():
 
 
 def test_declines_without_the_library_headers(monkeypatch):
-    # Whichever form this Mac runs (X1, 01:03: on an M4 the plain form reads the 8 x 8 header, not the tensor one).
+    # Whichever form this Mac runs: the tensor one, or the plain one before the kernel that brings its own text.
     q, k, v, prof, sink = _call(64, 600, 3)
+    monkeypatch.setenv(F.SIMD_TG_KV_ENV, "0")
     monkeypatch.setattr(F, "library_text", lambda: (None, "missing:steel/gemm/nax.h"))
     monkeypatch.setattr(F, "simd_text", lambda: (None, "missing:steel/attn/mma.h"))
     assert F.decline(q, k, v, prof, sink, 0) in ("library_headers", "no_tensor_units")

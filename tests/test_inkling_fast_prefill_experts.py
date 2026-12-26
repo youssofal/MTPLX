@@ -82,12 +82,14 @@ def test_experts_forward_takes_the_prompt_route_and_keeps_stock_bits(monkeypatch
     block = synthetic_block("nvfp4", seed=9)
     hidden = hidden_rows(512, seed=21)
     state = EF._state(block)
-    before = sum(v for k, v in state.counts.items() if ".prompt_fused." in k)
+    # Macs without tensor units (M1 to M4) take the product written for them.
+    route = ".prompt_fast." if EF._without_tensor_units() else ".prompt_fused."
+    before = sum(v for k, v in state.counts.items() if route in k)
     got = block(hidden)
     want = block.stock(hidden)
     mx.eval(got, want)
     assert same(got, want)
-    assert sum(v for k, v in state.counts.items() if ".prompt_fused." in k) == before + 1
+    assert sum(v for k, v in state.counts.items() if route in k) == before + 1
     # more than PROMPT_ROWS rows keep the stock body, counted
     assert EF.prompt_unserved(block, mx.zeros((EF.PROMPT_ROWS + 1, 2304), mx.bfloat16)) == "prompt_rows"
 
