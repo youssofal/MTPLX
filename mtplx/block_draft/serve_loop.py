@@ -2914,14 +2914,14 @@ _DEFERRED_ZERO_CACHE_ATTR = "_mtplx_block_draft_deferred_zeros"
 _DEFERRED_KEEP_CACHE_ATTR = "_mtplx_block_draft_deferred_keeps"
 
 
-def _check_sizes(rt: Any, spec: Any, *, greedy: bool) -> dict[int, float] | None:
+def _check_sizes(rt: Any, spec: Any, *, greedy: bool, always: bool = False) -> dict[int, float] | None:
     """How many rows of a check may count on this Mac once the draft is known, and what a round costs with them.
 
     Above temperature 0 every size has a compiled check of its own. At temperature 0 all checks have the most rows and
     are told how many of them count: a check of another size rounds its sums differently, and a close call would then
     depend on what else was checked. None where the rows are set before the draft: a drafter that reads its own later
     words, a size somebody chose, one size only, and a Mac that holds the n-gram table in memory, where draft and check
-    are one step and nobody reads the draft between them.
+    are one step and nobody reads the draft between them. ``always``: only the sizes that every start proves.
     """
 
     from ..drafter_choice import block_rows, sized_rows
@@ -2932,6 +2932,8 @@ def _check_sizes(rt: Any, spec: Any, *, greedy: bool) -> dict[int, float] | None
     args = getattr(text, "args", None)
     family = _drafter_family(rt)
     sizes = [n for n in sized_rows(family) if n <= int(spec.block_size)]
+    if always and not greedy:
+        sizes = [n for n in sizes if n in block_rows(family)]
     if (
         len(sizes) < 2
         or int(getattr(args, "hc_count", 1) or 1) <= 1
@@ -2957,7 +2959,7 @@ def _check_rows_for(adapter: Any, drafter_rt: Any, *, greedy: bool, steady: bool
 
     if not (adapter.is_widened and adapter._can_compile_verify) or adapter.smode_session is not None:
         return None
-    prices = _check_sizes(adapter.rt, drafter_rt.spec, greedy=greedy)
+    prices = _check_sizes(adapter.rt, drafter_rt.spec, greedy=greedy, always=steady)
     if prices is None:
         return None
     if steady or greedy:
@@ -6789,6 +6791,53 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             row_stable_flag=row_stable_flag,
         )
 
+    def _check_family(
+        self, aux_groups: tuple[tuple[int, ...], ...] | None, *, deferred: bool, read_plan: Any, accept_spec: int | None,
+        exact: bool, row_stable: bool, live: bool,
+    ) -> tuple[Any, ...]:
+        """What makes a compiled check another program beside its rows, the rows before it and the memory it reads."""
+
+        return (
+            self.tap_layers,
+            bool(self.is_nemochonk),
+            self.tap_mode,
+            aux_groups is not None,
+            aux_groups or (),
+            self._rope_delta_arr is not None,
+            bool(deferred),
+            bool(deferred and self._deferred_ple_enabled),
+            int(self.block_size) if deferred else 0,
+            read_plan,
+            accept_spec,
+            bool(exact),
+            bool(row_stable),
+            _smode_tag(self.smode_session),
+            bool(live),
+        )
+
+    def proved_checks(self, sizes: Sequence[int], candidates: int) -> tuple[int, ...]:
+        """Those of ``sizes`` the engine has recorded for a drafted round above temperature 0, in the memory the chat
+        stands on now: behind the rows the last check left open, and behind a check of the same size, which a trial run
+        records last. All of them where nothing is recorded, because the engine is off. ``candidates``: how many words
+        each draft was drawn from."""
+
+        site = self._verify_site
+        if site is None or not self._native_enabled or site.declined() or not _gpu_native_verify_device_ready():
+            return tuple(sizes)
+        self.finalize_pending_verify()
+        self._ensure_verify_capacity(max(sizes))
+        family = self._check_family(
+            self._get_ssd_ple_layer_groups() if self.is_widened and _needs_qwen4_sidecar_aux(self.text_model) else None,
+            deferred=self._deferred_gdn_enabled, read_plan=None, accept_spec=candidates, exact=False, row_stable=False, live=False,
+        )
+        before = int(self._deferred_prev_width) if self._deferred_pending_keep > 0 else 0
+
+        def proved(rows: int) -> bool:
+            memory = self._cache_capacity_signature(width=rows)
+            return all(_site_has_live_program(site, (*family, rows, b, memory)) for b in {before or rows, rows})
+
+        return tuple(rows for rows in sizes if proved(rows))
+
     def _verify_compiled(
         self,
         *,
@@ -6931,22 +6980,14 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 self._deferred_prev_width = 0
 
             cap_sig = self._cache_capacity_signature(width=int(width))
-            family = (
-                self.tap_layers,
-                bool(self.is_nemochonk),
-                self.tap_mode,
-                bool(use_aux),
-                aux_groups,
-                bool(use_rope_delta),
-                bool(use_deferred_gdn),
-                bool(use_deferred_ple),
-                int(self.block_size) if use_deferred_gdn else 0,
-                read_plan,
-                accept_spec,
-                bool(exact_flag),
-                bool(row_stable_flag),
-                smode_tag,
-                live_rows is not None,
+            family = self._check_family(
+                aux_groups if use_aux else None,
+                deferred=use_deferred_gdn,
+                read_plan=read_plan,
+                accept_spec=accept_spec,
+                exact=exact_flag,
+                row_stable=row_stable_flag,
+                live=live_rows is not None,
             )
             kin = (*family, int(width), prev_rows)
             geometry = (*kin, cap_sig)
@@ -10438,6 +10479,9 @@ def generate_block_draft(
                                     )
                         block = [anchor, *active_drafts]
                         if row_rule is not None and copied is None:
+                            if planned is None and learns and not draft_sampler.greedy:
+                                # (A chosen seed keeps to sizes every start proves: what is recorded is a question of time.)
+                                row_rule.only(adapter.proved_checks(row_rule.sizes, int(gpu_cand_ids_mx.shape[1])), len(block))
                             rows = planned or row_rule.choose(*np.asarray(sure_mx).T.tolist(), room=max_tokens - len(tokens))
                             active_drafts = active_drafts[: rows - 1]
                             if draft_sampler.greedy:
@@ -11122,7 +11166,9 @@ def start_walk(
     chosen = resolve_explicit_draft_width(block_size, warn=False)
     if chosen is not None:
         widths: Sequence[int] = (chosen,)
-    elif not smode and (sizes := _check_sizes(rt, drafter_rt.spec, greedy=greedy)) is not None:
+    elif not smode and (sizes := _check_sizes(
+        rt, drafter_rt.spec, greedy=greedy, always=rehearsal.seconds is not None  # before the ready line
+    )) is not None:
         widths = (max(sizes),) if greedy else sorted(sizes, reverse=True)
     else:
         from ..drafter_choice import block_rows

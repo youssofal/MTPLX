@@ -90,11 +90,25 @@ class CheckRows:
         self.sizes = tuple(self.prices)
         # A short draft has to be able to show that a long one would be kept.
         self.drafts = tuple(n for n in self.sizes[-2:] if n - 1 > MANY) if drafts is None else tuple(drafts)
+        self.open = self.sizes  # the ones that may be taken now (``only``)
         self.steady = learned is None
         self.learned = learned if learned is not None else Learned()
         self._words = self._cost = 0.0  # this answer's
         self._kept = 2 * MANY  # drafted words the last rounds kept
         self._round: list[tuple[int, int, int]] = []
+
+    def only(self, proved: Sequence[int], drafted: int) -> None:
+        """Take none but the ``proved`` sizes: those whose check the engine has recorded for this much memory.
+
+        Recording one takes a few slow rounds, and every pair of sizes has a check of its own. Where a chat has grown
+        into memory the idle server has not got to yet, it records one alone, a check of all that is ``drafted``, and
+        stays with it until there are more.
+        """
+
+        if proved:
+            self.open = tuple(proved)
+        elif len(self.open) > 1:
+            self.open = (drafted,)
 
     def draft(self, room: int) -> int:
         """Rows of the next draft, from the rounds that are over.
@@ -103,7 +117,9 @@ class CheckRows:
         rounds kept hardly a word none will follow, so the draft ends where the size below ends.
         """
 
-        return self.draft_for(min(room, self.drafts[-1 if self._kept >= MANY else 0]))
+        drafts = sorted({self.draft_for(n) for n in self.open})
+        want = min(room, drafts[-1 if self._kept >= MANY else 0])
+        return next((n for n in drafts if n >= want), drafts[-1])
 
     def draft_for(self, rows: int) -> int:
         """Rows of the draft that a check of ``rows`` is taken from."""
@@ -117,10 +133,11 @@ class CheckRows:
         ``room``: words the answer may still write.
         """
 
-        most = next((n for n in self.sizes if n >= min(room, len(best) + 1)), self.sizes[-1])
+        sizes = [n for n in self.open if n <= len(best) + 1] or [max(n for n in self.sizes if n <= len(best) + 1)]
+        most = next((n for n in sizes if n >= min(room, len(best) + 1)), sizes[-1])
         with self.learned.lock:
             learned, price, pace = self.learned, self._price(), self._pace()
-            rows, reach = self.sizes[0], 1.0
+            rows, reach = sizes[0], 1.0
             self._round = []
             while True:
                 # The words of this size are checked. From here on they may be looked at, for the ones behind them.
@@ -136,11 +153,11 @@ class CheckRows:
                 words, worth = 0.0, -1.0
                 for n in range(rows + 1, most + 1):
                     words, chance = words + chance, chance * then
-                    if n in price:
+                    if n in sizes:
                         worth = max(worth, words - pace * (price[n] - price[rows]))
                 if worth < 0.0:
                     return rows
-                rows = next(n for n in self.sizes if n > rows)
+                rows = next(n for n in sizes if n > rows)
 
     def observe(self, rows: int, stood: int, *, words: int, ms: float | None = None) -> None:
         """A round is over: ``stood`` of the ``rows - 1`` words it checked stood, ``words`` were written.

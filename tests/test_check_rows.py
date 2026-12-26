@@ -172,6 +172,34 @@ def test_the_size_of_a_draft_hears_of_finished_rounds_only():
         assert chooser.draft(99) == 8
 
 
+def test_only_recorded_sizes_are_taken():
+    chooser = CheckRows(LARGE, Learned())
+    sure, unsure = [0.99] * 7, [0.12] * 7
+    chooser.only((4, 8), 8)
+    assert chooser.choose(sure, sure, room=99) == 8 and chooser.choose(unsure, unsure, room=99) == 4
+    assert chooser.choose(unsure, unsure, room=1) == 4  # also where two rows would hold what is left
+    chooser.only((2, 4, 8), 8)
+    assert chooser.choose(unsure, unsure, room=99) == 2
+
+
+def test_on_new_memory_an_answer_records_one_size_and_stays_with_it():
+    chooser = CheckRows(LARGE, Learned())
+    sure, unsure, taken = [0.99] * 7, [0.12] * 7, []
+    for row in (sure, unsure, unsure, sure):  # nothing recorded yet
+        rows = chooser.draft(99)
+        chooser.only((), rows)
+        taken.append(chooser.choose(row[: rows - 1], row[: rows - 1], room=99))
+        chooser.observe(taken[-1], 0, words=1)
+    assert taken == [8] * 4 and chooser.draft(1) == 8
+    chooser.only((8,), 8)  # its own check is recorded by now, the others are not
+    assert chooser.choose(unsure, unsure, room=99) == 8
+    chooser.only((2, 4, 8), 8)  # the idle server has been here
+    assert chooser.choose(unsure, unsure, room=99) == 2 and chooser.draft(99) == 4
+    # Hard text drafts three words, so that is what a chat records that grows further.
+    chooser.only((), 4)
+    assert chooser.choose(unsure[:3], unsure[:3], room=99) == 4 and chooser.draft(99) == 4
+
+
 def test_a_drafter_that_is_too_sure_is_found_out():
     chooser = CheckRows(LARGE, Learned())
     sure = [0.95] * 7
@@ -253,14 +281,14 @@ def sizes(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(generation, "_drafter_family", lambda rt: "qwen4_moe")
 
-    def ask(*, greedy=False, m5=True, on_ssd=True, causal=True, streams=4):
+    def ask(*, greedy=False, m5=True, on_ssd=True, causal=True, streams=4, always=False):
         monkeypatch.setattr(nax_detect, "nax_available", lambda: m5)
         monkeypatch.setattr(serve_loop, "_needs_qwen4_sidecar_aux", lambda text: on_ssd)
         args = SimpleNamespace(hc_count=streams, num_experts=256, num_experts_per_tok=8)
         rt = SimpleNamespace(model=SimpleNamespace(args=args))
         monkeypatch.setattr(serve_loop, "_text_model_of", lambda rt: rt.model)
         spec = SimpleNamespace(block_size=8, layers=[SimpleNamespace(causal=causal)])
-        return serve_loop._check_sizes(rt, spec, greedy=greedy)
+        return serve_loop._check_sizes(rt, spec, greedy=greedy, always=always)
 
     return ask
 
@@ -287,9 +315,17 @@ def test_where_the_rows_are_set_before_the_draft(sizes, monkeypatch):
     assert sizes() is None  # somebody chose a size
 
 
-@pytest.mark.parametrize("greedy", [False, True])
-def test_a_trial_run_walks_the_sizes_its_answers_take(sizes, monkeypatch, greedy):
-    """It ends: a size no answer of its sampler takes would be waited for without end."""
+def test_a_chosen_seed_keeps_to_the_sizes_every_start_proves(sizes):
+    from mtplx.drafter_choice import block_rows
+
+    assert tuple(sizes(always=True)) == block_rows("qwen4_moe", tensor_units=True) == (4, 8)
+    assert sizes(always=True, greedy=True) == sizes(greedy=True)  # one check there, whatever counts
+
+
+@pytest.mark.parametrize("greedy, seconds", [(False, None), (True, None), (False, 8.0)], ids=["idle", "greedy", "start"])
+def test_a_trial_run_walks_the_sizes_its_answers_take(sizes, monkeypatch, greedy, seconds):
+    """It ends: a size no answer of its sampler takes would be waited for without end. Before the ready line it has
+    seconds, and proves the sizes an answer begins with."""
 
     from types import SimpleNamespace
 
@@ -298,10 +334,10 @@ def test_a_trial_run_walks_the_sizes_its_answers_take(sizes, monkeypatch, greedy
     from mtplx.rehearsal import rehearsing
 
     monkeypatch.setattr(gdn_commit, "prove_any", lambda model: None)  # this model has no layers to prove a kernel on
-    taken = tuple(sizes(greedy=greedy))
+    taken = tuple(sizes(greedy=greedy, always=seconds is not None))
     drafter = SimpleNamespace(spec=SimpleNamespace(block_size=8, layers=[SimpleNamespace(causal=True)]))
     rt = SimpleNamespace(model=SimpleNamespace(args=SimpleNamespace(hc_count=4, num_experts=256, num_experts_per_tok=8)))
-    with rehearsing() as rehearsal:
+    with rehearsing(seconds=seconds) as rehearsal:
         walk = serve_loop.start_walk(rt, drafter, rehearsal, greedy=greedy)
     walked = []
     while (rows := walk.next()) is not None:

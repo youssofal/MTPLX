@@ -22,6 +22,7 @@ from mtplx.block_draft import FastBlockDrafterRuntime, TargetHead, generate_bloc
 from mtplx.block_draft.chain import Sampler
 from mtplx.block_draft.check_rows import CheckRows
 from mtplx.engine import runtime as engine
+from mtplx.rehearsal import rehearsing
 
 gpu = pytest.mark.skipif(
     not engine.available() or mx.default_device() != mx.gpu, reason="needs the native engine and a GPU"
@@ -41,7 +42,7 @@ def chat(tmp_path, monkeypatch):
     monkeypatch.setattr(tiny, "VOCAB", 8)
     monkeypatch.setattr(tiny, "MASK", 7)
     prices = {True: {n: 1 + 0.03 * n for n in range(2, ROWS + 1)}, False: {2: 0.86, 4: 1.0, 8: 1.29}}
-    monkeypatch.setattr(serve_loop, "_check_sizes", lambda rt, spec, *, greedy: prices[greedy])
+    monkeypatch.setattr(serve_loop, "_check_sizes", lambda rt, spec, *, greedy, always=False: prices[greedy])
     rt = tiny._build_widened_qwen4_runtime(tmp_path, seed=139, hc_count=4)
     drafter = tiny._make_drafter(
         "pairwise", seed=149, hidden_size=64, intermediate_size=128, num_heads=4, num_kv_heads=2, head_dim=16,
@@ -178,3 +179,30 @@ def test_a_rule_that_looks_at_the_word_is_caught(chat, monkeypatch):
 
     monkeypatch.setattr(CheckRows, "choose", lambda self, best, own, *, room: 4 if own[1] == best[1] else 2)
     assert _far_off(chat, Sampler(temperature=1.5, top_p=1.0, top_k=4), monkeypatch) > 6.0
+
+
+@gpu
+def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypatch):
+    """Every size after every other is a check of its own, and recording one takes a few slow rounds. An answer on memory
+    no trial run has been in records one of them and stays with it. Behind the trial run it has all sizes, and no round
+    leaves the engine."""
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    monkeypatch.setenv(serve_loop._FUSED_ROUND_ENV, "0")  # draft and check apart, as with the n-gram table on the SSD
+    monkeypatch.setattr(serve_loop, "_check_sizes", lambda rt, spec, *, greedy, always=False: {2: 0.86, 4: 1.0, 8: 1.29})
+    rt = tiny._build_packed_qwen4_runtime(tmp_path)
+    drafter = tiny._make_drafter(
+        "pairwise", seed=509, dtype=mx.bfloat16, hidden_size=128, intermediate_size=256, num_heads=4, num_kv_heads=2,
+        head_dim=32, num_target_layers=4, tap_layers=[0, 2], block_size=ROWS, window=12, is_causal=True, candidates=4,
+    )
+    chat, warm = SimpleNamespace(rt=rt, drafter=FastBlockDrafterRuntime(drafter, TargetHead(rt.model))), Sampler(0.7, 1.0, 4)
+    outside = lambda out: out.rounds - out.native_verify_rounds
+    first = _answer(chat, warm, 150, seed_explicit=False)
+    assert len(first.extra["verify_width_counts"]) == 1 and outside(first) <= 8, (first.extra["verify_width_counts"], outside(first))
+    with rehearsing() as trial:
+        walk = trial.start((8, 4, 2))
+        _answer(chat, warm, 1500, walk=walk)
+    assert walk.proved, (walk.left, walk.unproved)
+    again = _answer(chat, warm, 150, seed_explicit=False)
+    assert len(again.extra["verify_width_counts"]) > 1 and outside(again) == 0, (again.extra["verify_width_counts"], outside(again))
