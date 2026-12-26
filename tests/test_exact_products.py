@@ -33,6 +33,8 @@ def served(monkeypatch):
         monkeypatch.setattr(kernel, "product", lambda x, w, s, b, one_row=None, name=name: seen.append(
             (name, x.shape[0], one_row)) or mx.zeros((x.shape[0], w.shape[0]), dtype=DTYPE))
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setattr(nax_detect, "dual_die_gpu", lambda: False)  # one die, wherever the tests run
+    monkeypatch.setattr(packed_products, "_every", packed_products._every.__wrapped__)  # and no later test finds the answer
     return seen
 
 
@@ -53,6 +55,15 @@ def test_on_two_dies_the_library_changes_its_product_one_row_sooner(served, monk
     assert _ask(1, 11, n=8192).shape == (1, 11, 8192) and _ask(4, 3).shape == (4, 3, 4096)
     assert _ask(4, 3, n=8192) is None and _ask(4, 3, n=8192, one_row=True).shape == (4, 3, 8192)
     assert _ask(4, 3, n=12352).shape == (4, 3, 12352) and packed_products._rounded(12, 12352)
+
+
+def test_on_two_dies_four_rows_of_one_chat_stay_with_the_library(served, monkeypatch) -> None:
+    monkeypatch.setattr(nax_detect, "dual_die_gpu", lambda: True)
+    assert _ask(1, 4, n=12352) is None and _ask(1, 4, n=9856) is None and served == []
+    assert _ask(1, 5, n=9856).shape == (1, 5, 9856) and _ask(1, 8, n=12352).shape == (1, 8, 12352)
+    assert _ask(2, 2, n=12352, one_row=True).shape == (2, 2, 12352)  # several chats: not timed there, so as on one die
+    monkeypatch.setattr(nax_detect, "dual_die_gpu", lambda: False)
+    assert _ask(1, 4, n=12352).shape == (1, 4, 12352)
 
 
 def test_a_shared_round_reads_the_weights_once_where_there_are_no_matrix_units(served, monkeypatch) -> None:
