@@ -142,8 +142,9 @@ class _Rehearsed:
     def answers_of(self, site: ReplaySite, report: Mapping[str, Any]) -> dict[str, Any]:
         """The part of a site's rounds that answers ran. A rehearsal has the model's thread to itself."""
 
-        if self.answers is not None:
-            return self.answers.get(site) or _rounds_since(report, report)
+        answers = self.answers  # read once: /health asks from another thread
+        if answers is not None:
+            return answers.get(site) or _rounds_since(report, report)
         return _rounds_since(report, self.rounds.get(site) or {})
 
 
