@@ -44952,7 +44952,7 @@ class _Qwen4BatchedExecutionDriver:
                     position=start + row,
                     cache=cache,
                     hidden=mx.contiguous(widened[:, row - 1 : row, :]) if widened is not None else None,
-                    bank=slot_state.extra["session_bank"],
+                    bank=slot_state.extra.get("session_bank"),  # Gone when its agent hung up inside this read.
                     extra_leaves=leaves,
                     snapshot=snapshot,
                 )

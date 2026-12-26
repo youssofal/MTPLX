@@ -594,19 +594,22 @@ def test_an_agent_cancelled_after_its_restore_never_comes_back(machine, alone):
     assert other.emitted_tokens == alone(prompt(3, 1100))
 
 
-def test_an_agent_cancelled_inside_a_shared_forward_changes_nothing_for_the_others(machine, alone):
-    m = machine()
+@pytest.mark.parametrize("budget", [0, None])
+def test_an_agent_cancelled_inside_a_shared_forward_changes_nothing_for_the_others(machine, alone, budget):
+    """With a budget, as on a server, the read records a checkpoint for each of them on its way."""
+    m = machine(width=1024)
+    m.bank.checkpoint_budget_bytes = budget
     m.writer()
-    gone, other = m.ask("gone", prompt(5, 200)), m.ask("other", prompt(6, 250))
+    gone, other = m.ask("gone", prompt(5, 300), leaves=290), m.ask("other", prompt(6, 310), leaves=300)
     m.run(lambda: m.sched._reads_in_flight)
-    assert m.forwards[-1] == 450
+    assert m.forwards[-1] == 610
     m.sched.cancel("gone")
     m.sched.step()
     assert gone.slot_id not in m.held() - {s.slot_id for s in m.sched._reads_in_flight[0].slots}
     m.finish(other)
     assert not m.held() - {m.sched.get_slot("writer").slot_id}
     assert gone.emitted_tokens == []
-    assert other.emitted_tokens == alone(prompt(6, 250))
+    assert other.error is None and other.emitted_tokens == alone(prompt(6, 310))
 
 
 @pytest.mark.parametrize("inside_a_layer", [False, True])
