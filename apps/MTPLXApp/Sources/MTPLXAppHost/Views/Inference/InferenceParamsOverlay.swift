@@ -983,7 +983,7 @@ struct InferenceParamsOverlay: View, Equatable {
     }
     private var compatibleConfigurationGenerationMode: String? {
         let family = selectedModelFamily
-        let mode = normalizedGenerationMode(snapshot.configuration.generationMode)
+        let mode = Self.normalizedGenerationMode(snapshot.configuration.generationMode)
         if let storedFamily = snapshot.configuration.liveSettingsModelFamily,
            !storedFamily.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
@@ -1008,8 +1008,11 @@ struct InferenceParamsOverlay: View, Equatable {
             modelFamily: configuredModelFamily
         )
     }
-    private var defaultGenerationModeForSelectedControl: String {
-        depthControlSupportsMtpOff ? "ar" : "mtp"
+    /// The mode the panel opens on: the running engine's, then the saved
+    /// one. A fresh install names neither and its next start drafts, so only
+    /// a named "ar" opens the depth control on "MTP off".
+    static func seededGenerationMode(live: String?, saved: String?) -> String {
+        normalizedGenerationMode(live ?? saved)
     }
     private var selectedLaunchTarget: LaunchTarget {
         LaunchTarget(rawValue: snapshot.configuration.lastLaunchTarget) ?? .chat
@@ -2006,12 +2009,10 @@ struct InferenceParamsOverlay: View, Equatable {
         presencePenalty = clampPresencePenalty(settings?.presencePenalty ?? 0)
         let liveDepth = compatibleStartupControls == nil ? nil : snapshot.healthDepth
         let tunedDraftValue = compatibleConfigurationTunedDraftValue
-        let generationMode = normalizedGenerationMode(
-            settings?.generationMode
-                ?? (compatibleStartupControls == nil ? nil : snapshot.healthGenerationMode)
-                ?? compatibleConfigurationGenerationMode
-                ?? (tunedDraftValue == nil ? nil : "mtp")
-                ?? defaultGenerationModeForSelectedControl
+        let generationMode = Self.seededGenerationMode(
+            live: settings?.generationMode
+                ?? (compatibleStartupControls == nil ? nil : snapshot.healthGenerationMode),
+            saved: compatibleConfigurationGenerationMode
         )
         if depthControlSupportsMtpOff && generationMode == "ar" {
             depth = 0
@@ -2159,7 +2160,7 @@ struct InferenceParamsOverlay: View, Equatable {
         }
     }
 
-    private func normalizedGenerationMode(_ raw: String?) -> String {
+    private static func normalizedGenerationMode(_ raw: String?) -> String {
         switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "ar": return "ar"
         default: return "mtp"

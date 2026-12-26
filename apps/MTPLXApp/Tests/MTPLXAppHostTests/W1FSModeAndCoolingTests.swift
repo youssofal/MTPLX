@@ -384,6 +384,14 @@ final class W1FSModeAndCoolingTests: XCTestCase {
         XCTAssertNil(InferenceParamsOverlay.seededReasoningEffort(live: nil, saved: nil, familyDefault: nil))
     }
 
+    /// Before the first start nothing names a mode, and that start drafts:
+    /// the panel said "MTP off" to every new user until a setting was saved.
+    func testAFreshInstallDoesNotOpenOnMTPOff() {
+        XCTAssertEqual(InferenceParamsOverlay.seededGenerationMode(live: nil, saved: nil), "mtp")
+        XCTAssertEqual(InferenceParamsOverlay.seededGenerationMode(live: nil, saved: "ar"), "ar")
+        XCTAssertEqual(InferenceParamsOverlay.seededGenerationMode(live: "mtp", saved: "ar"), "mtp")
+    }
+
     /// What one control sends is that control's field and nothing else.
     func testAnAdaptiveDepthCommitCarriesNoReasoningEffort() throws {
         let patch = MTPLXBackendStore.liveSettingsUpdatePatch(from: MutableSettings(adaptivePolicy: "none"))
