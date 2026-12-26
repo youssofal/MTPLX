@@ -291,7 +291,7 @@ def test_no_prompt_ends_in_a_narrow_piece(_virtual_time, tokens, pieces, beside)
 
 
 @pytest.mark.parametrize("beside", [True, False])
-@pytest.mark.parametrize("tokens", [2_750, 3_250, 5_500, 6_500])
+@pytest.mark.parametrize("tokens", [2_100, 2_750, 3_250, 5_400, 5_500, 6_500])
 def test_nobody_reads_between_the_end_of_a_prompt_and_its_first_round(_virtual_time, tokens, beside):
     """In that round its agent joins the others: 300 to 600 ms, and another prompt had read for 135 ms just before."""
     gpu = Gpu(_virtual_time, tokens_per_s=2430.0)

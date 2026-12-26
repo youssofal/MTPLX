@@ -4307,8 +4307,9 @@ class V3ContinuousScheduler:
         """A stretch of reading is over: the writers are owed a round if it filled the pause.
 
         A paused chunk did, because its next layer no longer fitted. A finished one did when it used
-        half of it, and the end of a prompt when it used a quarter: its agent joins the writers, and no
-        round takes longer. Otherwise the next chunk starts in the same pause.
+        half of it, and the end of a prompt when it used a quarter or had been paused on its way: its
+        agent joins the writers, and no round takes longer. Otherwise the next chunk starts in the same
+        pause.
         """
         if not self._has_any_active_decoder_locked():
             if ended and dt >= 0.25 * _AGENTS_GAP_S:
@@ -4770,12 +4771,13 @@ class V3ContinuousScheduler:
         ended = self.clock()
         dt = max(0.0, ended - started)
         if not all(res.ssd_prefetch_yield or res.cow_handoff_deferred for res in results.values()):
+            done = any(res.done_prefill and res.tokens_consumed for res in results.values())
             with self._lock:
                 self._note_read_run_locked(
                     [s for s in read.slots if int(s.slot_id) in results],
                     dt,
-                    paused=any(res.paused for res in results.values()),
-                    ended=any(res.done_prefill and res.tokens_consumed for res in results.values()),
+                    paused=any(res.paused for res in results.values()) or (done and read.paused),
+                    ended=done,
                 )
         self._settle_read(read, results, started, ended)
         return True
