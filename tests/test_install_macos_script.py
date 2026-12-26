@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -73,6 +74,26 @@ def test_source_only_hook_defines_functions_without_installing(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "install_global_launcher is a function" in result.stdout
+    assert not (tmp_path / ".mtplx").exists()
+
+
+def test_a_python_without_an_mlx_build_is_refused_before_anything_is_installed(tmp_path):
+    python = tmp_path / "python3"
+    python.write_text(
+        f"#!/bin/sh\nexec '{sys.executable}' -c 'import sys; sys.version_info = (3, 15, 3); "
+        'sys.version = "3.15.3 (main)"; exec(sys.stdin.read())\'\n'
+    )
+    python.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        text=True,
+        capture_output=True,
+        env={**os.environ, "HOME": str(tmp_path), "MTPLX_PYTHON": str(python)},
+    )
+
+    assert result.returncode == 2
+    assert "needs Python 3.11 to 3.14, found 3.15.3" in result.stderr
     assert not (tmp_path / ".mtplx").exists()
 
 

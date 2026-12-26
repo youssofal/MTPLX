@@ -77,21 +77,23 @@ launcher="$user_bin/mtplx"
 python_bin="${MTPLX_PYTHON:-}"
 
 if [ -z "$python_bin" ]; then
+  # Any version MLX has a build for comes before a plain `python3`:
+  # Homebrew's is 3.15 by now.
   candidates=(
     /opt/homebrew/bin/python3.14
     /opt/homebrew/bin/python3.13
     /opt/homebrew/bin/python3.12
     /opt/homebrew/bin/python3.11
-    /opt/homebrew/bin/python3
     /usr/local/bin/python3.14
     /usr/local/bin/python3.13
     /usr/local/bin/python3.12
     /usr/local/bin/python3.11
-    /usr/local/bin/python3
     python3.14
     python3.13
     python3.12
     python3.11
+    /opt/homebrew/bin/python3
+    /usr/local/bin/python3
     python3
   )
   for candidate in "${candidates[@]}"; do
@@ -106,18 +108,20 @@ if [ -z "$python_bin" ]; then
 fi
 
 if [ -z "$python_bin" ]; then
-  echo "error: could not find Python 3.11+." >&2
+  echo "error: could not find Python 3.11 to 3.14." >&2
   echo "Checked Homebrew paths (/opt/homebrew/bin, /usr/local/bin) and PATH." >&2
-  echo "Install Python 3.11+ first, then rerun this installer." >&2
+  echo "Install one first (brew install python@3.14), then rerun this installer." >&2
   exit 2
 fi
 
 "$python_bin" - <<'PY'
 import sys
 
-if sys.version_info < (3, 11):
+if not (3, 11) <= sys.version_info[:2] <= (3, 14):
     print(
-        f"error: MTPLX needs Python 3.11+, found {sys.version.split()[0]}",
+        f"error: MTPLX needs Python 3.11 to 3.14, found {sys.version.split()[0]}.\n"
+        "Install one first (brew install python@3.14), then rerun this installer.\n"
+        "The Mac app and brew install youssofal/mtplx/mtplx bring their own.",
         file=sys.stderr,
     )
     raise SystemExit(2)
