@@ -41299,7 +41299,6 @@ class _Qwen4BatchedExecutionDriver:
         removed = self._cancel_ssd_prefetch(sid)
         self._release_donor_hold_for_slot(sid)
         with self._lock:
-            self._drop_first_pools(sid)
             if self._slot_single_caches.pop(sid, None) is not None:
                 removed = True
             if self._slot_single_mtp_caches.pop(sid, None) is not None:
@@ -41315,6 +41314,7 @@ class _Qwen4BatchedExecutionDriver:
             if sid in self._live_slots:
                 self._live_slots.pop(sid, None)
                 removed = True
+            self._drop_first_pools(sid)  # also what the end of its group kept for it just now
             if not self._live_slots and not self._active_slot_ids:
                 self.mtp_planner.release_cohort(self._cohort_epoch)
         return removed

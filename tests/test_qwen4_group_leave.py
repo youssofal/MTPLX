@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import weakref
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -274,6 +275,20 @@ def test_a_shorter_prompt_may_start_the_group_while_its_pages_are_made(driver, f
     driver._sync_active_cohort((2,))
     assert driver._ready_pools == (None, ())
     assert not list(making) and driver._ready_pools == (None, ()) and driver._resting_pools == ()
+
+
+def test_the_last_agent_of_a_group_leaves_no_pages_behind_when_it_is_cancelled(driver, free) -> None:
+    """With one word it still counted as a prompt that is being read, and the pool of its group stayed for it."""
+
+    for sid in (1, 2):
+        driver.arrive(sid, 9_000)
+        driver._live_slots[sid].tokens_generated = 1
+    driver._sync_active_cohort((1, 2))
+    pools = [weakref.ref(pool) for pool in (driver._active_cache[0], driver._active_cache[2])]
+    for sid in (1, 2):
+        driver.release_slot(sid)
+    gc.collect()
+    assert driver._ready_pools == (None, ()) and not any(pool() for pool in pools)
 
 
 def test_no_pages_are_made_early_when_somebody_is_about_to_start_the_group(driver, free, cost) -> None:
