@@ -450,6 +450,46 @@ def test_a_chat_whose_rounds_are_short_keeps_its_pace_beside_its_own_agents(_vir
     _assert_smooth(_gaps(gpu.round_ends["chat"], arrived, slot.first_token_s))
 
 
+def _chats_that_write(sched, how_many: int) -> list:
+    chats = [_submit(sched, f"writer{i}", 64, chat=f"writer{i}") for i in range(how_many)]
+    while min(chat.tokens_generated for chat in chats) < 20:
+        assert sched.step()
+    return chats
+
+
+def test_when_more_chats_wait_than_write_they_get_most_of_the_gpu(_virtual_time):
+    """24 Pi agents on a hot M5 Max, 26 December: five wrote at full pace, and 17 prompts of 5,000 tokens had no first
+    word after 80 seconds, because reading got a third of the GPU."""
+    hot = {"tokens_per_s": 2400.0}
+    undisturbed = _alone_s(5_000, **hot)
+    layer_slices.time.perf_counter = _virtual_time
+    gpu = Gpu(_virtual_time, **hot)
+    gpu.round_s = lambda _writers: 0.060
+    sched = _scheduler(_virtual_time, gpu)
+    writers = _chats_that_write(sched, 4)
+    wrote, arrived = sum(chat.tokens_generated for chat in writers), _virtual_time()
+    waiting = [_submit(sched, f"new{i}", 5_000, chat=f"new{i}") for i in range(10)]
+    while sum(slot.first_token_s is None for slot in waiting) > 7:  # after these three as many write as wait
+        assert sched.step()
+    took = _virtual_time() - arrived
+    assert took <= 3 * 1.8 * undisturbed  # it was 3 * 2.8
+    gaps = _gaps(gpu.round_ends["writer0"], arrived, _virtual_time())
+    assert gaps[int(0.95 * (len(gaps) - 1))] <= 0.190 and gaps[-1] < 0.250
+    assert sum(chat.tokens_generated for chat in writers) - wrote >= 4 * 10 * took  # everybody goes on
+
+
+@pytest.mark.parametrize("writers", [1, 4])
+def test_a_few_newcomers_do_not_slow_the_chats_that_write(_virtual_time, writers):
+    gpu = Gpu(_virtual_time)
+    gpu.round_s = lambda _writers: 0.030
+    sched = _scheduler(_virtual_time, gpu)
+    _chats_that_write(sched, writers)
+    arrived, new = _virtual_time(), [_submit(sched, f"new{i}", 5_000, chat=f"new{i}") for i in range(writers)]
+    while any(slot.first_token_s is None for slot in new):
+        assert sched.step()
+    _assert_smooth(_gaps(gpu.round_ends["writer0"], arrived, new[0].first_token_s))
+
+
 def test_an_agent_that_writes_alone_leaves_a_prompt_most_of_the_gpu(_virtual_time):
     def longest_read(agent):
         gpu = Gpu(_virtual_time)

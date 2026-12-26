@@ -4137,8 +4137,13 @@ class V3ContinuousScheduler:
         if any(len(self._recent_rounds_s if who == "group" else self._recent_solo_rounds_s) < 3 for who in writers):
             share = min(gap, share)  # The first rounds record their steps, and there is no median yet.
         pause = max(gap - round_s, share)
+        now = self.clock()
+        waiting = len(self._prefill)
+        writing = sum(self._is_decode_slot_runnable_locked(s, now) for s in self._decode_ready) + ("solo" in writers)
         if chats and chats <= {s.agent for s in self._prefill}:
             pause = max(pause, min(_AGENTS_GAP_S - round_s, _READ_FOR_OWN_AGENTS * round_s))
+        elif waiting > writing > 0:  # More wait than write, and each of them has the same claim to the GPU.
+            pause = max(pause, min(_AGENTS_GAP_S - round_s, round_s * waiting / writing))
         return pause, round_s
 
     def _chats_that_write_locked(self) -> set[str]:
