@@ -111,7 +111,7 @@ How MTPLX compares with other Apple Silicon local inference engines, with a vers
 
 ## Qwen 4 35B-A3B on a Mac
 
-Qwen 4 35B-A3B is MTPLX 3.0's flagship coding and vision model for Macs with 36 GB or more. On 36 GB it has room for 65,536 tokens. With 32 GB Bare Speed starts, but has room for only about 4,000 tokens, too few for a coding agent; take [Inkling 2 Mini](#inkling-2-mini-on-a-mac) there. Every official pack keeps the full-precision 333-tensor vision tower intact, uses Hadamard-rotated 4-bit weights, GPTQ and 8-bit sensitive layers depending on tier, and streams its 12.8 GB n-gram table from SSD by default so only the active model weights stay resident in RAM. Lossless DFlash2 block drafting runs by default across M1 through M5 Macs (36 GB and up).
+Qwen 4 35B-A3B is MTPLX 3.0's flagship coding and vision model for Macs with 36 GB or more. On 36 GB it has room for 65,536 tokens. With 32 GB Bare Speed starts, but has room for only about 4,000 tokens, too few for a coding agent; take [Inkling 2 Mini](#inkling-2-mini-on-a-mac) there. Every official pack keeps the full-precision 333-tensor vision tower intact, uses Hadamard-rotated 4-bit weights, GPTQ and 8-bit sensitive layers depending on tier, and streams its 12.8 GB n-gram table from SSD by default so only the active model weights stay resident in RAM. Lossless DFlash2 block drafting runs by default across M1 through M5 Macs from 48 GB up; on 36 GB the model drafts with its own heads, which leaves more room for the chat.
 
 | Pack (`Youssofal/...`) | 12K KL vs BF16 (Lossless / S-Mode) | Top-1 Match (12K) | Resident / Download | Fits |
 |---|---:|---:|---:|---|
@@ -250,7 +250,7 @@ The catalog lists MTPLX packs under [Youssofal](https://huggingface.co/Youssofal
 | `Qwen3.5-4B-MTPLX-Optimized-Speed-V2` | M3 and later, peaks at 5.46 GiB | [Optimized Speed V2](https://huggingface.co/Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2) with full BF16 vision. 4.52 GB download. | Sustained, depth 3 |
 | `Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16` | M1 and M2, 12 GB recommended, estimated usage peaks at 5.46 GiB | [Optimized Speed V2 FP16](https://huggingface.co/Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16) with full FP16 vision. 4.52 GB download. | Turbo, depth 3 |
 | `Qwen3.5-4B-MTPLX-Optimized-Speed` | 8 GB and up, peaks at 2.9 GiB | Original 4-bit pack for smaller memory budgets. | Sustained, depth 3 |
-| `Qwen3.5-4B-MTPLX-Optimized-Quality` | 8 GB and up, peaks at 4.8 GiB | 8-bit. The highest-fidelity 4B. | Sustained, depth 3 |
+| `Qwen3.5-4B-MTPLX-Optimized-Quality` | 16 GB and up, peaks at 4.8 GiB | 8-bit. The highest-fidelity 4B. | Sustained, depth 3 |
 | `Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed` | 16 GB and up (8K window on 16 GB), peaks at 11.80 GiB | Prism ML's ternary 27B with vision and MTP, in half the memory of the 4-bit 27B. | MTP, depth 1, reasoning medium |
 | `MiMo-V2.6-Qwen-9B-MTPLX-Optimized-Speed` | 16 GB and up, peaks at 10.0 GiB | 6-bit. Xiaomi's agentic coding distill of Qwen 3.5 9B, with the Qwen 3.5 9B MTP head. | Sustained, depth 2 |
 | `Qwen3.5-9B-MTPLX-Optimized-Speed` | 16 GB and up, peaks at 10.0 GiB | 6-bit. The strong small-Mac speed pick. | Turbo. Tuning this one on a 16 GB M4 Mac mini lands on depth 1 |
