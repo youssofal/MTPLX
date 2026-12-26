@@ -242,6 +242,37 @@ def _never_a_tool_call(state: Any) -> dict[str, Any]:
     return {} if srv._controls_need_plain_decoding(state, controls) else controls
 
 
+#: Samplers other servers know and this one does not have, each with the value that switches it off.
+_FOREIGN_SAMPLERS = {
+    "typical_p": 1, "tfs": 1, "tfs_z": 1, "top_a": 0, "mirostat": 0, "mirostat_mode": 0, "dry_multiplier": 0,
+    "xtc_probability": 0, "dynatemp_range": 0, "smoothing_factor": 0, "epsilon_cutoff": 0, "eta_cutoff": 0,
+}
+
+
+def _refuse_more_answers(request: Any) -> None:
+    """One request, one answer: ``n`` or ``best_of`` above 1 is a 400, not one answer passed off as several."""
+    from fastapi import HTTPException
+
+    for name in ("n", "best_of"):
+        value = getattr(request, name, None)
+        if value is not None and value != 1:
+            raise HTTPException(
+                status_code=400, detail=f"{name} must be 1: a request gets one answer. Ask again for another one."
+            )
+
+
+def _note_foreign_samplers(request: Any, observability: dict[str, Any]) -> None:
+    """Name the samplers a client asks for that nothing here has. Some clients send them all, so nobody is refused."""
+    asked = [
+        name for name, off in _FOREIGN_SAMPLERS.items()
+        if (value := getattr(request, name, None)) is not None and value != off
+    ]
+    if asked:
+        observability["client_sampler_fields_ignored"] = [
+            *(observability.get("client_sampler_fields_ignored") or ()), *asked
+        ]
+
+
 def _resolve_client_controls(
     request: Any,
     *,
@@ -259,11 +290,14 @@ def _resolve_client_controls(
     """
     from fastapi import HTTPException
 
+    _note_foreign_samplers(request, observability)
     sent = {
         name: getattr(request, name, None)
         for name in ("logit_bias", "min_p", "repetition_penalty")
         if getattr(request, name, None) is not None
     }
+    if "repetition_penalty" not in sent and getattr(request, "repeat_penalty", None) is not None:
+        sent["repetition_penalty"] = request.repeat_penalty  # its name in Ollama and llama.cpp
     if not sent:
         return {}
     if not client_controls_allowed:
@@ -311,6 +345,9 @@ def _resolve_sampler(
     sampler_temperature = request.temperature if client_controls_allowed else None
     sampler_top_p = request.top_p if client_controls_allowed else None
     sampler_top_k = request.top_k if client_controls_allowed else None
+    if sampler_top_p is not None and sampler_top_p <= 0.0:
+        # The less top-p keeps, the closer it comes to the likeliest word alone. The samplers read 0 as "off".
+        sampler_top_p, sampler_top_k = 1.0, 1
     # Penalties follow the same control-ownership policy as the other
     # sampler fields; None falls through to the server default inside
     # _generation_params (request value > server default > 0.0).
@@ -479,6 +516,7 @@ def _resolve_completions_policy(
         client_controls_allowed=client_controls_allowed,
         observability=observability,
     )
+    _refuse_more_answers(request)
     (
         sampler_temperature,
         sampler_top_p,
@@ -1039,6 +1077,7 @@ def resolve_request_policy(
         }
     )
     observability.update(transcript_stats.to_metrics())
+    _refuse_more_answers(request)
     (
         sampler_temperature,
         sampler_top_p,

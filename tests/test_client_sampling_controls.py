@@ -96,6 +96,36 @@ def test_mixed_and_ignored_controls(monkeypatch):
     assert "min_p" in captured["observability"]["client_sampler_fields_ignored"]
 
 
+PATHS = pytest.mark.parametrize("path,body", [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
+    ("/v1/completions", {"prompt": "hi", "max_tokens": 4}),
+])
+
+
+@PATHS
+def test_a_setting_under_another_servers_name_is_honoured_or_named(monkeypatch, path, body):
+    response, captured = _post(monkeypatch, path, {**body, "repeat_penalty": 1.2, "typical_p": 0.9, "tfs_z": 1.0, "mirostat": 2})
+    assert response.status_code == 200, response.text
+    assert captured["client_controls"] == {"repetition_penalty": 1.2}
+    assert captured["observability"]["client_sampler_fields_ignored"] == ["typical_p", "mirostat"]
+    _, captured = _post(monkeypatch, path, {**body, "repeat_penalty": 1.2, "repetition_penalty": 1.4})
+    assert captured["client_controls"] == {"repetition_penalty": 1.4}
+    assert "client_sampler_fields_ignored" not in captured["observability"]
+
+
+@PATHS
+def test_a_top_p_of_0_keeps_the_likeliest_word_alone(monkeypatch, path, body):
+    _, captured = _post(monkeypatch, path, {**body, "temperature": 1.0, "top_p": 0, "top_k": 40})
+    assert (captured["observability"]["effective_top_p"], captured["observability"]["effective_top_k"]) == (1.0, 1)
+
+
+@PATHS
+def test_more_than_one_answer_is_refused_and_one_is_not(monkeypatch, path, body):
+    response, _ = _post(monkeypatch, path, {**body, "n": 3})
+    assert response.status_code == 400 and "n must be 1" in response.text
+    assert _post(monkeypatch, path, {**body, "n": 1, "best_of": 1})[0].status_code == 200
+
+
 @pytest.mark.parametrize("field,value", [
     ("logit_bias", {"abc": 1}), ("logit_bias", {"5": 101}), ("logit_bias", [5]),
     ("min_p", 1.5), ("min_p", "x"), ("repetition_penalty", 0), ("repetition_penalty", -1.0),
