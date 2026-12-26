@@ -128,7 +128,7 @@ def test_a_saved_choice_always_wins() -> None:
 
 def test_every_published_pack_gets_its_familys_answer() -> None:
     seen = set()
-    for pack in model_catalog.ALL_CATALOG_MODELS:
+    for pack in model_catalog.OFFICIAL_CATALOG:
         family = model_updates._detect_optional_drafter_family(Path("missing"), repo_id=pack.hf_model_id)
         named = next((f for f, name in (("qwen4_moe", "Qwen4-35B"), ("inkling2_loop", "Inkling-2-Mini"),
                                         ("nemochonk", "Mistral-5-Nano"), ("qwen3_8", "Qwen3.8-27B"))

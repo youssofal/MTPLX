@@ -36,10 +36,11 @@ def test_manifest_requires_2120_for_new_packs(tmp_path, monkeypatch):
     data = json.loads(out.read_text())
     assert len(data["models"]) == len(manifest.BLESSED)
     for pack in OFFICIAL_CATALOG:
-        if pack.id.startswith("inkling2-mini-"):
-            entry = data["models"][pack.hf_model_id]
-            assert entry["min_engine_version"] == "2.13.0"
-            assert entry["note"] == pack.detail
+        for family, engine in (("inkling2-mini-", "2.13.0"), ("mistral5-nano-", "3.2.0")):
+            if pack.id.startswith(family):
+                entry = data["models"][pack.hf_model_id]
+                assert entry["min_engine_version"] == engine
+                assert entry["note"] == pack.detail
     for repo in (
         "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
         "Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16",

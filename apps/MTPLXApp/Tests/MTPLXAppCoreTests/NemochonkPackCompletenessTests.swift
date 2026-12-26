@@ -72,8 +72,10 @@ final class NemochonkPackCompletenessTests: XCTestCase {
     }
 
     func testAllSixForgedNemochonkLayoutsPassCompletenessWithoutExternalMTPSidecar() throws {
-        for option in MTPLXModelOption.nemochonkCatalog {
-            guard let identity = MTPLXModelOption.nemochonkPackIdentities[option.id] else {
+        let packs = MTPLXModelOption.officialCatalog.filter { $0.id.hasPrefix("mistral5-nano-") }
+        XCTAssertEqual(packs.count, 6)
+        for option in packs {
+            guard let identity = MTPLXModelOption.packIdentities[option.id] else {
                 XCTFail("Missing pack identity for \(option.id)")
                 continue
             }
@@ -95,7 +97,7 @@ final class NemochonkPackCompletenessTests: XCTestCase {
     }
 
     func testBrandedNemochonkPackStillRejectsMissingOrWrongStampAndMissingEmbeddedMTP() throws {
-        guard let oq = MTPLXModelOption.nemochonkCatalog.first(where: { $0.id == "mistral5-nano-optimized-quality" }) else {
+        guard let oq = MTPLXModelOption.officialCatalog.first(where: { $0.id == "mistral5-nano-optimized-quality" }) else {
             XCTFail("Missing Optimized Quality entry")
             return
         }
@@ -168,13 +170,18 @@ final class NemochonkPackCompletenessTests: XCTestCase {
         XCTAssertTrue(MTPLXModelOption.hasCompleteInstall(at: rawDir.path))
     }
 
-    func testNemochonkCatalogSizesMatchActualHeaders() {
-        let byID = Dictionary(uniqueKeysWithValues: MTPLXModelOption.nemochonkCatalog.map { ($0.id, $0) })
-        XCTAssertEqual(byID["mistral5-nano-bare-speed"]?.sizeBytes, 56_500_000_000)
-        XCTAssertEqual(byID["mistral5-nano-bare-speed-fp16"]?.sizeBytes, 56_500_000_000)
-        XCTAssertEqual(byID["mistral5-nano-optimized-speed"]?.sizeBytes, 59_300_000_000)
-        XCTAssertEqual(byID["mistral5-nano-optimized-speed-fp16"]?.sizeBytes, 59_300_000_000)
-        XCTAssertEqual(byID["mistral5-nano-optimized-quality"]?.sizeBytes, 63_329_304_222)
-        XCTAssertEqual(byID["mistral5-nano-optimized-quality-fp16"]?.sizeBytes, 63_329_304_222)
+    /// Every folder of a pack names one served id, the one the engine serves
+    /// (default_models._public_model_id_from_name). Mistral's own repository and
+    /// a derivative keep theirs.
+    func testEveryMistralFolderNamesTheServedID() throws {
+        for option in MTPLXModelOption.officialCatalog where option.id.hasPrefix("mistral5-nano-") {
+            let repo = String(option.hfModelID.split(separator: "/")[1])
+            for ref in [option.id, option.hfModelID, "/Users/u/.mtplx/models/Youssofal--\(repo)", "/Users/u/Models/\(repo)"] {
+                XCTAssertEqual(OpenCodeIntegration.modelID(for: ref), "mtplx-\(option.id)", ref)
+            }
+        }
+        for own in ["mistralai/NemoChonk-Nano-95B-A7B-Preview", "someone/Mistral-5-Nano-MTPLX-Bare-Speed-Uncut"] {
+            XCTAssertFalse(OpenCodeIntegration.modelID(for: own).hasPrefix("mtplx-mistral5-nano"), own)
+        }
     }
 }

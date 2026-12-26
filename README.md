@@ -12,7 +12,17 @@
 
 </div>
 
-MTPLX is the project that brought native multi-token prediction (MTP) to the Mac, rebuilt in custom C++ and Metal for V3. It ships as a native Mac app and CLI for Apple Silicon and runs Qwen 4 35B-A3B, Qwen 3.8 Flash Next (125B MoE), Inkling 2 Mini, Qwen 3.8 27B, Prism ML's Ternary Bonsai 2 27B, Qwen 3.6, Qwen 3.5 and Gemma 4. Lossless execution is the default: full-precision KV cache and attention, lossless DFlash2 block drafting (on by default across M1 to M5 Macs for Qwen 4 35B-A3B and Inkling 2 Mini) and native MTP speculative decoding verified through exact rejection sampling with residual correction at the model's native temperature. When you want extra speed and lower memory use, **S-Mode** is a single opt-in switch (off by default).
+MTPLX is the project that brought native multi-token prediction (MTP) to the Mac, rebuilt in custom C++ and Metal for V3. It ships as a native Mac app and CLI for Apple Silicon and runs Qwen 4 35B-A3B, Mistral 5 Nano, Qwen 3.8 Flash Next (125B MoE), Inkling 2 Mini, Qwen 3.8 27B, Prism ML's Ternary Bonsai 2 27B, Qwen 3.6, Qwen 3.5 and Gemma 4. Lossless execution is the default: full-precision KV cache and attention, lossless DFlash2 block drafting (on by default across M1 to M5 Macs for Qwen 4 35B-A3B and Inkling 2 Mini) and native MTP speculative decoding verified through exact rejection sampling with residual correction at the model's native temperature. When you want extra speed and lower memory use, **S-Mode** is a single opt-in switch (off by default).
+
+## New in 3.2.0
+
+- **Mistral 5 Nano**, with pictures and speculative decoding, in Bare Speed, Optimized Speed and Optimized Quality. Macs that cannot hold it read part of it from the SSD as they go. See [Mistral 5 Nano on a Mac](#mistral-5-nano-on-a-mac).
+- **The first answer is as fast as the next.** The compiled rounds are tried out while the model loads, and the first start after an update builds its Metal kernels on all cores.
+- **Several agents share one Mac better.** They join and leave without copying anybody's text, keep writing while another one reads, and more of their chats stay in memory.
+- **The Mac app opens its menus on the click** and starts a model without freezing the window. The chat remembers all of itself, attached documents included.
+- **Claude Code stays connected** through long files, and a chat that outgrows the Mac's memory compacts by itself.
+
+The full notes: [MTPLX 3.2.0](docs/releases/v3.2.0.md). The release before: [MTPLX 3.1.0](docs/releases/v3.1.0.md).
 
 ## New in 3.0.0
 
@@ -33,8 +43,6 @@ mtplx serve --model Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed
 ```
 
 The full 3.0.0 notes, with every measured row and its conditions: [github.com/youssofal/MTPLX/releases/tag/v3.0.0](https://github.com/youssofal/MTPLX/releases/tag/v3.0.0).
-
-For 3.1.0 changes, see [MTPLX 3.1.0 release notes](docs/releases/v3.1.0.md) and [GitHub release v3.1.0](https://github.com/youssofal/MTPLX/releases/tag/v3.1.0).
 
 ## Measured speeds
 
@@ -64,7 +72,7 @@ How MTPLX compares with other Apple Silicon local inference engines, with a vers
 
 **The Mac app** is the easiest way in. Download the DMG at [mtplx.com](https://mtplx.com/download), drag it to Applications, and the app takes care of everything else: it checks your hardware, recommends a model that actually fits your memory, downloads it, sets up its own Python engine (no Homebrew needed), installs fan control, puts `mtplx` on your PATH, and then measures your machine to pick the fastest decoding depth.
 
-**Recommended for coding:** Qwen 4 35B-A3B leads on Macs with 36 GB and up: Bare Speed from 36 GB, Optimized Speed from 48 GB, and Optimized Quality from 64 GB (each with an FP16 build for M1 and M2 Macs). Inkling 2 Mini Bare Speed leads from 24 to 35 GB, Ternary Bonsai 2 27B and the 9B class lead at 16 to 23 GB, and Qwen 3.5 4B leads below 16 GB. Qwen 3.8 Flash Next 125B joins from 96 GB (Bare Speed), 128 GB (Optimized Speed) and 192 GB+ (Optimized Quality). Qwen 3.8 27B and Qwen 3.6 remain available in the catalog below them.
+**Recommended for coding:** Qwen 4 35B-A3B leads on Macs with 36 GB and up: Bare Speed from 36 GB, Optimized Speed from 48 GB, and Optimized Quality from 64 GB (each with an FP16 build for M1 and M2 Macs). Mistral 5 Nano follows with Bare Speed from 48 GB and all three packs from 96 GB. Inkling 2 Mini Bare Speed leads from 24 to 35 GB, Ternary Bonsai 2 27B and the 9B class lead at 16 to 23 GB, and Qwen 3.5 4B leads below 16 GB. Qwen 3.8 Flash Next 125B joins from 96 GB (Bare Speed), 128 GB (Optimized Speed) and 192 GB+ (Optimized Quality). Qwen 3.8 27B and Qwen 3.6 remain available in the catalog below them.
 
 **The CLI** on its own:
 
@@ -80,8 +88,6 @@ and CLI recommend Qwen 3.5 4B Optimized Speed V2 with full vision. M1 and M2
 Macs get the FP16 build. M3 and newer Macs get BF16. On an 8 GB Mac the
 original 4-bit pack is the default, with V2 available as a tighter fit.
 MTPLX keeps your existing selection.
-
-[MTPLX 3.1.0 release notes](docs/releases/v3.1.0.md) and [GitHub release v3.1.0](https://github.com/youssofal/MTPLX/releases/tag/v3.1.0) cover simultaneous agents, responsive scheduling, memory recovery, connected Harness reasoning, restored vision packs, in-place Inkling speed pack updates and Qwen 3.5 4B Optimized Speed V2.
 
 ## Qwen 4 35B-A3B on a Mac
 
@@ -99,6 +105,27 @@ Each pack ships with a matching `-FP16` build for M1 and M2 Macs (`Qwen4-35B-A3B
 mtplx pull Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed
 mtplx start pi --model Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed
 ```
+
+## Mistral 5 Nano on a Mac
+
+Mistral 5 Nano Preview is Mistral's Mixture-of-Experts model for coding, agents and images, pretrained together with NVIDIA: 95.2B parameters with 6.7B active for each token, and up to 1M tokens of context, according to its model card. Every pack carries the whole vision tower (276 tensors), the model's own draft heads and Mistral's original experts. The packs differ in the rest:
+
+| Pack (`Youssofal/...`) | Everything but the experts | Download | All in memory | Part of the experts on the SSD |
+|---|---|---:|---|---|
+| [Mistral-5-Nano-MTPLX-Bare-Speed](https://huggingface.co/Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed) | 4-bit attention | 56.5 GB | 96 GB and up | 36, 48 and 64 GB |
+| [Mistral-5-Nano-MTPLX-Optimized-Speed](https://huggingface.co/Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed) | 8-bit attention | 59.3 GB | 96 GB and up | 36, 48 and 64 GB |
+| [Mistral-5-Nano-MTPLX-Optimized-Quality](https://huggingface.co/Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality) | Mistral's own weights | 63.3 GB | 96 GB and up | 48 and 64 GB |
+
+A Mac that cannot hold the whole model keeps the experts in use in memory and reads the others from the SSD when they are needed. It answers the same, only slower: with an M5 Max held to the memory of a 48 GB Mac, Bare Speed wrote 41 tokens a second against 57 with everything in memory. A Mac that is too small for a pack hears it before the download.
+
+The app and `mtplx start` offer Bare Speed from 48 GB and all three packs from 96 GB, right behind Qwen 4 35B-A3B and Flash Next. M1 and M2 Macs get the `-FP16` build of each pack.
+
+```bash
+mtplx pull Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed
+mtplx start pi --model Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed
+```
+
+Sampling follows Mistral: temperature 1.0, top-p 1.0, min-p 0.005. The packs need MTPLX 3.2 or later. They are under Mistral's own open-weight license, not Apache-2.0: whoever sells access to the model as a service, or earns more than 1 billion US dollars in 12 months, needs a commercial license from [Mistral](https://mistral.ai/contact/).
 
 ## Qwen 3.8 Flash Next on a Mac
 
@@ -195,6 +222,10 @@ The catalog lists MTPLX packs under [Youssofal](https://huggingface.co/Youssofal
 | `Qwen4-35B-A3B-MTPLX-Optimized-Speed` | 48 to 64 GB lead, peaks at 48.0 GiB (~26 GiB SSD-streamed) | Hadamard-rotated 4-bit GPTQ with 8-bit sensitive layers and full vision (0.0339 12K KL). Balanced V3 coding lead. | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-Optimized-Quality` | 96 GB and up (tight fit on 64 GB), peaks at 64.0 GiB (~43 GiB SSD-streamed) | 8-bit dynamic quant with full vision (0.0213 12K KL, 0.009 KL on 40 real coding chats). Closest to BF16. | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-{Bare-Speed,Optimized-Speed,Optimized-Quality}-FP16` | 36 / 48 / 64 GB and up on M1 and M2 | Matching FP16 siblings for M1 and M2 Macs, selected automatically. | Lossless DFlash2 (M=4) |
+| `Mistral-5-Nano-MTPLX-Bare-Speed` | 96 GB and up, peaks at 56 GiB; 36 to 64 GB with part of it on the SSD | Mistral's 95B MoE at its fastest: 4-bit attention, original experts, vision. | Sustained, depth 2 |
+| `Mistral-5-Nano-MTPLX-Optimized-Speed` | 96 GB and up, peaks at 60 GiB; 36 to 64 GB with part of it on the SSD | 8-bit attention, original experts, vision. | Sustained, depth 2 |
+| `Mistral-5-Nano-MTPLX-Optimized-Quality` | 96 GB and up, peaks at 66 GiB; 48 and 64 GB with part of it on the SSD | Mistral's own weights, unchanged, with vision. | Sustained, depth 2 |
+| `Mistral-5-Nano-MTPLX-{Bare-Speed,Optimized-Speed,Optimized-Quality}-FP16` | as above, on M1 and M2 | FP16 siblings for M1 and M2 Macs, selected automatically. | Sustained, depth 2 |
 | `Qwen3.5-4B-MTPLX-Optimized-Speed-V2` | M3 and later, peaks at 5.46 GiB | [Optimized Speed V2](https://huggingface.co/Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2) with full BF16 vision. 4.52 GB download. | Sustained, depth 3 |
 | `Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16` | M1 and M2, 12 GB recommended, estimated usage peaks at 5.46 GiB | [Optimized Speed V2 FP16](https://huggingface.co/Youssofal/Qwen3.5-4B-MTPLX-Optimized-Speed-V2-FP16) with full FP16 vision. 4.52 GB download. | Turbo, depth 3 |
 | `Qwen3.5-4B-MTPLX-Optimized-Speed` | 8 GB and up, peaks at 2.9 GiB | Original 4-bit pack for smaller memory budgets. | Sustained, depth 3 |
@@ -276,7 +307,7 @@ Forge takes a Hugging Face repo and turns it into an MTPLX-ready MTP model: conv
 
 MTPLX does not support attaching a separately supplied MTP sidecar to an arbitrary MLX trunk. Matching architecture fields, tensor shapes, or provenance labels cannot prove that the head was trained against those exact trunk weights. Use a complete model that already includes its matching MTP weights, or use Forge to build and verify an artifact from its original source checkpoint.
 
-The official catalog lives on Hugging Face under [Youssofal](https://huggingface.co/Youssofal): Qwen 4 35B-A3B (Bare Speed, Optimized Speed, Optimized Quality, each with an FP16 build for M1 and M2), Qwen 3.8 Flash Next (Optimized Speed, Bare Speed, Optimized Quality), Inkling 2 Mini (Bare Speed, Optimized Speed, Optimized Quality, BF16 and FP16), Ternary Bonsai 2 27B, Qwen 3.8 27B (Bare Speed, Optimized Speed, Optimized Quality, BF16 and FP16), Qwen 3.6 (27B, 35B MoE), Qwen 3.5 (4B, 9B), Xiaomi's MiMo V2.6 Qwen 9B, plus Gemma 4. The app and the CLI recommend from these based on your hardware.
+The official catalog lives on Hugging Face under [Youssofal](https://huggingface.co/Youssofal): Qwen 4 35B-A3B (Bare Speed, Optimized Speed, Optimized Quality, each with an FP16 build for M1 and M2), Mistral 5 Nano (Bare Speed, Optimized Speed, Optimized Quality, BF16 and FP16), Qwen 3.8 Flash Next (Optimized Speed, Bare Speed, Optimized Quality), Inkling 2 Mini (Bare Speed, Optimized Speed, Optimized Quality, BF16 and FP16), Ternary Bonsai 2 27B, Qwen 3.8 27B (Bare Speed, Optimized Speed, Optimized Quality, BF16 and FP16), Qwen 3.6 (27B, 35B MoE), Qwen 3.5 (4B, 9B), Xiaomi's MiMo V2.6 Qwen 9B, plus Gemma 4. The app and the CLI recommend from these based on your hardware.
 
 ## The server
 

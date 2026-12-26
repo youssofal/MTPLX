@@ -19,7 +19,7 @@ from mtplx.engine.site import ReplaySite, load_early
 from mtplx.errors import ModelTooLargeError
 from mtplx.kernels import nemochonk_moe as moe
 from mtplx.memory_plan import GIB, nano_placement
-from mtplx.model_catalog import NEMOCHONK_CATALOG, evaluate_feasibility
+from mtplx.model_catalog import OFFICIAL_CATALOG, evaluate_feasibility
 
 load_early()  # a recording needs the hooks in place before the first kernel is built
 
@@ -32,6 +32,7 @@ CONFIG = {
 # Bytes of the three published tiers' weight files.
 PACKS = {"bare-speed": 56_510_000_000, "optimized-speed": 59_260_000_000, "optimized-quality": 63_290_000_000}
 MACS = (16, 24, 32, 36, 48, 64, 96, 128, 192)
+NANO = [m for m in OFFICIAL_CATALOG if m.id.startswith("mistral5-nano-")]
 
 
 @pytest.fixture(autouse=True)
@@ -42,7 +43,7 @@ def _plain_mac(monkeypatch):
 
 @pytest.mark.parametrize("tier", PACKS)
 def test_the_catalog_and_the_engine_agree_on_every_mac(tier):
-    rows = [m for m in NEMOCHONK_CATALOG if m.id.startswith(f"mistral5-nano-{tier}")]
+    rows = [m for m in NANO if m.id.startswith(f"mistral5-nano-{tier}")]
     assert len(rows) == 2
     for gib in MACS:
         placement = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=gib * GIB)
@@ -57,7 +58,7 @@ def test_the_catalog_and_the_engine_agree_on_every_mac(tier):
 
 def test_the_app_states_the_same_sizes_and_speeds():
     swift = (Path(__file__).parents[1] / "apps/MTPLXApp/Sources/MTPLXAppCore/Models/MTPLXModelOption.swift").read_text()
-    for row in NEMOCHONK_CATALOG:
+    for row in NANO:
         block = swift[swift.index(f'id: "{row.id}",') :]
         stated = re.search(r"streamedSpeed: \[([^\]]+)\]", block)[1]
         assert tuple(tuple(map(int, pair.split(":"))) for pair in stated.split(",")) == row.streamed_speed, row.id

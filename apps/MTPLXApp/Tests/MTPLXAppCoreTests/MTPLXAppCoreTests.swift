@@ -4227,11 +4227,13 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         // Qwen 4 35B-A3B leads as its FP16 siblings (Optimized Speed #1 on 64 GiB,
         // with Bare Speed next and Optimized Quality listed below as a tight fit),
-        // then the Inkling 2 Mini and Qwen 3.8 FP16 trios, then the 3.6 lane and 4B pair.
+        // then Mistral 5 Nano Bare Speed, whose experts partly stay on the SSD here,
+        // the Inkling 2 Mini and Qwen 3.8 FP16 trios, the 3.6 lane and the 4B pair.
         XCTAssertEqual(ids, [
             "qwen4-35b-a3b-optimized-speed-fp16",
             "qwen4-35b-a3b-bare-speed-fp16",
             "qwen4-35b-a3b-optimized-quality-fp16",
+            "mistral5-nano-bare-speed-fp16",
             "inkling2-mini-bare-speed-fp16",
             "inkling2-mini-optimized-speed-fp16",
             "inkling2-mini-optimized-quality-fp16",
@@ -4449,12 +4451,16 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         // Qwen 4 35B-A3B leads; the Flash-Next pair that fits a 128 GB Mac
         // (78 and 87 GiB) rides between its Optimized Speed and Bare Speed.
+        // Mistral 5 Nano comes right behind them.
         XCTAssertEqual(ids, [
             "qwen4-35b-a3b-optimized-quality",
             "qwen4-35b-a3b-optimized-speed",
             "flash-next-bare-speed",
             "flash-next-optimized-speed",
             "qwen4-35b-a3b-bare-speed",
+            "mistral5-nano-optimized-speed",
+            "mistral5-nano-bare-speed",
+            "mistral5-nano-optimized-quality",
             "inkling2-mini-bare-speed",
             "inkling2-mini-optimized-speed",
             "inkling2-mini-optimized-quality",
@@ -4490,13 +4496,17 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         // First-run onboarding builds its recommendation rows straight
         // from this id stream (no peak-memory pre-filter), so the
-        // Flash-Next pair must ride inside the Qwen 4 lead here too.
-        XCTAssertEqual(Array(ids.prefix(5)), [
+        // Flash-Next pair must ride inside the Qwen 4 lead here too,
+        // with Mistral 5 Nano right behind it.
+        XCTAssertEqual(Array(ids.prefix(8)), [
             "qwen4-35b-a3b-optimized-quality",
             "qwen4-35b-a3b-optimized-speed",
             "flash-next-bare-speed",
             "flash-next-optimized-speed",
             "qwen4-35b-a3b-bare-speed",
+            "mistral5-nano-optimized-speed",
+            "mistral5-nano-bare-speed",
+            "mistral5-nano-optimized-quality",
         ])
     }
 

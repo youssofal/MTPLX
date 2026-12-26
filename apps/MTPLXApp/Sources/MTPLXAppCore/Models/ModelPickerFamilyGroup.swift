@@ -8,6 +8,7 @@ import Foundation
 public enum ModelPickerFamilyGroup: String, CaseIterable, Equatable, Sendable {
     case qwen4
     case flashNext
+    case mistral
     case qwen38
     case qwen36
     case qwen35
@@ -22,6 +23,7 @@ public enum ModelPickerFamilyGroup: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .qwen4: return "Qwen 4"
         case .flashNext: return "Flash-Next"
+        case .mistral: return "Mistral"
         case .qwen38: return "Qwen 3.8"
         case .qwen36: return "Qwen 3.6"
         case .qwen35: return "Qwen 3.5"
@@ -42,6 +44,7 @@ public enum ModelPickerFamilyGroup: String, CaseIterable, Equatable, Sendable {
         // Flash-Next before the Qwen version tokens: its packs are named
         // "Qwen3.8-Flash-Next" and are a family of their own.
         if names("flash[ .-]?next") { return .flashNext }
+        if names("mistral|nemochonk") { return .mistral }
         if names("bonsai") { return .bonsai }
         if names("inkling") { return .inkling }
         if names("gemma") { return .gemma }

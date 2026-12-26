@@ -54,8 +54,9 @@ final class Release2114CatalogTests: XCTestCase {
             XCTAssertEqual(MTPLXModelOption.option(matching: MTPLXAppConfiguration.defaultLocalModelPath(for: hardware))?.id, firstID, label)
         }
         // 32 through 2.13, plus the Qwen 4 35B-A3B trio + FP16 siblings (MTPLX 3),
-        // plus Qwen 3.5 4B Optimized Speed V2 6-bit + FP16 sibling (3.1).
-        XCTAssertEqual(MTPLXModelOption.officialCatalog.count, 40)
+        // plus Qwen 3.5 4B Optimized Speed V2 6-bit + FP16 sibling (3.1),
+        // plus the Mistral 5 Nano trio + FP16 siblings (3.2).
+        XCTAssertEqual(MTPLXModelOption.officialCatalog.count, 46)
     }
 
     /// The Models menu and onboarding read one list. Qwen 4 35B-A3B appears as
@@ -131,7 +132,11 @@ final class Release2114CatalogTests: XCTestCase {
                 let verdict = evaluator.evaluate(
                     model: model, chipTier: hardware.tier, ramGiB: hardware.unifiedMemoryGiB, diskFreeGiB: 1000
                 )
-                XCTAssertTrue(verdict == .recommended || verdict == .tightFit, "\(row.tier) \(row.ram_gib) \(model.id): \(verdict)")
+                switch verdict {
+                case .recommended, .tightFit: break
+                case .streamsFromSSD: XCTAssertEqual(model.modelFamily, "nemochonk", "\(row.tier) \(row.ram_gib) \(model.id)")
+                default: XCTFail("\(row.tier) \(row.ram_gib) \(model.id): \(verdict)")
+                }
                 XCTAssertLessThanOrEqual(model.effectiveResidentMemoryGiB, hardware.unifiedMemoryGiB, model.id)
             }
             if row.ram_gib < 48 {

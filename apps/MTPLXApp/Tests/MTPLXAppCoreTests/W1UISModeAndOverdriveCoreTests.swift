@@ -4,7 +4,7 @@ import XCTest
 @testable import MTPLXAppCore
 
 /// W1-UI core contract tests:
-/// - S-Mode gating across all 40 official catalog packs (15 supported, 25 unsupported)
+/// - S-Mode gating across all 46 official catalog packs (21 supported, 25 unsupported)
 /// - Local drafter auto-detection (`block_drafter/` and `drafter/`)
 /// - `SModeRuntimeHealth.namesBlockDrafter` matching `dflash2*` wire strings
 /// - Additive `OverdriveHealth` fields, `636 MHz` P3 bar floor, and CLTM vs paused states
@@ -22,26 +22,27 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
         try? FileManager.default.removeItem(at: scratch)
     }
 
-    // MARK: - S-Mode eligibility across all 40 official catalog models
+    // MARK: - S-Mode eligibility across all 46 official catalog models
 
     func testOfficialCatalogSModeEligibility() {
         let catalog = MTPLXModelOption.officialCatalog
-        XCTAssertEqual(catalog.count, 40, "expected 40 official catalog packs")
+        XCTAssertEqual(catalog.count, 46, "expected 46 official catalog packs")
 
         let supported = catalog.filter { MTPLXComputeMode.isSModeSupported(forFamily: $0.modelFamily) }
         let unsupported = catalog.filter { !MTPLXComputeMode.isSModeSupported(forFamily: $0.modelFamily) }
 
-        XCTAssertEqual(supported.count, 15, "6 qwen4_moe + 3 qwen4_exp + 6 inkling2")
+        XCTAssertEqual(supported.count, 21, "6 qwen4_moe + 3 qwen4_exp + 6 inkling2 + 6 nemochonk")
         XCTAssertEqual(unsupported.count, 25, "25 unsupported official packs")
         XCTAssertEqual(
             Set(supported.map(\.modelFamily)),
-            [Qwen4Family.moe, Qwen4Family.flashNext, "inkling2"]
+            [Qwen4Family.moe, Qwen4Family.flashNext, "inkling2", "nemochonk"]
         )
 
         for option in catalog {
             let expected = option.modelFamily == Qwen4Family.moe
                 || option.modelFamily == Qwen4Family.flashNext
                 || option.modelFamily == "inkling2"
+                || option.modelFamily == "nemochonk"
             XCTAssertEqual(
                 MTPLXComputeMode.isSModeSupported(forFamily: option.modelFamily),
                 expected,
@@ -49,6 +50,7 @@ final class W1UISModeAndOverdriveCoreTests: XCTestCase {
             )
             let expectedBlockDrafter = option.modelFamily == Qwen4Family.moe
                 || option.modelFamily == "inkling2"
+                || option.modelFamily == "nemochonk"
             XCTAssertEqual(
                 MTPLXComputeMode.isBlockDrafterSupported(forFamily: option.modelFamily),
                 expectedBlockDrafter,

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import re
 import struct
 from types import SimpleNamespace
 
@@ -18,16 +17,15 @@ from mtplx.backends import descriptors, family_settings, registry, signature
 from mtplx.commands import public
 from mtplx.reasoning_effort import REASONING_EFFORT_LEVELS
 from mtplx.model_catalog import (
-    ALL_CATALOG_MODELS,
-    NEMOCHONK_CATALOG,
-    NEMOCHONK_PACK_IDENTITIES,
     OFFICIAL_CATALOG,
+    PACK_IDENTITIES,
     catalog_model_for_repo,
     catalog_model_matching,
     catalog_model_with_id,
     pack_identity_problem,
 )
 
+NANO_PACKS = [m for m in OFFICIAL_CATALOG if m.id.startswith("mistral5-nano-")]
 OFFICIAL_NANO_SNAPSHOT = Path(
     "/Users/youssof/Models/hf/hub/"
     "models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/"
@@ -488,9 +486,9 @@ def test_hf_loader_completeness_for_forged_and_raw_nemochonk(tmp_path: Path) -> 
     # 1. All 6 forged branded layouts in HF snapshots layout (no external mtp.safetensors).
     snapshots_root = tmp_path / "snapshots"
     snapshots_root.mkdir()
-    for pack in NEMOCHONK_CATALOG:
-        recipe = NEMOCHONK_PACK_IDENTITIES[pack.id].recipe
-        precision_variant = NEMOCHONK_PACK_IDENTITIES[pack.id].precision_variant
+    for pack in NANO_PACKS:
+        recipe = PACK_IDENTITIES[pack.id].recipe
+        precision_variant = PACK_IDENTITIES[pack.id].precision_variant
         snap = snapshots_root / pack.id
         _make_synthetic_nemochonk_checkpoint(
             snap,
@@ -620,14 +618,8 @@ def test_nemochonk_family_settings_and_smode_levers() -> None:
 
 
 def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
-    # Existing v3.1.0 OFFICIAL_CATALOG contract remains untouched at 40 entries.
-    assert len(OFFICIAL_CATALOG) == 40
-    assert len(NEMOCHONK_CATALOG) == 6
-    assert len(ALL_CATALOG_MODELS) == len(OFFICIAL_CATALOG) + len(NEMOCHONK_CATALOG)
-    assert len(NEMOCHONK_PACK_IDENTITIES) == 6
-
-    bf16_entries = [m for m in NEMOCHONK_CATALOG if not m.id.endswith("-fp16")]
-    fp16_entries = [m for m in NEMOCHONK_CATALOG if m.id.endswith("-fp16")]
+    bf16_entries = [m for m in NANO_PACKS if not m.id.endswith("-fp16")]
+    fp16_entries = [m for m in NANO_PACKS if m.id.endswith("-fp16")]
     assert [m.id for m in bf16_entries] == [
         "mistral5-nano-bare-speed",
         "mistral5-nano-optimized-speed",
@@ -639,21 +631,14 @@ def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
         "mistral5-nano-optimized-quality-fp16",
     ]
 
-    # Monotone RAM floors and header-matched disk sizes across Bare-Speed < Opt-Speed < Opt-Quality.
+    # Each tier is larger than the last, on disk (scripts/audit_catalog_sizes.py holds the exact
+    # bytes against the published packs) and in memory.
     assert [m.peak_memory_gib for m in bf16_entries] == [56.0, 60.0, 66.0]
     assert [m.peak_memory_gib for m in fp16_entries] == [56.0, 60.0, 66.0]
-    assert [m.size_bytes for m in bf16_entries] == [
-        56_500_000_000,
-        59_300_000_000,
-        63_329_304_222,
-    ]
-    assert [m.size_bytes for m in fp16_entries] == [
-        56_500_000_000,
-        59_300_000_000,
-        63_329_304_222,
-    ]
+    for tiers in (bf16_entries, fp16_entries):
+        assert [m.size_bytes for m in tiers] == sorted({m.size_bytes for m in tiers})
 
-    for m in NEMOCHONK_CATALOG:
+    for m in NANO_PACKS:
         assert m.supports_vision is True
         assert m.vision_required is True
         assert m.expected_vision_tensors == 276
@@ -716,33 +701,18 @@ def test_nemochonk_catalog_tiers_and_lookup(tmp_path: Path) -> None:
     assert pack_identity_problem(pack_dir, oq_pack) is not None
 
 
-def test_nemochonk_catalog_matches_swift_byte_for_byte() -> None:
-    swift_path = (
-        Path(__file__).resolve().parents[1]
-        / "apps"
-        / "MTPLXApp"
-        / "Sources"
-        / "MTPLXAppCore"
-        / "Models"
-        / "MTPLXModelOption.swift"
-    )
-    swift_src = swift_path.read_text(encoding="utf-8")
+@pytest.mark.parametrize("pack", NANO_PACKS, ids=lambda pack: pack.id)
+def test_every_name_of_a_mistral_pack_serves_one_id(pack) -> None:
+    """The app writes this id into the coding clients before the pack is on disk."""
+    from mtplx.default_models import public_model_id_for_ref
 
-    # Locate nemochonkCatalog block inside MTPLXModelOption.swift.
-    start_idx = swift_src.index("public static let nemochonkCatalog: [MTPLXModelOption] = [")
-    end_idx = swift_src.index("public static let allCatalogModels:", start_idx)
-    block = swift_src[start_idx:end_idx]
+    repo = pack.hf_model_id.split("/")[1]
+    for ref in (pack.id, pack.hf_model_id, f"/Users/u/.mtplx/models/Youssofal--{repo}", f"/Users/u/Models/{repo}"):
+        assert public_model_id_for_ref(ref) == f"mtplx-{pack.id}", ref
+    for own in ("mistralai/NemoChonk-Nano-95B-A7B-Preview", f"someone/{repo}-Uncut"):
+        assert not public_model_id_for_ref(own).startswith("mtplx-mistral5-nano"), own
 
-    ids = re.findall(r'id:\s*"([^"]+)"', block)
-    repos = re.findall(r'hfModelID:\s*"([^"]+)"', block)
-    sizes = [int(s.replace("_", "")) for s in re.findall(r"sizeBytes:\s*([0-9_]+)", block)]
-    peaks = [float(p) for p in re.findall(r"peakMemoryGiB:\s*([0-9.]+)", block)]
-    vision_flags = re.findall(r"supportsVision:\s*(true|false)", block)
 
-    assert ids == [m.id for m in NEMOCHONK_CATALOG]
-    assert repos == [m.hf_model_id for m in NEMOCHONK_CATALOG]
-    assert sizes == [m.size_bytes for m in NEMOCHONK_CATALOG]
-    assert peaks == [m.peak_memory_gib for m in NEMOCHONK_CATALOG]
-    assert vision_flags == ["true"] * len(NEMOCHONK_CATALOG)
-    # Branded Optimized-Quality pack must not claim raw un-stamped publisher directory.
-    assert "mistralai--NemoChonk-Nano-95B-A7B-Preview" not in block
+def test_the_app_never_takes_mistrals_own_folder_for_our_pack() -> None:
+    swift = Path(__file__).resolve().parents[1] / "apps/MTPLXApp/Sources/MTPLXAppCore/Models/MTPLXModelOption.swift"
+    assert "mistralai--NemoChonk-Nano-95B-A7B-Preview" not in swift.read_text(encoding="utf-8")

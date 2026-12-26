@@ -626,14 +626,20 @@ def _ref_name_components(text: str) -> set[str]:
     return components
 
 
-#: Inkling 2 Mini's catalog ids; each pack's first alias is its served id (mtplx-inkling-2-mini-<tier>).
-_INKLING_CATALOG_IDS = (
+#: Packs whose first catalog alias is their served id: mtplx-inkling-2-mini-<tier>, mtplx-mistral5-nano-<tier>.
+_ALIAS_SERVED_CATALOG_IDS = (
     "inkling2-mini-bare-speed",
     "inkling2-mini-optimized-speed",
     "inkling2-mini-optimized-quality",
     "inkling2-mini-bare-speed-fp16",
     "inkling2-mini-optimized-speed-fp16",
     "inkling2-mini-optimized-quality-fp16",
+    "mistral5-nano-bare-speed",
+    "mistral5-nano-optimized-speed",
+    "mistral5-nano-optimized-quality",
+    "mistral5-nano-bare-speed-fp16",
+    "mistral5-nano-optimized-speed-fp16",
+    "mistral5-nano-optimized-quality-fp16",
 )
 
 
@@ -690,10 +696,10 @@ def _public_model_id_from_name(value: str) -> str | None:
                 if pack is not None and pack_identity_problem(folder, pack):
                     continue
             return public_id
-    for model_id in _INKLING_CATALOG_IDS:
-        # Inkling 2 Mini's six packs: the repository (Youssofal/Inkling-2-Mini-MTPLX-<Tier>), the folder a
-        # download makes (Youssofal--<repo>), the catalog id and the folder name the packs were built under
-        # (MTPLX-Inkling-2-Mini-<Tier>) all serve one id, so a client set up for one finds the others.
+    for model_id in _ALIAS_SERVED_CATALOG_IDS:
+        # The repository (Youssofal/Inkling-2-Mini-MTPLX-<Tier>), the folder a download makes
+        # (Youssofal--<repo>), the catalog id and the pack's other names (MTPLX-Inkling-2-Mini-<Tier>, the
+        # folder it was built under) all serve one id, so a client set up for one finds the others.
         pack = catalog_model_with_id(model_id)
         public_id = pack.aliases[0]
         names = {public_id, pack.id, pack.hf_model_id.lower(), Path(pack.hf_model_id).name.lower(),

@@ -88,6 +88,33 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
         }
     }
 
+    /// Mistral 5 Nano: one card, with its share of full speed, where part of it stays
+    /// on the SSD; all three where it is held whole; none below 48 GB.
+    func testMistralCardsSayWhatThisMacGets() throws {
+        let library = emptyLibrary()
+        for (generation, suffix) in [("m5", ""), ("m2", "-fp16")] {
+            func cards(_ gib: Int64) -> [PreparedRecommendedModelRow] {
+                ModelPickStep.makePreparedRows(for: mac(generation, gib: gib), library: library)
+                    .filter { $0.id.hasPrefix("mistral5-nano-") }
+            }
+            XCTAssertTrue(cards(36).isEmpty, generation)
+            for (gib, percent) in [(Int64(48), 70), (64, 90)] {
+                XCTAssertEqual(cards(gib).map(\.id), ["mistral5-nano-bare-speed" + suffix], "\(generation) \(gib)")
+                XCTAssertEqual(cards(gib).map(\.verdict), [.streamsFromSSD(speedPercent: percent)], "\(generation) \(gib)")
+            }
+            let whole = cards(128)
+            XCTAssertEqual(whole.map(\.id), ["optimized-speed", "bare-speed", "optimized-quality"].map { "mistral5-nano-\($0)\(suffix)" })
+            for card in whole {
+                XCTAssertEqual(card.model.displayName, card.title + (suffix.isEmpty ? "" : " FP16"))
+                XCTAssertTrue(card.model.detail.hasPrefix(card.detailLocalizationKey), card.id)
+                var state = OnboardingFeatureState(step: .modelPick, hardware: mac(generation, gib: 128))
+                state.select(card.choice)
+                XCTAssertEqual(state.resolvedModel?.id, card.id)
+                XCTAssertTrue(state.canAdvance, card.id)
+            }
+        }
+    }
+
     /// An 8 GB M1 or M2 used to see one greyed-out card. Safe 4B Speed stays #1
     /// Recommended, 4B V2 FP16 sits right below as an honest tight fit, and 4B Quality follows.
     func testAnEightGigabyteM1OrM2CanPickAModel() throws {

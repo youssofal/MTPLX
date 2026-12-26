@@ -116,7 +116,7 @@ def test_names_that_are_not_folders_match_as_before(library):
         assert public_model_id_for_ref(ref) == "mtplx-inkling-2-mini-optimized-quality", ref
 
 
-@pytest.mark.parametrize("pack_id", sorted(PACK_IDENTITIES))
+@pytest.mark.parametrize("pack_id", sorted(i for i in PACK_IDENTITIES if i.startswith("inkling2-mini-")))
 def test_each_identity_is_what_the_forge_stamps_for_that_pack(pack_id):
     """The catalog's identity is the stamp the forge writes (write_pack_metadata, stamp_fp16_variant): the display
     name it derives from the recipe is the catalog's own, so a recipe renamed on one side fails here."""

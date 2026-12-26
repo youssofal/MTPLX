@@ -1810,6 +1810,12 @@
 "Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Inkling 2 Mini tercepat: atensi dan keluaran 4-bit, dengan dukungan gambar dan dekode spekulatif. Build FP16 untuk Mac M1 dan M2.";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding." = "Lebih dekat ke bobot asli: atensi 8-bit, dengan dukungan gambar dan dekode spekulatif.";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Lebih dekat ke bobot asli: atensi 8-bit, dengan dukungan gambar dan dekode spekulatif. Build FP16 untuk Mac M1 dan M2.";
+"Fastest Mistral 5 Nano: 4-bit attention and Mistral's original experts, with vision and speculative decoding." = "Mistral 5 Nano tercepat: atensi 4-bit dan pakar asli Mistral, dengan dukungan gambar dan dekode spekulatif.";
+"Fastest Mistral 5 Nano: 4-bit attention and Mistral's original experts, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Mistral 5 Nano tercepat: atensi 4-bit dan pakar asli Mistral, dengan dukungan gambar dan dekode spekulatif. Build FP16 untuk Mac M1 dan M2.";
+"Closer to the original weights: 8-bit attention and Mistral's original experts, with vision and speculative decoding." = "Lebih dekat ke bobot asli: atensi 8-bit dan pakar asli Mistral, dengan dukungan gambar dan dekode spekulatif.";
+"Closer to the original weights: 8-bit attention and Mistral's original experts, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Lebih dekat ke bobot asli: atensi 8-bit dan pakar asli Mistral, dengan dukungan gambar dan dekode spekulatif. Build FP16 untuk Mac M1 dan M2.";
+"Mistral's original weights, with vision and speculative decoding." = "Bobot asli Mistral, dengan dukungan gambar dan dekode spekulatif.";
+"Mistral's original weights, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Bobot asli Mistral, dengan dukungan gambar dan dekode spekulatif. Build FP16 untuk Mac M1 dan M2.";
 
 /* The one-time GitHub star prompt after the third model load. */
 "Is everything working well?" = "Apakah semuanya berjalan dengan baik?";

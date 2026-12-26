@@ -45,10 +45,10 @@ def _no_installed_qwen38(monkeypatch):
     monkeypatch.setattr(default_models_module, "_QWEN38_OPTIMIZED_SPEED_FP16_LOCAL_CANDIDATES", ())
 
 
-def test_catalog_has_forty_unique_entries():
+def test_every_catalog_entry_is_unique():
     ids = [model.id for model in OFFICIAL_CATALOG]
-    assert len(ids) == len(set(ids)) == 40
-    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 40
+    assert len(ids) == len(set(ids)) == 46
+    assert len({model.hf_model_id for model in OFFICIAL_CATALOG}) == 46
 
 
 def test_inkling_trio_follows_each_tiers_first_pick_where_the_plan_admits_it():
@@ -65,11 +65,9 @@ def test_inkling_trio_follows_each_tiers_first_pick_where_the_plan_admits_it():
     for ram in (16, 18):
         assert not set(inkling) & set(recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER))
     assert set(inkling) & set(recommended_catalog_ids(memory_gib=24, chip_tier=MODERN_TIER)) == {inkling[0]}
-    for ram in (48, 128):
+    for ram, before in ((48, "mistral5-nano-bare-speed"), (64, "mistral5-nano-bare-speed"), (128, "mistral5-nano-optimized-quality")):
         ids = recommended_catalog_ids(memory_gib=ram, chip_tier=MODERN_TIER)
-        assert ids[ids.index("qwen4-35b-a3b-bare-speed") + 1 :][:3] == inkling
-    ids_64 = recommended_catalog_ids(memory_gib=64, chip_tier=MODERN_TIER)
-    assert ids_64[ids_64.index("qwen4-35b-a3b-optimized-quality") + 1 :][:3] == inkling
+        assert ids[ids.index(before) + 1 :][:3] == inkling
     for ram in (32, 64):
         assert not set(inkling) & set(recommended_catalog_ids(memory_gib=ram, chip_tier=LEGACY_TIER))
     for model_id in inkling:
@@ -243,6 +241,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen4-35b-a3b-optimized-speed",
         "qwen4-35b-a3b-bare-speed",
         "qwen4-35b-a3b-optimized-quality",
+        "mistral5-nano-bare-speed",
         *inkling,
         *trio38,
         "optimized-speed-v2",
@@ -262,6 +261,7 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen4-35b-a3b-optimized-speed-fp16",
         "qwen4-35b-a3b-bare-speed-fp16",
         "qwen4-35b-a3b-optimized-quality-fp16",
+        "mistral5-nano-bare-speed-fp16",
         *inkling_fp16,
         *trio38_fp16,
         "optimized-speed-fp16",
@@ -274,15 +274,17 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-4b-optimized-speed",
         "qwen35-4b-optimized-quality",
     ]
-    assert recommended_catalog_ids(memory_gib=96, chip_tier=MODERN_TIER)[:2] == [
-        "qwen4-35b-a3b-optimized-quality",
-        "qwen4-35b-a3b-optimized-speed",
-    ]
-    assert recommended_catalog_ids(memory_gib=96, chip_tier=LEGACY_TIER)[:3] == [
-        "qwen4-35b-a3b-optimized-quality-fp16",
-        "qwen4-35b-a3b-optimized-speed-fp16",
-        "qwen4-35b-a3b-bare-speed-fp16",
-    ]
+    # Mistral 5 Nano comes behind every Qwen 4 35B-A3B and Flash-Next pack and ahead of Inkling:
+    # three packs from 96 GB, where it is held whole, one below that, none under 48 GB.
+    nano = ["mistral5-nano-optimized-speed", "mistral5-nano-bare-speed", "mistral5-nano-optimized-quality"]
+    for tier, suffix in ((MODERN_TIER, ""), (LEGACY_TIER, "-fp16")):
+        for ram, packs in ((40, []), (48, nano[1:2]), (64, nano[1:2]), (96, nano), (128, nano), (512, nano)):
+            ids = recommended_catalog_ids(memory_gib=ram, chip_tier=tier)
+            assert [i for i in ids if "mistral5" in i] == [pack + suffix for pack in packs]
+            if packs:
+                first = ids.index(packs[0] + suffix)
+                assert all(i.startswith(("qwen4-35b", "flash-next")) for i in ids[:first]), (tier, ram)
+                assert ids[first + len(packs)] == inkling[0] + suffix
     assert recommended_catalog_ids(memory_gib=36, chip_tier=LEGACY_TIER) == [
         "qwen4-35b-a3b-bare-speed-fp16",
         inkling_fp16[0],
@@ -299,13 +301,14 @@ def test_recommended_ids_mirror_app_ram_tiers():
         "qwen35-4b-optimized-quality",
     ]
     assert recommended_catalog_ids(memory_gib=64, chip_tier=INTEL_TIER) == []
-    assert recommended_catalog_ids(memory_gib=None, chip_tier=MODERN_TIER)[:6] == [
+    assert recommended_catalog_ids(memory_gib=None, chip_tier=MODERN_TIER)[:9] == [
         "qwen4-35b-a3b-optimized-quality",
         "qwen4-35b-a3b-optimized-speed",
         "qwen4-35b-a3b-bare-speed",
         "flash-next-optimized-speed",
         "flash-next-optimized-quality",
         "flash-next-bare-speed",
+        *nano,
     ]
     assert recommended_catalog_ids(memory_gib=None, chip_tier=LEGACY_TIER)[:3] == [
         "qwen4-35b-a3b-optimized-quality-fp16",

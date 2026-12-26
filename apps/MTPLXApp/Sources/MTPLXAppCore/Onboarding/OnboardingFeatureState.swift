@@ -65,6 +65,9 @@ public enum ModelPickChoice: Equatable, Sendable, Hashable {
     case curatedInklingBareSpeed
     case curatedInklingOptimizedSpeed
     case curatedInklingOptimizedQuality
+    case curatedNanoOptimizedSpeed
+    case curatedNanoBareSpeed
+    case curatedNanoOptimizedQuality
     case curatedStepFlash
     case other(hfRepo: String)
     case local(path: String)
@@ -290,6 +293,19 @@ public struct OnboardingFeatureState: Equatable, Sendable {
             let useFP16 = hardware?.tier == .legacyApple
             let id = useFP16 ? "inkling2-mini-optimized-quality-fp16" : "inkling2-mini-optimized-quality"
             return catalog.first { $0.id == id }
+        case .curatedNanoOptimizedSpeed:
+            // Mistral 5 Nano has FP16 precision siblings for M1 and M2 too.
+            let useFP16 = hardware?.tier == .legacyApple
+            let id = useFP16 ? "mistral5-nano-optimized-speed-fp16" : "mistral5-nano-optimized-speed"
+            return catalog.first { $0.id == id }
+        case .curatedNanoBareSpeed:
+            let useFP16 = hardware?.tier == .legacyApple
+            let id = useFP16 ? "mistral5-nano-bare-speed-fp16" : "mistral5-nano-bare-speed"
+            return catalog.first { $0.id == id }
+        case .curatedNanoOptimizedQuality:
+            let useFP16 = hardware?.tier == .legacyApple
+            let id = useFP16 ? "mistral5-nano-optimized-quality-fp16" : "mistral5-nano-optimized-quality"
+            return catalog.first { $0.id == id }
         case .curatedStepFlash:
             return nil
         case .other, .local:
@@ -329,6 +345,9 @@ public struct OnboardingFeatureState: Equatable, Sendable {
              .curatedInklingBareSpeed,
              .curatedInklingOptimizedSpeed,
              .curatedInklingOptimizedQuality,
+             .curatedNanoOptimizedSpeed,
+             .curatedNanoBareSpeed,
+             .curatedNanoOptimizedQuality,
              .curatedStepFlash:
             return resolvedModel?.hfModelID
         case .other(let repo):
@@ -427,6 +446,9 @@ public struct OnboardingFeatureState: Equatable, Sendable {
                  .curatedInklingBareSpeed,
                  .curatedInklingOptimizedSpeed,
                  .curatedInklingOptimizedQuality,
+                 .curatedNanoOptimizedSpeed,
+                 .curatedNanoBareSpeed,
+                 .curatedNanoOptimizedQuality,
                  .curatedStepFlash:
                 return resolvedModel != nil
             case .other(let repo):

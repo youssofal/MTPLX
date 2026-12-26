@@ -1730,7 +1730,7 @@ struct ModelPickerPreparedOption: Equatable, Identifiable, Sendable {
             effectiveInstalledPath = installedLocalPath
         }
         let selected = rawSelected
-        let isOfficial = MTPLXModelOption.allCatalogModels.contains { $0.id == option.id }
+        let isOfficial = MTPLXModelOption.officialCatalog.contains { $0.id == option.id }
         let isPersistedCustom = !isOfficial && customModels.contains { $0.id == option.id }
         let expectedRepoID = MTPLXModelOption.normalizedHuggingFaceRepoID(option.hfModelID)
         let brokenReport: ModelPackIntegrityReport?

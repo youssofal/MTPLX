@@ -1810,6 +1810,12 @@
 "Fastest Inkling 2 Mini: 4-bit attention and output, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Inkling 2 Mini le plus rapide : attention et sortie en 4 bits, avec prise en charge des images et du décodage spéculatif. Version FP16 pour les Mac M1 et M2.";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding." = "Plus proche des poids d’origine : attention en 8 bits, avec prise en charge des images et du décodage spéculatif.";
 "Closer to the original weights: 8-bit attention, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Plus proche des poids d’origine : attention en 8 bits, avec prise en charge des images et du décodage spéculatif. Version FP16 pour les Mac M1 et M2.";
+"Fastest Mistral 5 Nano: 4-bit attention and Mistral's original experts, with vision and speculative decoding." = "Mistral 5 Nano le plus rapide : attention en 4 bits et experts d’origine de Mistral, avec prise en charge des images et du décodage spéculatif.";
+"Fastest Mistral 5 Nano: 4-bit attention and Mistral's original experts, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Mistral 5 Nano le plus rapide : attention en 4 bits et experts d’origine de Mistral, avec prise en charge des images et du décodage spéculatif. Version FP16 pour les Mac M1 et M2.";
+"Closer to the original weights: 8-bit attention and Mistral's original experts, with vision and speculative decoding." = "Plus proche des poids d’origine : attention en 8 bits et experts d’origine de Mistral, avec prise en charge des images et du décodage spéculatif.";
+"Closer to the original weights: 8-bit attention and Mistral's original experts, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Plus proche des poids d’origine : attention en 8 bits et experts d’origine de Mistral, avec prise en charge des images et du décodage spéculatif. Version FP16 pour les Mac M1 et M2.";
+"Mistral's original weights, with vision and speculative decoding." = "Poids d’origine de Mistral, avec prise en charge des images et du décodage spéculatif.";
+"Mistral's original weights, with vision and speculative decoding. FP16 build for M1 and M2 Macs." = "Poids d’origine de Mistral, avec prise en charge des images et du décodage spéculatif. Version FP16 pour les Mac M1 et M2.";
 
 /* The one-time GitHub star prompt after the third model load. */
 "Is everything working well?" = "Tout fonctionne bien ?";

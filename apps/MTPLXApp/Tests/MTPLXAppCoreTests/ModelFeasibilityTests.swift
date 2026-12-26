@@ -134,7 +134,7 @@ final class ModelFeasibilityTests: XCTestCase {
     /// (tests/test_expert_stream.py holds the pair together).
     func testNanoStreamsWhereItDoesNotFit() throws {
         for (id, smallest) in [("bare-speed", 36.0), ("optimized-speed", 36), ("optimized-quality", 48)] {
-            let nano = try XCTUnwrap(MTPLXModelOption.nemochonkCatalog.first { $0.id == "mistral5-nano-\(id)" })
+            let nano = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "mistral5-nano-\(id)" })
             for gib in [16.0, 24, 32, 36, 48, 64, 96, 128] {
                 let verdict = evaluator.evaluate(model: nano, chipTier: .modernApple, ramGiB: gib, diskFreeGiB: ampleDiskGiB)
                 if gib < smallest {

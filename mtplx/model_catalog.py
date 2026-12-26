@@ -953,22 +953,11 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         expected_vision_tensors=_INKLING2_VISION_TENSORS,
         expected_vision_dtypes=_VISION_F16,
     ),
-)
-
-# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, v3.3.0 parallel track):
-# 3-tier x 2-dtype portfolio (Bare-Speed / Optimized-Speed / Optimized-Quality x BF16 / FP16)
-# carrying all 276 Pixtral vision tensors (Law 1), intact 49.63 GB MXFP4 routed+MTP experts,
-# online-H32_in dense trunk packs (Bare-Speed / Opt-Speed), built-in d=3 MTP, and optional
-# DFlash2 drafter metadata. Kept beside OFFICIAL_CATALOG until v3.3.0 packs publish to HF.
-# Mirrors MTPLXModelOption.nemochonkCatalog byte-for-byte.
-NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
+    # Mistral 5 Nano: experts, vision and draft heads are Mistral's own in every tier.
     CatalogModel(
         id="mistral5-nano-bare-speed",
         display_name="Mistral 5 Nano Bare Speed",
-        detail=(
-            "Fastest Mistral 5 Nano: online Hadamard 4-bit trunk, intact MXFP4 experts, "
-            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting."
-        ),
+        detail="Fastest Mistral 5 Nano: 4-bit attention and Mistral's original experts, with vision and speculative decoding.",
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed",
         size_bytes=56_500_000_000,
         peak_memory_gib=56.0,
@@ -987,10 +976,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
     CatalogModel(
         id="mistral5-nano-optimized-speed",
         display_name="Mistral 5 Nano Optimized Speed",
-        detail=(
-            "Balanced Mistral 5 Nano: online Hadamard 8-bit trunk, intact MXFP4 experts, "
-            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting."
-        ),
+        detail="Closer to the original weights: 8-bit attention and Mistral's original experts, with vision and speculative decoding.",
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed",
         size_bytes=59_300_000_000,
         peak_memory_gib=60.0,
@@ -1009,10 +995,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
     CatalogModel(
         id="mistral5-nano-optimized-quality",
         display_name="Mistral 5 Nano Optimized Quality",
-        detail=(
-            "Reference Mistral 5 Nano: unchanged MXFP4 experts and BF16 trunk, "
-            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting."
-        ),
+        detail="Mistral's original weights, with vision and speculative decoding.",
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality",
         size_bytes=63_329_304_222,
         peak_memory_gib=66.0,
@@ -1024,7 +1007,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
             "Mistral 5 Nano",
             "Mistral-5-Nano-MTPLX-Optimized-Quality",
             "nemochonk-nano-optimized-quality",
-            "NemoChonk-Nano-95B-A7B-Preview",
         ),
         vision_required=True,
         expected_vision_tensors=_NEMOCHONK_VISION_TENSORS,
@@ -1033,10 +1015,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
     CatalogModel(
         id="mistral5-nano-bare-speed-fp16",
         display_name="Mistral 5 Nano Bare Speed FP16",
-        detail=(
-            "Fastest Mistral 5 Nano: online Hadamard 4-bit trunk, intact MXFP4 experts, "
-            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs."
-        ),
+        detail="Fastest Mistral 5 Nano: 4-bit attention and Mistral's original experts, with vision and speculative decoding. FP16 build for M1 and M2 Macs.",
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
         size_bytes=56_500_000_000,
         peak_memory_gib=56.0,
@@ -1055,10 +1034,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
     CatalogModel(
         id="mistral5-nano-optimized-speed-fp16",
         display_name="Mistral 5 Nano Optimized Speed FP16",
-        detail=(
-            "Balanced Mistral 5 Nano: online Hadamard 8-bit trunk, intact MXFP4 experts, "
-            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs."
-        ),
+        detail="Closer to the original weights: 8-bit attention and Mistral's original experts, with vision and speculative decoding. FP16 build for M1 and M2 Macs.",
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Speed-FP16",
         size_bytes=59_300_000_000,
         peak_memory_gib=60.0,
@@ -1077,10 +1053,7 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
     CatalogModel(
         id="mistral5-nano-optimized-quality-fp16",
         display_name="Mistral 5 Nano Optimized Quality FP16",
-        detail=(
-            "Reference Mistral 5 Nano: unchanged MXFP4 experts and FP16 trunk, "
-            "276-tensor Pixtral vision, and d=3 MTP / DFlash2 drafting. FP16 build for M1 and M2 Macs."
-        ),
+        detail="Mistral's original weights, with vision and speculative decoding. FP16 build for M1 and M2 Macs.",
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality-FP16",
         size_bytes=63_329_304_222,
         peak_memory_gib=66.0,
@@ -1098,8 +1071,6 @@ NEMOCHONK_CATALOG: tuple[CatalogModel, ...] = (
     ),
 )
 
-ALL_CATALOG_MODELS: tuple[CatalogModel, ...] = OFFICIAL_CATALOG + NEMOCHONK_CATALOG
-
 # Mirrors `modernTopRecommendationIDs` in MTPLXModelOption.swift: the
 # fallback matrix when hardware is unknown.
 _MODERN_TOP_RECOMMENDATION_IDS = (
@@ -1109,6 +1080,9 @@ _MODERN_TOP_RECOMMENDATION_IDS = (
     "flash-next-optimized-speed",
     "flash-next-optimized-quality",
     "flash-next-bare-speed",
+    "mistral5-nano-optimized-speed",
+    "mistral5-nano-bare-speed",
+    "mistral5-nano-optimized-quality",
     "inkling2-mini-bare-speed",
     "inkling2-mini-optimized-speed",
     "inkling2-mini-optimized-quality",
@@ -1176,9 +1150,6 @@ PACK_IDENTITIES: dict[str, PackIdentity] = {
     "inkling2-mini-bare-speed-fp16": PackIdentity(_INKLING_SOURCE, "bare-speed", "fp16"),
     "inkling2-mini-optimized-speed-fp16": PackIdentity(_INKLING_SOURCE, "speed", "fp16"),
     "inkling2-mini-optimized-quality-fp16": PackIdentity(_INKLING_SOURCE, "quality", "fp16"),
-}
-
-NEMOCHONK_PACK_IDENTITIES: dict[str, PackIdentity] = {
     "mistral5-nano-bare-speed": PackIdentity(_NEMOCHONK_SOURCE, "bare-speed"),
     "mistral5-nano-optimized-speed": PackIdentity(_NEMOCHONK_SOURCE, "optimized-speed"),
     "mistral5-nano-optimized-quality": PackIdentity(_NEMOCHONK_SOURCE, "optimized-quality"),
@@ -1241,7 +1212,7 @@ def pack_identity_problem(path: str | Path, pack: CatalogModel) -> str | None:
 
     if pack.id in _QWEN35_4B_SPEED_V2_IDS:
         return _qwen35_4b_speed_v2_identity_problem(Path(path), pack)
-    expected = PACK_IDENTITIES.get(pack.id) or NEMOCHONK_PACK_IDENTITIES.get(pack.id)
+    expected = PACK_IDENTITIES.get(pack.id)
     if expected is None:
         return None
     try:
@@ -1264,7 +1235,7 @@ def pack_identity_problem(path: str | Path, pack: CatalogModel) -> str | None:
 
 def catalog_model_for_repo(repo_id: str) -> CatalogModel | None:
     wanted = repo_id.strip().casefold()
-    for model in ALL_CATALOG_MODELS:
+    for model in OFFICIAL_CATALOG:
         if model.hf_model_id.casefold() == wanted:
             return model
     return None
@@ -1285,6 +1256,15 @@ _QWEN4_35B_IDS = (
     "qwen4-35b-a3b-optimized-speed",
     "qwen4-35b-a3b-bare-speed",
     "qwen4-35b-a3b-optimized-quality",
+)
+
+# Mistral 5 Nano trio (3.2), behind Qwen 4 35B-A3B and Flash-Next on every Mac. From 96 GiB,
+# where it is all in memory, the three packs; from 48 GiB, where part of the experts stays on
+# the SSD, Bare Speed alone. Mirrors MTPLXModelOption.nanoIDs.
+_NANO_IDS = (
+    "mistral5-nano-optimized-speed",
+    "mistral5-nano-bare-speed",
+    "mistral5-nano-optimized-quality",
 )
 
 # Flash-Next options on modern chips; Optimized Speed and Quality lead from
@@ -1321,7 +1301,7 @@ def recommended_ngram_table_mode(
 
 
 def catalog_model_with_id(model_id: str) -> CatalogModel | None:
-    for model in ALL_CATALOG_MODELS:
+    for model in OFFICIAL_CATALOG:
         if model.id == model_id:
             return model
     return None
@@ -1403,7 +1383,7 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
         cache_repo_id = _hf_cache_repo_id(text)
         if cache_repo_id is not None:
             norm_cache_repo = _normalized(cache_repo_id)
-            for model in ALL_CATALOG_MODELS:
+            for model in OFFICIAL_CATALOG:
                 if norm_cache_repo == _normalized(model.hf_model_id):
                     if folder.is_dir() and pack_identity_problem(folder, model):
                         continue
@@ -1411,7 +1391,7 @@ def catalog_model_matching(ref: str | Path | None) -> CatalogModel | None:
             return None
     normalized = _normalized(text)
     basename = _normalized(Path(text).name)
-    for model in ALL_CATALOG_MODELS:
+    for model in OFFICIAL_CATALOG:
         candidates = {
             _normalized(model.id),
             _normalized(model.display_name),
@@ -1479,9 +1459,11 @@ def recommended_catalog_ids(
         "qwen38-27b-optimized-quality",
     ]
     trio4_35b = list(_QWEN4_35B_IDS)  # [opt-speed, bare-speed, opt-quality]
+    nano = list(_NANO_IDS)
     if chip_tier == LEGACY_TIER:
         trio38 = [f"{model_id}-fp16" for model_id in trio38]
         trio4_35b = [f"{model_id}-fp16" for model_id in trio4_35b]
+        nano = [f"{model_id}-fp16" for model_id in nano]
     qwen4_opt_s, qwen4_bare, qwen4_opt_q = trio4_35b
 
     # Keep the smaller pack first on tight Macs (< 8.19 GiB comfortable floor).
@@ -1500,6 +1482,7 @@ def recommended_catalog_ids(
                 qwen4_opt_q,
                 qwen4_opt_s,
                 qwen4_bare,
+                *nano,
                 *inkling_trio,
                 *trio38,
                 speed27,
@@ -1576,7 +1559,9 @@ def recommended_catalog_ids(
     # keeps 48 GiB usable GPU RAM so 43 GiB Opt-Quality is a tight fit;
     # Opt-Quality leads from 96+ GB), with Flash-Next joining on modern M3-M5
     # Macs from 96 GiB and pairing right beside Qwen4-35B Opt-Quality from 192 GiB.
+    # Behind that lead every Mac shares one tail, Mistral 5 Nano first: see _NANO_IDS.
     tail_common = [
+        *(nano if memory_gib >= 96 else nano[1:2]),
         *inkling_trio,
         *trio38,
         *([speed27_v2] if speed27_v2 else []),
@@ -1835,7 +1820,7 @@ def scan_installed_models(
         if model.catalog is not None:
             catalog_index = next(
                 index
-                for index, entry in enumerate(ALL_CATALOG_MODELS)
+                for index, entry in enumerate(OFFICIAL_CATALOG)
                 if entry.id == model.catalog.id
             )
             return (0, catalog_index, model.root_index, model.name.lower())

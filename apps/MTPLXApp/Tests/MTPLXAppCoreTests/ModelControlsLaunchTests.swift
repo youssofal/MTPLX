@@ -729,6 +729,7 @@ final class ModelControlsLaunchTests: XCTestCase {
         XCTAssertEqual(group("Inkling 2 Mini", "Youssofal/MTPLX-Inkling-2-Mini-Bare-Speed"), .inkling)
         XCTAssertEqual(group("Ternary Bonsai 2 27B", Self.bonsai), .bonsai)
         XCTAssertEqual(group("Gemma 4 12B", "example/gemma-4-12b"), .gemma)
+        XCTAssertEqual(group("Mistral 5 Nano Bare Speed", "Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed"), .mistral)
         XCTAssertEqual(group("My local model", "/Volumes/SSD/models/custom"), .other)
 
         // Each family once, in the order its first model is listed.

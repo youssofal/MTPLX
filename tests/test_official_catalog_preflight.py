@@ -408,6 +408,44 @@ def _inkling_identity_blobs(pack_id: str) -> dict[str, dict[str, Any]]:
     }
 
 
+def _nano_spec(pack_id: str) -> _CatalogFixtureSpec:
+    """The files a published Mistral 5 Nano pack holds: Mistral's tekken tokenizer and params.json, no
+    processor file (the picture settings are in config.json), draft heads inside the weight files."""
+
+    identity = PACK_IDENTITIES[pack_id]
+    tower = {"hidden_size": 1664, "intermediate_size": 8192, "num_hidden_layers": 30, "num_attention_heads": 16,
+             "patch_size": 14, "spatial_merge_size": 2, "image_size": 1540, "num_channels": 3}
+    config = {
+        "architectures": ["NemoChonkForConditionalGeneration"], "model_type": "nemochonk",
+        "dim": 3072, "hidden_size": 3072, "n_layers": 72, "num_hidden_layers": 72, "vocab_size": 262144,
+        "mtp": {"n_layers": 1, "depth": 3}, "vision_config": tower, "vision_encoder": tower,
+    }
+    shard = "model-00001.safetensors"
+    pictures = sorted(artifacts._expected_vision_tower_keys(config)[0])
+    draft = ("mtp_linear.weight", "mtp_layers.0.attention.wq.weight", "mtp_norm.weight")
+    return _CatalogFixtureSpec(
+        remote_files=("LICENSE.md", "README.md", "config.json", shard, "model.safetensors.index.json",
+                      "mtplx-pack.json", "mtplx_runtime.json", "params.json", "tekken.json"),
+        json_blobs={
+            "config.json": config,
+            "params.json": {"dim": 3072, "n_layers": 72},
+            "tekken.json": {"version": 15},
+            "mtplx-pack.json": {
+                "source": identity.source, "recipe": identity.recipe, "precision_variant": identity.precision_variant,
+            },
+            "mtplx_runtime.json": _runtime_contract("nemochonk-mtp", public_model_id=f"mtplx-{pack_id}"),
+            "model.safetensors.index.json": {
+                "weight_map": dict.fromkeys(("layers.0.attention.wq.weight", *draft, *pictures), shard)
+            },
+        },
+        mtp_keys_by_file={shard: draft},
+        vision_tensors_by_file={shard: tuple(
+            artifacts.TensorInfo(key=key, dtype="F16" if identity.precision_variant else "BF16", shape=(1,))
+            for key in pictures
+        )},
+    )
+
+
 def _standard_spec(
     *,
     config: dict[str, Any],
@@ -833,6 +871,7 @@ def _build_all_catalog_fixtures() -> dict[str, _CatalogFixtureSpec]:
             extra_json_blobs=_inkling_identity_blobs("inkling2-mini-optimized-quality-fp16"),
             vision_dtype="F16",
         ),
+        **{pack_id: _nano_spec(pack_id) for pack_id in PACK_IDENTITIES if pack_id.startswith("mistral5-nano-")},
     }
 
 
@@ -907,7 +946,8 @@ def test_official_catalog_fixture_coverage_is_complete() -> None:
         assert isinstance(stamp, dict) and stamp.get("recipe") == expected_identity.recipe, pack_id
         assert stamp.get("source") == expected_identity.source, pack_id
         assert (stamp.get("precision_variant") or None) == expected_identity.precision_variant, pack_id
-        assert "hf_quant_config.json" in blobs, pack_id
+        if expected_identity.source == PACK_IDENTITIES["inkling2-mini-bare-speed"].source:
+            assert "hf_quant_config.json" in blobs, pack_id
 
 
 @pytest.mark.parametrize(

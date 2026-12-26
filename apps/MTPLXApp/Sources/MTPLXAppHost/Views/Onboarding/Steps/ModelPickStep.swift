@@ -285,8 +285,11 @@ struct ModelPickStep: View {
             || row.choice == .curatedInklingBareSpeed
             || row.choice == .curatedInklingOptimizedSpeed
             || row.choice == .curatedInklingOptimizedQuality
+            || row.choice == .curatedNanoOptimizedSpeed
+            || row.choice == .curatedNanoBareSpeed
+            || row.choice == .curatedNanoOptimizedQuality
         {
-            // Qwen 4 35B-A3B, Qwen 3.8 and Inkling 2 Mini trios: legacy (M1/M2) Macs get the FP16 precision sibling.
+            // Qwen 4 35B-A3B, Qwen 3.8, Inkling 2 Mini and Mistral 5 Nano trios: legacy (M1/M2) Macs get the FP16 precision sibling.
             id = hardware?.tier == .legacyApple ? "\(row.modelID)-fp16" : row.modelID
         } else if row.choice == .curatedQwen35BSpeed {
             id = hardware?.tier == .legacyApple
@@ -945,6 +948,12 @@ struct RecommendedModelRow: Identifiable, Sendable {
             return .inklingOptimizedSpeed
         case "inkling2-mini-optimized-quality", "inkling2-mini-optimized-quality-fp16":
             return .inklingOptimizedQuality
+        case "mistral5-nano-optimized-speed", "mistral5-nano-optimized-speed-fp16":
+            return .nanoOptimizedSpeed
+        case "mistral5-nano-bare-speed", "mistral5-nano-bare-speed-fp16":
+            return .nanoBareSpeed
+        case "mistral5-nano-optimized-quality", "mistral5-nano-optimized-quality-fp16":
+            return .nanoOptimizedQuality
         default:
             return nil
         }
@@ -1153,12 +1162,38 @@ struct RecommendedModelRow: Identifiable, Sendable {
         title: "Inkling 2 Mini Optimized Quality",
         detailLocalizationKey: "Original expert and attention weights, with vision and speculative decoding."
     )
+
+    // Mistral 5 Nano: the catalog's own detail keys, already in every language table.
+    static let nanoOptimizedSpeed = RecommendedModelRow(
+        choice: .curatedNanoOptimizedSpeed,
+        modelID: "mistral5-nano-optimized-speed",
+        logo: .mistral,
+        title: "Mistral 5 Nano Optimized Speed",
+        detailLocalizationKey: "Closer to the original weights: 8-bit attention and Mistral's original experts, with vision and speculative decoding."
+    )
+
+    static let nanoBareSpeed = RecommendedModelRow(
+        choice: .curatedNanoBareSpeed,
+        modelID: "mistral5-nano-bare-speed",
+        logo: .mistral,
+        title: "Mistral 5 Nano Bare Speed",
+        detailLocalizationKey: "Fastest Mistral 5 Nano: 4-bit attention and Mistral's original experts, with vision and speculative decoding."
+    )
+
+    static let nanoOptimizedQuality = RecommendedModelRow(
+        choice: .curatedNanoOptimizedQuality,
+        modelID: "mistral5-nano-optimized-quality",
+        logo: .mistral,
+        title: "Mistral 5 Nano Optimized Quality",
+        detailLocalizationKey: "Mistral's original weights, with vision and speculative decoding."
+    )
 }
 
 enum ProviderLogoKind: Equatable, Sendable {
     case qwen
     case google
     case inkling
+    case mistral
     case huggingFace
     case localFolder
 }
@@ -1190,6 +1225,11 @@ private struct ProviderLogoMark: View {
         case .inkling:
             // The middle 12 layers run three times a token: a loop, not a vendor logo.
             Image(systemName: "infinity")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(selected ? Brand.bgOuter : Brand.typeBody)
+        case .mistral:
+            // The mistral is a wind: a neutral symbol, not a vendor logo.
+            Image(systemName: "wind")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(selected ? Brand.bgOuter : Brand.typeBody)
         case .huggingFace:
