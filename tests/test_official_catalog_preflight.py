@@ -987,6 +987,8 @@ def test_every_official_catalog_pack_passes_hf_preflight_and_start_gate(
 
     monkeypatch.setattr(public, "_resolve_runtime_model_path", fake_resolve)
     monkeypatch.setattr(hf_loader, "pull_model", fake_pull)
+    # A fresh pack brings its block drafter along, a real download of a gigabyte or more: the hub does not answer here.
+    monkeypatch.setattr(hf_loader, "_query_repo_snapshot", lambda *_a, **_kw: (None, None))
 
     runtime_model, resolution = public._quickstart_resolve_model(
         entry.hf_model_id,
