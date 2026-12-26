@@ -11795,7 +11795,6 @@ _ORPHAN_TOOL_MARKUP_RE = re.compile(
     r"|<function=[^>]*>(?:(?!</function>).)*(?:</function>|\Z)",
     re.IGNORECASE | re.DOTALL,
 )
-_CODE_FENCE_SPAN_RE = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
 
 
 # ---- opt-out for the no-tools markup strip -------------------------------
@@ -11835,32 +11834,21 @@ def _strip_orphan_tool_markup(text: str) -> tuple[str, int]:
     """Remove dead tool-call protocol markup from no-tools responses (#160).
 
     When a request declares no tools, protocol blocks the model emits from
-    training instinct cannot be executed or parsed — rendering them shows the
-    user raw `<tool_call><function=web_search>...` XML. Code fences are left
-    untouched (users legitimately ask for tool-call syntax as an example).
+    training instinct cannot be executed or parsed: rendering them shows the
+    user raw `<tool_call><function=web_search>...` XML. The stream's filter
+    says what such a block is; everything else stays as the model wrote it.
     Returns (cleaned_text, stripped_block_count).
     """
     if not text or "<" not in text:
         return text, 0
-    fences = [m.span() for m in _CODE_FENCE_SPAN_RE.finditer(text)]
-
-    def _inside_fence(start: int, end: int) -> bool:
-        return any(fs <= start and end <= fe for fs, fe in fences)
-
-    stripped = 0
-    out: list[str] = []
-    cursor = 0
-    for match in _ORPHAN_TOOL_MARKUP_RE.finditer(text):
-        if _inside_fence(match.start(), match.end()):
-            continue
-        out.append(text[cursor : match.start()])
-        cursor = match.end()
-        stripped += 1
-    if not stripped:
+    splitter = _ThinkingContentStreamSplitter(
+        thinking_enabled=False, suppress_orphan_tool_markup=True
+    )
+    kept = splitter._filter_orphan_tool_markup(text, final=True)
+    if not splitter.suppressed_tool_markup_blocks:
         return text, 0
-    out.append(text[cursor:])
-    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
-    return cleaned, stripped
+    cleaned = re.sub(r"\n{3,}", "\n\n", kept).strip()
+    return cleaned, splitter.suppressed_tool_markup_blocks
 
 
 _COMPLETE_ORPHAN_SPAN_RE = re.compile(
@@ -11881,7 +11869,8 @@ _ORPHAN_HEAD_OPENER_RE = re.compile(
 
 
 def _leading_json_blob_end(text: str) -> int | None:
-    """End index of a leading brace-balanced JSON blob, else None."""
+    """End index of a leading brace-balanced JSON blob; all of ``text`` when it
+    breaks off inside a string of the blob; else None."""
     depth = 0
     in_string = False
     escaped = False
@@ -11902,7 +11891,7 @@ def _leading_json_blob_end(text: str) -> int | None:
             depth -= 1
             if depth == 0:
                 return index + 1
-    return None
+    return len(text) if in_string else None
 
 
 def _sanitize_orphan_span_interior(text: str) -> str:
@@ -11933,6 +11922,9 @@ def _sanitize_orphan_span_interior(text: str) -> str:
                     s = "" if newline < 0 else s[newline + 1 :].lstrip()
         s = _COMPLETE_ORPHAN_SPAN_RE.sub("", s)
         s = _TOOL_PARAMETER_BLOCK_RE.sub("", s)
+        # Neither is the value or the tag prose that the answer broke off in.
+        s = re.sub(r"<parameter=(?:(?!</function>).)*", "", s, flags=re.DOTALL)
+        s = re.sub(r"</?[a-z_]*\Z", "", s)
         s = s.strip()
         if s == previous:
             break
@@ -15424,6 +15416,51 @@ def _tool_tag_verdict(text: str, position: _AnswerPosition, *, final: bool) -> s
     if _MORE_MARKUP_RE.search(body):
         return "call"
     return "text" if final else "hold"
+
+
+class _PositionWithoutTools(_AnswerPosition):
+    """Without tools nothing can run: words ahead of a tag on its line are
+    enough to make it part of what the answer says."""
+
+    @property
+    def in_code(self) -> bool:
+        # A backtick left open on an earlier line begins no code here.
+        return super().in_code and (self._lines._think_fence_open or self.in_sentence)
+
+    @property
+    def in_sentence(self) -> bool:
+        return self._lines._think_line_has_text
+
+
+def _orphan_tag_verdict(text: str, position: _AnswerPosition, *, final: bool) -> str:
+    """_tool_tag_verdict for a request without tools. What stands in code is an
+    example there, and ``text`` may begin with a bare "<function=NAME>"."""
+    if position.in_code:
+        return "text"
+    if text[:10].lower() != "<function=":
+        return _tool_tag_verdict(text, position, final=final)
+    if _CALL_BODY_RE.match(text):
+        return "call"
+    if _CALL_BODY_SO_FAR_RE.fullmatch(text):
+        return "call" if final else "hold"
+    return "text"
+
+
+def _is_orphan_call(block: str, position: _AnswerPosition, *, closed: bool) -> bool:
+    """Whether the markup in ``block`` is a call the model tried although the
+    request has no tools, and not a part of an answer about such calls."""
+    if not position.in_sentence and _tool_markup_call_names(block):
+        return True  # garbled or not, it names a tool where a call would stand
+    tag = _TOOL_TAG_RE.match(block)
+    if closed:
+        envelope = block if tag else f"<tool_call>{block}</tool_call>"
+        return bool(_parse_stream_tool_calls(envelope, None, []).tool_calls)
+    # Cut off or never closed: a call if its beginning is all there is.
+    body = block[tag.end() :] if tag else block
+    return bool(
+        _CALL_BODY_RE.match(body)
+        or (tag and body.strip() and _CALL_BODY_SO_FAR_RE.fullmatch(body))
+    ) and not _sanitize_orphan_span_interior(block)
 
 
 def _words_before_a_call(
@@ -62390,7 +62427,6 @@ class _ThinkingContentStreamSplitter:
         trim_visible_content_edges: bool = False,
         tool_names: Iterable[str] | None = None,
         no_tools_declared: bool = False,
-        tool_markup_is_content: bool = False,
         allow_midline_tool_call_exit: bool = False,
     ) -> None:
         # Live-SSE lanes only (stream/non-stream text parity): the
@@ -62420,26 +62456,19 @@ class _ThinkingContentStreamSplitter:
         # streaming raw XML to the user (#160).
         self._suppress_orphan_tool_markup = bool(suppress_orphan_tool_markup)
         # No tools declared: nothing the model writes can be a call, whether
-        # its markup is stripped or kept as the client's text (#674).
+        # its markup is stripped or kept as the client's text (#674). What
+        # reaches the content is content, and gets no tool-marker trimming.
         self._no_tools_declared = bool(no_tools_declared) or self._suppress_orphan_tool_markup
-        # Kept markup is ordinary content: it gets no tool-marker trimming.
-        self._tool_markup_is_content = bool(tool_markup_is_content)
         self.suppressed_tool_markup_chars = 0
-        self._orphan_in_span = False
+        self.suppressed_tool_markup_blocks = 0
+        self._orphan_position = (
+            _PositionWithoutTools() if self._suppress_orphan_tool_markup else None
+        )
+        # The answer from the first tag on that is not judged yet, and what
+        # closes the block that is open there, looked for up to here.
         self._orphan_hold = ""
-        # Span interior is buffered, not discarded: finish() re-derives the
-        # non-stream stripper's result from it so an unclosed opener cannot
-        # eat the rest of the turn (2.7.1 known issue).
-        self._orphan_span_buffer = ""
-        self._orphan_span_search_from = 0
-        # The closer the open span waits for. A `<tool_call>` span wraps a
-        # `<function=...>...</function>` body, so closing on the first closer
-        # of either kind ended the span at `</function>` and streamed the
-        # block's own `</tool_call>` to the user as visible text.
-        self._orphan_span_closer: str | None = None
-        # Code-fence exemption state: content inside ``` fences streams
-        # through unfiltered, mirroring _strip_orphan_tool_markup.
-        self._orphan_fence_open = False
+        self._orphan_closer: re.Pattern[str] | None = None
+        self._orphan_search_from = 0
         self._inside_thinking = thinking_enabled and start_inside_thinking
         self._started_inside_thinking = bool(self._inside_thinking)
         # Tool names the request declared, as the stream lane knows them.
@@ -62583,7 +62612,7 @@ class _ThinkingContentStreamSplitter:
                 out.append((channel, text))
                 continue
             hold_trailing = True
-            if not self._tool_markup_is_content:
+            if not self._no_tools_declared:
                 started_inside = self._trim_inside_tool_call
                 close_end = (
                     self._advance_tool_call_scan(text)
@@ -62637,7 +62666,7 @@ class _ThinkingContentStreamSplitter:
             else self._drain_disabled(final=True)
         )
         if self._suppress_orphan_tool_markup:
-            held = self.flush_orphan_hold()
+            held = self._filter_orphan_tool_markup("", final=True)
             if held:
                 cleaned_hold = _clean_generated_assistant_text(held)
                 if cleaned_hold:
@@ -62688,139 +62717,71 @@ class _ThinkingContentStreamSplitter:
         self._inside_thinking = False
         return self._trim_visible_edges(chunks, final=True)
 
-    _ORPHAN_OPENERS = ("<tool_call", "<function=")
-    _ORPHAN_CLOSERS = ("</tool_call>", "</function>")
-    _ORPHAN_FENCE = "```"
+    _ORPHAN_OPENER_RE = re.compile("|".join(_THINKING_EXIT_OPENERS), re.IGNORECASE)
 
-    @classmethod
-    def _marker_tail_hold(cls, s: str, markers: tuple[str, ...]) -> int:
-        """Length of a trailing fragment that could still become a marker."""
-        max_hold = max(len(marker) for marker in markers) - 1
-        lower = s.lower()
-        for k in range(min(max_hold, len(s)), 0, -1):
-            fragment = lower[-k:]
-            if any(marker.startswith(fragment) for marker in markers):
-                return k
-        return 0
+    def _filter_orphan_tool_markup(self, text: str, *, final: bool = False) -> str:
+        """Drop the calls from the content of a request without tools (#160).
 
-    def _orphan_consume_span(self, s: str) -> str:
-        """Buffer span text until a closer arrives; return the remainder.
-
-        The interior is retained (not dropped): if the closer never comes,
-        flush_orphan_hold() re-derives the non-stream stripper's result at
-        finish so prose after a stray opener survives the turn.
-        """
-        self._orphan_span_buffer += s
-        lower = self._orphan_span_buffer.lower()
-        # Only the closer that matches the opener ends the span: a
-        # `<tool_call>` span runs through `</tool_call>` even though the
-        # `</function>` of its body arrives first (the non-stream
-        # _ORPHAN_TOOL_MARKUP_RE contract).
-        closers = (
-            (self._orphan_span_closer,)
-            if self._orphan_span_closer
-            else self._ORPHAN_CLOSERS
-        )
-        close_at = -1
-        close_len = 0
-        for closer in closers:
-            at = lower.find(closer, self._orphan_span_search_from)
-            if at >= 0 and (close_at < 0 or at < close_at):
-                close_at, close_len = at, len(closer)
-        if close_at < 0:
-            max_closer = max(len(closer) for closer in closers)
-            self._orphan_span_search_from = max(
-                0, len(self._orphan_span_buffer) - (max_closer - 1)
-            )
-            return ""
-        consumed = close_at + close_len
-        self.suppressed_tool_markup_chars += consumed
-        remainder = self._orphan_span_buffer[consumed:]
-        self._orphan_span_buffer = ""
-        self._orphan_span_search_from = 0
-        self._orphan_in_span = False
-        self._orphan_span_closer = None
-        return remainder
-
-    def _filter_orphan_tool_markup(self, text: str) -> str:
-        """Drop tool-call protocol spans from no-tools content (#160).
-
-        Stateful across chunks, converging on _strip_orphan_tool_markup's
-        non-stream contract: code-fenced examples pass through untouched, a
-        held-back tail covers markers split over stream deltas, and span
-        interiors are buffered for a sanitized finish-flush instead of being
-        destroyed.
+        Only what _is_orphan_call takes for a call goes; the answer keeps every
+        tag it talks about and all of its code. The result does not depend on
+        how the text was cut: an undecided tag waits, and a block is judged when
+        it is closed or, with ``final``, when the answer ends. A block that
+        never closed loses its structure, not the prose behind it (2.7.1).
         """
         s = self._orphan_hold + text
         self._orphan_hold = ""
+        position = self._orphan_position
         out: list[str] = []
+
+        def say(words: str) -> None:
+            position.note(words)
+            out.append(words)
+
         while s:
-            if self._orphan_in_span:
-                s = self._orphan_consume_span(s)
-                continue
-            if self._orphan_fence_open:
-                at = s.find(self._ORPHAN_FENCE)
-                if at < 0:
-                    hold = self._marker_tail_hold(s, (self._ORPHAN_FENCE,))
-                    if hold:
-                        self._orphan_hold = s[-hold:]
-                        s = s[:-hold]
-                    out.append(s)
+            if self._orphan_closer is None:
+                tag = self._ORPHAN_OPENER_RE.search(s)
+                if tag is None:
+                    keep = (
+                        0
+                        if final
+                        else self._partial_marker_tail_len(s, self._THINKING_EXIT_OPENERS)
+                    )
+                    self._orphan_hold = s[len(s) - keep :]
+                    say(s[: len(s) - keep])
                     break
-                out.append(s[: at + len(self._ORPHAN_FENCE)])
-                self._orphan_fence_open = False
-                s = s[at + len(self._ORPHAN_FENCE) :]
+                say(s[: tag.start()])
+                s = s[tag.start() :]
+                verdict = _orphan_tag_verdict(s, position, final=final)
+                if verdict == "hold":
+                    self._orphan_hold = s
+                    break
+                if verdict == "text":
+                    say(tag[0])
+                    s = s[len(tag[0]) :]
+                    continue
+                # A call's own closer ends it: the `</function>` in the body of
+                # a `<tool_call>` arrives first.
+                name = re.match(r"<([\w.:-]+)", s)[1]
+                self._orphan_closer = re.compile(re.escape(f"</{name}>"), re.IGNORECASE)
+                self._orphan_search_from = 0
+            closer = self._orphan_closer.search(s, self._orphan_search_from)
+            if closer is None and not final:
+                self._orphan_hold = s
+                self._orphan_search_from = max(0, len(s) - len(self._orphan_closer.pattern))
+                break
+            end = closer.end() if closer else len(s)
+            self._orphan_closer = None
+            if not _is_orphan_call(s[:end], position, closed=closer is not None):
+                tag = self._ORPHAN_OPENER_RE.match(s)
+                say(tag[0])
+                s = s[tag.end() :]
                 continue
-            fence_at = s.find(self._ORPHAN_FENCE)
-            lower = s.lower()
-            open_at = -1
-            open_closer: str | None = None
-            for opener, closer in zip(self._ORPHAN_OPENERS, self._ORPHAN_CLOSERS):
-                at = lower.find(opener)
-                if at >= 0 and (open_at < 0 or at < open_at):
-                    open_at = at
-                    open_closer = closer
-            if fence_at >= 0 and (open_at < 0 or fence_at < open_at):
-                out.append(s[: fence_at + len(self._ORPHAN_FENCE)])
-                self._orphan_fence_open = True
-                s = s[fence_at + len(self._ORPHAN_FENCE) :]
-                continue
-            if open_at >= 0:
-                out.append(s[:open_at])
-                self._orphan_in_span = True
-                self._orphan_span_buffer = ""
-                self._orphan_span_search_from = 0
-                self._orphan_span_closer = open_closer
-                s = s[open_at:]
-                continue
-            hold = self._marker_tail_hold(
-                s, self._ORPHAN_OPENERS + (self._ORPHAN_FENCE,)
-            )
-            if hold:
-                self._orphan_hold = s[-hold:]
-                s = s[:-hold]
-            out.append(s)
-            break
+            prose = "" if closer else _sanitize_orphan_span_interior(s)
+            self.suppressed_tool_markup_chars += end - len(prose)
+            self.suppressed_tool_markup_blocks += 1
+            say(prose)
+            s = s[end:]
         return "".join(out)
-
-    def flush_orphan_hold(self) -> str:
-        """End-of-stream: release held text that never became dead markup.
-
-        An unclosed span emits its sanitized interior instead of being
-        discarded: the structural payload stays hidden, but prose the model
-        wrote after a stray opener survives the turn.
-        """
-        if self._orphan_in_span:
-            buffered = self._orphan_span_buffer
-            self._orphan_span_buffer = ""
-            self._orphan_span_search_from = 0
-            self._orphan_in_span = False
-            self._orphan_span_closer = None
-            salvaged = _sanitize_orphan_span_interior(buffered)
-            self.suppressed_tool_markup_chars += len(buffered) - len(salvaged)
-            return salvaged
-        held, self._orphan_hold = self._orphan_hold, ""
-        return held
 
     def _append_chunk(
         self,
@@ -63499,7 +63460,6 @@ def _stream_splitter_for_state(
     start_inside_thinking: bool = True,
     suppress_orphan_tool_markup: bool = False,
     no_tools_declared: bool = False,
-    tool_markup_is_content: bool = False,
     tool_names: Iterable[str] | None = None,
 ) -> Any:
     parser = _reasoning_parser_for_state(state)
@@ -63511,7 +63471,6 @@ def _stream_splitter_for_state(
         start_inside_thinking=start_inside_thinking,
         suppress_orphan_tool_markup=suppress_orphan_tool_markup,
         no_tools_declared=no_tools_declared,
-        tool_markup_is_content=tool_markup_is_content,
         trim_visible_content_edges=True,
         tool_names=tool_names,
         allow_midline_tool_call_exit=bool(
@@ -72180,7 +72139,6 @@ def create_app(state: ServerState) -> FastAPI:
                         # declared nothing ends thinking, and the markup is
                         # the client's own text, whitespace included (#674).
                         no_tools_declared=not tools_active,
-                        tool_markup_is_content=keep_tool_markup,
                         # Declared names let the splitter tell a real call
                         # from tool markup the model is only quoting in its
                         # thinking.
