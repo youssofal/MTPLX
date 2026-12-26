@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -43,7 +44,7 @@ class Words:
 
     CONTROL = (
         "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
-        "<tool_response>", "</tool_response>",
+        "<tool_response>", "</tool_response>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
     )
     PIECES = re.compile("|".join(map(re.escape, CONTROL)) + r"| ?\w+|\s|[^\w\s]")
     chat_template = "{# Qwen 4's layout: tools, reasoning_effort, enable_thinking, preserve_thinking #}"
@@ -363,12 +364,13 @@ class Server:
         ):
             for name, value in fresh.items():
                 patch.setattr(module, name, value)
-        self.tok, self.judge = Words(), Judge()
+        self.tok, self.judge, self.folder = Words(), Judge(), folder
         self.script = Script(self.tok.eos_token_id)
         # Requests on their way to a lane, how many of them their own chat's running answer holds back, how many never came.
         self.coming, self.held, self.late, self.moved = set(), 0, 0, threading.Condition()
         self._on_the_processor(patch)
         _stand_in(swap, self.script)
+        self._look_at_pictures(swap, oa)
         self._reads_take_time(swap, oa)
         model = self._tiny_model(q4)
         drafter = _make_drafter(
@@ -429,6 +431,19 @@ class Server:
         threading.Thread(target=self.web.run, kwargs={"sockets": [sock]}, daemon=True).start()
         while not self.web.started:
             time.sleep(0.01)
+
+    def _look_at_pictures(self, swap, oa):
+        """Pictures without an image model: each is 1,064 rows, as a screenshot of 1,216 x 896, placed as Qwen 4 places them. The
+        engine tells them apart by their bytes, whatever they are."""
+
+        start, pad, end = map(self.tok.convert_tokens_to_ids, ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>"))
+        spec = SimpleNamespace(
+            model_type="qwen4_exp", image_token_id=pad, video_token_id=-1, vision_start_token_id=start, vision_end_token_id=end,
+            spatial_merge_size=2, mrope_section=[2, 1, 1], model_dir=self.folder,
+        )
+        (Path(self.folder) / "preprocessor_config.json").write_text("{}")
+        swap(oa, "_server_vision_spec", lambda _: lambda _state: spec)
+        swap(oa, "_vision_rows_for_image", lambda _: lambda *_a, **_k: (mx.zeros((1064, 16)), 1064, (1, 56, 76)))
 
     def _reads_take_time(self, swap, oa):
         """A Mac needs half a second and more for a piece of a prompt, and a request 15 ms to its queue: agents that start

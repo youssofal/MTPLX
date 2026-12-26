@@ -2616,7 +2616,7 @@ def _preserve_pinned_checkpoints(
         pre_image[-1] if pre_image else None,
         turn[-1] if turn else None,
         plan.restore_point,
-        plan.system_end,
+        plan.system_anchor(positions),
         newest,
         *plan.parting,
         plan.front_anchor(positions),

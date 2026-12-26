@@ -7,6 +7,8 @@ the comments are losses of December 2026, each caught by its line.
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 
 import pytest
@@ -68,6 +70,32 @@ def test_who_starts_while_another_one_reads_does_not_read_the_same(server, monke
 
 
 LINE = "The cart keeps its prices in cents and a discount is rounded down once. "  # 15 tokens
+
+
+def test_a_chat_with_pictures_finds_its_rules_and_tools_after_its_compaction(server):
+    """Taken up again after a start, a chat is read with its pictures in one go. It kept places behind the last picture only, and
+    the chat after its compaction read 22,000 tokens of rules and tools again. Read is what lies behind the last chunk before
+    their end."""
+
+    def picture(name):
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(name.encode()).decode()}}
+
+    def turn(name, messages, answer):
+        talk = Talk(name)
+        body = {"model": "m", "max_tokens": 4000, "system": "You write code. " + LINE * 1000, "messages": messages, "stream": True, "tools": tools}
+        talk.asks = [{"path": "/v1/messages", "headers": {"x-claude-code-session-id": "one"}, "after": [], "share": 1.0, "answer": answer, "body": json.dumps(body)}]
+        return server.play([talk])
+
+    tools = [{"name": n, "description": f"{n} does its work. " + LINE * 100, "input_schema": {"type": "object", "properties": {}}} for n in ("Bash", "Read", "Edit", "Write")]
+    chat = [{"role": "user", "content": [{"type": "text", "text": "Go on. " + LINE * 800}, picture("one"), {"type": "text", "text": LINE * 300}, picture("two")]}]
+    summary = " ".join(f"s{i}" for i in range(400))
+    turn("read", chat, "I look.</think>It is a cart.")
+    turn("summary", [*chat, {"role": "assistant", "content": "It is a cart."}, {"role": "user", "content": "Sum it up."}], "I do.</think>" + summary)
+    chat = [{"role": "user", "content": "It goes on. " + summary}]
+    rows = turn("new", chat, "Good.</think>On.")
+    assert rows[-1]["possible"] > 21_000 and rows[-1]["possible"] - rows[-1]["reached"] < 4_096, report(rows)
+    rows = turn("picture", [*chat, {"role": "assistant", "content": "On."}, {"role": "user", "content": [picture("three"), {"type": "text", "text": "And this?"}]}], "Good.</think>A wheel.")
+    assert rows[-1]["possible"] - rows[-1]["reached"] < 100, report(rows)
 
 
 def _chat_with_helpers(server, tokens, helpers, room=None, strangers=False):

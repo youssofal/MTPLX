@@ -449,6 +449,15 @@ class AnchorPlan:
             limit = min(limit, int(self.ceiling))
         return max((position for position in positions if position <= limit), default=None)
 
+    def system_anchor(self, positions: Sequence[int]) -> int | None:
+        """Of the ascending checkpoint ``positions``, the last one in the
+        system segment: its end, or the chunk end before it where the read is
+        not cut there, as in a prompt with pictures."""
+
+        if self.system_end is None:
+            return None
+        return max((position for position in positions if position <= int(self.system_end)), default=None)
+
     def front_anchor(self, positions: Sequence[int]) -> int | None:
         """Of the ascending checkpoint ``positions``, the first one in the
         system segment's last grid cell, while no parting place is known
@@ -555,7 +564,7 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
         pre_image[-1] if pre_image else None,
         turn[-1] if turn else None,
         plan.restore_point,
-        plan.system_end,
+        plan.system_anchor(positions),
         newest,
         *plan.parting,
         plan.front_anchor(positions),
