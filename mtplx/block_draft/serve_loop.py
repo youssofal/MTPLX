@@ -4901,6 +4901,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         row_stable_flag: bool,
         smode_tag: str,
         accept_spec: int | None = None,
+        use_live: bool = False,
     ) -> tuple[Any, dict[str, Any]]:
         """``accept_spec``: how many candidates each draft was drawn from, when the step also checks the
         drafts and draws the next word. The sampler is an input then, never part of the key."""
@@ -4934,6 +4935,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             smode_tag,
             tuple(self._state_plan),
             qsa_gather_sig,
+            bool(use_live),
         )
         cached = _lru_get(self._compiled_programs, key)
         if cached is not None:
@@ -5002,6 +5004,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             )
             rope_delta = rem.pop(0) if use_rope_delta else None
             deferred_prev_keep = rem.pop(0) if use_deferred_gdn else None
+            live_rows = rem.pop(0) if use_live else None
             draw_in = [rem.pop(0) for _ in range(6)] if accept_spec is not None else None
             state_in = rem
 
@@ -5093,6 +5096,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 from ..models.qwen4_exp import (
                     compiled_verify_ple_scope,
                     deferred_gdn_verify_scope,
+                    live_rows_scope,
                     verify_capture_scope,
                 )
 
@@ -5127,6 +5131,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         verify_capture_scope(),
                         compiled_verify_ple_scope(compiled_aux),
                         deferred_ctx,
+                        live_rows_scope(live_rows),
                         smode_nax_ctx,
                     ):
                         logits = text_model(input_ids, cache=shadow, taps=taps_dict)
@@ -6632,6 +6637,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         should_stop: Callable[[], bool] | None = None,
         defer_rebind: bool = False,
         input_ids_override: mx.array | None = None,
+        live_rows: int | None = None,
     ) -> VerifyStepResult:
         """Verify ``block`` (width ``M``): its logits and taps. With the request's ``law`` and ``shape``
         (``kernels.sampler_law``) and what the drafts were drawn from, the step decides the round too."""
@@ -6680,6 +6686,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     on_submitted=on_submitted,
                     should_stop=should_stop,
                     defer_rebind=defer_rebind,
+                    live_rows=live_rows,
                 )
             except Exception as exc:
                 from ..engine.runtime import ReplayLost
@@ -6731,6 +6738,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
         defer_rebind: bool = False,
+        live_rows: int | None = None,
     ) -> VerifyStepResult:
         self.finalize_pending_verify()
         self._ensure_verify_capacity(width)
@@ -6819,6 +6827,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 row_stable_flag=row_stable_flag,
                 smode_tag=smode_tag,
                 accept_spec=accept_spec,
+                use_live=live_rows is not None,
             )
 
             state_in = self._read_state_leaves()
@@ -6865,6 +6874,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 bool(exact_flag),
                 bool(row_stable_flag),
                 smode_tag,
+                live_rows is not None,
             )
             kin = (*family, int(width), prev_rows)
             geometry = (*kin, cap_sig)
@@ -6926,6 +6936,13 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 prefix_args.append(self._rope_delta_arr)
             if prev_keep_arr is not None:
                 prefix_args.append(prev_keep_arr)
+            if live_rows is not None:
+                live_arr, live_dirty = _write_i32_slot(
+                    self._scalar_i32_slots, ("live_rows", width), (width,), [int(r < live_rows) for r in range(width)]
+                )
+                prefix_args.append(live_arr)
+                if live_dirty:
+                    dirty_prefix.append(live_arr)
             if accept_spec is not None:
                 prefix_args.extend(draw_args)
                 dirty_prefix.extend(draw_args[:4])

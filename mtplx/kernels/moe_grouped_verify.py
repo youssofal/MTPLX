@@ -73,7 +73,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import os
-from typing import Any, Iterator, NamedTuple, Optional
+from typing import Any, Iterator, NamedTuple, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -3420,6 +3420,7 @@ def _route_tail_grouped_kernel(
     col_tiles_gu: int = 0,
     col_tiles_dn: int = 0,
     shared_down_cfg: Optional[tuple[int, int, int, int]] = None,
+    live: bool = False,
 ):
     cap = (
         _route_tail_max_tg_threads()
@@ -3440,6 +3441,7 @@ def _route_tail_grouped_kernel(
         int(col_tiles_gu),
         int(col_tiles_dn),
         shared_down_cfg,
+        bool(live),
     )
 
 
@@ -3457,6 +3459,39 @@ def _can_fused_route_tail(rows: int, num_experts: int, top_k: int, cap: int) -> 
     return False
 
 
+def _edited(source: str, edits: Sequence[tuple[str, str]], what: str) -> str:
+    """``source`` with each text of ``edits`` replaced where it stands, which must be exactly once."""
+
+    for old, new in edits:
+        if source.count(old) != 1:
+            raise RuntimeError(f"{what}: {source.count(old)} places for {old.strip()[:60]!r}")
+        source = source.replace(old, new)
+    return source
+
+
+#: A check in which some rows do not count (``live_rows`` 0): the routing lists no expert for them ...
+_LIVE_ROUTE_EDITS = (
+    ("if (slot < 32u) {", "if (live_rows[row] == 0) {\n                    } else if (slot < 32u) {"),
+    ("uint u_base = 0u, c_base = 0u, u_tot = 0u;", "uint u_base = 0u, c_base = 0u, u_tot = 0u, c_tot = 0u;"),
+    ("u_tot += sg_u[s];", "u_tot += sg_u[s];\n            c_tot += sg_c[s];"),
+    ("pair_offsets[P] = P;", "pair_offsets[P] = c_tot;"),
+    ("pair_offsets[tid] = P;", "pair_offsets[tid] = c_tot;"),
+)
+#: ... and the down step reads none: such a row gets zero from the experts.
+_LIVE_DOWN_EDITS = (
+    ("    const uint lane = thread_index_in_simdgroup;\n", "    const uint lane = thread_index_in_simdgroup;\n    const bool counts = live_rows[row] != 0;\n"),
+    ("for (uint slot = sg; slot < TOP_K; slot += ROUTED_SGS) {", "for (uint slot = sg; counts && slot < TOP_K; slot += ROUTED_SGS) {"),
+    ("for (uint first = 0u; first < min(TOP_K, 8u); ++first) {", "for (uint first = 0u; counts && first < min(TOP_K, 8u); ++first) {"),
+)
+
+
+def serves_live_rows(rows: int, num_experts: int, top_k: int) -> bool:
+    """Whether a check of ``rows`` can be told which of its rows count."""
+
+    m, e, k = int(rows), int(num_experts), int(top_k)
+    return FOLD_ROUTE_MAX_ROWS < m <= 10 and e % 32 == 0 and 32 <= e <= 256 and m * k <= 64 and max(m * 32, e) <= _route_tail_max_tg_threads()
+
+
 def _route_tail_grouped_sources(
     rows: int,
     num_experts: int,
@@ -3468,6 +3503,7 @@ def _route_tail_grouped_sources(
     col_tiles_gu: int = 0,
     col_tiles_dn: int = 0,
     shared_down_cfg: Optional[tuple[int, int, int, int]] = None,
+    live: bool = False,
 ) -> tuple[str, str, int, list[str], list[str], str]:
     """Generate ``(header, source, total_threads, input_names, output_names, name)``."""
 
@@ -3683,9 +3719,14 @@ def _route_tail_grouped_sources(
             pair_offsets[tid] = P;
         }}
         """
-        name = f"mtplx_moe_grouped_route_tailbm_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}{ig_tag}{sd_tag}" + kernel_suffix(dtype)
+        if live:
+            source = _edited(source, _LIVE_ROUTE_EDITS, "routing of a check with live rows")
+            input_names.append("live_rows")
+        name = f"mtplx_moe_grouped_route_tailbm_{sh_tag}_m{m}_e{e}_k{k}_n{int(norm_topk)}{ig_tag}{sd_tag}{'_live' if live else ''}" + kernel_suffix(dtype)
         return specialize(_ROUTE_TAIL_HEADER, dtype), specialize(source, dtype), total_threads, input_names, output_names, name
 
+    if live:
+        raise ValueError(f"no routing with live rows for {m} rows of {e} experts")
     if use_1sg_per_row:
         total_threads = m * 32
         total_simds = m
@@ -4504,6 +4545,7 @@ def _route_tail_grouped_kernel_cached(
     col_tiles_gu: int = 0,
     col_tiles_dn: int = 0,
     shared_down_cfg: Optional[tuple[int, int, int, int]] = None,
+    live: bool = False,
 ):
     """Single-launch fused softmax + stable top-K + renorm + gate lookup + CSR grouping."""
 
@@ -4518,6 +4560,7 @@ def _route_tail_grouped_kernel_cached(
         col_tiles_gu=col_tiles_gu,
         col_tiles_dn=col_tiles_dn,
         shared_down_cfg=shared_down_cfg,
+        live=live,
     )
     kernel = mx.fast.metal_kernel(
         name=name,
@@ -4690,6 +4733,7 @@ def route_tail_grouped(
     norm_topk_prob: bool = True,
     col_tiles_gu: int = 0,
     col_tiles_dn: int = 0,
+    live_rows: Optional[mx.array] = None,
 ) -> tuple[mx.array, mx.array, Optional[mx.array], ExpertGroups]:
     """Compute ``(expert_ids, route_scores, shared_factor, groups)``.
 
@@ -4718,8 +4762,11 @@ def route_tail_grouped(
             max_tg_threads,
             col_tiles_gu=int(col_tiles_gu) if emit_indirect else 0,
             col_tiles_dn=int(col_tiles_dn) if emit_indirect else 0,
+            **({"live": True} if live_rows is not None else {}),
         )
         inputs = [logits, shared_logits, gate_tbl] if has_shared else [logits]
+        if live_rows is not None:
+            inputs.append(live_rows)
         out_shapes = [(rows, k), (rows, k)]
         out_dtypes: list[Any] = [mx.uint32, dtype]
         if has_shared:
@@ -7034,6 +7081,7 @@ def _fused_routed_down_shared_kernel(
     has_signs: bool = False,
     scale_dtype: Optional[Any] = None,
     routed_sgs: Optional[int] = None,
+    live: bool = False,
 ):
     """Single-launch fused routed down + parallel shared down SG + exact combine + residual."""
 
@@ -7069,9 +7117,12 @@ def _fused_routed_down_shared_kernel(
             input_names.append("gate_table")
     if has_residual:
         input_names.extend(["hyper", "inject"])
+    if live:
+        source = _edited(source, _LIVE_DOWN_EDITS, "down step of a check with live rows")
+        input_names.append("live_rows")
     tag = f"res{hc}" if has_residual else "blk"
     sh_tag = f"_si{si}_sb{sb}g{sg}{'_gt' if use_gate_table else ''}" if has_shared else "_nosh"
-    m_tag = "m1" if m == 1 else "mw"
+    m_tag = "m1" if m == 1 else "mwlive" if live else "mw"
     mode_tag = f"_lm4{'_h32' if use_h32 else ''}{'_sg' if use_signs else ''}{_scale_tag(eff_sd, dtype)}" if is_lut4 else ""
     st_tag = "_st" if bool(stream_hint) else ""
     sg_tag = f"_rsg{eff_sgs}" if eff_sgs != (5 if tk == 10 else min(tk, 4)) else ""
@@ -7106,6 +7157,7 @@ def fused_routed_down_shared(
     shared_group: int = 64,
     gate_tbl: Optional[mx.array] = None,
     use_one_expert_view: bool = True,
+    live_rows: Optional[mx.array] = None,
 ) -> mx.array:
     """Single-launch fused routed down + shared down + combine + optional hyper residual."""
 
@@ -7137,6 +7189,7 @@ def fused_routed_down_shared(
         _m27.stream_weight_hint_enabled(),
         rm, use_h32, use_signs, s.dtype if is_lut4 else None,
         eff_sgs,
+        **({"live": True} if live_rows is not None else {}),
     )
     inputs: list[mx.array] = [routed_h, w_in, s_in]
     if not is_lut4:
@@ -7155,6 +7208,8 @@ def fused_routed_down_shared(
         out_shape = (rows, hc_count * hidden)
     else:
         out_shape = (rows, hidden)
+    if live_rows is not None:
+        inputs.append(live_rows)
 
     (output,) = kernel(
         inputs=inputs,
@@ -8241,8 +8296,12 @@ def forward(
     allow_staged_nax: bool = True,
     force_staged_nax: bool = False,
     allow_wide_fused_route: Optional[bool] = None,
+    live_rows: Optional[mx.array] = None,
 ) -> mx.array:
     """Run an MoE block (plus optional hyper-connection residual write).
+
+    ``live_rows``: an int32 for each row, 0 for one that does not count. It reads no experts and gets zero from
+    them; every bit of the others stays. Where that is not served all rows are computed.
 
     - ``M <= 3`` (with ``E % 128 == 0, E <= 512``): **3 Metal launches**
       (``route_logits`` -> ``folded_route_glu_shared`` -> ``fused_routed_down_shared``).
@@ -8384,6 +8443,8 @@ def forward(
     resolved = _resolve_down_mode(
         chosen or down_mode, rows, packing, geom, dtype, fuse_res_in_down
     )
+    if live_rows is not None and not (resolved == "fused" and serves_live_rows(rows, geom.num_experts, geom.top_k)):
+        live_rows = None
 
     # Staged-dequant Metal 4 NAX MoE verify path (Class C on Apple10/M5+ NAX):
     # - S-Mode: M >= moe_staged_nax.min_rows() (default 5)
@@ -8826,6 +8887,7 @@ def forward(
                 gate_tbl if has_shared else None,
                 top_k=geom.top_k,
                 norm_topk_prob=geom.norm_topk_prob,
+                live_rows=live_rows,
             )
             # Launch 3: coalesced paired routed gate/up + SwiGLU + appended shared expert TGs.
             routed_h, shared_h = grouped_routed_glu_shared(
@@ -8865,6 +8927,7 @@ def forward(
                 shared_bits=packing.shared_bits,
                 shared_group=packing.shared_group,
                 use_one_expert_view=False,  # already viewed via _cached_routed_views
+                live_rows=live_rows,
             )
         else:
             assert groups is not None

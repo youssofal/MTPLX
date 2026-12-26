@@ -6456,6 +6456,20 @@ def deferred_gdn_verify_scope(prev_keep: Optional[mx.array]):
         _DEFERRED_GDN_PREV_KEEP.reset(token)
 
 
+#: Which rows of a check count, an int32 for each that its compiled step takes as an input. The others are there
+#: for the step's shape: nobody reads what they give, so they read no experts.
+_LIVE_ROWS: contextvars.ContextVar[Optional[mx.array]] = contextvars.ContextVar("mtplx_live_rows", default=None)
+
+
+@contextlib.contextmanager
+def live_rows_scope(live: Optional[mx.array]):
+    token = _LIVE_ROWS.set(live)
+    try:
+        yield
+    finally:
+        _LIVE_ROWS.reset(token)
+
+
 @contextlib.contextmanager
 def compiled_verify_ple_scope(embedding: Optional[mx.array]):
     token = _COMPILED_VERIFY_PLE.set(embedding)
@@ -16754,6 +16768,8 @@ class DecoderLayer(nn.Module):
             return None
         if step is not moe_wide.forward:
             how["down_mode"] = getattr(self.mlp, "_mtplx_moe_grouped_down_mode", "auto")
+            if step is moe_grouped_verify.forward and (live := _LIVE_ROWS.get()) is not None:
+                how["live_rows"] = live
         if defer_combine:
             return hyper, (step(self.mlp, mixed, **how), inject)
         return step(self.mlp, mixed, hyper, inject, **how)
