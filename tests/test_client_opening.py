@@ -381,8 +381,12 @@ def test_a_client_opened_from_another_agents_shell_starts_without_that_agents_se
     )["ok"]
     assert public._launch_hermes_app("/Applications/Hermes.app")["ok"]
     assert opencode.launch_opencode_app()["ok"]
+    monkeypatch.setattr(
+        ac, "find_claude_desktop_app", lambda: {"path": "/Applications/Claude.app", "version": "5.11492.5"}
+    )
+    assert main(["connect", "claude-code", "--desktop", "--port", "18012", "--json"]) == 0
     whose_session = {"HOME", "LANG", "LC_CTYPE", "LOGNAME", "SHELL", "TMPDIR", "USER"}
-    assert [set(env or os.environ) for env in handed] == [whose_session] * 5
+    assert [set(env or os.environ) for env in handed] == [whose_session] * 6
 
     # A client MTPLX runs as its own child keeps the user's shell, not the agent's session.
     child = deepseek_harness._child_env({"env": {"DSH_HOME": "/h"}, "unset_env": ["DEEPSEEK_API_KEY"]})

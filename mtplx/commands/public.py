@@ -21564,35 +21564,20 @@ def _connect_claude_desktop(
         else:
             print(f"mtplx connect claude-code --desktop: {payload['error']}", file=sys.stderr)
         return 1
-    plan = agent_clients.build_claude_desktop_plan(
-        app_path=app["path"],
+    result = agent_clients.open_claude_desktop(
         base_url=server_url,
         api_key=os.environ.get(args.api_key_env) or None,
+        app=app,
         tool_search=tool_search,
         model_display_name=model_display_name,
         context_window=context_window,
     )
-    for folder in plan["folders"]:
-        Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
-    payload["files_written"] = agent_clients.write_plan_files(plan)
-    payload["command"] = plan["argv"]
-    if sys.platform != "darwin":
-        payload["error"] = "the Claude desktop app needs macOS"
-        if getattr(args, "json", False):
-            _print(payload)
-        else:
-            print(payload["error"], file=sys.stderr)
-        return 1
-    try:
-        completed = subprocess.run(
-            plan["argv"], capture_output=True, text=True, timeout=30, check=False
-        )
-        payload["opened"] = completed.returncode == 0
-        if completed.returncode != 0:
-            payload["error"] = (completed.stderr or "").strip() or f"open exited {completed.returncode}"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        payload["opened"] = False
-        payload["error"] = str(exc)
+    plan = result.get("plan") or {}
+    payload["files_written"] = list(plan.get("files") or ())
+    payload["command"] = plan.get("argv")
+    payload["opened"] = bool(result.get("ok"))
+    if not result.get("ok"):
+        payload["error"] = result.get("error")
     if getattr(args, "json", False):
         _print(payload)
     elif payload.get("opened"):
