@@ -1476,7 +1476,7 @@ def test_driver_prefill_packed_fn_runs_1x_moe_and_exact_logits() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _build_r1_cow_scheduler_fixture(*, packed: bool = True, max_lanes: int = 32):
+def _build_r1_cow_scheduler_fixture(*, packed: bool = True, max_lanes: int = 32, dtype: mx.Dtype = mx.bfloat16):
     """Build a reduced CPU Qwen4 BF16 Q8 Lossless scheduler + real driver + COW store."""
     import inspect
 
@@ -1490,12 +1490,12 @@ def _build_r1_cow_scheduler_fixture(*, packed: bool = True, max_lanes: int = 32)
     src = (
         src.replace(
             "_MiniQwen4CowModel(_tiny_qsa_args(budget=256), dtype=mx.bfloat16)",
-            "_build_mini_qwen4_text_model(dtype=mx.bfloat16, quant_bits=8)",
+            "_build_mini_qwen4_text_model(dtype=dtype, quant_bits=8)",
         )
         .replace("% 300", "% 240")
         .replace("max_lanes=16", f"max_lanes={max_lanes}")
     )
-    ns = dict(vars(ar), _build_mini_qwen4_text_model=_build_mini_qwen4_text_model)
+    ns = dict(vars(ar), _build_mini_qwen4_text_model=_build_mini_qwen4_text_model, dtype=dtype)
     exec(src, ns)
     sched, driver, bank, cow_store, shared_prefix, spec = ns[fn.__name__]()
     if packed:
