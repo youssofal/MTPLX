@@ -2722,13 +2722,13 @@ def test_r2_p1_proactive_ssd_prefetch_protects_ram_donor_and_cleans_up_holds(
             assert donor in bank.protected_donor_keys()
             assert target.slot_id in drv._active_donor_holds
 
-            # Finishing peer commits 287 tokens into the nearly full bank; donor survives.
+            # Finishing peer commits all but its last word into the nearly full bank; donor survives.
             for _ in range(6):
                 if active.is_terminal:
                     break
                 sched.step()
             assert active.phase.name == "FINISHED" and active.error is None
-            assert active.metadata.get("session_final_state_banked_tokens") == 287
+            assert active.metadata.get("session_final_state_banked_tokens") == 286
             assert donor in bank._entries
 
             if mode == "cancel":

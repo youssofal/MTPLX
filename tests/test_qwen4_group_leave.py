@@ -839,16 +839,16 @@ class _Bank:
         return SimpleNamespace(prefix_len=len(kw["token_ids"]))
 
 
-def _ending(driver):
-    """Two agents write, and the second reaches its limit."""
+def _ending(driver, writing=(1, 2)):
+    """Two agents write, or the second alone, and the second reaches its limit."""
 
     from mtplx.engine.contracts import StopReason
 
-    for sid in (1, 2):
+    for sid in writing:
         driver.arrive(sid, 1000)
         driver._slot_mtp_position_bases[sid] = 0
-    driver._sync_active_cohort((1, 2))
-    driver.model = lambda *a, **k: pytest.fail("the others would wait for this pass")
+    driver._sync_active_cohort(writing)
+    driver.model = lambda *a, **k: pytest.fail("the client and the others would wait for this pass")
     prompt, answer = list(range(990)), list(range(11))
     slot = driver._live_slots[2]
     slot.prompt_ids, slot.emitted_tokens, slot.stop_reason, slot.error = tuple(prompt), answer, StopReason.MAX_TOKENS, None
@@ -886,6 +886,16 @@ def test_an_answer_that_ends_beside_others_is_saved_without_a_pass_of_the_model(
     assert final.safe_to_commit and final.unread_tail_tokens == 1 and final.generated_token_ids == tuple(answer)
     assert final.captured_physical_offset == 1000 == len(final.captured_content_token_ids)
     assert isinstance(final.final_trunk_cache[0], q4.HeldQSACache) and final.final_committed_mtp_cache is not None
+    assert _same(final.final_trunk_cache[2], _bank(1000, 21))
+
+
+def test_the_last_agent_that_writes_is_saved_without_a_pass_of_the_model_too(driver) -> None:
+    slot, state, answer = _ending(driver, writing=(2,))
+    driver.free_slot_state_fn(state)
+    final = slot.metadata["_final_state"]
+    assert final.safe_to_commit and final.unread_tail_tokens == 1 and final.generated_token_ids == tuple(answer)
+    assert final.captured_physical_offset == 1000 == len(final.captured_content_token_ids)
+    assert final.final_committed_mtp_cache is not None and driver._active_slot_ids == ()
     assert _same(final.final_trunk_cache[2], _bank(1000, 21))
 
 

@@ -352,10 +352,9 @@ def test_solo_overlap_solo_ar_and_one_copy_exact_replacement(qwen4_cpu_model, se
     for owner, prev_p, prev_ans, salt in (("anon-o0", p_a1, slot_a.emitted_tokens, 21), ("named-o1", p_b1, slot_b.emitted_tokens, 23)):
         p_next = [*prev_p, *prev_ans, *_prompt(8, salt=salt)]
         solo_next, _ = _run_solo_ar(rt, state, bank, p_next, session_id=owner)
-        # The first one ended while the other still wrote: its last word is read with the next turn.
-        unread = int(owner == "anon-o0")
-        assert solo_next.stats.cached_tokens == len(prev_p) + len(prev_ans) - unread
-        assert solo_next.stats.new_prefill_tokens == 8 + unread
+        # An answer's last word is read with the next turn.
+        assert solo_next.stats.cached_tokens == len(prev_p) + len(prev_ans) - 1
+        assert solo_next.stats.new_prefill_tokens == 8 + 1
         assert list(solo_next.tokens) == _cold_ar(qwen4_cpu_model, p_next)
 
     # 2. Exact V3 AR hit replacing a one-copy prompt lease with ZERO alternative prompt entry left.
@@ -379,7 +378,7 @@ def test_solo_overlap_solo_ar_and_one_copy_exact_replacement(qwen4_cpu_model, se
                 thinking_enabled=False, policy_fingerprint=FINGERPRINT, keep_live_ref=True, prompt_vision_splice=None,
             )["stored"] is True
         rep = bank_e.longest_prefix([*p_ex, *exp_ex])
-        assert rep.prefix_len == len(p_ex) + ANSWER_TOKENS and rep.mtp_history_policy == "cycle"
+        assert rep.prefix_len == len(p_ex) + ANSWER_TOKENS - 1 and rep.mtp_history_policy == "cycle"  # its last word waits
         if zero_budget:
             # Without a checkpoint budget the answer's entry cannot serve the prompt again, so the prompt's stays.
             assert sorted(e.prefix_len for e in bank_e._entries.values()) == [len(p_ex), rep.prefix_len]
@@ -546,7 +545,7 @@ def test_v3_ar_overlap_exact_repeat_preserves_solo_return_and_checkpoints(
     assert rt.model.mtp_cache_allocs == 0
 
     for slot, st, prompt, owner in ((slot_a, st_a, p_a, "anon-ov-a"), (slot_b, st_b, p_b, "named-ov-b")):
-        unread = int(slot is slot_a and v3_ans > 1)  # it ends while the other one still writes
+        unread = 1  # an answer's last word is read with the next turn
         driver.free_slot_state_fn(st)
         if not commit_final:
             res = server._store_generation_final_history_snapshot(
@@ -563,8 +562,8 @@ def test_v3_ar_overlap_exact_repeat_preserves_solo_return_and_checkpoints(
 
     for prompt, orig_anchors in ((p_a, orig_anchors_a), (p_b, orig_anchors_b)):
         stored = [e for e in bank._entries.values() if len(e.token_ids) > len(prompt) and e.token_ids[:len(prompt)] == tuple(prompt)]
-        # A history that is read again is one word longer than what the first one saved when it left the other.
-        assert len(stored) == 1 + (prompt is p_a and commit_final and run_retok and v3_ans > 1)
+        # A history that is read again is one word longer than what the slot saved when it left.
+        assert len(stored) == 1 + (commit_final and run_retok and v3_ans > 1)
         for entry in stored:
             kept_anchors = sorted(int(r[0]) for r in entry.gdn_boundaries)
             assert len(prompt) in kept_anchors and orig_anchors[0] in kept_anchors
@@ -798,7 +797,9 @@ def test_v3_ar_exact_retry_rules_exact_wins_live_ref_ram_only_vision_and_zero_mt
         v0_slot, v0_st = v_prefill(1, v_ids, vision=v_splice, owner="v-owner")
         v_anchor = (len(v_ids), snapshot_untrimmable_cache(v_drv._slot_single_caches[1]), None)
         v_seed = (mx.arange(8) == v_ids[-1]).astype(mx.float32).reshape(1, -1)
+        v_drv.model(mx.array([[2, 3, 4, 5, 6, 7, 1, 2, 3]]), cache=v_drv._slot_single_caches[1])  # what its rounds read
         v0_slot.emitted_tokens.extend([3, 4, 5, 6, 7, 1, 2, 3, 4])
+        v0_st.extra["committed_tokens"] = [*v_ids, *v0_slot.emitted_tokens[:-1]]
         v0_st.extra["prompt_gdn_boundaries"], v0_st.extra["prompt_boundary_logits"] = (v_anchor,), v_seed
         v_drv.free_slot_state_fn(v0_st)
         stored = server._store_generation_final_history_snapshot(
@@ -806,7 +807,7 @@ def test_v3_ar_exact_retry_rules_exact_wins_live_ref_ram_only_vision_and_zero_mt
             generated={"tokens": list(v0_slot.emitted_tokens), "_final_state": v0_slot.metadata["_final_state"]},
             thinking_enabled=False, policy_fingerprint="policy", keep_live_ref=True, prompt_vision_splice=v_splice,
         )
-        assert stored["stored"] is True and stored["prefix_len"] == len(v_ids) + len(v0_slot.emitted_tokens)
+        assert stored["stored"] is True and stored["prefix_len"] == len(v_ids) + len(v0_slot.emitted_tokens) - 1
         v_pr = _spy(monkeypatch, v_bank, "restore_entry_prefix_cache")
         calls_pre = len(v_drv.model.calls)
         v_hit, _ = v_prefill(2, v_ids, vision=v_splice, owner="v-owner")

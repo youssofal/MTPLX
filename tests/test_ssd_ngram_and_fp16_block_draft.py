@@ -1241,9 +1241,10 @@ def test_maybe_generate_block_draft_bailouts_lru_restore_mode_and_prompt_bank(
     assert put_events[0]["gdn_boundaries"][0][0] == len(prompt)
     assert out.final_state is not None
     assert len(out.final_state.prompt_gdn_boundaries) == 1
-    # Both prompt-end ring and post-decode ring are stored in the 16-entry LRU.
+    # Both prompt-end ring and post-decode ring are stored in the 16-entry LRU. The answer's
+    # last word is the next turn's to read: the rows, and so the key, end before it.
     prompt_key = (len(prompt), hash(tuple(prompt)))
-    full_ids = tuple(prompt) + tuple(out.tokens)
+    full_ids = tuple(prompt) + tuple(out.tokens[:-1])
     full_key = (len(full_ids), hash(full_ids))
     assert prompt_key in rt._mtplx_block_draft_ring_cache
     assert full_key in rt._mtplx_block_draft_ring_cache

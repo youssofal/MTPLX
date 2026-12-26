@@ -46269,7 +46269,6 @@ class _Qwen4BatchedExecutionDriver:
                     self._retain_cohort((), park=True)
                 else:
                     publish = self._end_row_locked(sid, slot_ref, save=publish)
-            others_write = bool(self._active_slot_ids or self._beside[2])
             slot_cache = self._slot_single_caches.pop(sid, None)
             slot_mtp_cache = self._slot_single_mtp_caches.pop(sid, None)
             if identity.get("mtp_history_policy") == "cycle":
@@ -46290,63 +46289,9 @@ class _Qwen4BatchedExecutionDriver:
                 for entry in slot_cache:
                     if getattr(entry, "_cow_parked_tail_only", False):
                         entry.materialize_if_parked()
-                # If the final emitted token has not yet been forwarded through the
-                # trunk (e.g. stopped on MAX_TOKENS after emitting the last sampled
-                # token), advance the extracted single-slot cache by that exact tail
-                # so both direct banking and streaming _final_state postcommit cover
-                # 100% of prompt + answer. Not while others write: they would wait for a
-                # pass of the whole model, and the next turn reads that token anyway.
-                target_tokens: list[int] | None = None
-                if slot_ref is not None and not others_write:
-                    target_tokens = [int(t) for t in (getattr(slot_ref, "prompt_ids", ()) or ())] + [
-                        int(t) for t in (getattr(slot_ref, "emitted_tokens", ()) or ())
-                    ]
-                if (
-                    target_tokens
-                    and committed_tokens
-                    and len(committed_tokens) < len(target_tokens)
-                    and target_tokens[: len(committed_tokens)] == committed_tokens
-                ):
-                    missing_tail = target_tokens[len(committed_tokens) :]
-                    try:
-                        bring_chats_home(slot_cache, slot_mtp_cache)
-                        if slot_mtp_cache is not None and not self._mtp_cache_aligned_with_trunk(
-                            slot_cache,
-                            slot_mtp_cache,
-                            committed_len=len(committed_tokens),
-                            position_base=self._slot_mtp_position_bases.get(sid),
-                        ):
-                            slot_mtp_cache = None
-                        tail_x = mx.array([missing_tail], dtype=mx.int32)
-                        with attention_phase("decode"):
-                            with vision.scope() if vision is not None else nullcontext():
-                                tail_logits = self.model(tail_x, cache=slot_cache)
-                            tail_widened = getattr(self.lm.model, "_last_widened", None)
-                            if slot_mtp_cache is not None:
-                                if self._has_mtp() and last_hidden is not None:
-                                    if tail_widened is not None and int(tail_x.shape[1]) > 1:
-                                        w_seq = mx.concatenate(
-                                            [last_hidden, tail_widened[:, :-1, :]], axis=1
-                                        )
-                                    else:
-                                        w_seq = last_hidden
-                                    tok_emb = self.lm.model.embed_tokens(tail_x)
-                                    self.lm.mtp.fuse_and_run_history(
-                                        w_seq, tok_emb, slot_mtp_cache
-                                    )
-                                else:
-                                    slot_mtp_cache = None
-                        last_logits = mx.contiguous(tail_logits[:, -1:, :])
-                        if tail_widened is not None:
-                            last_hidden = mx.contiguous(tail_widened[:, -1:, :])
-                        committed_tokens = list(target_tokens)
-                        extra_eval = [last_logits]
-                        if last_hidden is not None:
-                            extra_eval.append(last_hidden)
-                        self._materialize_cache_leaves(slot_cache, slot_mtp_cache, extra_eval)
-                    except Exception:
-                        pass
-
+                # The last word of the answer is not in these rows, no round has read it. The next
+                # turn reads it with its own prompt: a pass of the whole model for it alone would
+                # keep this client waiting, and everybody who writes beside it.
                 if slot_mtp_cache is not None and (
                     (len(committed_tokens) > 1 and (self._cache_offset(slot_mtp_cache) or 0) <= 0)
                     or not self._mtp_cache_aligned_with_trunk(
@@ -46423,10 +46368,7 @@ class _Qwen4BatchedExecutionDriver:
                             for arr in (final_logits_out, last_hidden)
                             if arr is not None
                         ]
-                        if others_write:
-                            mx.async_eval(extra_eval)
-                        else:
-                            self._materialize_cache_leaves(slot_cache, slot_mtp_cache, extra_eval)
+                        mx.async_eval(extra_eval)
                         captured_tokens = list(committed_tokens)
                         if vision is not None:
                             captured_tokens[: len(vision.keys)] = vision.keys
@@ -46439,11 +46381,8 @@ class _Qwen4BatchedExecutionDriver:
                             prompt_boundary_logits=slot_state.extra.get("prompt_boundary_logits"),
                             prompt_block_draft_ring=slot_state.extra.get("prompt_block_draft_ring"),
                             generated_token_ids=emitted_tuple,
-                            safe_to_commit=(
-                                committed_tokens == expected_full[: len(committed_tokens)]
-                                and (unread_tail == 0 or others_write)
-                            ),
-                            unread_tail_tokens=unread_tail if others_write else 0,
+                            safe_to_commit=committed_tokens == expected_full[: len(committed_tokens)],
+                            unread_tail_tokens=unread_tail,
                             finish_reason=finish_str,
                             mtp_history_policy=str(
                                 identity.get("mtp_history_policy") or "cycle"
@@ -71070,10 +71009,10 @@ def create_app(state: ServerState) -> FastAPI:
                     prompt_vision_splice=vision_splice,
                     thinking_enabled=thinking_enabled,
                 )
-            unread = getattr(generated.get("_final_state"), "unread_tail_tokens", 0) or 0
-            if kept is not None and banked_tokens in (len(kept["token_ids"]), len(kept["token_ids"]) - unread):
+            if kept is not None and len(kept["token_ids"]) - banked_tokens in (0, 1):
                 # The generation already banked the state that wrote this
-                # answer under what it wrote (and the session committed it):
+                # answer under what it wrote, up to its last word, which the
+                # next turn reads (and the session committed it):
                 # a background re-read of the guessed history would be a
                 # second pass the next request then waits for and cancels.
                 snap_rec: dict[str, Any] = {

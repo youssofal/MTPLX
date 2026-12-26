@@ -11360,12 +11360,15 @@ class SessionBank:
     def cycle_boundary_logits_snapshot(
         self,
     ) -> dict[str, tuple[tuple[int, ...], tuple[int, Any]]]:
-        """RAM-only map of ``token_hash -> (token_ids, (pos, logits))`` for cycle entries."""
+        """RAM-only map of ``token_hash -> (token_ids, (pos, logits))`` for cycle entries.
+
+        An answer of one word is kept as its prompt alone: the entry's own logits are the prompt's.
+        """
         out: dict[str, tuple[tuple[int, ...], tuple[int, Any]]] = {}
         for entry in list(self._entries.values()):
             if entry.mtp_history_policy != "cycle":
                 continue
-            bl = getattr(entry, "boundary_logits", None)
+            bl = getattr(entry, "boundary_logits", None) or (entry.prefix_len, entry.logits)
             if isinstance(bl, (tuple, list)) and len(bl) >= 2 and bl[1] is not None:
                 out[entry.token_hash] = (entry.token_ids, (int(bl[0]), bl[1]))
         return out
