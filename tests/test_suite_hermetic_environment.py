@@ -9,6 +9,7 @@ developer's real ~/.mtplx/session-bank.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -97,3 +98,13 @@ def test_a_file_leaves_nothing_to_the_next(tmp_path):
         cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=120,
     )  # fmt: skip
     assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-2000:]
+
+
+def test_no_test_is_replaced_by_a_later_one_of_its_name():
+    """Python keeps the last of two functions with one name: the first never runs, and nothing says so."""
+    twice = {}
+    for path in Path(__file__).parent.rglob("test_*.py"):
+        names = re.findall(r"^(?:async )?def (test_\w+)\(", path.read_text(encoding="utf-8"), re.M)
+        if len(names) > len(set(names)):
+            twice[path.name] = sorted({name for name in names if names.count(name) > 1})
+    assert twice == {}
