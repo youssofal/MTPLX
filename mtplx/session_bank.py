@@ -2132,15 +2132,19 @@ def _lease_view_snapshot(
 
 
 def _keep_shared_rows(copy: list[Any]) -> None:
-    """Cut a trimmed copy of a lease to its own rows.
+    """Cut a trimmed copy of a saved chat to its own rows.
 
-    The copy reads the owner's buffers until its first write, which copies everything it can read, and a trim
+    The copy reads the chat's buffers until its first write, which copies everything it can read, and a trim
     moves only the counter. A helper that shares 9,400 tokens with a chat of 250,000 copied the whole chat.
     A layer in a group's pages needs no cut: its trim gives the other pages back.
     """
 
+    from mlx_lm.models.cache import KVCache
+
+    from .models.qwen4_exp import QSACache
+
     for layer in copy:
-        if _is_trimmable(layer) and not hasattr(type(layer), "lend_to"):
+        if isinstance(layer, (KVCache, QSACache)) and not hasattr(type(layer), "lend_to"):
             layer.state = layer.state
 
 
@@ -7871,11 +7875,16 @@ class SessionBank:
         mtp_rewind = 0
         # A lease is taken in place only by its own conversation when no
         # borrower holds the donor or its underlying cache; any other request
-        # (or a request arriving while held) is served a COW copy.
+        # (or a request arriving while held) is served a COW copy. A live
+        # cache beside a snapshot also goes to a request of another name that
+        # goes on from the chat, not to a helper that shares its beginning.
         take_lease = (
             mode == "reference"
             and entry.cache_ref is not None
-            and (not entry.live_ref_only or _lease_owned_by(entry, session_id))
+            and (
+                _lease_owned_by(entry, session_id)
+                or (not entry.live_ref_only and 2 * restore_point >= int(entry.prefix_len))
+            )
             and not self._is_donor_held(entry.token_ids)
             and not self._cache_ref_is_donor_held(entry.cache_ref)
         )
@@ -7992,6 +8001,8 @@ class SessionBank:
                 return None
             if private:
                 entry.cache_snapshot = None
+            elif entry.lazy_kv:
+                _keep_shared_rows(cache)
             if _mnt is not None:
                 _mnt["factory_s"] = _install_started - _factory_started
                 _mnt["install_s"] = _trim_started - _install_started
@@ -8042,7 +8053,7 @@ class SessionBank:
                     restore_cache(
                         mtp_history_cache,
                         entry.mtp_history_snapshot,
-                        clone_states=not private,
+                        clone_states=not (entry.lazy_kv or private),
                     )
                 except (ValueError, TypeError, RuntimeError):
                     self.last_miss_reason = CacheMissReason.SNAPSHOT_DESYNC.value
@@ -8055,6 +8066,8 @@ class SessionBank:
                     return None
                 if private:
                     entry.mtp_history_snapshot = None
+                elif entry.lazy_kv:
+                    _keep_shared_rows(mtp_history_cache)
                 if _mnt is not None:
                     _mnt["mtp_install_s"] = time.perf_counter() - _mtp_started
             elif entry.live_ref_only and entry.mtp_snapshot_epoch is not None:
@@ -8071,6 +8084,11 @@ class SessionBank:
                     "session bank lease trim failed after validation "
                     f"(prefix_len={entry.prefix_len}, restore_point={restore_point})"
                 )
+            if not entry.live_ref_only and 2 * restore_point < int(entry.prefix_len):
+                # A compacted chat. The saved one still reads these buffers, so
+                # the first write copies them: below half, only what is kept.
+                _keep_shared_rows(cache)
+                _keep_shared_rows(mtp_history_cache or [])
             if _mnt is not None:
                 _mnt["trim_s"] = time.perf_counter() - _trim_started
             actual_restore_mode = "reference_lease"

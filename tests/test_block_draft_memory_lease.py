@@ -69,6 +69,18 @@ def _make_qsa_hybrid_cache(offset: int, *, capacity: int = 16, ratio: int = 4) -
     return [qsa, rec]
 
 
+def _make_room(qsa: QSACache, rows: int) -> None:
+    """Room for ``rows``, as the writes of a real turn make it: a restored chat brings its own rows and no spare ones."""
+
+    def longer(leaf: mx.array, axis: int, size: int) -> mx.array:
+        shape = list(leaf.shape)
+        shape[axis] = max(0, size - shape[axis])
+        return mx.concatenate([leaf, mx.zeros(shape, leaf.dtype)], axis=axis)
+
+    qsa.kv.keys, qsa.kv.values = longer(qsa.kv.keys, 2, rows), longer(qsa.kv.values, 2, rows)
+    qsa.raw_keys, qsa.pooled = longer(qsa.raw_keys, 1, rows), longer(qsa.pooled, 1, rows // qsa.ratio)
+
+
 def _make_fake_bd_result(
     prompt_len: int,
     *,
@@ -1298,6 +1310,7 @@ def test_short_block_draft_retry_uses_committed_prompt_not_reply(monkeypatch, on
         else:
             assert restored_logits is None
         cache = restored_cache or _make_qsa_hybrid_cache(len(ids), capacity=128)
+        _make_room(cache[0], 128)
         cache[0].kv.offset = len(ids)
         cache[0].pooled_len = len(ids) // 4
         if image and not expected:
