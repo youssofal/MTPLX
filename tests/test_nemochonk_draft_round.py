@@ -102,7 +102,7 @@ class _LiveSite:
 
 
 @pytest.mark.parametrize("sampler, seed, tokens, stop, traced", [
-    (SAMPLER, 5, 60, (), True), (SAMPLER, 6, 300, (9,), False), (SAMPLER, 7, 1100, (), False),
+    (SAMPLER, 5, 60, (), True), (SAMPLER, 9, 300, (9,), False), (SAMPLER, 7, 1100, (), False),
     (GREEDY, 5, 60, (), True), (CLIENTS, 5, 60, (), False), (SHAPED, 5, 60, (), True), (SHAPED_GREEDY, 5, 60, (), False),
 ])
 def test_drafts_started_ahead_give_the_same_answer(on_cpu, monkeypatch, sampler, seed, tokens, stop, traced):
