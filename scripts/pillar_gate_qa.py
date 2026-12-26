@@ -8,7 +8,9 @@ Every check here is scar tissue from a real founder-visible failure:
                     screenshot -> every turn re-prefilled ~30k tokens, e2e
                     25-31 -> ~10 tok/s, ~100 GB system pressure). Also
                     asserts the correctness sentinel: a DIFFERENT image at
-                    the same position must not restore past the image.
+                    the same position must not restore past the image, and
+                    that a picture gets a whole answer while a long chat is
+                    in memory, in a chat of its own and in the long one.
 2. memory_ceiling — daemon MLX active memory during the run must stay
                     within weights + bank budget + working margin
                     (pillar 3: "no memory bloat" — the 50% RAM promise).
@@ -33,6 +35,7 @@ import json
 import struct
 import sys
 import time
+import urllib.error
 import urllib.request
 import zlib
 from typing import Any
@@ -159,6 +162,21 @@ class Client:
             "text": text.getvalue(),
         }
 
+    def whole(self, messages, *, max_tokens: int = 200) -> dict[str, Any]:
+        """An answer in one piece, sent only after its chat has been saved: a save that fails is a server error here."""
+        body = {"model": "default", "messages": messages, "max_tokens": max_tokens}
+        req = urllib.request.Request(
+            self.base_url + "/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                usage = json.loads(resp.read()).get("usage") or {}
+                return {"status": resp.status, "completion_tokens": int(usage.get("completion_tokens") or 0)}
+        except urllib.error.HTTPError as exc:
+            return {"status": exc.code, "completion_tokens": 0}
+
     def snapshot(self) -> dict[str, Any]:
         with urllib.request.urlopen(self.base_url + "/v1/mtplx/snapshot", timeout=15) as r:
             return json.loads(r.read())
@@ -252,7 +270,20 @@ def gate_vision_cache(client: Client, report: dict[str, Any]) -> bool:
             "pass": alias_blocked,
         },
     }
-    return post_image_cache_ok and alias_blocked
+
+    # On 26 December 2026 no chat with a picture could be saved once any chat of 2,048 tokens was in memory: a stream
+    # only lost its cache, which the bar above forgives, and a whole answer ended with server error 500.
+    question = {"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": data_url(make_png(320, 240, (20, 40, 230)))}},
+        {"type": "text", "text": "Which colour is this picture? Answer with one word."},
+    ]}
+    beside = {
+        "in_a_new_chat": client.whole([question]),
+        "in_the_long_chat": client.whole([*msgs, {"role": "assistant", "content": r3["text"] or "(done)"}, question]),
+    }
+    picture_answered = all(r["status"] == 200 and r["completion_tokens"] > 0 for r in beside.values())
+    report["vision_cache"]["picture_while_a_long_chat_is_in_memory"] = {**beside, "pass": picture_answered}
+    return post_image_cache_ok and alias_blocked and picture_answered
 
 
 def gate_memory_ceiling(client: Client, report: dict[str, Any]) -> bool:
