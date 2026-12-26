@@ -882,16 +882,6 @@ EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES = 256 * 1024 * 1024
 # disk never stalls a request for 30 s while holding RAM; slower writes give up
 # here and the entry is dropped immediately.
 RELEASE_WRITE_OUT_MAX_S = 2.0
-# Budget eviction (_evict_if_needed) hands an unwritten live-ref lease off as
-# an immutable detached COW snapshot to the resumable persistence lane before
-# releasing its live refs (issue #795): alternating sessions (e.g. main agent
-# + subagent) never leave a quiet window for the idle live-ref spill job, so
-# dropping the lease without spilling forces a full cold re-prefill on every
-# switch. The spill runs OUTSIDE any server model lock, yields immediately on
-# every tensor/blob when foreground work is pending, charges its snapshot
-# bytes against the persistence pending-bytes budget, and bounds cumulative
-# active write work to EVICT_WRITE_OUT_MAX_S. 0 disables eviction write-out.
-EVICT_WRITE_OUT_MAX_S = 5.0
 
 
 def _release_write_out_max_s(override: float | None = None) -> float:
@@ -904,18 +894,6 @@ def _release_write_out_max_s(override: float | None = None) -> float:
         except (TypeError, ValueError):
             pass
     return float(RELEASE_WRITE_OUT_MAX_S)
-
-
-def _evict_write_out_max_s(override: float | None = None) -> float:
-    if override is not None:
-        return max(0.0, float(override))
-    raw = os.environ.get("MTPLX_EVICT_WRITE_OUT_MAX_S")
-    if raw is not None and str(raw).strip():
-        try:
-            return max(0.0, float(str(raw).strip()))
-        except (TypeError, ValueError):
-            pass
-    return float(EVICT_WRITE_OUT_MAX_S)
 
 
 def _per_session_max_entries() -> int:
@@ -977,6 +955,16 @@ def _anon_active_session_pin_ttl_s() -> float:
 
 def _is_anon_session_id(session_id: str | None) -> bool:
     return bool(session_id) and str(session_id).startswith("anon-")
+
+
+#: What stands between a chat's session id and an agent's in the agent's session id.
+AGENT_SESSION = ":agent:"
+
+
+def _main_session(session_id: str) -> str:
+    """The chat an agent works for. Any other chat works for itself."""
+
+    return session_id.partition(AGENT_SESSION)[0]
 
 
 def _clear_mlx_cache_after_lease_eviction(released_bytes: int) -> bool:
@@ -2776,14 +2764,15 @@ class SessionBankEntry:
     # materialized state spans.
     cache_snapshot_prefix_len: int | None = None
     mtp_history_snapshot_prefix_len: int | None = None
-    # Only on the copy an evicted lease's queued SSD write holds: the lease
-    # itself, for its conversation to take back while that write waits
-    # (``_put_back_evicted_lease``). Same buffers, no extra memory.
-    evicted_lease: SessionBankEntry | None = field(
-        default=None, repr=False, compare=False
-    )
+    # Chosen to leave memory: why, and its last use at that moment. It leaves
+    # once the SSD has it, unless somebody has used it again by then.
+    leaving: tuple[str, float] | None = None
     # The SSD had no room for it, or its write failed.
     save_refused: bool = False
+
+    @property
+    def leaves(self) -> bool:
+        return self.leaving is not None and self.leaving[1] == self.last_access_s
 
     @property
     def prefix_len(self) -> int:
@@ -2855,7 +2844,6 @@ class SessionBankEntry:
         self.mtp_history_snapshot = None
         self.cache_snapshot = CacheSnapshot(states=(), meta_states=())
         self.extra_state = None
-        self.evicted_lease = None
         self.lease_pinned_nbytes = 0
         self.lease_aux_nbytes = 0
 
@@ -3341,6 +3329,7 @@ class SessionBank:
         self.cold_enqueue_dispatch: Callable[[Callable[[], None]], Any] | None = None
         # The chat on its way to the SSD while the engine works for others.
         self._chat_save: ChatSave | None = None
+        self._save_next: SessionBankEntry | None = None
         self._next_save_look = 0.0
         # Cancels the PENDING idle-lane persistence job filed under a
         # coalesce key (cold_persistence_key) and returns how many it dropped.
@@ -3995,17 +3984,10 @@ class SessionBank:
             self.dynamic_ceiling_errors += 1
             return limit
         self.last_dynamic_ceiling_bytes = ceiling
-        return max(1, min(limit, ceiling + self._leaving_nbytes()))
-
-    def _leaving_nbytes(self) -> int:
-        """Memory of dropped chats that is still in use, but not for long: pages their group's pool gives back
-        between two rounds, and what waits for its write to the SSD. The ceiling takes it for somebody's working
-        memory, and without this every chat would go when one is enough."""
-
-        with self._persistence_pending_lock:
-            waiting = [*(ref() for ref in self._persistence_pending.values()), *self._persistence_active_refs.values()]
-        writes = {id(view): int(view.nbytes) for view in waiting if view is not None and view.evicted_lease is not None}
-        return sum(writes.values()) + (0 if self.page_pools is None else self.page_pools.spare_page_bytes())
+        # Pages of dropped chats that their group's pool gives back between two rounds. The ceiling takes them for
+        # somebody's working memory, and without this every chat would go when one is enough.
+        spare = 0 if self.page_pools is None else self.page_pools.spare_page_bytes()
+        return max(1, min(limit, ceiling + spare))
 
     def _give_pages_back(self) -> None:
         """Memory is short, and chats went for it. What one of them had in its group's page pool goes back to the
@@ -4015,17 +3997,13 @@ class SessionBank:
         if self.page_pools is not None:
             self.page_pools.give_pages_back()
 
-    def _written_and_gone(self, entry: SessionBankEntry, *, keep_logits: bool = False) -> None:
-        """The write of a chat that left the store is over. Most were only replaced by their next turn; the pages
-        go back at once if the engine is over its plan with everything counted, and else in their own time."""
+    def _over_its_plan(self) -> bool:
+        """Whether the engine holds more than the Mac's memory allows it, everything counted."""
 
-        entry.release_evicted_payload(keep_logits=keep_logits)
         try:
-            short = self.dynamic_ceiling_fn is not None and self.total_nbytes > int(self.dynamic_ceiling_fn())
+            return self.dynamic_ceiling_fn is not None and self.total_nbytes > int(self.dynamic_ceiling_fn())
         except Exception:
-            short = False  # ``effective_max_bytes`` counts the failure
-        if short:
-            self._give_pages_back()
+            return False  # ``effective_max_bytes`` counts the failure
 
     def touch_sessions(self, session_ids: Any) -> None:
         """Re-stamp the active pin for in-flight sessions.
@@ -4090,7 +4068,8 @@ class SessionBank:
                     active.add(sid)
             elif ts >= named_cutoff:
                 active.add(sid)
-        return active
+        # A chat that waits for its agents is as active as they are.
+        return active | {_main_session(sid) for sid in active}
 
     def warn_oversized_snapshot_skip(
         self, session_id: str | None, *, needed_nbytes: int
@@ -5917,7 +5896,6 @@ class SessionBank:
             require_block_draft_ring=require_block_draft_ring,
             has_runtime_block_draft_ring=has_runtime_block_draft_ring,
             runtime=runtime,
-            returning=True,
         )
         ram_reuse = int(ram_plan["reuse_tokens"])
         ssd_full: dict[str, Any] | None = None
@@ -8928,51 +8906,62 @@ class SessionBank:
             entry.cold_encode_completed_at = time.monotonic()
         return bool(stored)
 
-    def save_between_rounds(self, busy: Callable[[], set[str]]) -> None:
+    def save_between_rounds(self, busy: Callable[[], set[str]], clear: Callable[[], bool] = lambda: True) -> None:
         """The model's thread is between two rounds of somebody's answer: hand the running save its next rows, or start
-        one. ``busy`` names the chats a request is running for."""
+        one. ``busy`` names the chats a request is running for. Rows are copied only when ``clear()`` says that nothing
+        is under way on the GPU. A lone answer has its next round there by now: it looks at ``save_waits`` and leaves
+        a gap."""
 
-        if (save := self._chat_save) is not None:
-            self._finish_save(save) if save.done else save.answer()
-        elif (now := time.monotonic()) >= self._next_save_look:
+        if self._chat_save is None and self._save_next is None and (now := time.monotonic()) >= self._next_save_look:
             self._next_save_look = now + 1.0
-            if (entry := self._next_to_save(busy())) is not None:
-                self._start_save(entry)
+            self._save_next = self._next_to_save(busy())
+        if not self.save_waits or not clear():
+            return
+        if (save := self._chat_save) is not None:
+            if not save.done:
+                save.answer()
+                return
+            self._finish_save(save)
+            self._save_next = self._next_to_save(busy())
+        while (entry := self._save_next) is not None:
+            self._save_next = None if self._start_save(entry) else self._next_to_save(busy())
 
     @property
-    def save_waits_for_rows(self) -> bool:
-        return (save := self._chat_save) is not None and save.waits
+    def save_waits(self) -> bool:
+        """Whether a save needs the model's thread at a boundary with nothing under way."""
+
+        return self._save_next is not None or ((save := self._chat_save) is not None and (save.waits or save.done))
+
+    @property
+    def chat_on_its_way(self) -> bool:
+        return (save := self._chat_save) is not None and not save.done
 
     def _next_to_save(self, busy: set[str]) -> SessionBankEntry | None:
-        """The newest state of the chat that has rested longest without a place on the SSD."""
+        """The chat the SSD should have next: of those that wait for that to leave memory the one used last, for the
+        Mac may stop waiting, else the one that has rested longest."""
 
         tier = self.cold_tier
         if not getattr(tier, "enabled", False):
             return None
-        newest: dict[str, SessionBankEntry] = {}
-        for entry in list(self._entries.values()):
-            sid = entry.session_id
-            if not sid or sid in busy or (entry.live_ref_only and entry.cache_ref is None):
-                continue
-            if sid not in newest or entry.created_at_s >= newest[sid].created_at_s:
-                newest[sid] = entry
         rested = time.time() - REST_S
-        return min(
-            (
-                entry
-                for entry in newest.values()
-                if entry.last_access_s <= rested
+        waiting = [
+            entry
+            for entry in list(self._entries.values())
+            if entry.leaves
+            or (
+                entry.last_access_s <= rested
+                and entry.session_id
+                and entry.session_id not in busy
                 and entry.cold_encode_completed_at is None
                 and not entry.save_refused
                 and entry.prefix_len >= tier.min_prefix_tokens
-                # Checkpoints still on the SSD would have to be read first: the idle lane does that.
-                and (entry.gdn_boundaries or entry.gdn_boundary_loader is None)
-            ),
-            key=lambda entry: entry.last_access_s,
-            default=None,
-        )
+                and (entry.cache_ref is not None or not entry.live_ref_only)
+            )
+        ]
+        waiting.sort(key=lambda entry: (not entry.leaves, -entry.last_access_s if entry.leaves else entry.last_access_s))
+        return next((entry for entry in waiting if entry.leaves or not self._has_a_newer_state(entry)), None)
 
-    def _start_save(self, entry: SessionBankEntry) -> None:
+    def _start_save(self, entry: SessionBankEntry) -> bool:
         def states() -> tuple[CacheSnapshot, CacheSnapshot | None] | None:
             if self._entries.get(entry.token_ids) is not entry:
                 return None
@@ -8981,45 +8970,56 @@ class SessionBank:
             return entry.cache_snapshot, entry.mtp_history_snapshot
 
         try:
-            current = states()
-            if current is None or not self._layout_is_the_entrys(entry, current[0]):
-                entry.save_refused = True
-                return
-            self._chat_save = save = ChatSave(
-                entry,
-                tier=self.cold_tier,
-                states=states,
-                when_idle=self._when_idle,
-                finished=lambda: self._finish_save(save),
-                capabilities=_persistence_capabilities(entry),
-            )
+            entry._ensure_boundaries_loaded()  # a chat that came back from the SSD may have left them there
+            if (current := states()) is not None and self._layout_is_the_entrys(entry, current[0]):
+                self._chat_save = ChatSave(
+                    entry,
+                    tier=self.cold_tier,
+                    states=states,
+                    wake=self._wake_saver,
+                    capabilities=_persistence_capabilities(entry),
+                )
+                return True
         except RuntimeError as exc:  # e.g. a paged long context that must not be materialized
-            entry.save_refused = True
             self._log_save_error("ssd_spill_snapshot_unavailable", entry, exc)
+        self._saved(entry, False)
+        return False
 
     def _finish_save(self, save: ChatSave) -> None:
-        if self._chat_save is not save:
-            return
         self._chat_save = None
-        if save.stored:
-            save.entry.cold_encode_completed_at = time.monotonic()
-        elif save.stored is False:
-            save.entry.save_refused = True
         if save.error is not None:
             self._log_save_error("ssd_spill_error", save.entry, save.error)
+        if save.stored is not None:  # else its next turn took the chat first
+            self._saved(save.entry, save.stored)
+
+    def _saved(self, entry: SessionBankEntry, stored: bool) -> None:
+        """The SSD has ``entry``, or cannot have it. If it only waited for that to leave memory, it goes now."""
+
+        if stored:
+            entry.cold_encode_completed_at = time.monotonic()
+        else:
+            entry.save_refused = True
+        if entry.leaves and self._entries.get(entry.token_ids) is entry:
+            reason, held_nbytes = entry.leaving[0], int(entry.held_nbytes)
+            short = reason != CacheMissReason.EVICTED.value or self._over_its_plan()
+            self._evict_entry(entry, reason=reason, cancel_queued_persistence=True)
+            if short:
+                self._give_pages_back()
+            _clear_mlx_cache_after_lease_eviction(held_nbytes)
+
+    def _wake_saver(self) -> None:
+        """Have the model's thread look after the save as soon as it has nothing else to do. A busy one does so between
+        two rounds."""
+
+        def look() -> None:
+            self.save_between_rounds(set)
+
+        look.immediate_persistence, look.coalesce_key = True, "chat_save"
+        if self.cold_enqueue_dispatch is not None:
+            self.cold_enqueue_dispatch(look)
 
     def _is_being_saved(self, entry: SessionBankEntry) -> bool:
         return (save := self._chat_save) is not None and save.entry is entry and not save.done
-
-    def _when_idle(self, job: Callable[[], None]) -> None:
-        """Run ``job`` on the model's thread as soon as that has nothing else to do."""
-
-        def run() -> None:
-            job()
-
-        run.immediate_persistence, run.coalesce_key = True, "chat_save"
-        if self.cold_enqueue_dispatch is not None:
-            self.cold_enqueue_dispatch(run)
 
     def _log_save_error(self, reason: str, entry: SessionBankEntry, exc: BaseException) -> None:
         self.eviction_log.append(
@@ -9584,7 +9584,7 @@ class SessionBank:
         entries = [
             entry
             for entry in self._entries.values()
-            if entry.session_id == session_id
+            if entry.session_id == session_id and not entry.leaves
         ]
         if len(entries) == 1 and entries[0].live_ref_only:
             return False
@@ -10578,274 +10578,106 @@ class SessionBank:
                 return entry
         return None
 
-    def _dispatch_evicted_live_ref_spill(
-        self,
-        victim: SessionBankEntry,
-        *,
-        evict_reason: str,
-        max_work_s: float,
-    ) -> bool:
-        """Hand off an evicted live-ref lease as an immutable detached COW
-        snapshot to the resumable persistence lane so SSD writes run OUTSIDE
-        any caller model lock and yield immediately whenever foreground work
-        is pending."""
-        tier = self.cold_tier
-        spill = getattr(tier, "spill_entry", None) if tier is not None else None
-        if not callable(spill) or self.cold_enqueue_dispatch is None:
-            return False
-        rewound = None
-        snapshot = None
-        mtp_snapshot = None
-        view = None
-        try:
-            rewound = self._snapshot_live_ref_for_spill(
-                victim,
-                hydrate_boundaries=None,
-            )
-            if rewound is None:
-                return False
-            snapshot, mtp_snapshot = rewound
-            held_bytes = int(
-                victim.held_nbytes or victim.oversized_nbytes or victim.nbytes or 0
-            )
-            view = replace(
-                victim,
-                cache_snapshot=snapshot,
-                mtp_history_snapshot=mtp_snapshot,
-                nbytes=held_bytes,
-                live_ref_only=False,
-                cache_ref=None,
-                mtp_history_cache_ref=None,
-                gdn_boundaries=list(victim.gdn_boundaries),
-                boundary_aux_state=dict(victim.boundary_aux_state),
-                evicted_lease=replace(victim),
-            )
-            key = cold_persistence_key(victim)
-            gen = self._bump_persistence_generation(key)
-            budget_state = {"spent_s": 0.0}
-            dispatched = self._dispatch_persistence(
-                view,
-                lambda v=view, k=key, g=gen, r=evict_reason, b=float(max_work_s), st=budget_state: self._run_evicted_live_ref_spill(
-                    v,
-                    key=k,
-                    generation=g,
-                    evict_reason=r,
-                    max_work_s=b,
-                    budget_state=st,
-                ),
-                key=key,
-                pins=True,
-                generation=gen,
-                immediate=True,
-                release_detached_on_done=True,
-            )
-            if not dispatched:
-                view.release_evicted_payload()
-            return bool(dispatched)
-        except Exception as exc:  # noqa: BLE001
-            if view is not None:
-                view.release_evicted_payload()
-            self.eviction_log.append(
-                {
-                    "reason": "ssd_evict_spill_dispatch_error",
-                    "release_reason": evict_reason,
-                    "session_id": victim.session_id,
-                    "prefix_len": victim.prefix_len,
-                    "token_hash": victim.token_hash,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            )
-            return False
-        finally:
-            rewound = None
-            snapshot = None
-            mtp_snapshot = None
-            view = None
+    def _drop_order(self) -> Callable[[SessionBankEntry], tuple[Any, ...]]:
+        """What memory lets go of first: an older state of a chat that has a newer one, then the chat of an agent
+        whose main chat went on without it, then the others by age. A main chat is as recent as the newest of its
+        agents, and what every new chat begins with goes last."""
 
-    def _evicted_leases(self) -> dict[int, SessionBankEntry]:
-        """The queued write's copy of each evicted lease not on the SSD yet, by
-        the lease's ``id()``."""
+        entries, active = list(self._entries.values()), self._active_session_ids()
+        refcounts = _pinned_boundary_refcounts(entries)
+        since = time.time() - time.monotonic()
+        used = {sid: since + at for sid, at in list(self._session_last_active.items())}
+        for entry in entries:
+            if sid := entry.session_id:
+                used[sid] = max(used.get(sid, 0.0), entry.last_access_s)
+        agents: dict[str, float] = {}
+        for sid, at in used.items():
+            if (main := _main_session(sid)) != sid:
+                agents[main] = max(agents.get(main, 0.0), at)
 
-        with self._persistence_pending_lock:
-            waiting = [ref() for ref in self._persistence_pending.values()]
-            return {
-                id(view.evicted_lease): view
-                for view in waiting
-                if view is not None
-                and view.evicted_lease is not None
-                and int(self._persistence_active.get(id(view), 0)) <= 0
-            }
+        def order(entry: SessionBankEntry) -> tuple[Any, ...]:
+            sid = entry.session_id or ""
+            main = _main_session(sid)
+            finished = main != sid and used.get(main, 0.0) > used[sid] + REST_S
+            return (
+                *_entry_pinned_priority(entry, refcounts),
+                0 if self._has_a_newer_state(entry) else 1 if finished else 2,
+                sid in active and not _is_anon_session_id(sid),
+                max(entry.last_access_s, agents.get(sid, 0.0)),
+                main == sid,
+                -entry.held_nbytes,
+                entry.created_at_s,
+            )
 
-    def _put_back_evicted_lease(self, view: SessionBankEntry) -> None:
-        """Give a returning conversation its evicted lease back.
+        return order
 
-        Until its write lands, the SSD does not have the conversation and the
-        bank no longer lists it, though the queued write holds all of it in
-        memory: a client that returned in that window (two to three seconds
-        for a 2.8 GB chat, longer while other agents keep the engine busy)
-        had everything read again (#795). The lease returns as it left, with a
-        write of its own queued in place of the old one.
-        """
+    def _has_a_newer_state(self, entry: SessionBankEntry) -> bool:
+        """Whether the chat went on from ``entry``: a later state of it holds nine tenths of these tokens."""
 
-        with self._persistence_pending_lock:
-            lease, view.evicted_lease = view.evicted_lease, None
-        if lease is None:
-            return
-        lease.last_access_s = time.time()
-        lease.eviction_reason = None
-        self._insert_entry(lease)
-        self._schedule_live_ref_spill(lease)
-        self._release_evicted_entry_payload(view)
-        self.eviction_log.append(
-            {
-                "reason": "evicted_lease_put_back",
-                "session_id": lease.session_id,
-                "prefix_len": lease.prefix_len,
-                "token_hash": lease.token_hash,
-                "nbytes": int(lease.held_nbytes),
-            }
+        return bool(entry.session_id) and any(
+            other.session_id == entry.session_id
+            and other.created_at_s > entry.created_at_s
+            and (other.cache_ref is not None or not other.live_ref_only)
+            and shared_prefix_len(other.token_ids, entry.token_ids) >= 0.9 * entry.prefix_len
+            for other in list(self._entries.values())
         )
 
-    def _run_evicted_live_ref_spill(
-        self,
-        view: SessionBankEntry,
-        *,
-        key: str,
-        generation: int,
-        evict_reason: str,
-        max_work_s: float,
-        budget_state: dict[str, float],
-    ) -> bool:
-        """Bounded, resumable owner-thread spill of a detached evicted snapshot.
+    def _only_copy(self, entry: SessionBankEntry) -> bool:
+        """Whether a chat would have to be read again if memory let go of ``entry`` now, and the SSD can still have it."""
 
-        Runs outside the caller's model lock under ``idle_persistence`` so
-        ``cold_tier.foreground_busy()`` polls pending foreground peers on every
-        tensor/blob boundary and yields immediately via ``ColdEncodeInterrupted``.
-        """
-        if not self._persistence_generation_current(key, generation):
-            view.release_evicted_payload()
-            return False
         tier = self.cold_tier
-        spill = getattr(tier, "spill_entry", None) if tier is not None else None
-        if not callable(spill):
-            view.release_evicted_payload()
-            return False
-        started = time.perf_counter()
-        outcome = "written"
-        error: str | None = None
-        stored = False
-        rescheduled = False
-        try:
-            self._hydrate_boundaries_for_persistence(view)
-            if not self._persistence_generation_current(key, generation):
-                return False
-            try:
-                stored = bool(
-                    spill(
-                        view,
-                        capabilities=_persistence_capabilities(view),
-                        raise_on_yield=True,
-                    )
-                )
-            except TypeError:
-                stored = bool(spill(view, capabilities=_persistence_capabilities(view)))
-        except ColdEncodeInterrupted:
-            budget_state["spent_s"] = float(budget_state.get("spent_s", 0.0)) + max(
-                0.0, time.perf_counter() - started
-            )
-            if not self._persistence_generation_current(key, generation):
-                stored, outcome = False, "superseded"
-            elif (
-                self.cold_enqueue_dispatch is not None
-                and budget_state["spent_s"] < float(max_work_s)
-            ):
-                try:
-                    rescheduled = bool(
-                        self._dispatch_persistence(
-                            view,
-                            lambda v=view, k=key, g=generation, r=evict_reason, b=float(max_work_s), st=budget_state: self._run_evicted_live_ref_spill(
-                                v,
-                                key=k,
-                                generation=g,
-                                evict_reason=r,
-                                max_work_s=b,
-                                budget_state=st,
-                            ),
-                            key=key,
-                            pins=True,
-                            generation=generation,
-                            immediate=True,
-                            release_detached_on_done=True,
-                        )
-                    )
-                except Exception:
-                    rescheduled = False
-                if rescheduled:
-                    return False
-                stored, outcome = False, "interrupted"
-            else:
-                stored, outcome = False, "deadline"
-        except Exception as exc:  # noqa: BLE001
-            stored, outcome = False, "error"
-            error = f"{type(exc).__name__}: {exc}"
-        finally:
-            if not rescheduled:
-                self._written_and_gone(view)
-        if stored:
-            view.cold_encode_completed_at = time.monotonic()
-            stored = self.entry_is_durable(view)
-        if not stored and outcome == "written":
-            outcome = "refused"
-        total_elapsed = float(budget_state.get("spent_s", 0.0)) + max(
-            0.0, time.perf_counter() - started
+        return (
+            self.cold_enqueue_dispatch is not None
+            and bool(getattr(tier, "enabled", False))
+            and not entry.save_refused
+            and entry.prefix_len >= tier.min_prefix_tokens
+            and (not entry.live_ref_only or self._live_ref_can_spill(entry))
+            and not self._has_a_newer_state(entry)
+            and not self.entry_is_durable(entry)
         )
-        record = {
-            "reason": "release_write_out",
-            "release_reason": evict_reason,
-            "session_id": view.session_id,
-            "prefix_len": view.prefix_len,
-            "token_hash": view.token_hash,
-            "nbytes": int(view.nbytes or view.held_nbytes or 0),
-            "outcome": outcome,
-            "elapsed_s": round(total_elapsed, 3),
-        }
-        if error is not None:
-            record["error"] = error
-        self.eviction_log.append(record)
-        return stored
+
+    def _let_go(self, entry: SessionBankEntry, *, reason: str, cancel_queued_persistence: bool = False) -> bool:
+        """Take ``entry`` out of memory, and return whether it is gone. The only copy of a chat goes once the SSD has
+        it (:meth:`_saved`). Until then it serves its chat as before, and a chat that comes back in time keeps it."""
+
+        if self._only_copy(entry):
+            entry.leaving = (reason, entry.last_access_s)
+            self._next_save_look = 0.0
+            self._wake_saver()
+            return False
+        self._evict_entry(entry, reason=reason, cancel_queued_persistence=cancel_queued_persistence)
+        return True
+
+    def stop_waiting_for_the_ssd(self) -> int:
+        """Memory cannot wait any longer: what was to leave once it is written goes now."""
+
+        leaving = [entry for entry in list(self._entries.values()) if entry.leaves]
+        for entry in leaving:
+            self._evict_entry(entry, reason=entry.leaving[0], cancel_queued_persistence=True)
+        if leaving:
+            self._give_pages_back()
+        return len(leaving)
+
+    @property
+    def leaving_nbytes(self) -> int:
+        return sum(entry.held_nbytes for entry in list(self._entries.values()) if entry.leaves)
 
     def _evict_if_needed(self, *, protected_tokens: tuple[int, ...] | None = None) -> None:
         freed_live_ref_bytes, memory_short = 0, False
+        reason = CacheMissReason.EVICTED.value
 
-        def _write_out_live_ref_before_evict(
-            target_entry: SessionBankEntry, evict_reason: str
-        ) -> None:
-            if not target_entry.live_ref_only or not self._awaits_queued_write(target_entry):
-                return
-            max_s = _evict_write_out_max_s()
-            if max_s <= 0.0:
-                return
-            self._dispatch_evicted_live_ref_spill(
-                target_entry,
-                evict_reason=evict_reason,
-                max_work_s=max_s,
-            )
+        def let_go(entry: SessionBankEntry) -> None:
+            nonlocal freed_live_ref_bytes
+            lease_nbytes = int(entry.held_nbytes) if entry.live_ref_only and entry.cache_ref is not None else 0
+            if self._let_go(entry, reason=reason):
+                freed_live_ref_bytes += lease_nbytes
 
         try:
             while True:
-                if not self._entries:
-                    return
-                session_over_budget = {
-                    entry.session_id
-                    for entry in self._entries.values()
-                    if self._session_over_budget(entry.session_id)
-                }
-                reason: str | None = None
-                over_budget_only = False
-                candidates = list(self._entries.values())
-                if len(self._entries) > self.max_entries:
-                    reason = CacheMissReason.EVICTED.value
-                elif self.total_nbytes > (limit := self.effective_max_bytes()):
+                candidates = [entry for entry in self._entries.values() if not entry.leaves]
+                if len(candidates) > self.max_entries:
+                    pass
+                elif sum(entry.held_nbytes for entry in candidates) > (limit := self.effective_max_bytes()):
                     if limit < int(self.max_bytes) and self.page_pools is not None:
                         # The Mac's memory sets the limit. Pages the groups can spare go before any chat does, and
                         # those of a chat that goes count as gone from here on.
@@ -10853,17 +10685,10 @@ class SessionBank:
                         if not memory_short:
                             memory_short = True
                             continue
-                    reason = CacheMissReason.EVICTED.value
-                elif session_over_budget:
-                    reason = CacheMissReason.EVICTED.value
-                    over_budget_only = True
-                    candidates = [
-                        entry
-                        for entry in candidates
-                        if entry.session_id in session_over_budget
-                    ]
                 else:
-                    return
+                    candidates = [entry for entry in candidates if self._session_over_budget(entry.session_id)]
+                    if not candidates:
+                        return
 
                 held_donors = self.protected_donor_keys()
                 unprotected = [
@@ -10887,50 +10712,11 @@ class SessionBank:
                             entry.nbytes > self.per_session_max_bytes
                             or entry.nbytes > self.max_bytes
                         ):
-                            evict_reason = reason or CacheMissReason.EVICTED.value
-                            _write_out_live_ref_before_evict(entry, evict_reason)
-                            if self._entries.get(entry.token_ids) is not entry:
-                                continue
-                            if entry.live_ref_only and entry.cache_ref is not None:
-                                freed_live_ref_bytes += int(entry.held_nbytes)
-                            self._evict_entry(entry, reason=evict_reason)
+                            let_go(entry)
                             continue
                     return
-                if not over_budget_only:
-                    # Cross-session pressure prefers idle victims: a session that
-                    # touched the bank within the active-pin TTL is mid-run, and
-                    # evicting it forces a full re-prefill on its very next turn
-                    # (the 2026-07-31 85.6k live incident). When every remaining
-                    # session is active, prefer anonymous anon-* sessions ahead
-                    # of named sessions. A session over its own per-session budget
-                    # still self-evicts oldest-first above.
-                    active = self._active_session_ids()
-                    if active:
-                        idle = [
-                            entry
-                            for entry in candidates
-                            if entry.session_id not in active
-                        ]
-                        if idle:
-                            candidates = idle
-                        else:
-                            anon_active = [
-                                entry
-                                for entry in candidates
-                                if _is_anon_session_id(entry.session_id)
-                            ]
-                            if anon_active:
-                                candidates = anon_active
-                refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
-                victim = min(
-                    candidates,
-                    key=lambda entry: (
-                        *_entry_pinned_priority(entry, refcounts),
-                        entry.last_access_s,
-                        -entry.held_nbytes,
-                        entry.created_at_s,
-                    ),
-                )
+                order = self._drop_order()
+                victim = min(candidates, key=order)
                 terminal = self._newest_extending_entry(protected_tokens)
                 if terminal is not None and victim is terminal and len(candidates) > 1:
                     # Protected-terminal rule (see _protected_terminal_enabled):
@@ -10940,22 +10726,8 @@ class SessionBank:
                     # because the budget has to be met and refusing here would
                     # spin this loop forever.
                     self.protected_rejections += 1
-                    candidates = [entry for entry in candidates if entry is not terminal]
-                    victim = min(
-                        candidates,
-                        key=lambda entry: (
-                            *_entry_pinned_priority(entry, refcounts),
-                            entry.last_access_s,
-                            -entry.held_nbytes,
-                            entry.created_at_s,
-                        ),
-                    )
-                _write_out_live_ref_before_evict(victim, reason)
-                if self._entries.get(victim.token_ids) is not victim:
-                    continue
-                if victim.live_ref_only and victim.cache_ref is not None:
-                    freed_live_ref_bytes += int(victim.held_nbytes)
-                self._evict_entry(victim, reason=reason)
+                    victim = min((entry for entry in candidates if entry is not terminal), key=order)
+                let_go(victim)
         finally:
             if memory_short:
                 self._give_pages_back()
@@ -10972,11 +10744,12 @@ class SessionBank:
         protect_session_ids: Any = None,
         cancel_queued_persistence: bool = True,
     ) -> int:
-        """Evict least-recently-used entries until the bank fits the target.
+        """Let entries go (``_drop_order``) until what stays fits the target.
 
         The memory-pressure guard calls this when macOS reports system-wide
         pressure (issue #144: a 64 GB Mac swapping 60 GB while the bank sat
-        on its full budget). Returns the number of entries evicted.
+        on its full budget). Returns the number of entries gone; the only copy
+        of a chat follows once the SSD has it (``_let_go``).
 
         ``protect_active=True`` (the dynamic-ceiling caller) protects active
         named sessions — the bank may stay above the target rather than
@@ -10987,9 +10760,7 @@ class SessionBank:
         ``protect_keys``/``protect_session_ids``) so stale anonymous leases
         cannot trap tens of GB in RAM; ``reason="prefill_admission"`` keeps
         active ``anon-*`` entries for its subsequent write-out release step.
-        Real macOS pressure keeps take-anything semantics — inactive entries
-        go first, active ``anon-*`` entries next, and active named sessions
-        last.
+        Real macOS pressure keeps take-anything semantics.
 
         ``protect_keys`` (entries a prompt is about to restore from, whatever
         session owns them) and ``protect_session_ids`` (sessions generating
@@ -11015,10 +10786,13 @@ class SessionBank:
         keep_keys |= set(self.protected_donor_keys())
         keep_sessions = {str(sid) for sid in (protect_session_ids or ()) if sid}
         try:
-            while self._entries and self.total_nbytes > target:
+            while True:
+                staying = [(key, entry) for key, entry in list(self._entries.items()) if not entry.leaves]
+                if sum(entry.held_nbytes for _key, entry in staying) <= target:
+                    break
                 eligible = [
                     entry
-                    for key, entry in self._entries.items()
+                    for key, entry in staying
                     if key not in keep_keys
                     and not (entry.session_id and entry.session_id in keep_sessions)
                 ]
@@ -11037,27 +10811,7 @@ class SessionBank:
                         ]
                 if not candidates:
                     break
-                refcounts = _pinned_boundary_refcounts(list(self._entries.values()))
-                victim = min(
-                    candidates,
-                    # Real memory pressure may take anything: inactive sessions
-                    # go first, active anon-* sessions next, named active
-                    # sessions and pinned system+tools boundaries last.
-                    key=lambda entry: (
-                        bool(
-                            entry.session_id in active
-                            and not _is_anon_session_id(entry.session_id)
-                        ),
-                        bool(
-                            entry.session_id in active
-                            and _is_anon_session_id(entry.session_id)
-                        ),
-                        *_entry_pinned_priority(entry, refcounts),
-                        entry.last_access_s,
-                        -entry.held_nbytes,
-                        entry.created_at_s,
-                    ),
-                )
+                victim = min(candidates, key=self._drop_order())
                 before = len(self._entries)
                 victim_live_ref_bytes = (
                     int(victim.held_nbytes)
@@ -11065,11 +10819,12 @@ class SessionBank:
                     else 0
                 )
                 try:
-                    self._evict_entry(
+                    if not self._let_go(
                         victim,
                         reason=reason,
                         cancel_queued_persistence=cancel_queued_persistence,
-                    )
+                    ):
+                        continue
                 except QueuedPersistenceCancelError as exc:
                     # The entry left RAM; its queued job did not. Keep giving
                     # memory back, then report the failure.
@@ -11114,7 +10869,6 @@ class SessionBank:
         require_block_draft_ring: bool = False,
         has_runtime_block_draft_ring: bool = False,
         runtime: Any | None = None,
-        returning: bool = False,
     ) -> dict[str, Any]:
         """What the prompt's restore would read from RAM, by its own rules.
 
@@ -11141,11 +10895,6 @@ class SessionBank:
         An entry idle past ``idle_ttl_s`` is never a source: ``restore`` and
         the near-prefix lookup purge expired entries before matching, so the
         restore cannot read it.
-
-        ``returning`` says the prompt is about to be restored: an evicted lease
-        whose SSD write still waits then competes as if it had never left, and
-        is put back when it is the source (``_put_back_evicted_lease``). A
-        question about another turn's sources leaves it where it is.
         """
 
         keys: set[tuple[int, ...]] = set()
@@ -11155,8 +10904,7 @@ class SessionBank:
             "source": None,
             "mode": "none",
         }
-        evicted = self._evicted_leases() if returning else {}
-        if not prompt_tokens or not (self._entries or evicted):
+        if not prompt_tokens or not self._entries:
             return plan
         tokens = as_token_tuple(prompt_tokens)
         (
@@ -11196,20 +10944,11 @@ class SessionBank:
                 plan["source"] = entry
                 plan["mode"] = mode
 
-        def planned() -> dict[str, Any]:
-            view = evicted.get(id(plan["source"]))
-            if view is not None:
-                self._put_back_evicted_lease(view)
-            return plan
-
         now = time.time()
         live = [
             entry
-            for entry in (
-                *self._entries.values(),
-                *(view.evicted_lease for view in evicted.values()),
-            )
-            if entry is not None and not self._expired(entry, now)
+            for entry in self._entries.values()
+            if not self._expired(entry, now)
         ]
         exact_candidates = sorted(
             (
@@ -11256,7 +10995,7 @@ class SessionBank:
             assert exact is not None
             take(exact, exact_len, "exact")
         if not near_prefix or len(tokens) < 2:
-            return planned()
+            return plan
         knobs = _near_prefix_knobs()
         matches: list[tuple[SessionBankEntry, int]] = []
         for entry in live:
@@ -11304,7 +11043,7 @@ class SessionBank:
                         )
                     take(entry, reach, "near_prefix")
                     break
-        return planned()
+        return plan
 
     def exact_boundary_ram_candidate(
         self,
@@ -11741,14 +11480,15 @@ class SessionBank:
 
     def _awaits_queued_write(self, entry: SessionBankEntry) -> bool:
         """Whether RAM holds the only copy of ``entry`` while its own SSD
-        write waits in the idle lane: not published, the newest queued write
-        under its key is its own, not already actively writing, and either a
-        snapshot or an unadvanced live-reference lease whose live cache can
-        still be spilled."""
+        write waits in the idle lane or for its next rows: not published, the
+        newest queued write under its key is its own, not already actively
+        writing, and either a snapshot or an unadvanced live-reference lease
+        whose live cache can still be spilled."""
 
         if self._persistence_active_for(entry):
             return False
-        if not self._persistence_pending_for(entry) or self.entry_is_durable(entry):
+        waits = self._persistence_pending_for(entry) or self._is_being_saved(entry)
+        if not waits or self.entry_is_durable(entry):
             return False
         if not entry.live_ref_only:
             return True
@@ -12088,8 +11828,6 @@ class SessionBank:
         key: str | None = None,
         pins: bool = True,
         generation: int | None = None,
-        immediate: bool = False,
-        release_detached_on_done: bool = False,
     ) -> bool:
         """File one idle-lane job for ``entry`` (raises what the dispatcher
         raises): its SSD encode, keyed by ``cold_persistence_key``, or its
@@ -12152,16 +11890,10 @@ class SessionBank:
                             for k, ref in self._persistence_pending.items()
                         )
                     )
-                    if no_other_holder and target_id in self._persistence_deferred_release:
+                    if no_other_holder:
                         stale_deferred = self._persistence_deferred_release.pop(
                             target_id, None
                         )
-                    elif (
-                        no_other_holder
-                        and release_detached_on_done
-                        and self._entries.get(target.token_ids) is not target
-                    ):
-                        stale_deferred = (target, False)
                     stale = True
                 else:
                     stale = False
@@ -12196,12 +11928,6 @@ class SessionBank:
                             deferred = self._persistence_deferred_release.pop(
                                 target_id, None
                             )
-                            if (
-                                deferred is None
-                                and release_detached_on_done
-                                and self._entries.get(target.token_ids) is not target
-                            ):
-                                deferred = (target, False)
                 try:
                     if deferred is not None:
                         deferred_entry, keep_logits = deferred
@@ -12217,8 +11943,6 @@ class SessionBank:
                         self._persistence_done_cv.notify_all()
 
         job.coalesce_key = key
-        if immediate:
-            job.immediate_persistence = True
         if pins:
             # Counted against the dispatcher's pending budget only once the
             # bank has let the entry go: while the bank holds it, the job
@@ -12252,7 +11976,6 @@ class SessionBank:
                 key,
                 entry_ref,
                 job_token=job_token,
-                release_detached=release_detached_on_done,
             )
             raise
         # A job the dispatcher drops unrun (its pending-bytes budget, or a
@@ -12271,7 +11994,6 @@ class SessionBank:
                         key,
                         entry_ref,
                         job_token=job_token,
-                        release_detached=release_detached_on_done,
                     )
                 with self._persistence_done_cv:
                     self._persistence_futures.discard(done)
@@ -12286,7 +12008,6 @@ class SessionBank:
         entry_ref: "weakref.ref[SessionBankEntry]",
         *,
         job_token: object | None = None,
-        release_detached: bool = False,
     ) -> None:
         """Forget ``key``'s pending job if the map still names ``job_token``
         (or ``entry_ref`` when no token is provided); a newer job keeps its row."""
@@ -12311,18 +12032,12 @@ class SessionBank:
                         for k, ref in self._persistence_pending.items()
                     )
                 )
-                if no_other_holder and entry_id in self._persistence_deferred_release:
+                if no_other_holder:
                     deferred = self._persistence_deferred_release.pop(entry_id, None)
-                elif (
-                    no_other_holder
-                    and release_detached
-                    and self._entries.get(entry.token_ids) is not entry
-                ):
-                    deferred = (entry, False)
         if deferred is not None:
             deferred_entry, keep_logits = deferred
             if self._entries.get(deferred_entry.token_ids) is not deferred_entry:
-                self._written_and_gone(deferred_entry, keep_logits=keep_logits)
+                deferred_entry.release_evicted_payload(keep_logits=keep_logits)
 
     def _cancel_queued_persistence(self, released: set[int]) -> tuple[int, set[str]]:
         """Cancel the pending persistence jobs filed for released entries.

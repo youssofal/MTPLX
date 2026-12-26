@@ -90,8 +90,7 @@ class ChatSave:
         *,
         tier: Any,
         states: Callable[[], tuple[CacheSnapshot, CacheSnapshot | None] | None],
-        when_idle: Callable[[Callable[[], None]], None],
-        finished: Callable[[], None],
+        wake: Callable[[], None],
         capabilities: list[str],
     ) -> None:
         self.entry = entry
@@ -99,7 +98,7 @@ class ChatSave:
         #: True: on the SSD. False: the tier refused it. None: its next turn took it first.
         self.stored: bool | None = None
         self.error: Exception | None = None
-        self._tier, self._states, self._when_idle, self._finished = tier, states, when_idle, finished
+        self._tier, self._states, self._wake = tier, states, wake
         self._turn = threading.Condition()
         self._question: Callable[..., dict[Any, Any]] | None = None
         self._reply: Any = None
@@ -200,7 +199,7 @@ class ChatSave:
 
     def _ask(self, question: Callable[..., dict[Any, Any]]) -> dict[Any, Any]:
         self._question = question
-        self._when_idle(self.answer)  # an engine with nothing to do answers from here, a busy one between two rounds
+        self._wake()  # an engine with nothing to do answers now, a busy one between two rounds
         with self._turn:
             while self._reply is None:
                 if self._stopped():
@@ -225,4 +224,4 @@ class ChatSave:
             self.stored, self.error = False, error
         finally:
             self.done = True
-            self._when_idle(self._finished)
+            self._wake()

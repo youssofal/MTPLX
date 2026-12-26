@@ -23,6 +23,7 @@ from threading import Event, Lock
 from typing import Any, Iterator, Mapping, Sequence
 
 from .session_bank import (
+    AGENT_SESSION,
     CacheMissReason,
     DEFAULT_BLOCK_PREFIX_MIN_MATCH_TOKENS,
     DEFAULT_IDLE_TTL_S,
@@ -601,7 +602,7 @@ def _claude_code_session_id(session_id: str, lowered_headers: Mapping[str, Any])
     parent's cached frontier to the subagent's history.
     """
     agent_id = str(lowered_headers.get("x-claude-code-agent-id") or "").strip()
-    return f"{session_id}:agent:{agent_id}" if agent_id else session_id
+    return f"{session_id}{AGENT_SESSION}{agent_id}" if agent_id else session_id
 
 # common_prefix_reuse thresholds: adopt an existing session's identity when
 # no exact prefix matches but a session shares at least this much committed

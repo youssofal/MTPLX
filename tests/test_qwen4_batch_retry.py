@@ -1,6 +1,7 @@
 """CPU regression for the stream's deferred commit of a short Qwen4 V3 turn."""
 
 import gc
+import time
 from concurrent.futures import Future
 from contextlib import contextmanager
 from threading import Lock
@@ -269,7 +270,7 @@ def test_partial_trunk_restore_keeps_shifted_draft_without_unusable_retry():
 @contextmanager
 def _three_saved_beside_a_writer(monkeypatch, tmp_path, ssd):
     """Four agents wrote together. Three have ended and are saved in the group's pages, and the first writes on.
-    ``jobs`` are the SSD writes, which wait for a quiet moment."""
+    ``jobs`` are the SSD writes that wait for a quiet moment."""
 
     monkeypatch.setattr(server, "_commit_prompt_prefix_for_request", lambda *_a, **_k: False)
     with _stream() as (driver, bank, prefill, _ids, _):
@@ -296,6 +297,12 @@ def _three_saved_beside_a_writer(monkeypatch, tmp_path, ssd):
         yield driver, bank, prefill, prompts, jobs
 
 
+def _until_the_ssd_has_what_goes(bank):
+    while bank.leaving_nbytes:
+        bank.save_between_rounds(set)
+        time.sleep(0.0005)
+
+
 @pytest.mark.parametrize("ssd", [False, True])
 def test_a_chat_that_goes_on_a_roomy_mac_moves_nobodys_pages(ssd, monkeypatch, tmp_path):
     """Only a lack of memory asks the group for its pages at once. A store that is full by number drops a chat at
@@ -305,6 +312,7 @@ def test_a_chat_that_goes_on_a_roomy_mac_moves_nobodys_pages(ssd, monkeypatch, t
         pool, bank.dynamic_ceiling_fn = driver._active_cache[0], lambda: 1 << 40
         pages, bank.max_entries = pool.pool_cap, 2
         bank._evict_if_needed()
+        _until_the_ssd_has_what_goes(bank)
         assert sorted(e.session_id for e in bank._entries.values()) == ["chat3", "chat4"]
         for job in jobs:
             job()
@@ -336,19 +344,14 @@ def test_one_saved_chat_goes_when_one_is_enough(ssd, monkeypatch, tmp_path):
         # The engine is over its plan by a third of a chat.
         bank.dynamic_ceiling_fn = lambda: held - one // 3 - (
             (mx.get_active_memory() - bank.total_nbytes) - (full - held))
-        queued = len(jobs)
-        bank._evict_if_needed()
+        for _ in range(2):  # and nobody else goes while it waits for its write, where it is
+            bank._evict_if_needed()
+            assert [e.session_id for e in bank._entries.values() if not e.leaves] == ["chat3", "chat4"]
+            assert mx.get_active_memory() <= full * 1.01
+        assert bank.leaving_nbytes == (one if ssd else 0)
+        _until_the_ssd_has_what_goes(bank)
         gc.collect()
         assert sorted(e.session_id for e in bank._entries.values()) == ["chat3", "chat4"]
-        if ssd:
-            # It waits for its write where it is, and nobody else goes meanwhile.
-            view, = (ref() for ref in bank._persistence_pending.values() if ref().evicted_lease is not None)
-            assert len(jobs) == queued + 1 and isinstance(view.cache_snapshot.states[0], HeldQSACache)
-            assert mx.get_active_memory() <= full * 1.01
-            assert all(mx.array_equal(a, b) for a, b in zip(view.cache_snapshot.states[0].state_for_writing(), want[2]))
-            del view
-            assert jobs[-1]() is True
-            gc.collect()
         assert mx.get_active_memory() < full - 0.8 * one  # all but the two pages the writer goes on in
         for s in (3, 4):
             kept = next(e for e in bank._entries.values() if e.session_id == f"chat{s}").cache_ref[0]

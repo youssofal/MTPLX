@@ -31306,21 +31306,22 @@ def _save_chats_between_rounds(state: Any) -> None:
     from mtplx.engine import runtime as engine_runtime
 
     engine = engine_runtime._ENGINE
-    if engine is not None and (engine.in_flight() or engine.recording()):
-        return
     try:
-        bank.save_between_rounds(lambda: _in_flight_session_ids(state))
+        bank.save_between_rounds(
+            lambda: _in_flight_session_ids(state),
+            lambda: engine is None or not (engine.in_flight() or engine.recording()),
+        )
     except Exception:  # noqa: BLE001 - never at the cost of the answer being written
         LOGGER.exception("saving a chat between two rounds failed")
 
 
 def _owner_work_waits(state: Any, adapter: Any) -> Callable[[], bool]:
-    """Whether the model's thread has something to do at the next clean boundary of a lone answer: a request that
-    waits, or a chat whose save needs its next rows."""
+    """Whether the model's thread has something to do that a lone answer must leave a gap for: a request that waits,
+    or a chat on its way to the SSD."""
 
     requests = getattr(adapter, "owner_work_pending", None) or (lambda: False)
     bank = getattr(getattr(state, "sessions", None), "bank", None)
-    return lambda: requests() or bool(getattr(bank, "save_waits_for_rows", False))
+    return lambda: requests() or bool(getattr(bank, "save_waits", False))
 
 
 def _merge_release_receipts(rounds: list[dict[str, Any]]) -> dict[str, Any]:
@@ -32376,8 +32377,6 @@ def _run_prefill_admission(
                         plan_fn, _opt_kw
                     ):
                         plan_identity.pop(_opt_kw, None)
-                if _callable_accepts_keyword(plan_fn, "returning"):
-                    plan_identity["returning"] = True
                 plan = plan_fn(probe_ids, near_prefix=True, **plan_identity)
             except Exception:
                 plan = None
@@ -33685,8 +33684,9 @@ async def _memory_pressure_loop(
     Issue #144/#150: on a 64 GB Mac the session bank held its full budget
     while the system swapped tens of GB. The engine is the biggest resident
     and the only party that can shed reusable weight cheaply: under WARNING
-    the bank shrinks to half its budget; under CRITICAL it empties. Costs a
-    cold next turn instead of a thrashing machine.
+    the bank shrinks to half its budget; under CRITICAL it empties. What the
+    SSD has goes at once, and the only copy of a chat as soon as it is
+    written. A second CRITICAL reading in a row no longer waits for that.
 
     Redesigned for v2.0.3: the first cut ran shrink + mx.clear_cache() on
     EVERY 10 s tick while pressure stayed elevated — a standing allocator
@@ -33874,7 +33874,20 @@ async def _memory_pressure_loop(
                 state, abort_level, critical_busy, abort_streak
             )
             deferred_s = guard.deferred_for_s(time.monotonic())
-            if guard.decide(level, time.monotonic(), busy):
+            still_critical = level >= 4 and guard.prev_level >= 4
+            acts = guard.decide(level, time.monotonic(), busy)
+            if still_critical and int(getattr(bank, "leaving_nbytes", 0) or 0) > 0:
+                # The last trim left the only copies of chats to their writer. It had until now.
+                _record_guard_event(
+                    state,
+                    {
+                        "action": "pressure_unsaved_dropped",
+                        "level": level,
+                        "bank_entries_evicted": bank.stop_waiting_for_the_ssd(),
+                        "bank_bytes_after": int(bank.total_nbytes),
+                    },
+                )
+            if acts:
                 bank = getattr(getattr(state, "sessions", None), "bank", None)
                 evicted = 0
                 queued_freed = 0
@@ -33996,6 +34009,10 @@ async def _memory_pressure_loop(
                     "bank_entries_evicted": evicted,
                     "bank_bytes_after": int(
                         getattr(bank, "total_nbytes", 0) or 0
+                    ),
+                    # Of these, the only copies of chats: they go once the SSD has them.
+                    "bank_bytes_leaving": int(
+                        getattr(bank, "leaving_nbytes", 0) or 0
                     ),
                     "deferred_s": deferred_s,
                 }
@@ -34250,7 +34267,10 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
     def _persistence_active() -> bool:
         # A popped encode no longer counts as pending but is still moving
         # bytes (spill_entry writes blobs directly on the owner thread);
-        # the flush must outwait it or report it as remained.
+        # the flush must outwait it or report it as remained. So is a chat
+        # that was on its way beside other work (``ChatSave``).
+        if getattr(getattr(sessions, "bank", None), "chat_on_its_way", False):
+            return True
         if scheduler is None or not hasattr(scheduler, "stats"):
             return False
         try:

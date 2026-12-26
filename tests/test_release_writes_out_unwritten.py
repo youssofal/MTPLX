@@ -222,11 +222,8 @@ class TestTheRelease:
         assert row["dropped_entries"] == 0
         assert lane.pending == {}
 
-    def test_an_entry_pushed_out_of_ram_with_its_write_queued_is_written_too(
-        self, cold
-    ):
-        """The budget evicted the entry and kept its write; the release finds
-        it by the queue (test_memguard_queued_persistence) and writes it."""
+    def test_an_entry_that_leaves_ram_once_it_is_written_is_written_too(self, cold):
+        """The budget chose the entry to go, and it waits for its write."""
 
         lane = _Lane()
         bank = _bank(cold, lane, max_bytes=5_000)
@@ -234,11 +231,12 @@ class TestTheRelease:
         # Out of the activity pin that put() stamps, so the budget takes it.
         bank._session_last_active["old"] = time.monotonic() - 7_200.0
         _put(bank, range(100, 108), session_id="new", nbytes=4_000)
-        assert old.token_ids not in bank._entries
+        assert old.leaves
         assert "ssd_cold:old" in lane.pending
         receipt = _release(
             bank, None, keep_session_ids={"new"}, write_out_before_release=True
         )
+        assert old.token_ids not in bank._entries
         assert cold.is_published(old)
         assert receipt["written_out_entries"] == 1
         assert "ssd_cold:old" not in lane.pending
