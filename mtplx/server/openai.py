@@ -32384,6 +32384,21 @@ def _live_session_prefix_tokens(
     return int(live_tokens)
 
 
+def _tell_last_way_out(state: Any, slot: Any, *, chats: int, unsaved: int, helped: bool) -> None:
+    """A line in the log and an event on the health page: chats left memory so that a request was not refused, or an answer
+    not cut. The store counts them (``last_way_out_chats``)."""
+
+    receipt = {
+        "action": "last_way_out",
+        "chats_left_memory": chats,
+        "chats_the_ssd_could_not_take": unsaved,  # read again when they go on
+        "for_prompt_tokens": int(getattr(slot, "prompt_len", 0) or 0),
+        "room_found": helped,
+    }
+    _record_guard_event(state, receipt)
+    print("[mtplx] memory guard " + json.dumps(receipt), flush=True)
+
+
 def _in_flight_session_ids(state: Any) -> set[str]:
     ids: set[str] = set()
     try:
@@ -39960,6 +39975,11 @@ class _Qwen4BatchedExecutionDriver:
         saved = int((plan or {}).get("reuse_tokens") or 0)
         return 0 if self._v3_boundary_inside_image(keys, saved) else saved
 
+    def its_chat_is_in_memory(self, slot: Any) -> bool:
+        """Whether ``slot`` is the next turn of a chat the store still holds in memory."""
+        sid, entries = self._v3_slot_session_id(slot), getattr(self._resolve_session_bank(slot), "_entries", None) or {}
+        return bool(sid) and any(entry.session_id == sid for entry in list(entries.values()))
+
     def _resolve_slot_validated_donor_keys(
         self, bank: Any, slot: Any, *, slot_state: Any = None
     ) -> set[tuple[int, ...]]:
@@ -40462,12 +40482,18 @@ class _Qwen4BatchedExecutionDriver:
         return 0
 
     def growth_fits(
-        self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0, saved_room: Callable[[], int] = lambda: 0
+        self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0, saved_room: Callable[[], int] = lambda: 0,
+        last_way_out: bool = False,
     ) -> bool:
         """Owner only, at admission and page boundaries. Never charge held KV twice.
 
         ``saved_room`` is what chats that left cost a group whose pools they live in. It is asked again whenever
         the store dropped some, because the pages of those are free.
+
+        ``last_way_out``: the other way is to refuse ``slot`` or to cut an answer. The chats that waiting requests begin
+        like leave too then, after everything else and saved first: three helpers of the only chat in memory were told
+        "insufficient memory" because that chat was kept for them. Those of the others go before the one ``slot`` begins
+        like. None goes that is writing, and for a newcomer none that has a turn of its own in the line.
         """
         state = self.state
         if getattr(state, "allow_swap", False):
@@ -40574,6 +40600,7 @@ class _Qwen4BatchedExecutionDriver:
                     protect_toks = (
                         self._v3_slot_prompt_bank_keys(slot) if still_reads is not None else None
                     )
+                    go_last: tuple[set[tuple[int, ...]], ...] = ()
                     price = getattr(bank, "reclaimable_nbytes", None)
 
                     def _bank_gave_room() -> bool:
@@ -40622,7 +40649,8 @@ class _Qwen4BatchedExecutionDriver:
                             can_reclaim = reclaimable >= deficit
                         if not can_reclaim:
                             return False
-                        save = _should_write_out_before_release(reading=_read_system_memory())
+                        # On the last way out there is time to save: nothing grows, and what is written would stay in memory.
+                        save = _should_write_out_before_release(reading=None if go_last else _read_system_memory())
                         shrink_kw: dict[str, Any] = {
                             "protect_tokens": protect_toks,
                             "protect_session_ids": keep_sids,
@@ -40634,6 +40662,8 @@ class _Qwen4BatchedExecutionDriver:
                         }
                         if _callable_accepts_keyword(bank.shrink_for_admission, "protect_keys"):
                             shrink_kw["protect_keys"] = donor_keys
+                        if go_last:
+                            shrink_kw["last"] = go_last
                         bank.shrink_for_admission(held_before - deficit, **shrink_kw)
                         _release_allocator_pool()
                         deficit = shortfall()
@@ -40645,6 +40675,20 @@ class _Qwen4BatchedExecutionDriver:
                     # what a pass frees: go on while the Mac is still short.
                     while deficit > 0 and _bank_gave_room():
                         pass
+                    if deficit > 0 and last_way_out and _callable_accepts_keyword(bank.shrink_for_admission, "last"):
+                        own = self._resolve_slot_validated_donor_keys(bank, still_reads)
+                        go_last = donor_keys - own, own
+                        donor_keys = set().union(*self._active_donor_holds.values())  # read this moment
+                        protect_toks = None
+                        keep_sids = _in_flight_session_ids(state) - writing - {candidate_sid}
+                        if int(getattr(slot, "slot_id", 0) or 0) or self.its_chat_is_in_memory(slot):
+                            # An answer under way, or a chat that goes on. Others whose turn comes later may wait on the SSD.
+                            keep_sids -= other_waiting
+                        gone, unsaved = bank.last_way_out_chats, bank.last_way_out_unsaved
+                        while deficit > 0 and _bank_gave_room():
+                            pass
+                        if gone := bank.last_way_out_chats - gone:
+                            _tell_last_way_out(state, slot, chats=gone, unsaved=bank.last_way_out_unsaved - unsaved, helped=deficit <= 0)
         except Exception as exc:
             _note_guard_health(state, where="qwen4_batch_growth", error=exc)
             LOGGER.warning("Qwen4 cache growth check failed: %s", exc)
@@ -47644,6 +47688,9 @@ class _ServerV3SchedulerHooks:
 
     def saved_prefix_tokens(self, slot: Any) -> int:
         return self.qwen4_driver.saved_prefix_tokens(slot) if self.qwen4_driver is not None else 0
+
+    def growth_fits(self, peak_bytes: int, slot: Any, **how: Any) -> bool:
+        return self.qwen4_driver.growth_fits(peak_bytes, slot, **how)
 
     def will_read_from(self, slot: Any, start: int) -> None:
         if self.qwen4_driver is not None:

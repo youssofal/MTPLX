@@ -21,7 +21,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -3525,6 +3525,10 @@ class SessionBank:
         self.last_dynamic_ceiling_bytes: int | None = None
         self.ceiling_before_rehearsal: int | None = None
         self.dynamic_ceiling_errors: int = 0
+        # Chats that left memory because a request that begins like them, or an answer under way, had no other room, and how
+        # many of those the SSD could not take: they are read again.
+        self.last_way_out_chats: int = 0
+        self.last_way_out_unsaved: int = 0
         self.file_cache_headroom_bytes: int = 0
         # MTPLX_SESSION_BANK_PROTECTED_TERMINAL, resolved ONCE here so a bank keeps
         # one eviction policy for its whole life (see the gate's docstring).
@@ -8400,6 +8404,8 @@ class SessionBank:
             "effective_max_bytes": self.effective_max_bytes(),
             "dynamic_ceiling_bytes": self.last_dynamic_ceiling_bytes,
             "dynamic_ceiling_errors": self.dynamic_ceiling_errors,
+            "last_way_out_chats": int(self.last_way_out_chats),
+            "last_way_out_unsaved": int(self.last_way_out_unsaved),
             "file_cache_headroom_bytes": int(self.file_cache_headroom_bytes),
             # Engagement receipt for MTPLX_SESSION_BANK_PROTECTED_TERMINAL: a lane
             # that reads flat in an A/B must still be able to prove it ran.
@@ -12979,6 +12985,7 @@ class SessionBank:
         spare_unsaved: bool = False,
         save_first: Callable[[SessionBankEntry], bool] | None = None,
         patient: bool = False,
+        last: Sequence[Collection[tuple[int, ...]]] = (),
     ) -> tuple[int, int]:
         """Escalating eviction for the admission shed (#447).
 
@@ -13012,6 +13019,9 @@ class SessionBank:
         writes to the SSD before they go, for a caller that has no such step.
         ``patient`` has them written between the rounds of the answers that
         run, and they go when that is done (``_let_go``).
+        ``last`` are groups of keys that go after everything else, one group
+        after the other, for a caller whose other way is a refusal: the chats
+        that waiting requests begin like (``last_way_out_chats``).
         Returns ``(non_terminal_evicted, terminal_evicted)``.
         """
         target = max(0, int(target_bytes))
@@ -13019,6 +13029,8 @@ class SessionBank:
         protected_keys |= {as_token_tuple(key) for key in (protect_keys or ())}
         protected_keys |= {as_token_tuple(key) for key in (protected_donor_keys or ())}
         protected_keys |= set(self.protected_donor_keys())
+        kept = set(protected_keys)
+        protected_keys |= {entry.token_ids for keys in last for states in self._whole_chats(keys) for entry in states}
         busy_sessions = {str(sid) for sid in (protect_session_ids or ()) if sid}
 
         cancel_failures: list[QueuedPersistenceCancelError] = []
@@ -13131,7 +13143,40 @@ class SessionBank:
                 entry.created_at_s,
             ),
         )
+        for keys in last:
+            for states in sorted(
+                (chat for chat in self._whole_chats(keys) if not any(_spared(e) or e.token_ids in kept for e in chat)),
+                key=lambda chat: (not self.entry_is_durable(chat[-1]), chat[-1].last_access_s),
+            ):
+                # The older states go first and are not written, the newest one is.
+                left = _walk(
+                    lambda: [
+                        entry
+                        for entry in states
+                        if self._entries.get(entry.token_ids) is entry
+                    ],
+                    lambda entry, *_: entry.prefix_len,
+                )
+                terminal_evicted += left
+                if left == len(states):
+                    self.last_way_out_chats += 1
+                    self.last_way_out_unsaved += not self.entry_is_durable(states[-1])
         return _done(non_terminal, terminal_evicted)
+
+    def _whole_chats(self, keys: Iterable[Sequence[int]]) -> list[list[SessionBankEntry]]:
+        """The chats ``keys`` belong to, each as all its states that read their rows from the same buffers, the newest last.
+        None of these states gives the buffers back alone."""
+
+        asked = [
+            entry
+            for key in keys
+            if (entry := self._entries.get(as_token_tuple(key))) is not None
+        ]
+        chats: dict[int, list[SessionBankEntry]] = {id(entry.rows or entry): [] for entry in asked}
+        for entry in sorted(list(self._entries.values()), key=lambda entry: entry.prefix_len):
+            if (chat := chats.get(id(entry.rows or entry))) is not None:
+                chat.append(entry)
+        return list(chats.values())
 
     def _evict_entry(
         self,

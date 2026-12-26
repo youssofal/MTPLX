@@ -130,3 +130,10 @@ def test_a_long_chat_that_makes_room_for_others_is_not_read_again(server):
     chat they take their beginning from."""
     _took, rows = _chat_with_helpers(server, 60_000, 3, room=10_000, strangers=True)
     assert lost(rows) < 100, report(rows)
+
+
+def test_helpers_of_the_only_chat_in_memory_are_served(server):
+    """No room for one of them, and nothing in memory but the chat they begin like. It goes to the SSD and they start from
+    there. All three were told "insufficient memory" after a second."""
+    _took, rows = _chat_with_helpers(server, 60_000, 3, room=10_000)
+    assert lost(rows) < 100, report(rows)

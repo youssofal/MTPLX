@@ -44,7 +44,7 @@ import ctypes
 import ctypes.util
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from functools import lru_cache
+from functools import lru_cache, partial
 import inspect
 import math
 import re
@@ -85,6 +85,7 @@ from ..memory_plan import (
 from ..token_ids import as_token_tuple
 from ..token_prefix import common_prefix_len
 from .admission import (
+    QWEN4_SHORT_ANSWER_ROWS,
     QWEN4_SOLO_GROWTH_ROWS,
     Qwen4BatchCapacity,
     Qwen4PagedCapacity,
@@ -3044,13 +3045,17 @@ class V3ContinuousScheduler:
     ) -> int:
         return self.qwen4_capacity.detach_peak(slots, merged) + self._retained_extra_dense_cow_bytes_locked(merged)
 
-    def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot, *, apart: bool = False) -> bool:
-        """``apart``: the group splits up, so none of its pools grows."""
+    def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot, *, apart: bool = False, **how: Any) -> bool:
+        """``apart``: the group splits up, so none of its pools grows. ``how``, for the driver's ``growth_fits``:
+        ``last_way_out``, the other way is to refuse ``slot`` or to cut an answer."""
         capacity = self.qwen4_capacity
         if peak > capacity.budget_bytes:
             return False
         if capacity.growth_guard is None:
             return True
+        fits = capacity.growth_guard
+        if any(how.values()) and callable(ask := getattr(self.hooks, "growth_fits", None)):
+            fits = partial(ask, **how)
         if self._serial_peer:
             # The allocator sees only the resident part of the solo prompt.
             unread = getattr(self.hooks, "suspended_solo_unread", 0)
@@ -3063,8 +3068,8 @@ class V3ContinuousScheduler:
         if not apart and capacity.saved_room(slots):
             # A join is dearest at its start, with the newcomer's own rows, or at its end, with the larger pool.
             start = max(0, peak - self._qwen4_peak_locked(slots))
-            return capacity.growth_guard(peak, slot, saved_room=lambda: max(0, capacity.saved_room(slots) - start))
-        return capacity.growth_guard(peak, slot)
+            return fits(peak, slot, saved_room=lambda: max(0, capacity.saved_room(slots) - start))
+        return fits(peak, slot)
 
     def _refresh_qwen4_reservation_locked(self) -> None:
         active = list(self._active.values())
@@ -3225,8 +3230,11 @@ class V3ContinuousScheduler:
         empty_machine: bool,
         epoch_changed: bool = False,
         count_admission_wait: bool = True,
+        last_asked: bool = True,
     ) -> bool:
-        """Record one unified TRANSIENT_SOFT retry across idle, busy, release, and growth."""
+        """Record one unified TRANSIENT_SOFT retry across idle, busy, release, and growth.
+
+        Without ``last_asked`` the wait ended while the question was answered, and the last way out is still to be tried."""
         now = self.clock()
         if empty_machine:
             timeout_s = self.config.pressure_handoff_timeout_s
@@ -3234,7 +3242,7 @@ class V3ContinuousScheduler:
                 return False
             if self._pressure_wait_deadline_s is None:
                 self._pressure_wait_deadline_s = now + timeout_s
-            if now >= self._pressure_wait_deadline_s:
+            if last_asked and now >= self._pressure_wait_deadline_s:
                 return False
         prev = self._soft_pressure_retries.get(slot.request_id)
         started_s = now if prev is None else prev[0]
@@ -3623,6 +3631,8 @@ class V3ContinuousScheduler:
                 and (decode_only or not self._prefill or "group" in self._round_due)
             )
             reselects = 0
+            # Where the last chats in memory can make way, a refusal changes what may leave: the next one is asked for by itself.
+            one_by_one = callable(getattr(self.hooks, "growth_fits", None))
             while len(self._active) < self.config.max_lanes and self._waiting:
                 scanned = 0
                 admitted_this_pass = False
@@ -3840,8 +3850,12 @@ class V3ContinuousScheduler:
                         fixed_slot_bytes=self.config.fixed_slot_bytes,
                     )
                     alone_bytes = req_bytes
+                    # Nobody is at work and the second is over: it goes in now or is refused.
+                    last_way_out = not busy_machine and (deadline_expired or self.config.pressure_handoff_timeout_s <= 0.0)
                     if capacity is not None:
-                        slot.reserved_tokens = capacity.reserve_rows(slot.prompt_len + slot.verify_width + 1)
+                        # Little room is left for whom the last chats made way. A short answer has to fit, or it is cut.
+                        answer = min(slot.max_tokens, QWEN4_SHORT_ANSWER_ROWS) if last_way_out else 1
+                        slot.reserved_tokens = capacity.reserve_rows(slot.prompt_len + slot.verify_width + max(1, answer))
                         alone_bytes = max(0 if live_growth else alone_bytes, capacity.peak([slot]))
                         active_before = list(self._active.values())
                         slots = [*active_before, slot]
@@ -3866,18 +3880,20 @@ class V3ContinuousScheduler:
                         (rem_budget is not None and req_bytes > rem_budget)
                         or (capacity is not None and guard_peak > capacity.budget_bytes)
                     )
+                    asked = True
                     # A live check may evict idle tool prefixes. Only try it
                     # when the request can pass every static limit.
                     if capacity is not None and not impossible and not over_budget:
                         if not busy_machine and deadline_expired and self._step_soft_probes_used >= 1:
                             pressure = True
+                            asked = not one_by_one
                         else:
                             if pending_transient_reprobe:
                                 self._step_soft_probes_used += 1
                                 self.stats.transient_soft_retries += 1
                             elif not busy_machine and deadline_expired:
                                 self._step_soft_probes_used += 1
-                            pressure = not self._qwen4_growth_fits(slots, guard_peak, slot)
+                            pressure = not self._qwen4_growth_fits(slots, guard_peak, slot, last_way_out=last_way_out)
                     else:
                         pressure = False
                     if impossible or over_budget or pressure:
@@ -3892,10 +3908,11 @@ class V3ContinuousScheduler:
                             slot.prompt_tokens_done = 0
                             slot.committed_base_offset = 0
                         if pressure and not impossible and not self._active and not self._serial_peer:
-                            if self._record_soft_pressure_retry_locked(
+                            if not asked or self._record_soft_pressure_retry_locked(
                                 slot,
                                 empty_machine=True,
                                 epoch_changed=not was_same_epoch and slot.held_at_release_epoch is not None,
+                                last_asked=last_way_out or not one_by_one,
                             ):
                                 skipped_earlier_held = True
                                 idx += 1
@@ -4109,6 +4126,7 @@ class V3ContinuousScheduler:
                         self._pressure_wait_deadline_s is not None
                         and self.clock() >= self._pressure_wait_deadline_s
                         and self._step_soft_probes_used >= 1
+                        and not one_by_one
                     )
                 )
             ):
@@ -5173,6 +5191,7 @@ class V3ContinuousScheduler:
         owner: V3Slot | None = None,
         detach: int = 0,
         join_cohort: list[V3Slot] | None = None,
+        last_way_out: bool = False,
     ) -> bool:
         capacity = self.qwen4_capacity
         assert capacity is not None
@@ -5189,7 +5208,9 @@ class V3ContinuousScheduler:
         if owner is None and join_cohort is not None:
             _, _, join_peak = self._qwen4_pre_merge_join_peak_locked(join_cohort)
             peak = max(peak, join_peak)
-        if self._qwen4_growth_fits(slots, max(detach, peak), owner or growing[0], apart=owner is not None):
+        if self._qwen4_growth_fits(
+            slots, max(detach, peak), owner or growing[0], apart=owner is not None, last_way_out=last_way_out
+        ):
             self._reserved_bytes = peak
             self._retained_extra_dense_bytes = cur_extra
             for s in growing:
@@ -5404,6 +5425,9 @@ class V3ContinuousScheduler:
             if not retry or not self._try_grow_locked(
                 [owner] if owner.needs_growth else [], owner=owner, detach=detach,
             ):
+                if self._try_grow_locked(growing, join_cohort=cohort if joining else None, last_way_out=True):
+                    self._drain_resume = False
+                    return ready
                 # Recover the most space first; on ties stop growing rows before funded peers.
                 victims = [s for s in (merged if len(merged) > 1 else self._decode_ready) if not s.is_terminal and not s.cancel_event.is_set()]
                 for victim in sorted(
