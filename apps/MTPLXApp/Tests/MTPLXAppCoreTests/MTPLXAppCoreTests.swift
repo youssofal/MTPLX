@@ -11553,7 +11553,9 @@ final class MTPLXAppCoreTests: XCTestCase {
             .installOrUpdate()
 
         XCTAssertTrue(executable.path.hasSuffix("runtime-venv/bin/mtplx"))
-        XCTAssertEqual(probeInvocations(fixture.probeLog).count, 1, "breadcrumb must force one probe")
+        // The quick probe, and because an engine died, everything the server imports.
+        let probes = probeInvocations(fixture.probeLog)
+        XCTAssertEqual(probes.map { $0.hasSuffix("import uvicorn, mtplx.server.openai") }, [false, true], "\(probes)")
         XCTAssertFalse(
             FileManager.default.fileExists(
                 atPath: MTPLXRuntimeBootstrapper
