@@ -24,7 +24,7 @@ from e2e_tiny import (
     real_engine_available,
 )
 
-from mtplx import demotions, generation, graphbank, rehearsal
+from mtplx import demotions, generation, graphbank, rehearsal, system_memory
 
 pytestmark = pytest.mark.skipif(
     not (mx.metal.is_available() and real_engine_available()), reason="needs the GPU and the compiled executor")
@@ -59,6 +59,11 @@ def lane(pack, monkeypatch, request):
         "MTPLX_NATIVE_ENGINE_QUIET_TOKENS": "", "MTPLX_NATIVE_ENGINE_WARM_CALLS": "",
     }.items():
         monkeypatch.setenv(name, value)
+    # The suite reads no memory (conftest.py), and without a reading the engine refuses a first check that needs a copy: now
+    # and then MLX puts one layer's new bank where another layer's was, and that step stayed unproved.
+    gib = system_memory.GIB
+    monkeypatch.setattr(system_memory, "_reader", lambda: system_memory.SystemMemory(
+        available_bytes=32 * gib, total_bytes=64 * gib, level_percent=80, free_bytes=16 * gib, wired_bytes=8 * gib))
     monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
     monkeypatch.setattr(rehearsal, "invented_tokens", _words)
     demotions.reset()
