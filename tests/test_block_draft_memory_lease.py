@@ -1410,3 +1410,43 @@ def test_block_draft_retry_reads_ssd_only_when_ram_cannot_resume(tmp_path, monke
             assert cold.stats()["restore_hits"] == 1
     finally:
         cold.close()
+
+
+@pytest.mark.parametrize("one_copy", [True, False])
+def test_a_changed_last_answer_keeps_the_chats_earlier_checkpoints(monkeypatch, one_copy):
+    """The client sent its last answer back in another shape, so the prompt leaves the chat inside it. The turn goes on
+    from the checkpoint before that answer, and the older ones, the end of the system prompt among them, stay in the
+    chat: a compaction starts there (26 December 2026: Hermes read 13,259 tokens again, Claude Code 9,639)."""
+
+    monkeypatch.setenv("MTPLX_ONE_COPY", "1")
+    monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _p: "/fake/drafter")
+    monkeypatch.setattr(bd_pkg, "load_or_cached_block_drafter", lambda _r, p: SimpleNamespace(path=p))
+    bank, rt = SessionBank(max_bytes=128 << 20, per_session_max_bytes=64 << 20), _make_stub_runtime(one_copy=one_copy)
+    chat = list(range(3000))
+    stored = bank.put(
+        runtime=rt, token_ids=chat, cache=_make_qsa_hybrid_cache(len(chat), capacity=4096), logits=mx.ones((1, 16)),
+        hidden=None, hidden_variant="post_norm", keep_live_ref=one_copy, session_id="chat", mtp_history_policy="cycle",
+        snapshot_epoch=len(chat),
+        gdn_boundaries=[(p, gen.snapshot_untrimmable_cache(_make_qsa_hybrid_cache(p, capacity=4096)), None) for p in (700, 1900, 2900)],
+    )
+    assert stored is not None
+
+    def answers(_rt, prompt_ids, *, restored_cache=None, restored_length=0, on_prompt_prefilled=None, final_state_out=None, **_kw):
+        assert restored_length == 2900
+        restored_cache[0].kv.offset = len(prompt_ids)
+        on_prompt_prefilled(restored_cache, mx.ones((1, 16)))
+        final_state_out.update(trunk_cache=restored_cache, logits=mx.ones((1, 16)))
+        return _make_fake_bd_result(len(prompt_ids), tokens=[7])
+
+    monkeypatch.setattr(bd_pkg, "generate_block_draft", answers)
+    prompt = chat[:2950] + list(range(5000, 6200))
+    out = gen._maybe_generate_block_draft(
+        rt, prompt, mode="mtp", sampler=SamplerConfig(temperature=0.0), max_tokens=4, seed=0, stop_token_ids=set(),
+        token_callback=None, prefill_callback=None, vision_splice=None, smode_session=None, constraint=None,
+        first_token_logprobs_top_k=None, session_bank=bank, session_id="chat", session_restore_mode="reference_lease",
+        session_template_hash=None, session_policy_fingerprint=None, commit_prompt_state_to_bank=True,
+        capture_final_state=True, speculation_mode="block-drafter",
+    )
+    held = next(entry for entry in bank._entries.values() if entry.prefix_len == len(prompt))
+    for records in (held.gdn_boundaries, out.final_state.prompt_gdn_boundaries):
+        assert [int(record[0]) for record in records] == [700, 1900, 2900, len(prompt)]

@@ -19383,6 +19383,16 @@ def _maybe_generate_block_draft(
             ssd_restore_s=float(ssd_restore_s),
         )
 
+    # The chat's earlier checkpoints hold for this prompt too, also when it leaves the
+    # chat inside its last answer: a compaction, an edit further back or a helper that
+    # starts like the chat goes on from them.
+    inherited_bounds = list(handover_inherited_bounds)
+    if restored_entry is not None and restored_length > 0:
+        inherited_bounds = _inherited_gdn_boundaries(
+            restored_entry,
+            restored_length,
+            budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
+        )
     lease_back = None
     if (
         session_bank is not None
@@ -19392,11 +19402,6 @@ def _maybe_generate_block_draft(
         and 0 < restored_length <= len(prompt_ids)
     ):
         try:
-            _inherited_bd_bounds = _inherited_gdn_boundaries(
-                restored_entry,
-                restored_length,
-                budget_bytes=getattr(session_bank, "checkpoint_budget_bytes", None),
-            )
             _raw_entry_ids = getattr(restored_entry, "token_ids", None)
             _lease_token_ids = (
                 tuple(_raw_entry_ids[:restored_length])
@@ -19412,12 +19417,12 @@ def _maybe_generate_block_draft(
                 token_ids=_lease_token_ids,
                 hidden=None,
                 source=restored_entry,
-                boundaries=_inherited_bd_bounds,
+                boundaries=inherited_bounds,
             )
         except Exception:
             lease_back = None
 
-    prompt_gdn_boundaries: list[Any] = list(handover_inherited_bounds)
+    prompt_gdn_boundaries: list[Any] = list(inherited_bounds)
     # Resolve prompt-storage eligibility ONCE (honoring per-request
     # store_prefix_snapshot, MTPLX_SESSION_STORE_ON_PREFILL, and the min_suffix
     # floor for non-lease prompt snapshots). When a warm restore consumed a
@@ -19471,7 +19476,7 @@ def _maybe_generate_block_draft(
         _bd_image_spans = tuple(image_key_runs(bank_key_ids))
     if _bd_capture and (vision_splice is None or _bd_image_spans):
         prompt_gdn_boundaries = _checkpoint_sink(
-            list(handover_inherited_bounds),
+            inherited_bounds,
             session_bank=session_bank,
             prompt_len=len(prompt_ids),
             restore_point=restored_length if restored_length > 0 else None,
