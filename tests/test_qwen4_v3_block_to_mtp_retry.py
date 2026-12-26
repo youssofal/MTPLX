@@ -650,7 +650,7 @@ def test_direct_commit_preserves_ring_and_blocks_zero_row_mtp(monkeypatch):
         while slot.tokens_generated < 5:
             env.step([(slot, st)], rounds=1)
         env.driver.free_slot_state_fn(st)
-        key = tuple(server._session_frontier_ids(p_img, s_img)) + tuple(slot.emitted_tokens)
+        key = tuple(server._session_frontier_ids(p_img, s_img)) + tuple(slot.emitted_tokens[:-1])
         direct_entry = env.bank._entries[key]
         assert direct_entry.boundary_logits is not None and int(direct_entry.boundary_logits[0]) == len(p_img)
         assert extract_ring_snapshot_from_entry(direct_entry, len(p_img)) is not None

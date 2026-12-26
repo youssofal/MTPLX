@@ -103,6 +103,21 @@ def _stream(*, image=False, budget=None):
         yield driver, bank, prefill, ids, splice
 
 
+def _read(driver, sid, st, words):
+    """What the rounds of an answer read: its words but the last, in the model and in the draft head's history."""
+    cache, history = driver._slot_single_caches[sid], driver._slot_single_mtp_caches[sid]
+    for entry in cache:
+        if getattr(entry, "_cow_parked_tail_only", False):
+            entry.materialize_if_parked()
+    x = mx.array([words])
+    driver.model(x, cache=cache)
+    rows = driver.lm.model._last_widened
+    seen = mx.concatenate([st.extra["pending_widened"], rows[:, :-1]], axis=1)
+    driver.lm.mtp.fuse_and_run_history(seen, driver.lm.model.embed_tokens(x), history)
+    st.extra["pending_widened"] = rows[:, -1:]
+    st.extra["committed_tokens"] = [*st.extra["committed_tokens"], *words]
+
+
 @pytest.mark.parametrize("image,budget", [(False, None), (True, None), (False, 0)])
 def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget):
     with _stream(image=image, budget=budget) as (driver, bank, prefill, ids, splice):
@@ -116,6 +131,7 @@ def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget)
         for slot, st in (first, peer):
             owner = slot.metadata["session_id"]
             assert slot.emitted_tokens == [2]
+            _read(driver, slot.slot_id, st, [2, 3, 4])
             slot.emitted_tokens.extend([3, 4, 5])
             driver.free_slot_state_fn(st)
             result = server._store_generation_final_history_snapshot(
@@ -123,7 +139,7 @@ def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget)
                 generated={"tokens": slot.emitted_tokens, "_final_state": slot.metadata["_final_state"]},
                 thinking_enabled=False, policy_fingerprint="policy", prompt_vision_splice=splice,
             )
-            assert result["stored"] and result["prefix_len"] == len(ids) + 4
+            assert result["stored"] and result["prefix_len"] == len(ids) + 3  # the last word is the next turn's
             state.sessions.get_or_create(owner).commit(
                 prompt_ids=frontier, generated_ids=slot.emitted_tokens, finish_reason="stop",
             )
@@ -138,24 +154,24 @@ def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget)
             assert repeat.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
         else:
             assert repeat.prefix_restored_tokens == len(ids), repeat.metadata.get("cache_miss_reason")
-            assert repeat.emitted_tokens == [2] and model.calls == [234, 234, 4, 4]
+            assert repeat.emitted_tokens == [2] and model.calls == [234, 234, 3, 3]
             assert mx.all(driver._slot_single_caches[3][1][1] == len(ids)).item()
             assert restored.extra["pending_widened"].item() == 2
             assert "seed_mtp_at" not in restored.extra
             assert driver._slot_has_aligned_mtp_locked(3)
             assert driver._slot_single_mtp_caches[3][0].offset == len(ids) - 1
             assert not driver._pending_retries  # The bank already owns this checkpoint.
-        assert entry.cache_ref[0].offset == len(ids) + 4
+        assert entry.cache_ref[0].offset == len(ids) + 3
         extended = ids + [2, 3, 4, 5, 6, 7]
         follow, _ = prefill(4, extended, _images(extended, (42,)) if image else None)
-        assert follow.prefix_restored_tokens == len(ids) + 4 and model.calls[-1] == 2
+        assert follow.prefix_restored_tokens == len(ids) + 3 and model.calls[-1] == 3
         assert driver._slot_has_aligned_mtp_locked(4)
         # Another chat with the same prompt starts from the same saved state, as a copy of its own.
         new, _ = prefill(5, ids, owner="new")
         if budget == 0:
             assert new.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
         else:
-            assert new.prefix_restored_tokens == len(ids) and model.calls[-1] == 2
+            assert new.prefix_restored_tokens == len(ids) and model.calls[-1] == 3  # nothing read since
         changed, _ = prefill(6, ids, _images(ids, (43,))) if image else prefill(6, ids, policy="other")
         assert changed.prefix_restored_tokens == 0 and model.calls[-1] == len(ids)
 

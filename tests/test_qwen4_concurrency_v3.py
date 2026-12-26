@@ -1656,8 +1656,8 @@ def test_gpu_streaming_v3_captures_final_state_and_followup_hits_full_prompt_plu
     monkeypatch,
 ) -> None:
     """Item 7: Streaming V3 (commit_final_state_to_bank=False) captures _final_state
-    covering 100% of prompt + answer so postcommit banks all 24 tokens and the
-    immediate 26-token follow-up hits all 24 tokens (not just the 8-token prompt)."""
+    covering the prompt and the answer up to its last word, so postcommit banks 23 tokens
+    and the immediate 26-token follow-up hits all 23 (not just the 8-token prompt)."""
     monkeypatch.setattr(openai_mod, "_dashboard_record_completion", lambda *a, **kw: None)
 
     model = _tiny_qwen4_model(with_mtp=True, with_ple=False, seed=707)
@@ -1698,7 +1698,7 @@ def test_gpu_streaming_v3_captures_final_state_and_followup_hits_full_prompt_plu
     assert final_state.final_trunk_cache is not None
     assert openai_mod._Qwen4BatchedExecutionDriver._cache_offset(
         final_state.final_trunk_cache
-    ) == 24
+    ) == 23
 
     # Hand _final_state to the exact streaming postcommit helper on the same GPU
     # owner thread as V3 (matching production's _submit_foreground_model_work).
@@ -1739,7 +1739,7 @@ def test_gpu_streaming_v3_captures_final_state_and_followup_hits_full_prompt_plu
     assert postcommit["stored"] is True, postcommit
 
     # Immediate 26-token follow-up (8 prompt + 16 answer + 2 new user tokens)
-    # MUST reuse all 24 tokens (not just 8!).
+    # MUST reuse all 23 kept tokens (not just 8!).
     prompt_t2 = list(prompt_t1) + list(out_t1["tokens"]) + [91, 92]
     assert len(prompt_t2) == 26
     out_t2 = openai_mod._run_generation_dispatched(
@@ -1761,7 +1761,7 @@ def test_gpu_streaming_v3_captures_final_state_and_followup_hits_full_prompt_plu
         commit_prompt_prefix_to_bank=True,
     )
     assert out_t2["stats"]["session_cache_hit"] is True
-    assert out_t2["stats"]["cached_tokens"] == 24
+    assert out_t2["stats"]["cached_tokens"] == 23
 
 
 def test_pi_refresh_updates_managed_extension_and_live_vision_false_drops_image(

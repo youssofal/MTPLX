@@ -29,6 +29,7 @@ from mtplx.engine_session import EngineSessionManager
 from mtplx.models.qwen4_exp import ArraysCache, QSACache
 from mtplx.server import openai as server
 from mtplx.session_bank import SessionBank
+from tests.test_qwen4_batch_retry import _read as read_words
 
 
 class _RowsModel:
@@ -95,7 +96,8 @@ def _v3_env(*, max_lanes: int = 8, prefill_chunk_tokens: int = 4096):
         def mock_decode(slot_states, microbatch, contexts):
             del contexts
             out = []
-            for _st, slot in zip(slot_states, microbatch.slots):
+            for st, slot in zip(slot_states, microbatch.slots):
+                read_words(driver, slot.slot_id, st, slot.emitted_tokens[-1:])  # as a round does: the word before
                 tok = (int(slot.slot_id) + int(slot.tokens_generated)) % 15 + 1
                 remaining = int(slot.max_tokens) - int(slot.tokens_generated)
                 done = remaining <= 1
