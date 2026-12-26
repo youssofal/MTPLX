@@ -20,8 +20,10 @@ from typing import Any
 
 
 #: A forward reads nearly all expert weights once, however few tokens it carries. That counts as
-#: about so many tokens more, so half the width takes much more than half the time.
+#: up to so many tokens more, so half the width takes much more than half the time.
 WEIGHTS_AS_TOKENS = 1024
+#: And as so many at least, so twice the width never takes twice the time.
+WEIGHTS_AT_LEAST = 256
 #: How far a stretch may pass the pause it was cut for: a layer's cost moves by a few percent.
 _SLACK = 1.05
 #: A price is good for so many timings, about twenty chunks. After that the Mac may be hotter or cooler.
@@ -34,7 +36,7 @@ class LayerCosts:
     A price belongs to a kind of layer (a number that says what it probably costs beside the others)
     and to a width, in steps of two: narrow and wide chunks take other kernels, so the price of one
     says little about the other. A width that was not read lately goes by the nearest one that was,
-    and counts as no cheaper than it can be.
+    and rather counts as too dear than as too cheap.
     """
 
     def __init__(self, s_per_token: float) -> None:
@@ -49,7 +51,7 @@ class LayerCosts:
         if not steps:
             return self._guess_s * kind * (rows + WEIGHTS_AS_TOKENS)
         seconds, timed_rows, _ = self._timed[kind, min(steps, key=lambda step: abs(step - rows.bit_length()))]
-        weights = WEIGHTS_AS_TOKENS if rows < timed_rows else 0
+        weights = WEIGHTS_AS_TOKENS if rows < timed_rows else WEIGHTS_AT_LEAST
         return seconds * (rows + weights) / (timed_rows + weights)
 
     def _layers_s(self, rows: int, kinds: Sequence[float]) -> list[float]:
@@ -102,8 +104,7 @@ class LayerCosts:
             chunks, rest = divmod(unread, rows)
             return (chunks * seconds(rows) if chunks else 0.0) + (seconds(rest) if rest else 0.0)
 
-        # A width nobody timed counts as no cheaper than it can be, so of two that come out equal the wide one is better.
-        return min(range(narrowest, widest + 1, 64), key=lambda rows: (round(all_of_it(rows), 6), -rows))
+        return min(range(narrowest, widest + 1, 64), key=all_of_it)
 
 
 class LayerSlices:

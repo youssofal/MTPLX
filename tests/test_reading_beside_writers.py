@@ -242,6 +242,52 @@ def test_a_short_prompt_does_not_make_the_next_one_narrow(_virtual_time, before)
     assert slot.first_token_s - arrived <= 2.0 * _alone_s(20_000, **hot)
 
 
+def test_nor_on_a_mac_without_the_faster_attention(_virtual_time):
+    """Nothing there forces a wide piece, so the price of a narrow one has to leave room for it: the expert weights
+    are read once in either."""
+    clock, gpu = _virtual_time, Gpu(_virtual_time, tokens_per_s=1100.0, m5=False)
+    sched = _scheduler(clock, gpu, chip="Apple M4 Max", width=2048)
+    writer = _submit(sched, "w", 256)
+    while writer.tokens_generated < 10:
+        assert sched.step()
+    slot = _submit(sched, "long", 12_000)
+    while slot.first_token_s is None:
+        assert sched.step()
+    assert sum(name == "long" for name, _ in gpu.chunks) <= 9
+
+
+@pytest.mark.parametrize("chip, cores", [("Apple M5", 10), ("Apple M5 Pro", 20)])
+def test_smaller_m5s_read_wide_enough_for_the_faster_attention(_virtual_time, chip, cores):
+    gpu = Gpu(_virtual_time, tokens_per_s=3700.0 * cores / 40)
+    width = device_work_profile_for_chip(chip, gpu_cores=cores).max_prefill_chunk_tokens
+    sched = _scheduler(_virtual_time, gpu, chip=chip, cores=cores, width=width)
+    writer = _submit(sched, "w", 256)
+    while writer.tokens_generated < 10:
+        assert sched.step()
+    slot, arrived = _submit(sched, "new", 20_000), _virtual_time()
+    while slot.first_token_s is None:
+        assert sched.step()
+    assert min(tokens for name, tokens in gpu.chunks[:-1] if name == "new") >= 2048
+    assert _gaps(gpu.round_ends["w"], arrived, slot.first_token_s)[-1] < 0.250
+
+
+@pytest.mark.parametrize("beside", [False, True])
+@pytest.mark.parametrize("tokens, pieces", [(5_400, [3352, 2048]), (4_096, [4096]), (4_100, [2052, 2048]), (1_500, [1500])])
+def test_no_prompt_ends_in_a_narrow_piece(_virtual_time, tokens, pieces, beside):
+    """An M5 reads fewer than 2,048 tokens with the slow attention. Deep in a prompt the first such layer took 300 ms."""
+    gpu = Gpu(_virtual_time)
+    sched = _scheduler(_virtual_time, gpu)
+    if beside:
+        writer = _submit(sched, "w", 256, agent=True)
+        while writer.tokens_generated < 10:
+            assert sched.step()
+    slot = _submit(sched, "new", tokens)
+    while slot.first_token_s is None:
+        assert sched.step()
+    read = [n for name, n in gpu.chunks if name == "new"]
+    assert read == pieces if not beside else min(read) >= min(2048, tokens)
+
+
 def test_one_slow_round_does_not_lengthen_the_pauses_after_it(_virtual_time):
     """A round after a join, or one that is recorded, takes 200 to 600 ms. The next ones do not."""
     gpu, rounds = Gpu(_virtual_time), []

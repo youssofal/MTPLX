@@ -368,7 +368,7 @@ _KNOWN_CHIP_PROFILES: dict[str, DeviceWorkProfile] = {
         gpu_cores=10,
         memory_bandwidth_gbps=153.0,
         die_count=1,
-        max_prefill_chunk_tokens=1536,
+        max_prefill_chunk_tokens=2048,  # the first width with the faster attention
         min_prefill_chunk_tokens=128,
         max_decode_rows_per_cb=48,
         min_target_threadgroups=32,
@@ -4162,17 +4162,21 @@ class V3ContinuousScheduler:
         profile = self.config.device_profile
         wide = min(full, _WIDE_READ_TOKENS) if profile.chip_tier == ChipTier.M5_NAX else 0
         if not writers:
-            return max(wide, profile.prefill_chunk_tokens_for_context(0, kv_len=kv_len, requested_chunk_cap=full))
-        layers = self._prompt_layers()
-        pause_s, round_s = self._pause_and_round_locked()
-        return self.read_costs.width(
-            layers,
-            unread=unread,
-            pause_s=pause_s,
-            round_s=round_s,
-            narrowest=max(wide if len(layers) > 1 else 0, min(_MIN_READ_TOKENS, full)),
-            widest=full,
-        )
+            rows = max(wide, profile.prefill_chunk_tokens_for_context(0, kv_len=kv_len, requested_chunk_cap=full))
+        else:
+            layers = self._prompt_layers()
+            pause_s, round_s = self._pause_and_round_locked()
+            rows = self.read_costs.width(
+                layers,
+                unread=unread,
+                pause_s=pause_s,
+                round_s=round_s,
+                narrowest=max(wide if len(layers) > 1 else 0, min(_MIN_READ_TOKENS, full)),
+                widest=full,
+            )
+        if rows < unread < rows + wide and unread >= 2 * wide:
+            rows = unread - wide  # The last chunk is wide as well. A narrow one takes the slow attention.
+        return rows
 
     def _plan_read_tokens_locked(self, slot: V3Slot, *, writers: bool) -> int:
         """Tokens of ``slot``'s next chunk, cut at the shared-prefix boundary and outside images."""
