@@ -22790,7 +22790,8 @@ def generate_mtpk(
         _rehearsing.held = _rehearsal.stretch(cache, _rehearsing.context, _bank_rows, abort_check)
         if _rehearsing.held:
             _rehearsal.stretch(mtp_history_cache or (), _rehearsing.held, behind=_behind)
-            prompt_ids = _rehearsal.invented_tokens(_rehearsing.held)
+            # (An n-gram layer remembers the last two words it read: the invented chat ends with those.)
+            prompt_ids = [*_rehearsal.invented_tokens(_rehearsing.held - 2), *prompt_ids[-2:]]
     prompt_eval_time = prompt_state.prompt_eval_time_s
     prompt_target_prefill_time = max(
         0.0, prompt_eval_time - prompt_state.prompt_mtp_history_time_s
