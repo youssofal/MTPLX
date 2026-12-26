@@ -78,7 +78,7 @@ def _make_tiny_inkling_config(
     window: int = 8,
     num_experts: int = 4,
     top_k: int = 2,
-    inter: int = 32,
+    inter: int = 64,  # a multiple of 64: the library's sorted product on tensor units reads past the row otherwise
 ) -> dict:
     return {
         "model_type": "inkling2_loop",
