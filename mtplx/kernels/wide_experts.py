@@ -103,13 +103,15 @@ def _refusal(block) -> str | None:
 def same_bits_as_a_prompt(block, rows) -> bool:
     """Whether rounds of ``rows`` rows get the bits their words have inside a prompt's piece.
 
-    The piece is long enough for the tiles: below that the prompt lets the library read an 8-bit expert once a pick."""
+    The piece is as long as it takes for a prompt to put its experts on tiles and to weigh plain ones first: both change
+    the last bits, and shorter pieces do neither."""
 
     from mtplx.attention_context import attention_phase
+    from mtplx.kernels.moe_sorted_gather_nax import min_rows
 
     g = mg.geometry_of(block)
     x = moe_wide._sample(block, moe_wide.MAX_ROWS, g.hidden, mg._stream_dtype_of(block))
-    piece = max(moe_wide.MAX_ROWS, -(-tiles.min_rows(g.num_experts) // g.top_k))
+    piece = max(moe_wide.MAX_ROWS, -(-min_rows() // g.top_k))
     with attention_phase("prefill"):
         want = block(mx.tile(x, (1, -(-piece // x.shape[1]), 1))[:, :piece])
     return all(launch_cuts.bits_equal(want[:, :m], forward(block, x[:, :m], dense=as_in_a_prompt(piece))) for m in rows)
