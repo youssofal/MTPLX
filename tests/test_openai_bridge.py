@@ -2647,9 +2647,17 @@ def test_opencode_tool_history_forces_clone_restore_without_default_bypass(monke
     )
 
 
-def test_opencode_tool_history_live_frontier_restore_beats_clone(monkeypatch):
-    monkeypatch.delenv("MTPLX_OPENCODE_TOOL_HISTORY_SESSIONBANK_BYPASS", raising=False)
-    monkeypatch.setenv("MTPLX_OPENCODE_TOOL_HISTORY_LIVE_FRONTIER", "1")
+@pytest.mark.parametrize("started_by", ["mtplx serve", "mtplx start or the app"])
+def test_an_opencode_chat_goes_on_in_its_own_state_however_the_server_was_started(monkeypatch, started_by):
+    """A bare ``mtplx serve`` gave OpenCode a copy of the whole chat at every turn, and the old one stayed."""
+
+    from mtplx.launch_lane import agent_env_block
+
+    for name in ("MTPLX_OPENCODE_TOOL_HISTORY_SESSIONBANK_BYPASS", "MTPLX_OPENCODE_TOOL_HISTORY_LIVE_FRONTIER"):
+        monkeypatch.delenv(name, raising=False)
+    if started_by != "mtplx serve":
+        for name, value in agent_env_block("opencode", 128 << 30).items():
+            monkeypatch.setenv(name, value)
 
     policy = _opencode_tool_history_restore_policy(
         headers={"x-mtplx-client": "opencode"},

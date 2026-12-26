@@ -50598,9 +50598,14 @@ def _should_bypass_session_cache_for_opencode_tool_history(
 
 
 def _opencode_tool_history_live_frontier_enabled() -> bool:
+    """Whether an OpenCode chat with tool results goes on in its own state, as every other client's chat does.
+
+    The app and ``mtplx start`` have always asked for it. A bare ``mtplx serve`` copied the whole chat at every turn
+    instead, and as OpenCode leaves the thinking out of its history, each old copy stayed in memory with rows of its own.
+    """
     return _env_bool_setting(
         "MTPLX_OPENCODE_TOOL_HISTORY_LIVE_FRONTIER",
-        default=False,
+        default=True,
     )
 
 
