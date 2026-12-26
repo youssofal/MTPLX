@@ -352,8 +352,9 @@ def test_r2_p0_3_equal_length_operand_diff_and_gemm_params_k_rejected() -> None:
             rs = site_mod.ReplaySite("qwen4.verify.r2_eq", settle_copies=settle)
             entry = site_mod._Entry("eq_diff_in")
             entry.ir = ir_a
-            verdict = rs._one_program(entry, ir_b)
-            assert verdict == "refused", f"settle={settle} inline={with_inline_diff} -> {verdict}"
+            verdict = rs._one_program(entry, ir_b)  # never one program: held and recorded again, refused if it goes on
+            assert verdict == "newer", f"settle={settle} inline={with_inline_diff} -> {verdict}"
+            assert entry.checks_left == site_mod._REPEAT_CHECKS
             assert rs.counters["stability_not_comparable"] == 0
 
     # Probe 2: 72-byte GEMMParams.K changing 32 -> 64 alongside singleton stride 32 -> 64 + copy.
@@ -387,7 +388,8 @@ def test_r2_p0_3_equal_length_operand_diff_and_gemm_params_k_rejected() -> None:
         rs_eq = site_mod.ReplaySite("qwen4.verify.r2_gp_eq", settle_copies=True)
         e_eq = site_mod._Entry("gp_k_eq")
         e_eq.ir = ir_short
-        assert rs_eq._one_program(e_eq, ir_eq_64) == "refused"
+        assert rs_eq._one_program(e_eq, ir_eq_64) == "newer"
+        assert rs_eq.counters["copies_settled"] == 0
 
     # Unrelated singleton input 0 changes stride 32 -> 64, but kernel only reads input 1.
     ir_unrel_a = _make_ir(

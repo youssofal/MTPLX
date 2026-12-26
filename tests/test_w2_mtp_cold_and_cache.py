@@ -152,7 +152,7 @@ def test_replay_site_dispatch_counters_and_sites_delta() -> None:
     assert delta["per_site"]["test.dispatch_b"]["command_buffers"] == 2
 
     site_src = Path(site_mod.__file__).read_text(encoding="utf-8")
-    assert "checks_left = 2" in site_src
+    assert "checks_left = max(entry.checks_left, 2)" in site_src
     assert "custom_kernel_" in site_src
 
 
