@@ -628,6 +628,8 @@ class Server:
         asked, came = sum(len(client.asks) for client in clients), len(self.judge.rows) - before
         assert not failed and came == asked, f"{asked - came} of {asked} requests refused; {failed[:3]}"
         assert not self.judge.strays, f"the engine wrote other words than it was given: {self.judge.strays[:5]}"
+        refused = [entry for entry, row in self.judge.rows.items() if row["lane"] is None]  # told inside a stream that began with 200
+        assert not refused, f"no lane took {refused[:5]}"
         return list(self.judge.rows.values())
 
     def tokens_in_memory(self, peak=False):
