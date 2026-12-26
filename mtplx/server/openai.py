@@ -34277,7 +34277,7 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
             cold_tier.flush(timeout_s=remaining_s)
     except BaseException:
         pass
-    remained = _persistence_pending() + _writer_outstanding()
+    remained = _persistence_pending() + _writer_outstanding() + _persistence_active()
     outcome["remained"] = remained
     outcome["flushed"] = max(0, pending - remained)
     outcome["elapsed_s"] = round(time.monotonic() - started, 2)

@@ -142,13 +142,15 @@ def test_a_mac_that_stays_short_does_not_wait_for_the_ssd(evening, monkeypatch, 
         done.set()
 
 
-def test_stop_waits_for_the_chat_that_is_on_its_way(evening, monkeypatch):
-    """The idle writer has nothing to do for it, so Stop used to see nothing to wait for."""
+@pytest.mark.parametrize("the_disk_is", ["slow", "stuck"])
+def test_stop_waits_for_the_chat_that_is_on_its_way(evening, monkeypatch, capsys, the_disk_is):
+    """The idle writer has nothing to do for it, so Stop used to see nothing to wait for. At its time limit Stop used to
+    count a chat that was still being written as one the SSD has."""
 
-    bank, submit = evening.bank, evening.bank.cold_enqueue_dispatch
+    bank, submit, moves = evening.bank, evening.bank.cold_enqueue_dispatch, threading.Event()
     bank.cold_enqueue_dispatch = lambda job: submit(job) if job.coalesce_key == "chat_save" else None
-    write = cold_tier.write_file
-    monkeypatch.setattr(cold_tier, "write_file", lambda *a, **k: (time.sleep(0.02), write(*a, **k))[1])
+    write, pause = cold_tier.write_file, 0.02 if the_disk_is == "slow" else 5
+    monkeypatch.setattr(cold_tier, "write_file", lambda *a, **k: (moves.wait(pause), write(*a, **k))[1])
     main = evening.on_the_models_thread(evening.commit, "main", MAIN)
     main.last_access_s -= 66
     evening.scheduler.submit_foreground(evening.write)
@@ -156,5 +158,9 @@ def test_stop_waits_for_the_chat_that_is_on_its_way(evening, monkeypatch):
     evening.agents_write = False
     assert not bank.entry_is_durable(main)
     evening.state.session_bank_cold_tier, evening.state.sessions.flush_cold_tier = evening.tier, bank.flush_cold_tier
+    monkeypatch.setenv("MTPLX_SHUTDOWN_SSD_FLUSH_S", "10" if the_disk_is == "slow" else "0.2")
     outcome = srv._shutdown_flush_cold_writes(evening.state)
-    assert outcome["pending_before"] and not outcome["remained"] and bank.entry_is_durable(main)
+    written = bank.entry_is_durable(main)
+    moves.set()
+    assert outcome["pending_before"] and written is (the_disk_is == "slow")
+    assert bool(outcome["remained"]) is ("remained" in capsys.readouterr().out) is not written
