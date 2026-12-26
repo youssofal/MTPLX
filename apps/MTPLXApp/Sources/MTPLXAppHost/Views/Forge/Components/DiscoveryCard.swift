@@ -99,7 +99,7 @@ struct DiscoveryCard: View {
                 chip(text: tr("%.2f× baseline", multiplier))
             }
             if let size = entry.sizeBytes {
-                chip(text: formatGB(size))
+                chip(text: Format.fileSize(size))
             }
             if let license = entry.license, !license.isEmpty {
                 chip(text: license)
@@ -221,12 +221,5 @@ struct DiscoveryCard: View {
         if count >= 1_000_000 { return tr("%.1fM", Double(count) / 1_000_000) }
         if count >= 1_000 { return String(format: "%.1fk", Double(count) / 1_000) }
         return String(count)
-    }
-
-    private func formatGB(_ bytes: Int64) -> String {
-        let gb = Double(bytes) / 1_073_741_824
-        if gb >= 1 { return tr("%.1f GB", gb) }
-        let mb = Double(bytes) / 1_048_576
-        return tr("%.0f MB", mb)
     }
 }

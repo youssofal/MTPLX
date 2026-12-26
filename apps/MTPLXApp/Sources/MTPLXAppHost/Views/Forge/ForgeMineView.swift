@@ -109,7 +109,7 @@ struct ForgeMineView: View {
                     chip(text: tr("%.2f× baseline", multiplier))
                 }
                 if entry.sizeOnDisk > 0 {
-                    chip(text: formatGiB(entry.sizeOnDisk))
+                    chip(text: Format.fileSize(entry.sizeOnDisk))
                 }
                 if entry.publishedToHF {
                     chip(text: tr("published"), systemImage: "checkmark.seal")
@@ -296,7 +296,7 @@ struct ForgeMineView: View {
             ))
         }
         if entry.sizeOnDisk > 0 {
-            facts.append(Fact(label: tr("Size on disk"), value: formatGiB(entry.sizeOnDisk)))
+            facts.append(Fact(label: tr("Size on disk"), value: Format.fileSize(entry.sizeOnDisk)))
         }
         if let sampler = metadata.rawJSON["sampler"] as? [String: Any],
            let temperature = (sampler["temperature"] as? NSNumber)?.doubleValue,
@@ -387,14 +387,6 @@ struct ForgeMineView: View {
             Capsule(style: .continuous)
                 .strokeBorder(Brand.separator, lineWidth: 0.5)
         )
-    }
-
-    private func formatGiB(_ bytes: Int64) -> String {
-        let gib = Double(bytes) / 1_073_741_824.0
-        if gib >= 1 { return tr("%.1f GB", gib) }
-        let mib = Double(bytes) / 1_048_576.0
-        if mib > 0, mib < 1 { return tr("<1 MB") }
-        return tr("%.0f MB", mib)
     }
 
     // MARK: - Actions

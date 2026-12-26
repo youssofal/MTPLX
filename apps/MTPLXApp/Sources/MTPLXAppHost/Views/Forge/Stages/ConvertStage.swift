@@ -62,11 +62,11 @@ struct ConvertStage: View {
                        let total = progress.totalBytes,
                        total > 0
                     {
-                        Text(tr("%@ of %@", formatBytesShort(progress.bytesOnDisk), formatBytesShort(total)))
+                        Text(tr("%@ of %@", Format.fileSize(progress.bytesOnDisk, fractionDigits: 2), Format.fileSize(total, fractionDigits: 2)))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Brand.typeSecondary)
                     } else if let progress = orchestrator.downloadProgress {
-                        Text(formatBytesShort(progress.bytesOnDisk))
+                        Text(Format.fileSize(progress.bytesOnDisk, fractionDigits: 2))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Brand.typeSecondary)
                     }
@@ -117,7 +117,7 @@ struct ConvertStage: View {
             return tr("Starting…")
         }
         if progress.isFlowing {
-            return formatRate(progress.bytesPerSecond)
+            return Format.transferRate(progress.bytesPerSecond)
         }
         let label = progress.label?.replacingOccurrences(of: "_", with: " ") ?? "waiting"
         if let stalled = progress.stalledSeconds, stalled >= 2 {
@@ -178,19 +178,6 @@ struct ConvertStage: View {
     }
 
     // MARK: - Formatters
-
-    private func formatBytesShort(_ bytes: Int64) -> String {
-        let gib = Double(bytes) / 1_073_741_824.0
-        if gib >= 1 { return tr("%.2f GB", gib) }
-        let mib = Double(bytes) / 1_048_576.0
-        return tr("%.0f MB", mib)
-    }
-
-    private func formatRate(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 1024 { return "--" }
-        let mbps = bytesPerSecond / 1_048_576.0
-        return tr("%.1f MB/s", mbps)
-    }
 
     private func formatDuration(_ seconds: Double) -> String {
         let total = Int(max(0, seconds))

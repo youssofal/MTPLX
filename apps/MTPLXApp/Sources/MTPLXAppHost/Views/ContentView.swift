@@ -715,7 +715,7 @@ struct ModelDownloadSheet: View {
             detailRow(label: tr("Model"), value: pendingTune?.repoID ?? request?.repoID ?? "Unknown")
             detailRow(label: tr("Destination"), value: pendingTune?.installedPath ?? progress?.destinationPath ?? request?.destinationPath ?? "")
             if let total = progress?.totalBytes ?? request?.totalBytes {
-                detailRow(label: tr("Size"), value: formatBytesShort(total))
+                detailRow(label: tr("Size"), value: Format.fileSize(total, fractionDigits: 2))
             }
             if let pendingTune {
                 detailRow(label: tr("Candidates"), value: pendingTune.candidates.map(\.displayLabel).joined(separator: ", "))
@@ -772,12 +772,12 @@ struct ModelDownloadSheet: View {
         // still reports the whole folder, so never print past the repo size.
         let shown = total.map { min(bytes, $0) } ?? bytes
         return HStack(spacing: 10) {
-            Text(formatBytesShort(shown))
+            Text(Format.fileSize(shown, fractionDigits: 2))
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Brand.typeHi)
                 .monospacedDigit()
             if let total {
-                Text(tr("of %@", formatBytesShort(total)))
+                Text(tr("of %@", Format.fileSize(total, fractionDigits: 2)))
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Brand.typeSecondary)
                     .monospacedDigit()
@@ -807,7 +807,7 @@ struct ModelDownloadSheet: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                Text(formatRate(rate))
+                Text(Format.transferRate(rate))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(rate > 50_000 ? Brand.typeSecondary : Brand.typeTertiary)
                     .monospacedDigit()
@@ -1168,19 +1168,6 @@ struct ModelDownloadSheet: View {
             return bestMTP.candidate.displayLabel
         }
         return pendingTune?.modelFamily == "gemma4" ? TuneCandidate.block6.displayLabel : TuneCandidate.d2.displayLabel
-    }
-
-    private func formatBytesShort(_ bytes: Int64) -> String {
-        let gib = Double(bytes) / 1_073_741_824.0
-        if gib >= 1 { return tr("%.2f GB", gib) }
-        let mib = Double(bytes) / 1_048_576.0
-        return tr("%.0f MB", mib)
-    }
-
-    private func formatRate(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 1024 { return "--" }
-        let mbps = bytesPerSecond / 1_048_576.0
-        return tr("%.1f MB/s", mbps)
     }
 
     private func formatDuration(_ seconds: Double) -> String {

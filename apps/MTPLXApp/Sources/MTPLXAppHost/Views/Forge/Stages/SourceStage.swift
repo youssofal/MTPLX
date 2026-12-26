@@ -265,7 +265,7 @@ private struct ForgeSourceProbeRow: View {
                 chip(text: tr("MTP weights"), systemImage: "rays")
             }
             if let bytes = probe.estimatedSizeBytes, bytes > 0 {
-                chip(text: formatGiB(bytes))
+                chip(text: Format.fileSize(bytes))
             }
         }
     }
@@ -298,10 +298,5 @@ private struct ForgeSourceProbeRow: View {
         case .hfSafetensors: return tr("HF Safetensors")
         case .unknown: return tr("Unknown format")
         }
-    }
-
-    private func formatGiB(_ bytes: Int64) -> String {
-        let gib = Double(bytes) / 1_073_741_824.0
-        return tr("%.1f GB", gib)
     }
 }

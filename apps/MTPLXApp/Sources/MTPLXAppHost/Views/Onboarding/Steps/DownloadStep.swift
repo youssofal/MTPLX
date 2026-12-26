@@ -136,12 +136,12 @@ struct DownloadStep: View {
         let percent = progress?.fraction ?? 0
         let shown = total.map { min(bytes, $0) } ?? bytes
         return HStack(spacing: 12) {
-            Text(formatBytesShort(shown))
+            Text(Format.fileSize(shown, fractionDigits: 2))
                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Brand.typeHi)
                 .monospacedDigit()
             if let total {
-                Text(tr("of %@", formatBytesShort(total)))
+                Text(tr("of %@", Format.fileSize(total, fractionDigits: 2)))
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Brand.typeSecondary)
                     .monospacedDigit()
@@ -170,7 +170,7 @@ struct DownloadStep: View {
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(stalled >= 30 ? Brand.warning : Brand.typeSecondary)
                 }
-                Text(formatRate(rate))
+                Text(Format.transferRate(rate))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(rate > 50_000 ? Brand.typeSecondary : Brand.typeTertiary)
                     .monospacedDigit()
@@ -259,19 +259,6 @@ struct DownloadStep: View {
     }
 
     // MARK: - Formatting helpers
-
-    private func formatBytesShort(_ bytes: Int64) -> String {
-        let gib = Double(bytes) / 1_073_741_824.0
-        if gib >= 1 { return tr("%.2f GB", gib) }
-        let mib = Double(bytes) / 1_048_576.0
-        return tr("%.0f MB", mib)
-    }
-
-    private func formatRate(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 1024 { return "--" }
-        let mbps = bytesPerSecond / 1_048_576.0
-        return tr("%.1f MB/s", mbps)
-    }
 
     private func formatDuration(_ seconds: Double) -> String {
         let total = Int(max(0, seconds))

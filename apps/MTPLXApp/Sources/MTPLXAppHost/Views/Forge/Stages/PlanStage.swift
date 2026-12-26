@@ -131,7 +131,7 @@ struct PlanStage: View {
                             chip(text: tr("MTP weights"), systemImage: "rays")
                         }
                         if let bytes = probe.estimatedSizeBytes, bytes > 0 {
-                            chip(text: formatGiB(Double(bytes) / 1_073_741_824.0))
+                            chip(text: Format.fileSize(bytes))
                         }
                         if let peak = probe.estimatedPeakGiB, peak > 0 {
                             chip(text: String(format: "~%.0f GB peak", peak), systemImage: "memorychip")
@@ -526,10 +526,6 @@ struct PlanStage: View {
         case .bf16: return "bf16"
         case .fp16: return "fp16"
         }
-    }
-
-    private func formatGiB(_ gib: Double) -> String {
-        tr("%.1f GB", gib)
     }
 
     private func loadModelNameFromState() {

@@ -158,6 +158,18 @@ final class ReadoutsTests: XCTestCase {
         XCTAssertNil(EngineMemoryReading(mem: snapshot, allocatorFraction: 0.5, limitBytes: nil))
     }
 
+    /// The first start called a model 57 GB and the next page called the same
+    /// download 52.66 GB: one counted as Finder does, the other as memory.
+    func testADownloadIsCountedAsFinderCountsIt() {
+        XCTAssertEqual(Format.fileSize(56_544_465_010, fractionDigits: 2), "56.54 GB")
+        XCTAssertEqual(Format.fileSize(106_336_815_505), "106.3 GB")
+        XCTAssertEqual(Format.fileSize(990_000_000), "990 MB")
+        XCTAssertEqual(Format.fileSize(400_000), "<1 MB")
+        XCTAssertEqual(Format.fileSize(0, fractionDigits: 2), "0 MB")
+        XCTAssertEqual(Format.transferRate(52_400_000), "52.4 MB/s")
+        XCTAssertEqual(Format.transferRate(0), "--")
+    }
+
     // MARK: Thinking before the answer
 
     private func thinkingRow(tokens: Int?, seconds: Double?, firstAnswer: Double?) -> MetricsLatest {

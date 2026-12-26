@@ -75,6 +75,20 @@ enum Format {
     }
 
     /// Duration in seconds, picks the most readable unit.
+    /// The size of files and downloads, counted as Finder and Hugging Face
+    /// count it: 1 GB is 1,000,000,000 bytes. Memory is `gigabytes`.
+    static func fileSize(_ bytes: Int64, fractionDigits: Int = 1) -> String {
+        let gb = Double(bytes) / 1_000_000_000
+        if gb >= 1 { return fractionDigits == 2 ? tr("%.2f GB", gb) : tr("%.1f GB", gb) }
+        let mb = Double(bytes) / 1_000_000
+        if mb > 0, mb < 1 { return tr("<1 MB") }
+        return tr("%.0f MB", mb)
+    }
+
+    static func transferRate(_ bytesPerSecond: Double) -> String {
+        bytesPerSecond < 1_000 ? "--" : tr("%.1f MB/s", bytesPerSecond / 1_000_000)
+    }
+
     static func duration(_ seconds: Double?) -> String {
         guard let seconds, seconds.isFinite, seconds >= 0 else { return "--" }
         if seconds < 1 {
