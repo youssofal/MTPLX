@@ -204,6 +204,7 @@ def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypat
         return fits[next(turn) % len(fits)]
 
     monkeypatch.setattr(CheckRows, "choose", next_open)
+    monkeypatch.setattr("mtplx.block_draft.check_rows.MANY", 0.0)  # whole drafts, though hardly a word of this drafter stands
     chat, warm = SimpleNamespace(rt=rt, drafter=FastBlockDrafterRuntime(drafter, TargetHead(rt.model))), Sampler(0.7, 1.0, 4)
     outside = lambda out: out.rounds - out.native_verify_rounds
     first = _answer(chat, warm, 150, seed_explicit=False)
