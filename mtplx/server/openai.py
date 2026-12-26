@@ -16398,6 +16398,9 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     return deltas
                 raw_name = self._buf[function_start + len("<function=") : function_end]
                 name = raw_name.strip()
+                # "<function=NAME/>" is the whole function, without arguments.
+                self_closed = name.endswith("/")
+                name = name.removesuffix("/").rstrip()
                 if not name:
                     self._fallback_reason = "tool_call function is missing a name"
                     return deltas
@@ -16411,7 +16414,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 self._name = canonical_name
                 self._started = True
                 self._buf = self._buf[function_end + 1 :]
-                self._stage = "find_parameter"
+                self._stage = "after_function" if self_closed else "find_parameter"
                 continue
 
             if self._stage == "find_parameter":

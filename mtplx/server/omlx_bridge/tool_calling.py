@@ -245,6 +245,10 @@ def _decode_xml_parameter_value(value: str, schema: dict[str, Any] | None) -> An
         return decode_escaped_tool_text(value)
 
 
+# So Gemma 4 writes the call of a tool that takes no arguments.
+_SELF_CLOSED_FUNCTION_RE = re.compile(r"<function=([^<>\s]+?)\s*/>")
+
+
 def _parse_xml_tool_calls(
     text: str,
     tools: list[dict[str, Any]] | None = None,
@@ -258,6 +262,9 @@ def _parse_xml_tool_calls(
             continue
         if parsed := _parse_bare_tool_payload(content):
             calls.append(parsed)
+            continue
+        if empty := _SELF_CLOSED_FUNCTION_RE.fullmatch(content):
+            calls.append(_tool_call(empty.group(1), {}))
             continue
         func_match = re.match(
             r"<function=([^>\s]+)>\s*(.*?)\s*</function>",
@@ -813,22 +820,23 @@ def _filter_known_tools(
     return filtered or None
 
 
+# A call without arguments, in the forms the native parsers read: Qwen's empty
+# function element, Gemma's "call:NAME{}" and GLM's bare name.
+_CALL_WITHOUT_ARGUMENTS_RE = re.compile(
+    r"\s*(?:<function(?:=[^>\s]+|\s+name=\"[^\"]+\")>\s*</function>"
+    r"|call:[\w-]+\{\s*\}|[\w.-]+)?\s*"
+)
+
+
 def _function_body_is_blank(envelope: str) -> bool:
-    """True when the tool envelope carries no payload beyond its tags.
+    """True when the tool envelope carries no payload beyond the tool's name.
 
     An empty ``<function=name></function>`` block is a legitimate no-argument
     call and must keep parsing to ``{}`` (the stream-level contract pinned by
     test_chat_stream_missing_required_tool_argument_still_emits_model_tool_call).
     A non-blank body that no parser could read must never become ``{}``.
     """
-    inner = re.match(
-        r"\s*<function(?:=[^>\s]+|\s+name=\"[^\"]+\")>\s*(.*?)\s*</function>\s*$",
-        envelope.strip(),
-        re.DOTALL,
-    )
-    if inner is None:
-        return not envelope.strip()
-    return not inner.group(1).strip()
+    return _CALL_WITHOUT_ARGUMENTS_RE.fullmatch(envelope) is not None
 
 
 def parse_tool_calls(
