@@ -5846,48 +5846,28 @@ def pregrow_fast_batch_kv(
     *,
     bank_step: int = 512,
 ) -> int:
-    """Pre-grow any global ``BatchKVCache`` banks that lack room for ``grow_tokens``.
+    """Grow the global ``BatchKVCache`` banks that lack room for ``grow_tokens`` to whole ``bank_step`` rows.
 
-    Called AFTER memory headroom is approved by ``_prepare_decode_round_memory`` and BEFORE
-    ``batch_verify_step`` so ``ReplaySite("inkling.batch_verify")`` warms and compiles a
-    single steady-state program instead of recompiling when global KV banks grow mid-decode.
-    Uses the exact rounding step priced by ``estimate_batch_kv_growth_bytes`` and kicks off
-    an asynchronous GPU evaluation (``mx.async_eval``) with zero host syncs.
+    Called after ``_prepare_decode_round_memory`` had the growth approved, at the size
+    ``estimate_batch_kv_growth_bytes`` priced, and before the round: a bank that grew inside it would need
+    another program. The copies are handed to the GPU without a wait. Returns the banks it grew.
     """
-    if not batch_cache:
-        return 0
-    step_tokens = max(1, int(grow_tokens))
-    default_step = max(1, int(bank_step))
-    grown_count = 0
-    grown_arrays: list[mx.array] = []
-    for entry in batch_cache:
-        if not isinstance(entry, BatchKVCache):
+    grown: list[mx.array] = []
+    for entry in batch_cache or ():
+        if not isinstance(entry, BatchKVCache) or entry.keys is None or entry.values is None:
             continue
-        keys = getattr(entry, "keys", None)
-        values = getattr(entry, "values", None)
-        if keys is None or values is None:
-            continue
-        cap = int(keys.shape[2])
-        if hasattr(entry, "_mtplx_bank_end"):
-            be = entry._mtplx_bank_end
-            cur_end = max(be) if be else 0
-            step = default_step
-        else:
-            cur_end = int(getattr(entry, "_idx", 0) or 0)
-            step = max(1, int(getattr(entry, "step", 256) or 256))
-        need = cur_end + step_tokens
+        ends = getattr(entry, "_mtplx_bank_end", None) or [int(entry._idx or 0)]
+        batch, heads, cap, dim = entry.keys.shape
+        need = max(ends) + max(1, int(grow_tokens))
         if need <= cap:
             continue
-        new_cap = -(-need // step) * step
-        pad_shape = (int(keys.shape[0]), int(keys.shape[1]), new_cap - cap, int(keys.shape[3]))
-        entry.keys = mx.concatenate([keys, mx.zeros(pad_shape, keys.dtype)], axis=2)
-        entry.values = mx.concatenate([values, mx.zeros(pad_shape, values.dtype)], axis=2)
-        grown_arrays.append(entry.keys)
-        grown_arrays.append(entry.values)
-        grown_count += 1
-    if grown_arrays and _metal_gpu_active() and _batch_commit_async_enabled():
-        mx.async_eval(*grown_arrays)
-    return grown_count
+        room = (batch, heads, -(-need // bank_step) * bank_step - cap, dim)
+        entry.keys = mx.concatenate([entry.keys, mx.zeros(room, entry.keys.dtype)], axis=2)
+        entry.values = mx.concatenate([entry.values, mx.zeros(room, entry.values.dtype)], axis=2)
+        grown += [entry.keys, entry.values]
+    if grown and _metal_gpu_active() and _batch_commit_async_enabled():
+        mx.async_eval(*grown)
+    return len(grown) // 2
 
 
 def _write_prefix(kv, k_rows, v_rows, start, n, offsets, pair, *, ring):

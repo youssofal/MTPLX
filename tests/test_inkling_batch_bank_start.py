@@ -75,12 +75,9 @@ def test_repeated_ragged_shapes_use_contiguous_counts_outside_nax():
             assert seen.setdefault(w, state.geometry) == state.geometry
 
 
-def test_busy_bank_growth_keeps_both_smaller_layouts_and_pressure_abort():
-    from types import SimpleNamespace
+def test_a_groups_bank_grows_like_one_chats_or_by_less_where_memory_is_short():
     from mtplx.models.inkling.batch_generation import _prepare_decode_round_memory
 
-    model = SimpleNamespace(_mtplx_inkling_batch_tree_verify_site=object())
-    state = SimpleNamespace(runtime=SimpleNamespace(model=model), metal_memory_caps={"total_ram_bytes": 48 << 30})
     with mx.stream(mx.cpu):
         def grow(limit, *, batch=6, remaining=2048, reason="ok"):
             kv = BatchKVCache([0] * batch)
@@ -97,23 +94,40 @@ def test_busy_bank_growth_keeps_both_smaller_layouts_and_pressure_abort():
                     return False, {"reason": reason}
                 return capacity <= limit, {"reason": reason if capacity <= limit else "engine_limit"}
 
-            _prepare_decode_round_memory([kv], 4, max_remaining_tokens=remaining,
-                                         decode_growth_check=check, state=state)
+            _prepare_decode_round_memory([kv], 4, max_remaining_tokens=remaining, decode_growth_check=check)
             assert kv._mtplx_bank_end == [2129] * batch
             return kv.keys.shape[2], asked
 
-        assert grow(4096) == (4096, [4096])
+        for batch, remaining in (6, 2048), (6, 100), (2, 2048):  # one size, whoever writes and however much
+            assert grow(4096, batch=batch, remaining=remaining) == (4096, [4096])
         assert grow(3072) == (3072, [4096, 3072])
         assert grow(2560) == (2560, [4096, 3072, 2560])
         with pytest.raises(MemoryError, match="KV bank growth"):
             grow(2559)
         with pytest.raises(MemoryError, match="pressure_abort"):
             grow(4096, reason="pressure_abort")
-        assert grow(4096, remaining=512) == (3072, [3072])
-        assert grow(4096, batch=3) == (3072, [3072])
-        assert grow(4096, reason="allocator_reading_unavailable")[0] == 3072
-        state.metal_memory_caps["total_ram_bytes"] = 32 << 30
-        assert grow(4096) == (3072, [3072])
-        state.metal_memory_caps["total_ram_bytes"] = 48 << 30
-        del model._mtplx_inkling_batch_tree_verify_site
-        assert grow(4096) == (3072, [3072])
+        assert grow(4096, reason="allocator_reading_unavailable")[0] == 3072  # whole steps only on a real reading
+
+
+def test_a_chat_that_leaves_gives_its_rows_back_in_whole_steps():
+    from mtplx.models.inkling.cache import filter_inkling_batch_cache
+
+    with mx.stream(mx.cpu):
+        def left(keep, *, starts=(0, 7000, 9100), ends=(9200, 9210, 9190), cap=12288):
+            kv = BatchKVCache([0] * 3)
+            kv.keys = mx.arange(3 * cap).reshape(3, 1, cap, 1)
+            kv.values = -kv.keys
+            kv._mtplx_bank_start, kv._mtplx_bank_end = list(starts), list(ends)
+            kv._mtplx_offset_list = [e - s for s, e in zip(starts, ends)]
+            rows = [kv.keys[i, 0, starts[i]:ends[i], 0].tolist() for i in keep]
+            filter_inkling_batch_cache([kv], keep)
+            for i, (want, s, e) in enumerate(zip(rows, kv._mtplx_bank_start, kv._mtplx_bank_end, strict=True)):
+                assert kv.keys[i, 0, s:e, 0].tolist() == want == (-kv.values[i, 0, s:e, 0]).tolist()
+            assert kv._idx == max(kv._mtplx_bank_end) and kv.left_padding.tolist() == kv._mtplx_bank_start
+            return kv.keys.shape[2], kv._mtplx_bank_start
+
+        assert left([0, 1]) == (12288, [0, 7000])
+        assert left([1, 2]) == (8192, [2904, 5004])  # the longest left: one whole step of padding with it
+        assert left([2]) == (4096, [908])
+        assert left([0, 1], starts=(0, 0, 0), ends=(900, 5000, 12000)) == (8192, [0, 0])  # it joined later: rows after the others'
+        assert left([0], starts=(100, 0, 0), ends=(900, 2000, 2000), cap=2560) == (2560, [100])  # a Mac short of memory

@@ -3177,6 +3177,8 @@ def _check_decode_round_memory(
     batch_cache: list[Any] | None,
     next_step_tokens: int,
     *,
+    bank_step: int = 512,
+    measured: bool = False,
     pressure_abort_check: Callable[[], bool] | None = None,
     decode_growth_check: Callable[[int], bool | tuple[bool, Any]] | None = None,
     state: Any = None,
@@ -3186,24 +3188,25 @@ def _check_decode_round_memory(
     Zero overhead on steady-state rounds: checks only a fast boolean for sustained
     pressure and integer capacity bounds on global KV banks; calls the memory
     headroom callback ONLY when at least one global KV bank is about to grow.
+    ``measured`` refuses a growth the callback allows without having read the memory.
     """
     if pressure_abort_check is not None and pressure_abort_check():
         raise MemoryError(
             "insufficient memory: sustained critical memory pressure during batched decode; "
             "aborted before exceeding memory budget"
         )
-    growth_bytes = estimate_batch_kv_growth_bytes(batch_cache, next_step_tokens)
+    growth_bytes = estimate_batch_kv_growth_bytes(batch_cache, next_step_tokens, bank_step=bank_step)
     if growth_bytes <= 0:
         return
     if decode_growth_check is not None:
         verdict = decode_growth_check(growth_bytes)
         if isinstance(verdict, tuple):
-            ok = bool(verdict[0])
             reason = (
                 str(verdict[1].get("reason", "memory_limit"))
                 if isinstance(verdict[1], dict)
                 else str(verdict[1])
             )
+            ok = bool(verdict[0]) and (reason == "ok" or not measured)
         else:
             ok = bool(verdict)
             reason = "memory_limit"
@@ -3239,88 +3242,41 @@ def _prepare_decode_round_memory(
     decode_growth_check: Callable[[int], bool | tuple[bool, Any]] | None = None,
     state: Any = None,
 ) -> int:
-    """Enforce sustained-pressure abort + KV growth guard and pre-grow global KV banks
-    BEFORE ``_step_batch_round`` whenever a bank is about to grow.
+    """Room for the next round in the group's global banks, priced before it is taken.
 
-    Zero overhead on steady-state rounds (returns ``0`` with zero callbacks or
-    allocations whenever ``estimate_batch_kv_growth_bytes(batch_cache, next_step_tokens) == 0``).
-    When a global ``BatchKVCache`` MUST grow (e.g. right after ``merge_inkling_caches``
-    where ``cap == max_prompt_len``), price the usual 512-token headroom or just the next
-    step on tight hosts. A busy batch can share a larger checked layout across late joins.
+    A round that fits asks nobody and allocates nothing. Banks that must grow (fresh from a merge
+    they are as long as the longest prompt) take whole steps of ``BANK_STEP`` rows, like the bank of
+    a chat alone: the check's program belongs to one bank size, and few sizes are few programs to
+    learn. A Mac without that much room takes 512 rows for the answers to come, or else only the
+    next round's. Returns the banks it grew.
     """
     if pressure_abort_check is not None and pressure_abort_check():
         raise MemoryError(
             "insufficient memory: sustained critical memory pressure during batched decode; "
             "aborted before exceeding memory budget"
         )
-    step_toks = max(1, int(next_step_tokens))
-    min_growth = estimate_batch_kv_growth_bytes(batch_cache, step_toks)
-    if min_growth <= 0:
+    step = max(1, int(next_step_tokens))
+    if estimate_batch_kv_growth_bytes(batch_cache, step) <= 0:
         return 0
-    rem = max(0, int(max_remaining_tokens))
-    desired_toks = max(step_toks, min(rem + step_toks, 512)) if rem > 0 else step_toks
-    # A longer arriving prompt fills the fast bank exactly. Each new capacity
-    # needs a fresh verifier for every batch size seen as peers join and leave.
-    caps = getattr(state, "metal_memory_caps", None)
-    model = getattr(getattr(state, "runtime", None), "model", None)
-    if (
-        rem >= 1536 and decode_growth_check is not None
-        and isinstance(caps, dict) and int(caps.get("total_ram_bytes") or 0) >= (48 << 30)
-        and getattr(model, "_mtplx_inkling_batch_tree_verify_site", None) is not None
-        and batch_dflash2_enabled() and batch_native_replay_enabled()
-    ):
-        for bank in batch_cache:
-            ends = getattr(bank, "_mtplx_bank_end", ())
-            if not 4 <= len(ends) <= MAX_BATCH_DFLASH2_SLOTS:
-                continue
-            end = max(ends)
-            if end != bank.keys.shape[2]:
-                continue
-            # Reach the next 2K boundary only within two extra 512-row steps.
-            extra = -round_up(end + desired_toks, 512) % 2048
-            if extra == 0 or extra > 1024:
-                break
-            aligned = desired_toks + extra
-            peak = estimate_batch_kv_growth_bytes(batch_cache, aligned)
-            try:
-                verdict = decode_growth_check(peak)
-            except MemoryError as exc:
-                if "pressure_abort" in str(exc):
-                    raise
-                break
-            # The server permits ordinary growth without a live memory reading.
-            # Reserve extra rows only on a positive headroom check.
-            if isinstance(verdict, tuple):
-                ok, detail = verdict
-                reason = detail.get("reason") if isinstance(detail, dict) else detail
-                if reason == "pressure_abort":
-                    raise MemoryError("insufficient memory: batched KV bank growth refused (pressure_abort)")
-                if ok and reason == "ok":
-                    return pregrow_fast_batch_kv(batch_cache, aligned)
-            break
-    desired_growth = estimate_batch_kv_growth_bytes(batch_cache, desired_toks)
-    approved_toks = desired_toks
-    try:
-        _check_decode_round_memory(
-            batch_cache,
-            desired_toks,
-            pressure_abort_check=None,
-            decode_growth_check=decode_growth_check,
-            state=state,
-        )
-    except MemoryError as exc:
-        if desired_growth > min_growth and "pressure_abort" not in str(exc):
+    ahead = max(step, min(max(0, int(max_remaining_tokens)) + step, 512))
+    refused: MemoryError | None = None
+    for tokens, bank_step in dict.fromkeys(((step, BANK_STEP), (ahead, 512), (step, 512))):
+        try:
             _check_decode_round_memory(
                 batch_cache,
-                step_toks,
-                pressure_abort_check=None,
+                tokens,
+                bank_step=bank_step,
+                measured=bank_step == BANK_STEP,
                 decode_growth_check=decode_growth_check,
                 state=state,
             )
-            approved_toks = step_toks
+        except MemoryError as exc:
+            if "pressure_abort" in str(exc):
+                raise
+            refused = exc
         else:
-            raise
-    return pregrow_fast_batch_kv(batch_cache, approved_toks)
+            return pregrow_fast_batch_kv(batch_cache, tokens, bank_step=bank_step)
+    raise refused
 
 
 def generate_batch(

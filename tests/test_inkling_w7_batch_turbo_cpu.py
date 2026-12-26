@@ -513,13 +513,13 @@ def test_w7_cpu_parity_and_cross_user_isolation():
 def test_w7_pregrow_single_program_conc4_and_tight_ram_fallback():
     """Simulate conc_4 (B=4, W=4, prompt_len=2348, max_tokens=256):
     1. Right after ``merge_inkling_caches``, global ``BatchKVCache`` has ``cap == 2348``.
-    2. ``_prepare_decode_round_memory`` prices headroom ONCE and pre-grows ``2348 -> 2816``
-       BEFORE Round 0.
-    3. Across all 85 rounds (reaching ``2348 + 256 = 2604 <= 2816``), ``cap`` stays ``2816``
+    2. ``_prepare_decode_round_memory`` prices headroom ONCE and pre-grows ``2348 -> 4096``, the
+       bank of one chat alone, BEFORE Round 0.
+    3. Across all 85 rounds (reaching ``2348 + 256 = 2604 <= 4096``), ``cap`` stays ``4096``
        with ZERO mid-decode growth and ZERO ``decode_growth_check`` calls on steady rounds!
-    4. Tight-RAM degradation: when larger headroom is refused but minimal ``next_step`` fits,
-       falls back gracefully to ``next_step`` growth; when minimal growth is also refused,
-       aborts with ``MemoryError`` BEFORE allocating.
+    4. Tight-RAM degradation: when the whole step is refused, 512 rows for the answers to come, then
+       only the next round's; when minimal growth is also refused, aborts with ``MemoryError``
+       BEFORE allocating.
     """
     B, KH, HD = 4, 8, 128
 
@@ -532,7 +532,7 @@ def test_w7_pregrow_single_program_conc4_and_tight_ram_fallback():
         kv.step = 256
         return [kv]
 
-    # Case A: Normal roomy Mac (conc_4): 1 single growth before Round 0 -> 2816 covers all 256 tokens!
+    # Case A: Normal roomy Mac (conc_4): 1 single growth before Round 0 -> 4096 covers all 256 tokens!
     cache_a = _make_conc4_global_cache(2348)
     checks_a: list[int] = []
     grown_r0 = bg._prepare_decode_round_memory(
@@ -543,12 +543,12 @@ def test_w7_pregrow_single_program_conc4_and_tight_ram_fallback():
     )
     assert grown_r0 == 1
     assert len(checks_a) == 1
-    assert int(cache_a[0].keys.shape[2]) == 2816
+    assert int(cache_a[0].keys.shape[2]) == 4096
     # Enter fast cursor mode as prepare_batch_verify_inputs does on Round 0.
     hs, hc, offs = ensure_fast_batch_kv(cache_a[0], B, KH, HD, mx.bfloat16)
     assert hs == [0, 0, 0, 0] and hc == [2348, 2348, 2348, 2348] and offs == [2348, 2348, 2348, 2348]
 
-    # Simulate 85 speculative decode rounds (3 tok/round = 255 tokens -> 2603 <= 2816).
+    # Simulate 85 speculative decode rounds (3 tok/round = 255 tokens -> 2603 <= 4096).
     for r in range(85):
         rem = max(0, 255 - 3 * r)
         grown_r = bg._prepare_decode_round_memory(
@@ -561,13 +561,14 @@ def test_w7_pregrow_single_program_conc4_and_tight_ram_fallback():
         cache_a[0]._mtplx_bank_end = [e + 3 for e in cache_a[0]._mtplx_bank_end]
         cache_a[0]._idx = max(cache_a[0]._mtplx_bank_end)
     assert len(checks_a) == 1, "Zero decode_growth_check calls permitted on steady-state rounds!"
-    assert int(cache_a[0].keys.shape[2]) == 2816
+    assert int(cache_a[0].keys.shape[2]) == 4096
 
-    # Case B: Tight-RAM Mac where 2816 is refused but minimal 2560 fits -> degrades cleanly!
+    # Case B: Tight-RAM Mac where 4096 and 3072 are refused but minimal 2560 fits -> degrades cleanly!
     cache_b = _make_conc4_global_cache(2348)
     min_b = estimate_batch_kv_growth_bytes(cache_b, 4)
     des_b = estimate_batch_kv_growth_bytes(cache_b, 259)
-    assert des_b > min_b
+    wide_b = estimate_batch_kv_growth_bytes(cache_b, 4, bank_step=4096)
+    assert wide_b > des_b > min_b
     seen_b: list[int] = []
     grown_b = bg._prepare_decode_round_memory(
         cache_b,
@@ -576,7 +577,7 @@ def test_w7_pregrow_single_program_conc4_and_tight_ram_fallback():
         decode_growth_check=lambda nbytes: (seen_b.append(int(nbytes)) or (int(nbytes) <= min_b)),
     )
     assert grown_b == 1
-    assert seen_b == [des_b, min_b]
+    assert seen_b == [wide_b, des_b, min_b]
     assert int(cache_b[0].keys.shape[2]) == 2560
 
     # Case C: Tight-RAM Mac where even minimal growth is refused -> raises MemoryError BEFORE growing!

@@ -707,36 +707,17 @@ def estimate_batch_kv_growth_bytes(
     Returns ``0`` with zero allocations or MLX queries on steady-state rounds
     where every ``BatchKVCache`` already has capacity for ``next_step_tokens``.
     """
-    if not batch_cache:
-        return 0
-    step_tokens = max(1, int(next_step_tokens))
-    default_step = max(1, int(bank_step))
     total_growth_peak = 0
-    for entry in batch_cache:
-        if not isinstance(entry, BatchKVCache):
+    for entry in batch_cache or ():
+        if not isinstance(entry, BatchKVCache) or getattr(entry, "keys", None) is None:
             continue
-        keys = getattr(entry, "keys", None)
-        if keys is None:
-            continue
-        cap = int(keys.shape[2])
-        if hasattr(entry, "_mtplx_bank_end"):
-            be = entry._mtplx_bank_end
-            cur_end = max(be) if be else 0
-            step = default_step
-        else:
-            cur_end = int(getattr(entry, "_idx", 0) or 0)
-            step = max(1, int(getattr(entry, "step", 256) or 256))
-        need = cur_end + step_tokens
-        if need <= cap:
-            continue
-        new_cap = _round_up(need, step)
-        kv_b = int(keys.shape[0])
-        kv_h = int(keys.shape[1])
-        kv_d = int(keys.shape[3])
-        itemsize = int(getattr(keys.dtype, "size", 2) or 2)
-        # Concatenate allocates fresh [B, H, new_cap, D] keys + values while the
-        # previous buffers stay live until the async commit evaluates.
-        total_growth_peak += 2 * kv_b * kv_h * new_cap * kv_d * itemsize
+        ends = getattr(entry, "_mtplx_bank_end", None) or [int(entry._idx or 0)]
+        batch, heads, cap, dim = entry.keys.shape
+        need = max(ends) + max(1, int(next_step_tokens))
+        if need > cap:
+            # Concatenate allocates fresh [B, H, new_cap, D] keys + values while the
+            # previous buffers stay live until the async commit evaluates.
+            total_growth_peak += 2 * batch * heads * _round_up(need, bank_step) * dim * entry.keys.dtype.size
     return int(total_growth_peak)
 
 
@@ -876,6 +857,8 @@ def extend_inkling_batch_cache(dst, src) -> None:
 
 def filter_inkling_batch_cache(cache, keep_indices) -> None:
     """In-place keep only ``keep_indices`` rows in every entry of ``cache``."""
+    from .fast.state import BANK_STEP
+
     keep_list = (
         [int(i) for i in keep_indices.tolist()]
         if isinstance(keep_indices, mx.array)
@@ -897,18 +880,18 @@ def filter_inkling_batch_cache(cache, keep_indices) -> None:
             entry.offset = mx.array(entry._mtplx_offset_list, dtype=entry.offset.dtype)
             entry.left_padding = mx.zeros((len(keep_list),), dtype=entry.left_padding.dtype)
         elif isinstance(entry, BatchKVCache) and hasattr(entry, "_mtplx_bank_start"):
+            starts = [entry._mtplx_bank_start[i] for i in keep_list]
+            ends = [entry._mtplx_bank_end[i] for i in keep_list]
+            # Rows only a chat that left had are given back, in whole steps: a bank of an odd size would
+            # need a program of its own for every check.
+            first = min(starts, default=0) // BANK_STEP * BANK_STEP
             if entry.keys is not None:
-                entry.keys = entry.keys[idx]
-                entry.values = entry.values[idx]
-            entry._mtplx_bank_start = [entry._mtplx_bank_start[i] for i in keep_list]
-            entry._mtplx_bank_end = [entry._mtplx_bank_end[i] for i in keep_list]
+                rows = slice(first, first + _round_up(max(ends, default=0) - first, BANK_STEP))
+                entry.keys = entry.keys[:, :, rows][idx]
+                entry.values = entry.values[:, :, rows][idx]
+            entry._mtplx_bank_start = [s - first for s in starts]
+            entry._mtplx_bank_end = [e - first for e in ends]
             entry._mtplx_offset_list = [entry._mtplx_offset_list[i] for i in keep_list]
-            min_s = min(entry._mtplx_bank_start) if entry._mtplx_bank_start else 0
-            if min_s > 0 and entry.keys is not None:
-                entry.keys = entry.keys[..., min_s:, :]
-                entry.values = entry.values[..., min_s:, :]
-                entry._mtplx_bank_start = [s - min_s for s in entry._mtplx_bank_start]
-                entry._mtplx_bank_end = [e - min_s for e in entry._mtplx_bank_end]
             entry.offset = mx.array(entry._mtplx_offset_list, dtype=entry.offset.dtype)
             entry.left_padding = mx.array(entry._mtplx_bank_start, dtype=entry.left_padding.dtype)
             entry._idx = max(entry._mtplx_bank_end) if entry._mtplx_bank_end else 0
