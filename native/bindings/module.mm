@@ -17,6 +17,7 @@
 #import "../engine/expert_stream.h"
 #include "../engine/history_rows.h"
 #include "../engine/side_by_side.h"
+#include "../engine/traced_graph.h"
 #include "../engine/ple_ssd.h"
 #import "../engine/v3_metal_registry.h"
 #import "../engine/v3_round_builder.h"
@@ -1506,6 +1507,10 @@ NB_MODULE(_engine, m) {
     out["new_to_mac"] = count.new_to_mac;
     return out;
   });
+  // Made of a trace's outputs, kept by the traced function (engine/traced_graph.h).
+  nb::class_<TracedGraph>(m, "TracedGraph")
+      .def(nb::init<std::vector<mx::array>>(), "outputs"_a)
+      .def("__len__", &TracedGraph::size);
   // Fails with a TypeError when this module and mlx.core do not share types.
   m.def("abi_probe", [](const mx::array& a) { return (int64_t)a.size(); }, "a"_a);
   m.attr("BATCH_MTP_MAX_BATCH") = batch_mtp::kMaxBatch;

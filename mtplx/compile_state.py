@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import contextlib
 from contextvars import ContextVar
-from typing import Hashable, Iterator
+from typing import Any, Callable, Hashable, Iterator, Sequence
+
+import mlx.core as mx
 
 _COMPILE_TRACE_ACTIVE = False
 
@@ -64,6 +66,27 @@ def compiled_step_body() -> Iterator[None]:
         yield
     finally:
         _IN_COMPILED_STEP_BODY.reset(token)
+
+
+def compile_step(body: Callable[..., Sequence[mx.array]]) -> Callable[..., Sequence[mx.array]]:
+    """``mx.compile`` for a step that comes in many sizes: dropped, it gives its whole graph back.
+
+    MLX by itself keeps, for good, every operation with several outputs of which nobody used one,
+    and all that was computed before it (``native/engine/traced_graph.h``)."""
+
+    from .engine import runtime as engine
+
+    if not engine.available():
+        return mx.compile(body)
+    traced_graph = engine.native_module().TracedGraph
+    graphs = []  # one for each shape it was traced at; they go with ``traced``, when MLX has let go
+
+    def traced(*args: Any) -> Sequence[mx.array]:
+        outputs = body(*args)
+        graphs.append(traced_graph(list(outputs)))
+        return outputs
+
+    return mx.compile(traced)
 
 
 # The specialization a compiled dispatcher is calling: the compiled callable

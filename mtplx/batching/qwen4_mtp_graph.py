@@ -10,7 +10,7 @@ from mlx_lm.models.cache import ArraysCache
 
 from ..attention_context import attention_phase
 from ..block_draft.runtime import _quantized_linear_call
-from ..compile_state import compile_trace, compiled_step_body
+from ..compile_state import compile_step, compile_trace, compiled_step_body
 from ..engine.site import PagedPageOffsets, ReadPastItsRows, RowOffsets
 from ..fast_sampling import apply_grammar_bitmask_gpu
 from ..float32_operand import float32_operand
@@ -1240,4 +1240,4 @@ class RoundGraph:
                 proposals = self.draft(cursor, args[0], draws, *args[1:5], *pages)
                 return self.verify(cursor, x, draws, *proposals, *args[5:])
 
-        return mx.compile(trace), self._windows(stage)
+        return compile_step(trace), self._windows(stage)

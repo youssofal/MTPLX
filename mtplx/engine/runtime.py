@@ -49,6 +49,7 @@ REQUIRED_NATIVE_SYMBOLS: tuple[str, ...] = (
     "abi_probe",
     "Engine",
     "command_buffer_limits",
+    "TracedGraph",
     "write_history_rows",
     "write_history_rows_many",
     "commit_kv_pair",
