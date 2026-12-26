@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import pathlib
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from tests.metal_source import belongs_to_a_module, module_source
@@ -38,7 +40,7 @@ M1_MAX_THREADS_PER_THREADGROUP = 704
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SKIP_DIRS = frozenset(
-    {".git", ".venv", ".build", "outputs", "__pycache__", "node_modules", "tests", "docs", "dist"}
+    {"outputs", "__pycache__", "node_modules", "tests", "docs", "dist", "build"}
 )
 METAL_EXTS = frozenset({".metal", ".mm", ".cpp", ".hpp", ".h"})
 
@@ -273,11 +275,18 @@ def scan_metal_source(rel_path: str, src: str) -> list[ThreadgroupSite]:
     return hits
 
 
+def _own_files(root: pathlib.Path) -> Iterator[pathlib.Path]:
+    """The release runs in a checkout people work in: old environments and builds lie there too, each with an MTPLX of its own."""
+    for folder, below, names in os.walk(root):
+        below[:] = [name for name in below if name not in SKIP_DIRS and not name.startswith((".", "dist-"))]
+        yield from (pathlib.Path(folder, name) for name in names)
+
+
 def scan_repo_threadgroups(root: pathlib.Path = ROOT) -> list[ThreadgroupSite]:
     sites: list[ThreadgroupSite] = []
-    for path in sorted(root.rglob("*")):
+    for path in _own_files(root):
         rel = path.relative_to(root).as_posix()
-        if not path.is_file() or not SKIP_DIRS.isdisjoint(rel.split("/")) or belongs_to_a_module(path):
+        if not path.is_file() or belongs_to_a_module(path):
             continue
         if path.suffix == ".py":
             sites.extend(scan_python_source(rel, module_source(path)))
@@ -337,6 +346,13 @@ void k_ok() {}
 """
     hits = scan_metal_source("synthetic.metal", sample)
     assert [(h.threads, h.guarded) for h in hits] == [(896, False), (1024, False)]
+
+
+def test_the_scan_reads_the_repository_and_no_old_copy_beside_it(tmp_path) -> None:
+    for folder in ("mtplx/kernels", "build/lib/mtplx", ".venv-old/lib/python3.14/site-packages/mtplx", "dist-1/mtplx"):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "wide.py").write_text("def run(k):\n    return k(threadgroup=(1024, 1, 1))\n")
+    assert [site.rel_path for site in scan_repo_threadgroups(tmp_path)] == ["mtplx/kernels/wide.py"]
 
 
 def test_device_threadgroup_cap_and_gdn_tgy_clamp(monkeypatch) -> None:
