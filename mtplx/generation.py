@@ -25514,6 +25514,10 @@ def generate_mtpk(
             _walk_mark, _walk_width = _walk_now, _walk.next()
             if _walk_width is None:
                 break
+            if _rehearsing.seconds is None:
+                # A message waits for the round that runs, not for the rest of a trial: the idle plan takes this size
+                # up again in the next pause. Before the server is ready nobody can wait.
+                _check_postcommit_abort(abort_check)
             ccopy_suspend_until = 0
             if _walk.opening:
                 flush_pending_mtp_advance(mtp_history_cache)

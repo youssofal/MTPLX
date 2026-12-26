@@ -461,6 +461,31 @@ def test_a_request_stops_a_rehearsal_from_the_moment_it_arrives():
     assert stop.is_set() and warming._foreground_busy()
 
 
+def test_a_message_waits_for_the_round_that_runs_and_not_for_the_rest_of_a_trial(monkeypatch):
+    """A first message met a trial on the 9B, and the trial went on until it was through: two seconds, up to eleven for one
+    size, and a real M1 is many times slower. Only the prompt of a trial had asked whether somebody waits. What the trial
+    has proved stays, and the idle plan takes the size up again (``_StreamCancelled``)."""
+
+    from mtplx.generation import PostcommitAbort, generate_mtpk
+    from mtplx.sampling import SamplerConfig
+    from test_compact_vocab_guard import _runtime
+
+    rounds, saw = [], rehearsal.Walk.saw
+    monkeypatch.setattr(rehearsal.Walk, "saw", lambda walk, *seen: (rounds.append(seen), saw(walk, *seen)))
+
+    def trial(waiting):
+        generate_mtpk(
+            _runtime(), [3], max_tokens=4000, sampler=SamplerConfig(temperature=0.0, top_p=0.95, top_k=8), speculative_depth=3,
+            mtp_history_policy="committed", verify_strategy="capture_commit", stop_token_ids=set(), seed=0, abort_check=waiting)
+
+    with rehearsal.rehearsing(0) as idle, pytest.raises(PostcommitAbort):
+        trial(lambda: len(rounds) == 3)
+    assert len(rounds) == 3 and idle.walk.left
+    with rehearsal.rehearsing(0, seconds=60.0) as start:  # nobody can wait for a server that is not ready
+        trial(lambda: len(rounds) > 4)
+    assert not start.walk.left
+
+
 def test_a_rehearsal_prints_no_fallback_warning(caplog):
     from mtplx import generation
 
