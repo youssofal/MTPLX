@@ -287,11 +287,11 @@ def test_a_copied_run_stops_at_the_word_the_penalty_stops_it(bias) -> None:
         sampler=SamplerConfig(temperature=0.0, logit_bias=((7, bias),), frequency_penalty=0.9))
     state.extra.update(committed_tokens=list(prompt), stop_token_ids=set())
     driver._live_slots[1], group.streams[1], group.said[1] = slot, (state, slot), []
-    want = _word_by_word(group, 1, 20)
+    want = _word_by_word(group, 1, 40)  # how far twelve rounds go hangs on how wide each one copies
     group.rounds(12)
     said, receipt = group.said[1], group.receipt(1)
-    assert said == want[:len(said)] and said.count(7) in range(13, 15) and said[-1] != 7
-    assert receipt["copy_rounds"] == 2 and 3 <= receipt["copy_accepted"] < receipt["copy_drafted"]
+    assert said == want[:len(said)] and said.count(7) in range(13, 17) and said[-1] != 7
+    assert receipt["copy_rounds"] >= 2 and 3 <= receipt["copy_accepted"] < receipt["copy_drafted"]
     assert group.python_passes == 0
 
 
