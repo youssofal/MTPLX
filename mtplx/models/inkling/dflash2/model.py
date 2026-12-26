@@ -1325,10 +1325,12 @@ class CandidateSelector(nn.Module):
         outputs never alias each other; callers slice ``scores0 = all_scores[0]`` and
         ``scores_edges = all_scores[1:].reshape(m - 1, k, k)`` outside the recorded graph.
         """
-        logits_2d = draft_logits[0] if draft_logits.ndim == 3 else draft_logits
+        # ``squeeze``, a view, not ``[0]``: a plain number is a gather by an index buffer the library makes, and a program
+        # whose index was recycled while it was recorded is refused for good.
+        logits_2d = draft_logits.squeeze(0) if draft_logits.ndim == 3 else draft_logits
         c2, u2 = topk_logits_sharded(logits_2d, self.top_k, use_metal=use_metal)
         h_proj = self.hidden_projection(draft_hidden)
-        hp = h_proj[0] if h_proj.ndim == 3 else h_proj
+        hp = h_proj.squeeze(0) if h_proj.ndim == 3 else h_proj
         m, k = int(c2.shape[0]), int(c2.shape[1])
         rank = int(hp.shape[-1])
 

@@ -741,7 +741,7 @@ class _Views:
 
 
 def test_the_shared_check_slices_its_inputs_and_never_gathers_from_them(monkeypatch):
-    model, _ = _make_tiny_inkling_model(seed=211)
+    model, full_cfg = _make_tiny_inkling_model(seed=211)
     caches = []
     for prompt in ([3, 5, 7, 9, 11, 13, 15, 17, 19], [2, 4, 6, 8]):
         caches.append(model.make_cache())
@@ -752,6 +752,14 @@ def test_the_shared_check_slices_its_inputs_and_never_gathers_from_them(monkeypa
     trees = [_make_tree([5, 6, 7], [-1, 0, 1]), _make_tree([8, 9], [-1, 0])]
     logits, _, _ = bk.batch_tree_verify_step(model, trees, merge_inkling_caches(caches), use_metal=False)
     assert logits.shape[:2] == (2, 3)
+
+    # One chat's draft: its scores are looked at where they are.
+    drafter = _make_tiny_dflash2_drafter(full_cfg["text_config"], seed=212)
+    size, words = drafter.cfg.hidden_size, drafter.cfg.effective_vocab_size
+    best, _, _ = drafter.selector.score_lattice_arrays(
+        mx.zeros((1, 3, size)), _Views(mx.zeros((1, 3, words))), mx.array([1], dtype=mx.int32), mx.array([0.0, 1.0]),
+        use_metal=False)
+    assert best.shape[0] == 3
 
 
 # ---------------------------------------------------------------------------
