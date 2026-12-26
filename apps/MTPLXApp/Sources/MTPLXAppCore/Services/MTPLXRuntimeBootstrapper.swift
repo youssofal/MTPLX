@@ -441,14 +441,17 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         return line.count > 240 ? String(line.prefix(240)) + "…" : line
     }
 
-    /// Runs the import probe. Nil when the venv's python can import the
-    /// native stack, else the interpreter's output. `-I` (isolated mode)
-    /// ignores PYTHONPATH and user site-packages, so the probe sees exactly
-    /// what the daemon's hermetic launch sees. Isolated mode also ignores
-    /// PYTHONPYCACHEPREFIX, and this venv's standard library is the one
-    /// inside the signed app, so `-B` keeps the probe from writing
-    /// bytecode there and breaking the app's signature.
-    static let importHealthProbeArguments = ["-I", "-B", "-c", importHealthProbeSource]
+    /// How the app starts Python for a check of its own. `-I` (isolated
+    /// mode) ignores PYTHONPATH and user site-packages, so a check sees
+    /// exactly what the daemon's hermetic launch sees. It ignores
+    /// PYTHONPYCACHEPREFIX too, and this venv's standard library is the one
+    /// inside the signed app, so the bytecode folder is named here: outside
+    /// the app, whose signature a file of ours would break, and kept, so an
+    /// engine start does not compile that library again for each check.
+    static func isolatedPythonOptions(environment: [String: String]) -> [String] {
+        let safe = MTPLXCommandBuilder.pythonBytecodeSafeEnvironment(environment: environment)
+        return ["-I", "-X", "pycache_prefix=\(safe["PYTHONPYCACHEPREFIX"]!)"]
+    }
 
     /// Probes the venv installed from `wheel`.
     func runtimeImportProbe(runtimeDir: URL, wheel: URL) -> ProbeResult {
@@ -458,7 +461,8 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         do {
             _ = try run(
                 executable: venvPython,
-                arguments: Self.importHealthProbeArguments,
+                arguments: Self.isolatedPythonOptions(environment: environment)
+                    + ["-c", Self.importHealthProbeSource],
                 displayCommand: "runtime python import and engine check",
                 timeout: 120
             )
@@ -709,8 +713,8 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             // CPU and macOS version. Unsupported cells retain the pure wheel.
             let output = try run(
                 executable: python,
-                arguments: ["-I", "-B", resources.appendingPathComponent("select_runtime_wheel.py").path,
-                            fallback.path, native.path],
+                arguments: Self.isolatedPythonOptions(environment: environment)
+                    + [resources.appendingPathComponent("select_runtime_wheel.py").path, fallback.path, native.path],
                 displayCommand: "Selecting compatible bundled MTPLX runtime"
             )
             let selected = URL(fileURLWithPath: output.trimmingCharacters(in: .whitespacesAndNewlines))

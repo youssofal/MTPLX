@@ -323,10 +323,6 @@ final class AppUpgradeHardeningTests: XCTestCase {
         XCTAssertTrue(source.contains("runtime.unavailable()"), "a failure carries the engine's own reason")
         XCTAssertTrue(source.contains(MTPLXRuntimeBootstrapper.engineUnavailableMarker))
         XCTAssertFalse(source.contains("\n"), "one line, so the launch log shows the whole probe")
-        XCTAssertEqual(
-            MTPLXRuntimeBootstrapper.importHealthProbeArguments,
-            ["-I", "-B", "-c", source]
-        )
     }
 
     func testProbeOutputSeparatesABrokenEngineFromBrokenImports() {
