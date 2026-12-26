@@ -15337,7 +15337,7 @@ _TOOL_TAG_RE = re.compile(
 _TOOL_TAG_SO_FAR_RE = re.compile(
     r"<tool_calls?(?::[\w.-]*|\s+(?:[\w-]+\s*(?:=[^<>]*)?)?)?", re.IGNORECASE
 )
-_CALLED_NAME = r"[A-Za-z_][\w./:-]*\s*"
+_CALLED_NAME = r"[\w-][\w./:-]*\s*"
 _CALL_BODY_RE = re.compile(
     r"\s*(?:\{\s*[\"}]|\[\s*\{|<tool_call|<(?:function|invoke)\b[^<>]*>\s*[<{]|"
     + _CALLED_NAME
@@ -15373,7 +15373,10 @@ class _AnswerPosition:
 
     @property
     def in_code(self) -> bool:
-        return self._lines._in_thinking_code_span()
+        lines = self._lines
+        if lines._think_fence_open and lines._think_line_prefix.startswith(("```", "~~~")):
+            return False  # this line closes the block; its newline waits ahead of the tag
+        return lines._in_thinking_code_span()
 
     @property
     def in_sentence(self) -> bool:
