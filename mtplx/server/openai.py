@@ -68032,6 +68032,7 @@ def create_app(state: ServerState) -> FastAPI:
             state.draft_head_identity = None
             state.template_hash = None
             state.aime_parent_runtime_released = True
+            gc.unfreeze()  # the model was there when the server began to listen
             gc.collect()
             cleanup = _clear_mlx_cache_after_request(
                 state,
@@ -78269,6 +78270,10 @@ def main(argv: list[str] | None = None) -> None:
     from mtplx.model_scheduler import _release_mlx_thread_state
 
     atexit.register(_release_mlx_thread_state)
+    # What the server has built by now stays as long as it runs. A full pass of Python's collector walked all of it, one
+    # every few seconds of writing, and everybody who wrote stood still for 200 ms.
+    gc.collect()
+    gc.freeze()
     # Graceful-with-deadline shutdown (#124): a browser tab holding an
     # infinite SSE stream (chat, dashboard, /metrics) otherwise makes
     # uvicorn wait forever on Ctrl-C. The deadline lets in-flight requests

@@ -17,6 +17,7 @@ Covers:
 
 from __future__ import annotations
 
+import gc
 import json
 import sys
 from pathlib import Path
@@ -867,7 +868,8 @@ def test_main_cold_launch_hermes_app_missing_warns_and_falls_back(monkeypatch):
     monkeypatch.setattr(openai, "_start_aime_parent_watchdog_from_env", lambda: None)
     monkeypatch.setattr(openai, "ServerState", lambda _args: _fake_state())
     monkeypatch.setattr(openai, "create_app", lambda _state: object())
-    monkeypatch.setattr(uvicorn, "run", lambda *_a, **_kw: None)
+    frozen: list[int] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *_a, **_kw: frozen.append(gc.get_freeze_count()))
 
     monkeypatch.setattr(
         public_cmd,
@@ -890,7 +892,12 @@ def test_main_cold_launch_hermes_app_missing_warns_and_falls_back(monkeypatch):
         lambda command, **kwargs: later_calls.append({"command": command, **kwargs}),
     )
 
-    openai.main([])
+    try:
+        openai.main([])
+    finally:
+        gc.unfreeze()
+    # Python's collector no longer walks what the start has built: 200 ms in which nobody could write.
+    assert frozen[0] > 50_000
     assert any("Hermes.app is not installed; falling back to Terminal" in l for l in lines)
     assert len(later_calls) == 1
     assert later_calls[0]["command"] == "hermes chat"
