@@ -51,6 +51,7 @@ from .codec import (
     payload_supports_prefix_decode,
     snapshot_supports_prefix_decode,
     stage_payload,
+    tokens_per_file,
 )
 from .disk_budget import DISK_FLOOR_BYTES, DISK_FULL, DiskBudget, disk_budget
 from .reconcile import (
@@ -1228,13 +1229,8 @@ class _ResumableSpillCodec(TreeCodec):
         dtype = _dtype_name(value.dtype)
         shape = [int(dim) for dim in value.shape]
         seq_axis = self._seq_axis_override
-        if seq_axis is not None:
-            if seq_axis < len(shape) and shape[seq_axis] >= self.block_size * 2:
-                return self._encode_tensor_blocks(
-                    value, dtype=dtype, shape=shape, axis=seq_axis
-                )
-        elif len(shape) >= 3 and shape[2] >= self.block_size * 2:
-            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=2)
+        if (cut := tokens_per_file(shape, self.block_size, seq_axis)) is not None:
+            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=cut[0], rows=cut[1])
         name = f"tensor_{self._next_tensor_id:08d}"
         self._next_tensor_id += 1
         shape_key = tuple(shape)
@@ -1270,15 +1266,16 @@ class _ResumableSpillCodec(TreeCodec):
         *,
         dtype: str,
         shape: list[int],
-        axis: int = 2,
+        axis: int,
+        rows: int,
     ) -> dict[str, Any]:
         axis = int(axis)
         blocks: list[dict[str, Any]] = []
         total = 0
         resumed_since_check = 0
         structural_path = tuple(self._path)
-        for start in range(0, shape[axis], self.block_size):
-            end = min(shape[axis], start + self.block_size)
+        for start in range(0, shape[axis], rows):
+            end = min(shape[axis], start + rows)
             chunk_shape = [*shape[:axis], end - start, *shape[axis + 1 :]]
             name = f"tensor_{self._next_tensor_id:08d}"
             self._next_tensor_id += 1
@@ -1352,7 +1349,7 @@ class _ResumableSpillCodec(TreeCodec):
             "dtype": dtype,
             "shape": shape,
             "axis": axis,
-            "block_size": self.block_size,
+            "block_size": rows,
             "blocks": blocks,
             "nbytes": total,
         }
