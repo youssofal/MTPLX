@@ -491,14 +491,14 @@ int Price::choose(std::span<const double> stands, int most_rows) {
     const size_t words = size_t(rows) - 1;
     for (; counted < std::min(words, stands.size()); ++counted) kept += stands[counted];
     const double breaks = way_back * (1 - (words <= stands.size() ? stands[words - 1] : 0));
-    looks_.push_back({rows, kept / (ratio(rows) + breaks), kept / (usual(rows) + breaks)});
+    looks_.push_back({rows, kept, kept / (ratio(rows) + breaks), kept / (usual(rows) + breaks)});
     if (looks_.back().rate > best) best = looks_.back().rate, choice = rows;
   }
   for (const Look& look : looks_) {
-    if (look.rows == choice || look.hoped <= best || look.rate * 4 <= best) continue;
-    if (++passed_over_ < wait_) break;
-    passed_over_ = 0;
-    wait_ *= 2;
+    if (steady_ || look.rows == choice || look.hoped <= best || look.rate * 4 <= best) continue;
+    const double lost = look.kept / look.rate - look.kept / best;
+    if ((missed_[look.rows] += look.hoped / best - 1) < doubt_ * lost) continue;
+    missed_.clear();
     seemed_ = ratio(look.rows);
     return look.rows;
   }
@@ -514,7 +514,9 @@ void Price::copied(int rows, int kept, std::optional<double> ms) {
     const double cost = *ms / plain;
     if (cost < 0.7 * seemed_) {  // the prices are those of a busy time
       costs_.clear();
-      wait_ = kFirstWait;
+      doubt_ = kFirstDoubt;
+    } else if (seemed_ > 0) {
+      doubt_ *= 2;
     }
     costs_[rows].add(cost);
   }

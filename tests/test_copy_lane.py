@@ -475,9 +475,9 @@ def test_a_width_that_looked_dear_on_a_busy_mac_is_tried_again():
         copied.append(draft is not None)
         lane.wrote(chat[at : at + step])
         at += step
-        lane.result(8, 7, 50.0 if len(copied) < 10 else 9.0) if draft else lane.ordinary(3, 10.0)
-    assert copied[0] and not any(copied[1:20])  # five times as slow as usual: not worth it
-    assert copied.index(True, 1) < 30 and all(copied[30:])  # looked at again, quick again, and it stays
+        lane.result(8, 7, 50.0 if len(copied) < 20 else 9.0) if draft else lane.ordinary(3, 10.0)
+    assert copied[0] and sum(copied[:20]) <= 3  # five times as slow as usual: not worth it
+    assert all(copied[50:])  # looked at again, quick again, and it stays
 
 
 def test_the_draft_as_the_check_reads_it():
@@ -495,3 +495,26 @@ def test_the_draft_as_the_check_reads_it():
     invented = _engine.CopyDraft([5, 6, 4999], 5000)
     assert (invented.rows, len(invented)) == (4, 3) and invented.ids(1).tolist() == [[1, 5, 6, 4999]]
     assert invented.mass(2)[0].tolist() == [[5, 6], [6, 7], [4999, 0]]
+
+
+def test_a_copied_word_stands_as_often_as_the_sampler_would_have_drawn_it():
+    """Over every value the two draws can take, the word that comes out has the sampler's own odds: neither the
+    likeliest word nor a rare one gains by being offered."""
+    import collections
+
+    import mlx.core as mx
+
+    from mtplx.block_draft.chain import batched_stochastic_accept
+
+    ids, odds = [7, 3, 9, 4, 1], [0.5, 0.25, 0.125, 0.0625, 0.0625]
+    p_ids, p_odds = mx.array([ids] * 3, mx.int32), mx.array([odds] * 3, mx.float32)
+    for offered in (7, 3, 1, 8):  # the last one is no word the sampler ever draws
+        draft, seen, coins, draws = _engine.CopyDraft([offered, 9], 5000), collections.Counter(), 16, 60
+        for coin in range(coins):
+            for draw in range(draws):
+                kept, word = batched_stochastic_accept(
+                    mx.array(draft.tokens, mx.int32), *draft.mass(4), p_ids, p_odds,
+                    mx.array([(coin + 0.5) / coins, 0.999]), mx.array([(draw + 0.5) / draws]), use_metal=False,
+                )[0].tolist()
+                seen[offered if kept else word] += 1
+        assert {word: count / (coins * draws) for word, count in seen.items()} == pytest.approx(dict(zip(ids, odds)), abs=0.02)
