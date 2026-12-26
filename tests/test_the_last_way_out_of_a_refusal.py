@@ -17,7 +17,7 @@ import pytest
 
 import mtplx.server.openai as srv
 from mtplx.batching.state import RequestPhase
-from mtplx.batching.v3_scheduler import V3RequestSpec
+from mtplx.batching.v3_scheduler import V3AdmissionRefusalError, V3RequestSpec
 from mtplx.models.qwen4_exp import PagedBatchedQSACache, pack_qsa_cow_pages
 from tests.client_simulation import Talk, report
 from tests.test_clients_find_their_cache import LINE, _chat_with_helpers, server  # noqa: F401  the fixture
@@ -26,7 +26,7 @@ from tests.test_group_growth_keeps_the_chat_that_just_ended import GROWTH, _slot
 from tests.test_qwen4_capacity import _start_merged_decode, _unit_qwen4_scheduler
 from tests.test_w2_concurrency_scheduler import VirtualClock
 
-NOW = time.time()  # a chat nobody has used for an hour is no beginning for anybody
+GIB, NOW = 1024**3, time.time()  # a chat nobody has used for an hour is no beginning for anybody
 
 
 # ---------------------------------------------------------------- what leaves, and in which order
@@ -361,6 +361,37 @@ def test_a_newcomer_leaves_room_for_the_answers_under_way() -> None:
         sched.submit(V3RequestSpec(request_id=name, prompt_ids=[1] * 100, max_tokens=tokens, verify_width=4))
     sched.step()
     assert [later for later in asked if later] == [16_384 + 4_096, 16_384 + 4_096 + 500]
+
+
+# ---------------------------------------------------------------- what a refusal says
+
+
+@pytest.mark.parametrize(
+    "other_apps, says, when",
+    [
+        (True, "the other apps on this Mac leave 0.2 GiB free", "after_other_apps_free_memory"),
+        (False, "the engine has 0.2 GiB free", "after_background_work_finishes"),
+    ],
+)
+def test_a_refusal_names_what_is_really_free(monkeypatch: pytest.MonkeyPatch, other_apps: bool, says: str, when: str) -> None:
+    """It said "needs 0.5 GiB beside the model, and there is room for 48.8 GiB": that was the plan."""
+    monkeypatch.setattr(srv, "_admission_geometry", lambda _state: SimpleNamespace(live_bytes_per_token=GIB // 40_000))
+    live = {"needed_bytes": GIB // 2, "free_bytes": GIB // 5, "other_apps": other_apps}
+    refusal = V3AdmissionRefusalError(
+        "live_memory_pressure", {"required_bytes": GIB // 2, "remaining_budget_bytes": 48 * GIB, "live_room": live}
+    )
+    told = srv._group_admission_refusal(SimpleNamespace(), refusal, 20_000).detail
+    assert f"(20000 tokens) needs 0.5 GiB beside the model, and {says}." in told["message"]
+    assert told["memory"]["retry_when"] == when and told["memory"]["limit_bytes"] == GIB // 5
+    assert 7_900 < told["memory"]["prompt_tokens_that_fit"] < 8_100
+
+
+def test_the_numbers_of_a_refusal_are_those_of_the_last_look(desk: Any, line: Any) -> None:  # noqa: F811
+    helper = _slot("helper", 0)
+    drv = line(500, helper)
+    assert drv.growth_fits(GROWTH, helper, last_way_out=True) is False
+    told = helper.metadata["live_room"]
+    assert told["needed_bytes"] == GROWTH and told["free_bytes"] == pytest.approx(500, abs=5) and told["other_apps"] is False
 
 
 # ---------------------------------------------------------------- the whole server; ``play`` fails when anybody is refused

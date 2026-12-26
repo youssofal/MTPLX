@@ -40592,10 +40592,11 @@ class _Qwen4BatchedExecutionDriver:
                 state, limit=limit, allocator_bytes=int(stats["active_memory_bytes"]) + cache
             )
             growth = need + saved_room() + later
-            return max(
-                live - cache + growth - line,
-                _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=growth, floor="abort"),
-            )
+            engine = live - cache + growth - line
+            mac = _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=growth, floor="abort")
+            if not later and isinstance(told := getattr(slot, "metadata", None), dict):  # what a refusal says (``_group_admission_refusal``)
+                told["live_room"] = {"needed_bytes": growth, "free_bytes": max(0, growth - max(engine, mac)), "other_apps": mac > engine}
+            return max(engine, mac)
 
         try:
             deficit = shortfall()
@@ -58517,11 +58518,16 @@ def _group_admission_refusal(
         numbers = getattr(refusal, "detail", None) or (told.to_dict() if told is not None else {})
         need = int(numbers.get("required_bytes") or 0)
         room = int(numbers.get("remaining_budget_bytes") or 0)
+        has = f"there is room for {_gib_text(room)}"
+        if live := numbers.get("live_room"):  # refused for what is free this moment, not for the plan
+            need, room = int(live["needed_bytes"]), int(live["free_bytes"])
+            has = f"the other apps on this Mac leave {_gib_text(room)} free"
+            if not live["other_apps"]:
+                has, when = f"the engine has {_gib_text(room)} free", "after_background_work_finishes"
         detail["code"] = "insufficient_memory"
         detail["message"] = (
             f"insufficient memory: this conversation ({prompt_tokens} tokens) needs "
-            f"{_gib_text(need)} beside the model, and there is room for {_gib_text(room)}. "
-            f"{_RETRY_SENTENCES[when]}"
+            f"{_gib_text(need)} beside the model, and {has}. {_RETRY_SENTENCES[when]}"
         )
         detail["memory"] = {
             "refusal_reason": reason,

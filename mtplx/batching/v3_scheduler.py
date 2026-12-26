@@ -3417,6 +3417,8 @@ class V3ContinuousScheduler:
         detail["denial_kind"] = AdmissionDenialKind.HARD.value
         if pressure and not impossible:
             self.stats.pressure_admission_refusals += 1
+            if live := slot.metadata.get("live_room"):
+                detail["live_room"] = live
             if wait_rec is not None:
                 detail["pressure_wait_attempts"] = wait_rec[3]
                 detail["pressure_wait_s"] = round(max(0.0, now - wait_rec[0]), 6)
