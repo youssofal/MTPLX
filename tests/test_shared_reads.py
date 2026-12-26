@@ -538,8 +538,11 @@ def test_a_shared_forward_that_fails_spares_the_agent_that_was_not_in_it(machine
 def test_agents_that_take_turns_write_what_they_write_alone(machine, alone):
     m, room = machine(), [1 << 60]
     capacity = m.sched.qwen4_capacity = replace(
-        m.sched.qwen4_capacity, layers=11, growth_guard=lambda peak, _slot: peak <= room[0], held_pools=m.driver.held_pools)
-    # Three chats of 24 pages share a pool of 128, and each asks for more room after some 40 words.
+        m.sched.qwen4_capacity, layers=11, growth_guard=lambda peak, _slot, saved_room=lambda: 0: peak + saved_room() <= room[0],
+        held_pools=m.driver.held_pools)
+    # Three chats of 24 pages start together, share a pool of 128, and each asks for more room after some 40 words.
+    for i in range(3):
+        m.save(f"a{i}", prompt(5 + i, 6100))
     slots = [m.ask(f"a{i}", prompt(5 + i, 6100), out=60) for i in range(3)]
     m.run(lambda: all(slot.tokens_generated > 5 for slot in slots))
     assert m.driver.held_pools().group == 128 and sorted(m.driver.held_pools().streams) == [s.slot_id for s in slots]

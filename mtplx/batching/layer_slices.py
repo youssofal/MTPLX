@@ -19,43 +19,60 @@ import time
 from typing import Any
 
 
-#: A forward reads nearly all expert weights once, however few tokens it carries. That costs as much
-#: as reading this many tokens more, so every token of a narrow chunk costs more.
-WEIGHTS_AS_TOKENS = 256
+#: A forward reads nearly all expert weights once, however few tokens it carries. That counts as
+#: about so many tokens more, so half the width takes much more than half the time.
+WEIGHTS_AS_TOKENS = 1024
 #: How far a stretch may pass the pause it was cut for: a layer's cost moves by a few percent.
 _SLACK = 1.05
+#: A price is good for so many timings, about twenty chunks. After that the Mac may be hotter or cooler.
+_REMEMBERED = 400
 
 
 class LayerCosts:
-    """What the layers of a prompt chunk cost on this Mac, learned from the chunks it reads.
+    """What the layers of a prompt chunk cost on this Mac, timed while it reads.
 
-    A layer goes by its kind: a number that says what it probably costs beside the others. All
-    layers of one kind are learned together.
+    A price belongs to a kind of layer (a number that says what it probably costs beside the others)
+    and to a width, in steps of two: narrow and wide chunks take other kernels, so the price of one
+    says little about the other. A width that was not read lately goes by the nearest one that was,
+    and counts as no cheaper than it can be.
     """
 
     def __init__(self, s_per_token: float) -> None:
         """``s_per_token``: a first guess for a layer of kind 1."""
         self._guess_s = s_per_token
-        self._known_s: dict[float, float] = {}
+        self._timed: dict[tuple[float, int], tuple[float, int, int]] = {}  # seconds a layer, tokens, when
+        self._timings = 0
 
-    def _s_per_token(self, kinds: Sequence[float]) -> list[float]:
-        return [self._known_s.get(kind, self._guess_s * kind) for kind in kinds]
+    def _layer_s(self, kind: float, rows: int) -> float:
+        """Seconds a layer takes for this many tokens."""
+        steps = [step for timed_kind, step in self._timed if timed_kind == kind]
+        if not steps:
+            return self._guess_s * kind * (rows + WEIGHTS_AS_TOKENS)
+        seconds, timed_rows, _ = self._timed[kind, min(steps, key=lambda step: abs(step - rows.bit_length()))]
+        weights = WEIGHTS_AS_TOKENS if rows < timed_rows else 0
+        return seconds * (rows + weights) / (timed_rows + weights)
+
+    def _layers_s(self, rows: int, kinds: Sequence[float]) -> list[float]:
+        price = {kind: self._layer_s(kind, rows) for kind in set(kinds)}
+        return [price[kind] for kind in kinds]
 
     def learn(self, rows: int, kinds: Sequence[float], seconds: float) -> None:
         """These layers together took ``seconds`` for ``rows`` tokens."""
-        off = seconds / ((rows + WEIGHTS_AS_TOKENS) * sum(self._s_per_token(kinds)))
-        if not self._known_s:
-            self._guess_s *= off  # The guess was for another Mac, or for a cooler one.
-            off = 1.0
-        for kind in set(kinds):
-            self._known_s[kind] = self._known_s.get(kind, self._guess_s * kind) * (0.5 + 0.5 * off)
+        cost = self._layers_s(rows, kinds)
+        off = seconds / sum(cost)
+        if self._timed:  # The first guess was for another Mac. Later on, one slow moment is not the rule.
+            off = 0.5 + 0.5 * min(off, 2.0)
+        now = self._timings = self._timings + 1
+        self._timed = {key: price for key, price in self._timed.items() if now - price[2] < _REMEMBERED}
+        for kind, before in dict(zip(kinds, cost)).items():
+            self._timed[kind, rows.bit_length()] = before * off, rows, now
 
     def stretch_end(self, rows: int, kinds: Sequence[float], first: int, pause_s: float) -> int:
         """Where a chunk that goes on at layer ``first`` pauses next: when the pause is full, after a layer at least."""
         end = first + 1
-        if self._known_s:  # Until one was timed, one layer at a time.
-            cost = self._s_per_token(kinds)
-            room = _SLACK * pause_s / (rows + WEIGHTS_AS_TOKENS) - cost[first]
+        if self._timed:  # Until one was timed, one layer at a time.
+            cost = self._layers_s(rows, kinds)
+            room = _SLACK * pause_s - cost[first]
             while end < len(cost) and cost[end] <= room:
                 room -= cost[end]
                 end += 1
@@ -64,23 +81,24 @@ class LayerCosts:
     def width(
         self, kinds: Sequence[float], *, unread: int, pause_s: float, round_s: float, narrowest: int, widest: int
     ) -> int:
-        """Tokens a chunk may hold so that ``unread`` of them are read soonest, with a round for the writers after every stretch."""
-        cost = self._s_per_token(kinds)
-        whole, longest = sum(cost), max(cost)
+        """Tokens a chunk may hold so that ``unread`` of them are read soonest, with a round for the writers after every stretch.
+
+        No layer may take longer than the pause, unless even the ``narrowest`` chunk has one that does.
+        """
+        pause = _SLACK * pause_s
 
         def seconds(rows: int) -> float:
-            read = rows + WEIGHTS_AS_TOKENS
-            room = _SLACK * pause_s / read
+            cost = self._layers_s(rows, kinds)
+            if rows > narrowest and max(cost) > pause:
+                return float("inf")
             stretches, spent = 1, 0.0
             for layer in cost:
                 spent += layer
-                if spent > room:
+                if spent > pause:
                     stretches, spent = stretches + 1, layer
-            return read * whole + stretches * round_s
+            return sum(cost) + stretches * round_s
 
         def all_of_it(rows: int) -> float:
-            if longest * (rows + WEIGHTS_AS_TOKENS) > _SLACK * pause_s:
-                return float("inf")  # One of its layers alone is longer than the pause.
             chunks, rest = divmod(unread, rows)
             return (chunks * seconds(rows) if chunks else 0.0) + (seconds(rest) if rest else 0.0)
 

@@ -125,8 +125,8 @@ _AGENTS_GAP_S: float = 0.180
 #: With many writers one round alone nears that pause. Reading still gets this much GPU time per
 #: second of writing, so a newcomer never waits for the others to finish.
 _READ_PER_ROUND: float = 0.6
-#: Widest chunk read beside a chat somebody watches.
-_READ_BESIDE_WRITERS_TOKENS: int = 2048
+#: A wide chunk. From this width on an M5 has the faster attention, at any depth.
+_WIDE_READ_TOKENS: int = 2048
 #: Beside writers, prompts share one chunk up to here. Past it they lose more by waiting for each
 #: other than they save by reading the expert weights once and joining the group together.
 _SHARED_READ_TOKENS: int = 1024
@@ -4147,18 +4147,18 @@ class V3ContinuousScheduler:
         """
         full = self.config.prefill_chunk_tokens
         profile = self.config.device_profile
+        wide = min(full, _WIDE_READ_TOKENS) if profile.chip_tier == ChipTier.M5_NAX else 0
         if not writers:
-            alone = profile.prefill_chunk_tokens_for_context(0, kv_len=kv_len, requested_chunk_cap=full)
-            # An M5 reads this width at any depth, so a long prompt never reads narrower for being alone.
-            return max(alone, min(full, _READ_BESIDE_WRITERS_TOKENS)) if profile.chip_tier == ChipTier.M5_NAX else alone
+            return max(wide, profile.prefill_chunk_tokens_for_context(0, kv_len=kv_len, requested_chunk_cap=full))
+        layers = self._prompt_layers()
         pause_s, round_s = self._pause_and_round_locked()
         return self.read_costs.width(
-            self._prompt_layers(),
+            layers,
             unread=unread,
             pause_s=pause_s,
             round_s=round_s,
-            narrowest=min(_MIN_READ_TOKENS, full),
-            widest=min(_READ_BESIDE_WRITERS_TOKENS, full) if self._is_watched_locked() else full,
+            narrowest=max(wide if len(layers) > 1 else 0, min(_MIN_READ_TOKENS, full)),
+            widest=full,
         )
 
     def _plan_read_tokens_locked(self, slot: V3Slot, *, writers: bool) -> int:
@@ -4379,7 +4379,7 @@ class V3ContinuousScheduler:
                 candidates,
                 key=lambda s: ((self._eff_prio_locked(s) == top_prio) if mixed else False, s.submitted_s, s.slot_id),
             )
-        chunk = min(self.config.prefill_chunk_tokens, _READ_BESIDE_WRITERS_TOKENS)
+        chunk = min(self.config.prefill_chunk_tokens, _WIDE_READ_TOKENS)
 
         def _score(slot: V3Slot) -> tuple[bool, int, int, tuple[int, int], float, int]:
             ssd_pending = bool(
@@ -4568,7 +4568,7 @@ class V3ContinuousScheduler:
             supports_packed() if callable(supports_packed) else supports_packed
         ):
             return None
-        most = _SHARED_READ_TOKENS if writers else _READ_BESIDE_WRITERS_TOKENS
+        most = _SHARED_READ_TOKENS if writers else _WIDE_READ_TOKENS
         left = most - self._eff_rem_locked(primary_slot)
         if left <= 0 or not self._is_packable_locked(primary_slot):
             return None
