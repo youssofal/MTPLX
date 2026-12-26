@@ -345,6 +345,24 @@ def test_an_open_race_is_run_again_in_an_idle_minute_and_counts_from_the_next_st
     assert second.unsettled == 0 and second.places()["because"] == {"slower on this Mac": 1}
 
 
+def test_a_kernel_that_won_everywhere_so_far_serves_until_this_mac_times_a_clear_loss(tmp_path):
+    """No start waits for its race, nobody's round changes under a chat, and a busy Mac takes nothing away."""
+    from mtplx.kernels.first_use import GpuRace
+
+    unclear = GpuRace((100, 200), (150, 90), 1)
+    for time, serves, again in ((80, True, 0), (102, True, 0), (130, False, 0), (unclear, True, 1)):
+        starts = [ProofCache(f"a Mac {time}", tmp_path) for _ in range(2)]
+        race = lambda _, time=time: time if time is unclear else (100, time)
+        assert starts[0].unless_slower("tile", 4, race) and starts[0].unsettled == 1 and not starts[0].race_report("tile")
+        assert starts[0].race_again(lambda: True) == 1 and not starts[0].race_report("tile")  # somebody waits
+        assert starts[0].race_again() == 0
+        (timed,) = starts[0].race_report("tile")
+        assert timed["serves"] and timed["from_next_start"] is not serves
+        assert starts[1].unless_slower("tile", 4, race) is serves and starts[1].unsettled == again
+        assert starts[1].race_report("tile")[0]["serves"] is serves
+    assert starts[1].places()["older_kernel"] == 0
+
+
 def test_one_form_that_serves_is_enough_for_its_place_and_the_doctor_reads_the_last_start(tmp_path, monkeypatch):
     from mtplx.kernels import first_use
 
@@ -513,6 +531,74 @@ def test_a_cached_result_comes_back_exactly_as_it_was_served_when_proved(tmp_pat
     for _ in range(2):
         assert ProofCache("device", tmp_path).decide("cut", "unsaved", unsaved) == ({"rows": {64}}, None)
     assert len(calls) == 2
+
+
+def test_a_mac_gives_the_library_back_exactly_what_it_timed_as_slower(monkeypatch):
+    import mlx.core as mx
+    from mtplx.kernels import gdn_rows_fused, launch_cuts, one_read_group, one_read_rows, packed_products, qwen4_qproduct
+
+    class Timed:
+        def __init__(self, *slower):
+            self.slower, self.asked = slower, []
+
+        def unless_slower(self, name, shape, race):
+            self.asked.append((name, *shape))
+            return not any(self.asked[-1][: len(s)] == s for s in self.slower)
+
+        def verdict(self, name, shape, prove):
+            return 0, None
+
+    # The recurrent layers: up to six rows are one form of the kernel, more are another.
+    for slower, left in (((), (True, True)), ((("gdn_rows", 32, "mlx.core.bfloat16", 8),), (True, False)), ((("gdn_rows",),), (False, False))):
+        layers = [SimpleNamespace(num_v_heads=32, conv1d=SimpleNamespace(weight=mx.zeros((4,), mx.bfloat16)), _mtplx_gdn_rows=frozenset("c"),
+                                  _mtplx_gdn_rows_wide=frozenset("c")) for _ in range(3)]
+        monkeypatch.setattr(gdn_rows_fused, "_gdn_modules", lambda model, layers=layers: [*layers, SimpleNamespace(_mtplx_gdn_rows=None)])
+        gdn_rows_fused.settle(None, Timed(*slower))
+        assert {(bool(m._mtplx_gdn_rows), bool(m._mtplx_gdn_rows_wide)) for m in layers} == {left}
+        gdn_rows_fused.settle(None, None)  # a pack without a store keeps what its load bound
+
+    # M1 and M2: one class of product goes back to the library, the others stay.
+    monkeypatch.setitem(launch_cuts.CUTS, one_read_rows.CUT, ("A", ""))
+    monkeypatch.setattr(one_read_rows, "_PROVEN", {})
+    product = lambda bits, **more: SimpleNamespace(bits=bits, group_size=64, mode="affine", scales=mx.zeros((1,), mx.float16), **more)
+    model = SimpleNamespace(named_modules=lambda: [("", SimpleNamespace()), ("a", product(4)), ("b", product(8)), ("c", product(4)), ("d", product(2))])
+    timed = Timed((one_read_rows.CUT, 4))
+    one_read_rows.settle(model, timed)
+    assert [a[1] for a in timed.asked] == [4, 8] and list(one_read_rows._PROVEN) == [(4, 64, True, mx.float16)]
+    monkeypatch.setattr(one_read_rows, "_differs", lambda *key: None)
+    assert [one_read_rows.serves(bits, 64, 2048, 4096, mx.float16) for bits in (4, 8)] == [False, True]
+
+    # A round of several chats, M3 and later.
+    for kernel in (packed_products, one_read_group):
+        monkeypatch.setattr(kernel, "available", lambda: True)
+        monkeypatch.setattr(kernel, "PROVEN", set())
+    monkeypatch.setattr(launch_cuts, "requested", lambda name: True)
+    report = qwen4_qproduct.install_exact_kernels(mx.bfloat16, Timed((one_read_group.CUT,)), scored=False)
+    assert report[one_read_group.CUT] == {"refused": "slower than the library on this Mac"} and report[packed_products.CUT] == {"error": 0}
+    assert packed_products.PROVEN == {mx.bfloat16} and not one_read_group.PROVEN
+
+
+@pytest.mark.parametrize("rows", [4, 8])
+def test_the_races_a_start_leaves_to_the_idle_server_run_on_this_gpu(rows):
+    import mlx.core as mx
+    from functools import partial
+    from mtplx.engine.site import load_early
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("times the GPU")
+    load_early()
+    from mtplx.kernels import gdn_rows_fused, one_read_rows
+    from mtplx.models.qwen4_exp import SigmoidRMSNormGated
+
+    dtype = mx.float16 if one_read_rows.library_repeats_reads() else mx.bfloat16
+    _, _, conv, a_log, bias, _ = gdn_rows_fused._random_case(1, dtype, 0, 0, hv=32)
+    norm = SigmoidRMSNormGated(128)
+    norm.weight = mx.ones((128,), dtype)
+    gdn_rows_fused._build_tables(dtype)
+    layer = SimpleNamespace(num_v_heads=32, conv1d=SimpleNamespace(weight=conv), A_log=a_log, dt_bias=bias, norm=norm)
+    ours = partial(one_read_rows.product, bits=8, group=64)
+    for race in (gdn_rows_fused.race(layer, rows), one_read_rows.race(ours, 8, 64, dtype, rows)):
+        assert len(race.stock) == len(race.candidate) == 9 and min(race.stock + race.candidate) > 0
 
 
 def test_native_race_repeats_private_arithmetic_in_one_command_buffer():

@@ -1141,13 +1141,17 @@ def install_exact_kernels(dtype: Any, proofs: Any, *, scored: bool = True) -> di
     named in the health report, and its rounds keep the slower kernel.
     """
 
-    from mtplx.kernels import launch_cuts, one_read_group, packed_products, qsa_group_attend
+    from mtplx.kernels import launch_cuts, one_read_group, one_read_rows, packed_products, qsa_group_attend
 
     report: dict[str, dict[str, Any]] = {}
     for kernel in (packed_products, one_read_group, *((qsa_group_attend,) if scored else ())):
         if not (launch_cuts.requested(kernel.CUT) and kernel.available()):
             continue
         error, refused = proofs.verdict(kernel.CUT, [str(dtype)], lambda: kernel.check(dtype))
+        if refused is None and kernel is not qsa_group_attend and not proofs.unless_slower(
+            kernel.CUT, [str(dtype), 8], lambda _, kernel=kernel: one_read_rows.race(kernel.product, 8, 64, dtype, 8)
+        ):
+            refused = "slower than the library on this Mac"
         if refused is None:
             kernel.PROVEN.add(dtype)
             report[kernel.CUT] = {"error": error}

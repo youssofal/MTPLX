@@ -1785,6 +1785,53 @@ def install(model: Any) -> dict:
     return report
 
 
+def race(module: Any, rows: int):
+    """A layer's step between its two products beside the chain it replaces, on random rows (``first_use.gpu_minima``)."""
+
+    from mtplx.kernels.first_use import gpu_minima, in_a_round
+    from mtplx.models.qwen4_exp import _fused_conv_norm_rows_max_s
+
+    hv, dtype, wide_form = int(module.num_v_heads), module.conv1d.weight.dtype, rows > _fused_conv_norm_rows_max_s()
+    wide, conv, *_, state = _random_case(rows, dtype, 1, 0, hv=hv)
+    own = module.conv1d.weight, module.A_log, module.dt_bias
+
+    def chain(wide, conv, state):
+        parts = [part[None] if wide_form else part for part in _split(wide, hv=hv)]
+        _PROBING[0] = True
+        try:
+            return list((stock_batched_rows if wide_form else stock_rows)(*parts, conv, *own, state, module.norm))
+        finally:
+            _PROBING[0] = False
+
+    def one_launch(wide, conv, state):
+        return list(rows_step(
+            *_split(wide, hv=hv), conv, *own, state, module.norm.weight, eps=float(module.norm.eps), context=COMPILED,
+            stock_conv=wide_form,
+        ))
+
+    tables = beta_table(dtype), gate_table(dtype, COMPILED), silu_table(dtype, COMPILED)
+    return gpu_minima(in_a_round(chain), in_a_round(one_launch), [wide, conv, state], pinned=[*own, module.norm.weight, *tables])
+
+
+def settle(model: Any, proofs: Any) -> None:
+    """Give the chain back the row counts at which this Mac has timed it as the faster one (``ProofCache.unless_slower``)."""
+
+    from mtplx.models.qwen4_exp import _fused_conv_norm_rows_max_s
+
+    bound = [module for module in _gdn_modules(model) if getattr(module, "_mtplx_gdn_rows", None)]
+    if not bound or proofs is None:
+        return
+    first = bound[0]
+    for rows, name in ((4, "_mtplx_gdn_rows"), (8, "_mtplx_gdn_rows_wide")):
+        if getattr(first, name, None) and not proofs.unless_slower(
+            CUT, [int(first.num_v_heads), str(first.conv1d.weight.dtype), rows], lambda _, rows=rows: race(first, rows)
+        ):
+            for module in bound:
+                setattr(module, name, None)
+            some = f"up to {_fused_conv_norm_rows_max_s()}" if rows == 4 else "more"
+            launch_cuts.declined(CUT, f"{some} rows: slower than the library on this Mac", at_install=True)
+
+
 def forward(module: Any, inputs: mx.array, qkv: mx.array, z: mx.array, a: mx.array, b: mx.array, mask, cache):
     """The layer's output through the one launch, or None when the chain must serve.
 

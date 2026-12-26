@@ -945,16 +945,16 @@ def test_kernels_whose_race_a_busy_mac_left_open_are_raced_in_the_idle_plan(monk
     monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: None)
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
     left = iter((1, 0))
-    for unsettled, proved in ((2, False), (2, True)):
+    for store, proved in (("kernel_proofs", False), ("load_proofs", True)):  # an older pack's, the Qwen4 family's
         state = make_state(FakeScheduler())
-        state.runtime.kernel_proofs = SimpleNamespace(unsettled=unsettled, race_again=lambda stop: next(left))
+        setattr(state.runtime, store, SimpleNamespace(unsettled=2, race_again=lambda stop: next(left)))
         warming = server._BackgroundWarmup(state, {}, [1])
         assert [s["name"] for s in warming.steps] == ["kernel races"]
         warming.submit(0)
         state.model_scheduler.drain()
         assert warming.steps[0]["proved"] is proved
     rehearsal.STEPS.clear()
-    state.runtime.kernel_proofs.unsettled = 0
+    state.runtime.load_proofs.unsettled = 0
     assert server._BackgroundWarmup(state, {}, [1]).steps == []
 
 

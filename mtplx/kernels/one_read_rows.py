@@ -37,7 +37,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any
 
 import mlx.core as mx
@@ -295,6 +295,45 @@ def _differs(bits: int, group: int, fast: bool, dtype: mx.Dtype) -> str | None:
         if not launch_cuts.bits_equal(product(x, w, s, b, bits=bits, group=group), mx.concatenate(one)):
             return f"{kind} rows give other bits than the library"
     return None
+
+
+def race(multiply, bits: int, group: int, dtype: mx.Dtype, rows: int):
+    """``multiply(x, w, scales, biases)`` beside the library, on dense matrices of the 35B's sizes. Each has its own
+    memory, more in all than a cache holds, as the layers of a model have."""
+
+    from mtplx.kernels.first_use import gpu_minima
+
+    sizes, packs = ((4096, 2048), (2048, 4096)), []
+    for at in range(64 // bits):
+        k, n = sizes[at % 2]
+        keys = mx.random.split(mx.random.key(at), 3)
+        w = mx.random.randint(0, 2**31 - 1, (n, k * bits // 32), dtype=mx.uint32, key=keys[0])
+        packs.append((w, *((mx.random.normal((n, k // group), key=key) * 0.01).astype(dtype) for key in keys[1:])))
+    x = [mx.random.normal((rows, k), key=mx.random.key(k)).astype(dtype) for k, _ in sizes]
+    library = partial(_LIBRARY, transpose=True, group_size=group, bits=bits)
+
+    def arm(multiply):
+        return lambda *x: [multiply(x[at % 2], *pack) for at, pack in enumerate(packs)]
+
+    return gpu_minima(arm(library), arm(multiply), x, pinned=[array for pack in packs for array in pack])
+
+
+def settle(model: Any, proofs: Any) -> None:
+    """Leave the library the products of a pack that this Mac has timed as slower here (``ProofCache.unless_slower``)."""
+
+    if CUT not in launch_cuts.CUTS or proofs is None:
+        return
+    for _name, module in model.named_modules():
+        bits, group, scales = (getattr(module, name, None) for name in ("bits", "group_size", "scales"))
+        key = (bits, group, True, getattr(scales, "dtype", None))
+        if bits not in _BITS or group not in _GROUPS or key[-1] not in _DTYPES or getattr(module, "mode", "affine") != "affine":
+            continue
+        if _PROVEN.get(key) is None and not proofs.unless_slower(
+            CUT, [bits, group, str(key[-1])], lambda _, bits=bits, group=group, dtype=key[-1]: race(
+                partial(product, bits=bits, group=group), bits, group, dtype, CHUNK)
+        ):
+            _PROVEN[key] = f"{bits}-bit g{group} {str(key[-1]).rpartition('.')[2]}: slower than the library on this Mac"
+            launch_cuts.model_verdict(CUT, _PROVEN[key])
 
 
 def proven(bits: int, group: int, fast: bool, dtype: mx.Dtype) -> bool:
