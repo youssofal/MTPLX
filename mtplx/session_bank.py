@@ -143,6 +143,18 @@ _FINGERPRINT_KEY_PROFILE = "epd"
 _FINGERPRINT_KEY_KV_LAYOUT = "kv_layout"
 _FINGERPRINT_KEY_COMPUTE_MODE = "compute_mode"
 
+# How every release keeps a chat unless S-Mode packs its rows. A name says nothing about it: 3.1.0 has no words for mode
+# and layout, and with them 3.2 passed over every chat 3.1.0 had saved. The digest in the name tells the modes apart.
+_PLAIN_COMPUTE_MODE = "lossless"
+_PLAIN_KV_LAYOUT = "token_major"
+_SPELLED_OUT = f";{_FINGERPRINT_KEY_COMPUTE_MODE}={_PLAIN_COMPUTE_MODE};{_FINGERPRINT_KEY_KV_LAYOUT}={_PLAIN_KV_LAYOUT};{_FINGERPRINT_KEY_PROFILE}="
+
+
+def plain_name(fingerprint: str | None) -> str | None:
+    """``fingerprint`` as a release writes it. The test builds between 3.1.0 and 3.2.0 spelled the plain mode and layout out."""
+
+    return fingerprint.replace(_SPELLED_OUT, f";{_FINGERPRINT_KEY_PROFILE}=") if fingerprint else fingerprint
+
 
 @dataclass(frozen=True)
 class BankSnapshotHeader:
@@ -205,11 +217,16 @@ def parse_bank_header_from_fingerprint(
             schema_ver = default_schema_version
     else:
         schema_ver = default_schema_version
+    digest = parts.get(_FINGERPRINT_KEY_PROFILE) or None
+    layout = parts.get(_FINGERPRINT_KEY_KV_LAYOUT) or None
+    mode = parts.get(_FINGERPRINT_KEY_COMPUTE_MODE) or None
+    if raw_ver is not None and digest is not None and layout is None and mode is None:
+        layout, mode = _PLAIN_KV_LAYOUT, _PLAIN_COMPUTE_MODE
     return BankSnapshotHeader(
         bank_schema_version=schema_ver,
-        execution_profile_digest=parts.get(_FINGERPRINT_KEY_PROFILE) or None,
-        kv_layout=parts.get(_FINGERPRINT_KEY_KV_LAYOUT) or None,
-        compute_mode=parts.get(_FINGERPRINT_KEY_COMPUTE_MODE) or None,
+        execution_profile_digest=digest,
+        kv_layout=layout,
+        compute_mode=mode,
     )
 
 
@@ -387,7 +404,8 @@ def build_bank_policy_fingerprint(
     """Compose ``policy_fingerprint`` carrying v3 schema & profile digest keys.
 
     Returns ``base_fingerprint`` unchanged when no v3 identity fields are given
-    so legacy callers keep byte-identical fingerprint strings.
+    so legacy callers keep byte-identical fingerprint strings. Beside a digest
+    the plain mode and layout stay unsaid (``plain_name``).
     """
     if (
         bank_schema_version is None
@@ -424,7 +442,7 @@ def build_bank_policy_fingerprint(
         ordered.append((_FINGERPRINT_KEY_KV_LAYOUT, str(kv_layout).strip().lower()))
     if execution_profile_digest is not None:
         ordered.append((_FINGERPRINT_KEY_PROFILE, str(execution_profile_digest).strip()))
-    return ";".join(f"{k}={v}" if v != "" else k for k, v in ordered)
+    return plain_name(";".join(f"{k}={v}" if v != "" else k for k, v in ordered))
 
 
 _DECODE_ONLY_FINGERPRINT_KEYS = frozenset(
@@ -584,7 +602,7 @@ def _evaluate_fingerprint_match(
     ):
         return False, False
     if policy_fingerprint is not None:
-        entry_fp = getattr(entry, "policy_fingerprint", None)
+        entry_fp = plain_name(getattr(entry, "policy_fingerprint", None))
         if entry_fp != policy_fingerprint:
             if (
                 entry_fp is None

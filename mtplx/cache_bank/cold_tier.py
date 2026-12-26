@@ -6553,11 +6553,14 @@ class SessionBankColdTier:
         with self._manifest_meta_lock:
             if sig != (None,) and self._manifest_meta_sig == sig:
                 return self._manifest_meta_by_model.get(key, ())
+        from mtplx.session_bank import plain_name
+
         raw_rows = self._fetch_manifest_meta_rows()
         base_dir_str = str(self.base_dir)
         by_model: dict[tuple[str, int], list[dict[str, Any]]] = {}
         for r in raw_rows:
             d = dict(r)
+            d["policy_fingerprint"] = plain_name(d["policy_fingerprint"])
             d["_payload_path"] = os.path.join(
                 base_dir_str, str(d["entry_dir"]), "payload.json"
             )
