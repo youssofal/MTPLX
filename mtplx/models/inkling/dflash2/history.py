@@ -29,7 +29,7 @@ _RING_KEY = "block_draft_ring"  # The bank's generation-final ring envelope.
 #: made for, a product whose last bits would differ, a form that is off. Any other reason is a fallback.
 _BY_RULE = frozenset((
     "rows", "short_prompt", "single_matrix", "single_pass", "no_merge", "keep", "dtype", "stream_dtype",
-    "unavailable", "no_tensor_units", "differs", "disabled", "forced_stock",
+    "no_tensor_units", "differs", "disabled", "forced_stock",
 ))
 _LEFT = re.compile(r"\.(?:mlx|stock|library)\.(.+)")
 

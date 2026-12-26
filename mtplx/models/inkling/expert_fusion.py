@@ -1313,6 +1313,11 @@ class FusionState:
                         receipt["first_use"][proof] = receipt["first_use"].get(proof, 0) + 1
         if first:
             _log.info("Inkling experts %s", key)
+        _, left, reason = key.partition(".stock.")
+        if left:  # read by the library: a prompt step this happens in does not count as compiled
+            from .attention import _note_route
+
+            _note_route("experts.stock." + reason)
 
     def health(self):
         with self.lock:

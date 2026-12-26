@@ -788,6 +788,44 @@ def test_a_prompt_step_counts_when_our_kernels_served_it_and_nothing_fell_back()
     assert steps == [*((512, native) for native in pieces.values()), (40, True)]
 
 
+@pytest.mark.parametrize("why", ["thread-group limit", "first use"])
+def test_a_prompt_step_whose_experts_fell_back_does_not_count(monkeypatch, why):
+    """The largest part of a step: a launch above this GPU's thread-group limit (#706), or one its first use refused."""
+    from mtplx.models.inkling import expert_fusion as fusion
+    from mtplx.models.inkling.attention import _note_route
+    from mtplx.models.inkling.dflash2.history import measure_prefill
+
+    block = SimpleNamespace(
+        gate_up=SimpleNamespace(mode="nvfp4"), fusion=fusion.FusionState(fusion.ProofCache(None, None)))
+    if why == "thread-group limit":
+        def refused(*_args, **_how):
+            raise fusion.launch_limits.GroupRefused("a launch of the experts", 1024, 704, "M1")
+
+        monkeypatch.setattr(fusion, "_experts_forward", refused)
+    else:
+        monkeypatch.setattr(fusion, "unserved", lambda *_a, **_k: "grouped_rows")
+        monkeypatch.setattr(fusion, "prompt_unserved", lambda *_a, **_k: None)
+        monkeypatch.setattr(fusion, "_decide", lambda _state, _block, flat, _linear, stock, _variant, **_k: (
+            None, "mismatch: 3 bits", stock(flat), None))
+    with measure_prefill(None, None) as (progress, steps):
+        for experts in (lambda: fusion.experts_forward(block, mx.zeros((1, 512, 8)), None, lambda x: x, prompt=True),
+                        lambda: block.fusion.record(fusion._key("nvfp4", 512, "prompt_fast.fused"))):
+            _note_route("prompt_stage.window.selected")  # the attention is ours in both steps
+            experts()
+            progress({"phase": "chunk", "chunk_size": 512})
+    assert steps == [(512, False), (512, True)]
+
+
+def test_a_mac_without_tensor_units_is_a_rule_and_a_missing_header_is_not(monkeypatch):
+    from mtplx.models.inkling.dflash2.history import _BY_RULE
+    from mtplx.models.inkling.fast import prompt_gemm
+
+    x, matrix = mx.zeros((512, 64), mx.bfloat16), mx.zeros((64, 64), mx.bfloat16)
+    for why, by_rule in ("no_tensor_units", True), ("headers", False):
+        monkeypatch.setattr(prompt_gemm, "available", lambda why=why: (False, why))
+        assert prompt_gemm._unserved(x, [matrix, matrix]) == why and (why in _BY_RULE) is by_rule
+
+
 def test_cold_group_advances_between_long_prompt_reads():
     rt, bank = _tiny(), _bank()
     service = batch.InklingMTPBatchService(SimpleNamespace(runtime=rt), batch_wait_s=0, auto_schedule=False)

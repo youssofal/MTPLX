@@ -202,8 +202,9 @@ def _unserved(x, matrices, invariant=False):
     rows = x.size // x.shape[-1]
     if rows < (1 if invariant else PROMPT_MIN_ROWS):
         return "rows"
-    if not available()[0]:
-        return "unavailable"
+    served, why = available()
+    if not served:
+        return why
     if _broken:
         return "launch_error"
     if not 1 <= len(matrices) <= MAX_MATRICES:
