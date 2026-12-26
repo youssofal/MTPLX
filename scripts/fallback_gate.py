@@ -33,7 +33,7 @@ import time
 import zlib
 from pathlib import Path
 
-STEPS = ("chat", "second-turn", "tool", "tool-loop", "picture", "long-8k", "long-30k", "keep", "kept", "copy", "agents", "stop")
+STEPS = ("chat", "second-turn", "other-script", "tool", "tool-loop", "picture", "long-8k", "long-30k", "keep", "kept", "copy", "agents", "stop")
 
 # What the app's command builder sets for its chat and coding clients.
 APP_ENV = {
@@ -161,6 +161,11 @@ def session(client: Client, args: argparse.Namespace, picked: tuple[str, ...], s
         if "second-turn" in picked:
             talk += [{"role": "assistant", "content": turn["text"]}, user("Now say it to a child in three sentences.")]
             ask("second-turn", "chat", talk, 160)
+    if "other-script" in picked:  # words outside the small draft vocabulary: these answers draft from the whole one
+        talk = [user("请用中文写一篇约两百字的短文，介绍海边灯塔的守塔人和他的一天。")]
+        turn = ask("other-script", "script", talk, 256)
+        talk += [{"role": "assistant", "content": turn["text"]}, user("Теперь перескажи это по-русски тремя предложениями.")]
+        ask("other-script-next", "script", talk, 160)
     if "tool" in picked:
         talk = [user("Use the read_file tool to read notes/today.txt. Then tell me what it says.")]
         turn = ask("tool", "tool", talk, 600, tools=TOOLS)
@@ -214,8 +219,20 @@ def number(value) -> float:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
 
 
-def judge(row: dict) -> dict:
-    """Uncompiled steps of one request-log row, by part, and every decline it counted."""
+#: The check of the packs whose prompts MLX reads: Qwen 3.5 4B and 9B, 3.6 and 3.8 27B, Bonsai. The engine has no prompt step
+#: for them. The table shows every piece and a line of its own the tokens. Every other pack has such a step and fails for one piece
+#: the engine did not read; and a draft or a check outside the engine fails on every pack.
+READ_BY_MLX = "qwen35.dense.verify"
+
+
+def site_of(row: dict) -> str | None:
+    """The engine's site that checked this answer's rounds. An answer of one word has none."""
+    return ((row.get("compiled_verify") or {}).get("native_engine") or {}).get("site")
+
+
+def judge(row: dict, by_mlx: bool = False) -> dict:
+    """Uncompiled steps of one request-log row, by part, and every decline it counted.
+    ``by_mlx``: the pack has no compiled prompt step (``READ_BY_MLX``)."""
     out = {}
     for part, native, total in (("prompt", "prefill_native_steps", "prefill_total_steps"),
                                 ("draft", "draft_native_rounds", "draft_total_rounds"),
@@ -225,8 +242,15 @@ def judge(row: dict) -> dict:
         out[part] = [int(have - number(row.get(native))), int(have)]
     out["reasons"] = {k: int(v) for k, v in (row.get("decline_counters") or {}).items() if number(v)}
     out["unreported"] = [] if row.get("prefill_total_steps") is not None else ["prompt"]  # a stopped answer's row
-    out["ok"] = not out["reasons"] and not any(out[p][0] for p in ("prompt", "draft", "check", "plain"))
+    out["read_by_mlx"] = out["prompt"][0] if by_mlx else 0
+    out["ok"] = not out["reasons"] and not any((out["prompt"][0] - out["read_by_mlx"], *(out[p][0] for p in ("draft", "check", "plain"))))
     return out
+
+
+def prompts_by_mlx(pack: str, table: list[dict]) -> str | None:
+    """The pack's own line about prompts that MLX reads by design; None where the engine has a prompt step."""
+    read = sum(max(0, int(number(r["prompt_tokens"]) - number(r["reused"]))) for r in table if r["read_by_mlx"])
+    return f"{pack}: prompt read by MLX (by design, {read:,} tokens)" if read else None
 
 
 def read_rows(path: Path, since: float, offset: int = 0) -> list[dict]:
@@ -245,13 +269,13 @@ def read_rows(path: Path, since: float, offset: int = 0) -> list[dict]:
 
 
 def report(rows: list[dict], steps: list[dict]) -> tuple[list[dict], int]:
-    table, bad = [], 0
+    table, bad, by_mlx = [], 0, any(site_of(row) == READ_BY_MLX for row in rows)
     for row in rows:
         at = number(row.get("logged_at_s"))
         near = [s for s in steps if s["sent"] <= at <= s["end"] + 5 and not s.get("used")]
         step = min(near, key=lambda s: abs(s["end"] - at)) if near else {}
         step["used"] = True
-        verdict = judge(row)
+        verdict = judge(row, by_mlx)
         bad += not verdict["ok"]
         table.append({"step": step.get("step", "request"), "sent": step.get("sent"), "logged": at, "first_s": step.get("first_s") or row.get("ttft_s"), "gap_ms": step.get("gap_ms"),
                       "lane": row.get("scheduler_lane") or "alone", "drafter": row.get("generation_mode"),
@@ -329,6 +353,8 @@ def main() -> int:
             print("FAIL: no log row for " + ", ".join(missing))
         if bad:
             print(f"FAIL: {bad} of {len(table)} requests left the compiled engine")
+        if line := prompts_by_mlx(Path(args.model or args.log).name, table):
+            print(line)
         if whole and not bad and not missing:
             print(f"PASS: {len(table)} requests, every round compiled")
             return 0
