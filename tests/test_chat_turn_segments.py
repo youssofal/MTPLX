@@ -481,8 +481,10 @@ def test_off_switches_keep_the_single_call(memo, monkeypatch, switch):
 
 # --- parity with the real tokenizer and chat template ---------------------
 
-MODEL_DIR = (
-    Path.home() / ".mtplx/models/Youssofal--Qwen3.6-35B-A3B-MTPLX-Optimized-Balance"
+# Any pack of the model that is installed: they all have the same tokenizer.
+MODEL_DIR = next(
+    (found.parent for found in Path.home().glob(".mtplx/models/*Qwen3.6-35B-A3B-MTPLX-*/tokenizer.json")),
+    Path("not-installed"),
 )
 needs_real_tokenizer = pytest.mark.skipif(
     not (MODEL_DIR / "tokenizer.json").exists(),
