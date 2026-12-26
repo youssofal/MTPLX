@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from fastapi import HTTPException
 from safetensors.numpy import save_file as save_safetensors_np
 
 from mtplx import cli
+from mtplx.engine import sites
 from mtplx.engine.contracts import ComputeMode, EnergySource
 from mtplx.generation import _ensure_post_image_prompt_end_boundary
 from mtplx.server import openai as srv
@@ -84,7 +86,8 @@ def test_normalize_s_mode_argv_preserves_positional_args():
     ]
 
 
-def test_cli_start_dry_run_defaults_lossless_and_emits_c6_receipt(tmp_path, capsys):
+def test_cli_start_dry_run_defaults_lossless_and_emits_c6_receipt(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(sites, "SITES", weakref.WeakSet())  # a step of an earlier test may still be alive in this process
     model_dir = _make_minimal_local_model_dir(tmp_path)
     rc = cli.main(["start", "--dry-run", "--json"])
     assert rc == 0

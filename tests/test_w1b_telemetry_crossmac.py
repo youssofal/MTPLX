@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 import tomllib
+import weakref
 
 import pytest
 
@@ -157,8 +158,9 @@ def test_runtime_receipt_native_round_pct_exact_formula() -> None:
 
 
 def test_cli_inspect_human_formats_none_round_pct_as_na(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(sites, "SITES", weakref.WeakSet())  # a step of an earlier test may still be alive in this process
     model_dir = tmp_path / "plain-llama"
     model_dir.mkdir()
     (model_dir / "config.json").write_text('{"model_type": "llama"}\n', encoding="utf-8")
