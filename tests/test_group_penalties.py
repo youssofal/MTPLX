@@ -233,13 +233,16 @@ def test_every_stream_of_a_group_can_have_penalties(streams) -> None:
 
 
 def test_an_agent_alone_with_a_bias_or_min_p_takes_the_shared_rounds() -> None:
-    """Its own lane writes plainly, every word stepped by Python. The shared rounds draft, for one agent too."""
+    """Where the model's own heads draft, its own lane writes plainly, every word stepped by Python. The shared
+    rounds draft, for one agent too. The block drafter's rounds apply every setting: there it keeps its lane."""
     adapter = SimpleNamespace(max_lanes=4, scheduler=None)
     state = SimpleNamespace(_http_active_generation_requests=1)
     for controls, joins in ({"min_p": 0.05}, True), ({"repetition_penalty": 1.1}, True), ({}, False), (None, False):
         gate = server._Qwen4ConcurrencyGate()
         assert gate.enter_if_concurrent(state, adapter, {"client_controls": controls}) is joins
         assert gate.active_v3 == int(joins) and gate.waiting == 0
+        block_drafter = SimpleNamespace(_http_active_generation_requests=1, block_drafter_active=True)
+        assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(block_drafter, adapter, {"client_controls": controls})
     # What only the lane of one agent can do still goes there, and one lane means one lane.
     for only in ({"background_request": True}, {"thinking_guard": object()}):
         assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(state, adapter, {"client_controls": {"min_p": 0.05}, **only})
