@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import math
 import random
 import re
 
@@ -504,17 +505,23 @@ def test_a_copied_word_stands_as_often_as_the_sampler_would_have_drawn_it():
 
     import mlx.core as mx
 
-    from mtplx.block_draft.chain import batched_stochastic_accept
+    from mtplx.kernels import sampler_law
+    from mtplx.sampling import SamplerConfig
 
-    ids, odds = [7, 3, 9, 4, 1], [0.5, 0.25, 0.125, 0.0625, 0.0625]
-    p_ids, p_odds = mx.array([ids] * 3, mx.int32), mx.array([odds] * 3, mx.float32)
+    vocab, ids, odds = 16, [7, 3, 9, 4, 1], [0.5, 0.25, 0.125, 0.0625, 0.0625]
+    scores = [math.log(dict(zip(ids, odds)).get(word, 0.0) or 1e-300) for word in range(vocab)]
+    coins, draws = 16, 60
+    numbers = [((coin + 0.5) / coins, (draw + 0.5) / draws) for coin in range(coins) for draw in range(draws)]
+    many = lambda one: mx.repeat(one[None], len(numbers), axis=0)
+    law = many(sampler_law.laws([SamplerConfig(temperature=1.0, top_p=1.0, top_k=0)])[0])
     for offered in (7, 3, 1, 8):  # the last one is no word the sampler ever draws
-        draft, seen, coins, draws = _engine.CopyDraft([offered, 9], 5000), collections.Counter(), 16, 60
-        for coin in range(coins):
-            for draw in range(draws):
-                kept, word = batched_stochastic_accept(
-                    mx.array(draft.tokens, mx.int32), *draft.mass(4), p_ids, p_odds,
-                    mx.array([(coin + 0.5) / coins, 0.999]), mx.array([(draw + 0.5) / draws]), use_metal=False,
-                )[0].tolist()
-                seen[offered if kept else word] += 1
-        assert {word: count / (coins * draws) for word, count in seen.items()} == pytest.approx(dict(zip(ids, odds)), abs=0.02)
+        draft = _engine.CopyDraft([offered, 9], vocab)
+        near, mass = draft.mass(4)
+        decision, sound, *_ = sampler_law.accept(
+            mx.repeat(mx.array([scores]), 3 * len(numbers), axis=0), many(draft.ids(2)[0]), many(near), many(mass), law, None,
+            mx.array([[coin, 0.999] for coin, _ in numbers]), mx.array([[draw] for _, draw in numbers]),
+        )
+        assert all(sound.tolist())
+        seen = collections.Counter(offered if kept else word for kept, word in zip(*decision.tolist()))
+        shares = {word: count / len(numbers) for word, count in seen.items()}
+        assert shares == pytest.approx(dict(zip(ids, odds)), abs=0.02)

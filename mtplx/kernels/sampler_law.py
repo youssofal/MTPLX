@@ -360,24 +360,28 @@ _ACCEPT = """
         if (lane == 0u) part[sg] = sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0u) {
-            float total = 0.0f, run = 0.0f;
+            float total = 0.0f, run = 0.0f, before = 0.0f;
             for (uint g = 0u; g < GROUPS; ++g) total += part[g];
             const float goal = u * total;
             uint team = 0u;
+            // The part the goal lies in, or the last one that has any mass when rounding puts the goal behind all.
             for (uint g = 0u; g < GROUPS; ++g) {
                 if (!(part[g] > 0.0f)) continue;
                 team = g;
-                if (run + part[g] > goal) break;
+                before = run;
                 run += part[g];
+                if (run > goal) break;
             }
+            run = before;
             pick[0] = -1;
             for (uint s = team; s < STRETCHES; s += GROUPS) {
                 if (!(heap[s] > 0.0f)) continue;
                 pick[0] = int(s);
-                if (run + heap[s] > goal) break;
+                before = run;
                 run += heap[s];
+                if (run > goal) break;
             }
-            aim[0] = goal - run;
+            aim[0] = goal - before;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (pick[0] < 0 && rest) {
