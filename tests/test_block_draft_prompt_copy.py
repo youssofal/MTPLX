@@ -109,3 +109,18 @@ def test_a_saved_chat_keeps_the_index_and_takes_it_along_when_it_goes():
     del kept
     gc.collect()
     assert _engine.copy_blocks() == before
+
+
+def test_a_chat_with_a_picture_is_saved_while_another_chat_holds_an_index():
+    """The bank calls a picture's rows by numbers of 62 bits. The index refused them, and the chat was not saved at all."""
+
+    from mtplx.token_ids import as_token_tuple
+
+    rt, _ = _qwen4()
+    chat = [100 + i * 7 % 4000 for i in range(2 * 2048 + 50)]
+    lane = copied_text.lane(rt, chat, (4, 8), control=5000)
+    picture = [1 << 62 | row for row in range(300)]
+    for ids in ([*chat, *picture, *chat], as_token_tuple([*chat, *picture, *chat])):
+        assert len(copied_text.index_of(rt, ids)) == 2 * 2048
+    assert copied_text.index_of(rt, [*chat[:40], *picture, *chat]) is None
+    del lane

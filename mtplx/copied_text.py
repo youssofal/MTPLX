@@ -17,8 +17,10 @@ import os
 import threading
 from typing import Any, Mapping, Sequence
 
+import numpy as np
+
 from .engine import runtime as _engine
-from .token_ids import kept_token_array
+from .token_ids import kept_token_array, token_numbers
 
 _LOCK = threading.Lock()
 _COSTS = "_mtplx_copy_costs"
@@ -112,9 +114,11 @@ def index_of(rt: Any, words: Sequence[int]) -> Any:
     native = _engine.native_module() if _engine.enabled() else None
     if native is None or not native.copy_blocks():
         return None
-    numbers = kept_token_array(words)
+    numbers = token_numbers(words)
+    # A saved chat calls the rows of a picture by numbers too wide for a word. What stands before the first one is kept.
+    wide = np.flatnonzero(numbers >> 31)
     spelled = getattr(getattr(rt, "tokenizer", None), "_mtplx_speller", None)
-    return native.copy_chat(words if numbers is None else numbers, spelled)
+    return native.copy_chat(numbers[: wide[0]] if wide.size else numbers, spelled)
 
 
 def remember(rt: Any, used: Any, mode: str = "") -> None:
