@@ -798,7 +798,7 @@
 "Max for %@: %@." = "الحد الأقصى لـ %@: %@.";
 "Max size" = "الحجم الأقصى";
 "Maximum quality. Moderate speeds." = "أقصى جودة. سرعات متوسطة.";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "الحد الأقصى لذاكرة التخزين المؤقت في RAM لمحادثة واحدة. يضبط الوضع التلقائي النسبة عند 2/3 من إجمالي الحد الأقصى.";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "الحد الأقصى لذاكرة التخزين المؤقت في RAM لمحادثة واحدة. يضبطه الوضع التلقائي بين النصف و2/3 من إجمالي الحد الأقصى.";
 "mean P=%@" = "متوسط P=%@";
 "Measuring real speed" = "جارٍ قياس السرعة الفعلية";
 "Memory" = "الذاكرة";

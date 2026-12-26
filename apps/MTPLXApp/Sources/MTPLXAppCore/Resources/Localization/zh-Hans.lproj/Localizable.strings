@@ -798,7 +798,7 @@
 "Max for %@: %@." = "%@ 的最大值：%@。";
 "Max size" = "最大大小";
 "Maximum quality. Moderate speeds." = "最高质量。适中速度。";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "单个对话占用的最大内存缓存。“自动”会将其保持在总上限的 2/3。";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "单个对话占用的最大内存缓存。“自动”会将其保持在总上限的一半到 2/3。";
 "mean P=%@" = "平均 P=%@";
 "Measuring real speed" = "正在测量实际速度";
 "Memory" = "内存";

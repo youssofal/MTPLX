@@ -315,7 +315,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ramBlockPrefix: return tr("Restore a shared prompt prefix and prefill only the changed suffix.")
         case .ramMaxEntries: return tr("Number of warm prefixes allowed to stay in RAM.")
         case .ramTotalCap: return tr("Auto uses the memory the model leaves free and gives it back when chats need it. Old prompts are evicted past the cap.")
-        case .ramPerSessionCap: return tr("Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap.")
+        case .ramPerSessionCap: return tr("Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap.")
         case .ssdPolicy: return nil
         case .ssdFolder: return tr("Defaults to ~/.mtplx/session-bank when blank.")
         case .ssdMaxSize: return tr("Auto scales with your Mac's RAM tier (16 GB to 100 GB). Old entries are evicted to stay under the cap.")

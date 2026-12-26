@@ -792,7 +792,7 @@
 "Max for %@: %@." = "Máximo para %@: %@.";
 "Max size" = "Tamanho máximo";
 "Maximum quality. Moderate speeds." = "Qualidade máxima. Velocidade moderada.";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Cache máximo em RAM mantido por uma conversa. Automático o mantém em 2/3 do limite total.";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "Cache máximo em RAM mantido por uma conversa. Automático o mantém entre metade e 2/3 do limite total.";
 "mean P=%@" = "P médio=%@";
 "Measuring real speed" = "Medindo a velocidade real";
 "Memory" = "Memória";

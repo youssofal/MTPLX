@@ -798,7 +798,7 @@
 "Max for %@: %@." = "%@의 최댓값: %@.";
 "Max size" = "최대 크기";
 "Maximum quality. Moderate speeds." = "최고 품질. 중간 속도.";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "단일 대화가 보유할 수 있는 최대 RAM 캐시입니다. 자동 모드는 전체 상한의 2/3를 유지합니다.";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "단일 대화가 보유할 수 있는 최대 RAM 캐시입니다. 자동 모드는 전체 상한의 절반에서 2/3를 유지합니다.";
 "mean P=%@" = "평균 P=%@";
 "Measuring real speed" = "실제 속도 측정 중";
 "Memory" = "메모리";

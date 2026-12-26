@@ -798,7 +798,7 @@
 "Max for %@: %@." = "%@の最大値: %@。";
 "Max size" = "最大サイズ";
 "Maximum quality. Moderate speeds." = "最高品質。標準的な速度。";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "1つの会話で保持される最大RAMキャッシュ。自動では合計上限の2/3に保たれます。";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "1つの会話で保持される最大RAMキャッシュ。自動では合計上限の半分から2/3に保たれます。";
 "mean P=%@" = "平均P=%@";
 "Measuring real speed" = "実際の速度を測定中";
 "Memory" = "メモリ";

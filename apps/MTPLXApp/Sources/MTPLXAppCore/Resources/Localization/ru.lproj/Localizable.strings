@@ -798,7 +798,7 @@
 "Max for %@: %@." = "Максимум для %@: %@.";
 "Max size" = "Максимальный размер";
 "Maximum quality. Moderate speeds." = "Максимальное качество. Умеренная скорость.";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Максимальный кэш в RAM для одного диалога. «Авто» удерживает его на уровне 2/3 от общего лимита.";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "Максимальный кэш в RAM для одного диалога. «Авто» удерживает его на уровне от половины до 2/3 общего лимита.";
 "mean P=%@" = "среднее P=%@";
 "Measuring real speed" = "Измерение реальной скорости";
 "Memory" = "Память";

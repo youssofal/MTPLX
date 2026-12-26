@@ -798,7 +798,7 @@
 "Max for %@: %@." = "Maks untuk %@: %@.";
 "Max size" = "Ukuran maks";
 "Maximum quality. Moderate speeds." = "Kualitas maksimum. Kecepatan moderat.";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Cache RAM maksimum yang disimpan oleh satu percakapan. Otomatis menjaganya pada 2/3 dari batas total.";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "Cache RAM maksimum yang disimpan oleh satu percakapan. Otomatis menjaganya pada setengah hingga 2/3 dari batas total.";
 "mean P=%@" = "rata-rata P=%@";
 "Measuring real speed" = "Mengukur kecepatan sebenarnya";
 "Memory" = "Memori";

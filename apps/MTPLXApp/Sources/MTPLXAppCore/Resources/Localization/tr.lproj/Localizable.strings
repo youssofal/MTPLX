@@ -798,7 +798,7 @@
 "Max for %@: %@." = "%@ için en yüksek: %@.";
 "Max size" = "En büyük boyut";
 "Maximum quality. Moderate speeds." = "En yüksek kalite. Orta düzey hız.";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "Tek bir konuşmanın tutabileceği en fazla RAM önbelleği. Otomatik mod bunu toplam üst sınırın 2/3'ünde tutar.";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "Tek bir konuşmanın tutabileceği en fazla RAM önbelleği. Otomatik mod bunu toplam üst sınırın yarısı ile 2/3'ü arasında tutar.";
 "mean P=%@" = "ortalama P=%@";
 "Measuring real speed" = "Gerçek hız ölçülüyor";
 "Memory" = "Bellek";

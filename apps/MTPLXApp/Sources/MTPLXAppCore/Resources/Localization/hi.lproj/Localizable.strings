@@ -798,7 +798,7 @@
 "Max for %@: %@." = "%@ के लिए अधिकतम: %@।";
 "Max size" = "अधिकतम आकार";
 "Maximum quality. Moderate speeds." = "अधिकतम गुणवत्ता। मध्यम गति।";
-"Maximum RAM cache held by one conversation. Auto keeps it at 2/3 of the total cap." = "एक बातचीत द्वारा रखी गई अधिकतम RAM कैश। ऑटो इसे कुल सीमा के 2/3 पर रखता है।";
+"Maximum RAM cache held by one conversation. Auto keeps it at half to 2/3 of the total cap." = "एक बातचीत द्वारा रखी गई अधिकतम RAM कैश। ऑटो इसे कुल सीमा के आधे से 2/3 के बीच रखता है।";
 "mean P=%@" = "औसत P=%@";
 "Measuring real speed" = "वास्तविक गति को मापना";
 "Memory" = "मेमोरी";
