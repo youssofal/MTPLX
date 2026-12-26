@@ -4463,6 +4463,32 @@ def _warm_calibration_tokens(
     return toks
 
 
+def _stand_in_tree(width: int, vocab: int, try_idx: int, rng: np.random.Generator) -> DraftTree:
+    """A tree of ``width`` rows as a round drafts it: three first words, then one chain."""
+
+    parents = np.full(width, -1, dtype=np.int32)
+    depths = np.zeros(width, dtype=np.int32)
+    masks = np.zeros(width, dtype=np.uint32)
+    masks[0] = np.uint32(1)
+    children_of: list[list[int]] = [[] for _ in range(width)]
+    for i in range(1, width):
+        p = 0 if i <= 3 else (i - 1)
+        parents[i] = p
+        depths[i] = depths[p] + 1
+        masks[i] = masks[p] | np.uint32(1 << i)
+        children_of[p].append(i)
+    return DraftTree(
+        tokens=_warm_calibration_tokens(width, vocab, depths, try_idx, rng),
+        parents=parents,
+        depths=depths,
+        ancestor_masks=masks,
+        children_of=children_of,
+        node_q_cond=np.full(width, 0.5, dtype=np.float32),
+        node_cal_prob=np.full(width, 0.5, dtype=np.float32),
+        node_is_copy=np.zeros(width, dtype=bool),
+    )
+
+
 def warm(
     rt: Any,
     widths: Sequence[int] = (4, 5, 6, 8, 10, 12, 16),
@@ -4511,28 +4537,7 @@ def warm(
         last_tree: DraftTree | None = None
         while tries < _WARM_TRIES and native < 1:
             tries += 1
-            parents = np.full(width, -1, dtype=np.int32)
-            depths = np.zeros(width, dtype=np.int32)
-            masks = np.zeros(width, dtype=np.uint32)
-            masks[0] = np.uint32(1)
-            children_of: list[list[int]] = [[] for _ in range(width)]
-            for i in range(1, width):
-                p = 0 if i <= 3 else (i - 1)
-                parents[i] = p
-                depths[i] = depths[p] + 1
-                masks[i] = masks[p] | np.uint32(1 << i)
-                children_of[p].append(i)
-            toks = _warm_calibration_tokens(width, vocab, depths, tries, rng)
-            tree = DraftTree(
-                tokens=toks,
-                parents=parents,
-                depths=depths,
-                ancestor_masks=masks,
-                children_of=children_of,
-                node_q_cond=np.full(width, 0.5, dtype=np.float32),
-                node_cal_prob=np.full(width, 0.5, dtype=np.float32),
-                node_is_copy=np.zeros(width, dtype=bool),
-            )
+            tree = _stand_in_tree(width, vocab, tries, rng)
             last_tree = tree
             before = replay.counters["native"]
             logits, captures, _commit = verifier.verify_decode_state(
@@ -4573,6 +4578,62 @@ def warm(
     report["seconds"] = round(time.perf_counter() - started, 3)
     report["site"] = replay.report()
     return report
+
+
+def round_widths(rt: Any) -> tuple[int, ...]:
+    """Rows the adaptive tree fills its checks up to on this Mac."""
+
+    return (4, 8, 12, 16) if rt.dflash2.budget.nax else (4, 8)
+
+
+def prove(rt: Any, rows: int, should_stop: Callable[[], bool]) -> bool | None:
+    """Prove the steps of a chat that has ``rows`` rows of memory, on a stand-in chat, before a chat needs them.
+    0 rows: only what a fresh chat's first words run on.
+
+    ``warm`` proves one length while the model loads. A check has a program for each width and each capacity of the
+    global banks, and inside the first capacity four, by how many keys its reads split: a fresh chat, the one length
+    where only the global read splits, the rest, and on M1 to M4 the upper half. The draft step has one for all.
+    True once all are live, None when ``should_stop`` ended it: what is live stays live, the next call goes on.
+    """
+    first = rows <= BANK_STEP
+    lengths = (int(rows) - BANK_STEP // 2,) if not first else (100, 256, 1100, 3000) if rows else (100,)
+    # One row is the round without a draft; the load proved it for the first capacity.
+    widths = round_widths(rt) if first else (1, *round_widths(rt))
+    verifier, rng, live = FastTreeVerifier(rt), np.random.default_rng(int(rows)), True
+    vocab, taps = int(rt.model.embed_tokens.weight.shape[0]), tuple(rt.dflash2.capture_ids)
+    for length in lengths:
+        if should_stop():
+            return None
+        cache = engine_site._synthetic_cache(rt, length, 20261226)
+        for width in widths:
+            for attempt in range(1, _WARM_TRIES + 1):
+                if should_stop():
+                    return None
+                before = verifier.native_rounds + verifier.w1_native_rounds
+                logits, captures, _commit = verifier.verify_decode_state(
+                    _stand_in_tree(width, vocab, attempt, rng), cache, capture_ids=taps)
+                mx.eval(logits, *captures)
+                if verifier.native_rounds + verifier.w1_native_rounds > before:
+                    break
+            else:
+                live = False
+    return (_prove_draft(rt, captures) if first else True) and live
+
+
+def _prove_draft(rt: Any, captures: Sequence[mx.array]) -> bool:
+    """The draft step over the taps of one check: every chat keeps them in a ring of one size."""
+    from .model import draft_site
+
+    bridge, replay = rt.dflash2, draft_site(rt.dflash2.drafter)
+    ctx = bridge.make_context()
+    bridge.observe_committed(captures, ctx, first_pos=0)
+    for anchor in range(_WARM_TRIES):
+        before = replay.counters["native"]
+        lattice = bridge.drafter.draft_lattice(rt.model.embed_tokens, rt.model.unembed, anchor, ctx)
+        mx.eval(list(lattice.values()))
+        if replay.counters["native"] > before:
+            return True
+    return False
 
 
 def fast_verify_metal_sources_for_syntax_check() -> dict[str, tuple[str, str]]:
@@ -4620,6 +4681,8 @@ __all__ = [
     "long_global_tiled_enabled",
     "long_global_tiled_from",
     "native_replay_enabled",
+    "prove",
+    "round_widths",
     "site",
     "tree_attn_output_fast",
     "tree_conv_hist_indices",

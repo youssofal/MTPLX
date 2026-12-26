@@ -60222,6 +60222,13 @@ def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]]
 
     runtime = getattr(state, "runtime", None)
     try:
+        if getattr(runtime, "backend_id", None) == "inkling2_loop":
+            if getattr(runtime, "dflash2", None) is None or _effective_generation_mode(state, None) == "ar":
+                return None
+            from mtplx.models.inkling.fast.state import BANK_STEP, round_up
+
+            sizes = (4096, 16384, 20480, 24576, 28672, 32768, 8192, 12288)
+            return lambda tokens: round_up(int(tokens) + 1, BANK_STEP), sizes
         if _block_drafter_drafts(state, runtime):
             from mtplx.block_draft.serve_loop import bank_rows
 
@@ -60316,6 +60323,19 @@ def _prewarm_qwen4_draft_for_state(
         )
 
 
+def _proves_itself(state: Any) -> bool:
+    """Inkling runs its steps on a stand-in chat (``fast_verify.prove``). The others answer an invented one."""
+
+    return getattr(state.runtime, "backend_id", None) == "inkling2_loop" and _rehearsal_sizes(state) is not None
+
+
+def _prove_inkling(state: Any, rows: int, should_stop: Callable[[], bool]) -> bool | None:
+    from mtplx.models.inkling.dflash2.fast_verify import prove
+
+    with state.lock, _rehearsal.rehearsing(rows):
+        return prove(state.runtime, rows, should_stop)
+
+
 def _idle_generation(
     state: Any, prompt_ids: list[int], *, max_tokens: int | None, chunk: int, seed: int = 0, vision_splice: Any = None
 ) -> dict[str, Any]:
@@ -60383,7 +60403,7 @@ class _BackgroundWarmup:
             lengths = kept(model_path=str(state.runtime.model_path)) if kept is not None else ()
             sizes = dict.fromkeys((sizes[0], *map(self._rows_of, lengths), *sizes[1:]))
             self.steps += _rehearsal_steps(state, sizes)
-            if self.steps and _server_vision_spec(state) is not None:
+            if self.steps and _server_vision_spec(state) is not None and not _proves_itself(state):
                 # Its rounds run the same programs. What is new to it is the picture tower.
                 self.steps.append({**self.steps[0], "kind": "picture"})
         self.steps += [
@@ -60694,6 +60714,11 @@ class _BackgroundWarmup:
         if not _rehearsal_steps(self.state, [rows]):  # the plan is as old as the start
             step["error"] = self.NO_ROOM
             return False
+        if _proves_itself(self.state):
+            if (proved := _prove_inkling(self.state, rows, stop.is_set)) is None:
+                raise _StreamCancelled()
+            _release_allocator_pool()  # each size has a bank of its own
+            return proved
         # Nano reads this prompt itself, in pieces of up to 256: a short and a long one, and
         # past 2,048 tokens in the other kind of attention. The 35B lays out its own.
         prompt = _rehearsal.invented_tokens(300 if rows <= 2048 else 2048 + 300)
@@ -60914,7 +60939,8 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     prompt_ids: list[int] = []
     try:
         prompt_ids = _encode_prompt(state.runtime.tokenizer, "MTPLX warmup.")
-        rehearse = _rehearsal_sizes(state) is not None
+        inkling = _proves_itself(state)
+        rehearse = not inkling and _rehearsal_sizes(state) is not None
 
         def warm() -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
@@ -60936,6 +60962,11 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                 )
 
         generated = _submit_foreground_model_work(state, warm, batch_key="startup.warmup").result()
+        if inkling:
+            until = time.monotonic() + START_REHEARSAL_S
+            _submit_foreground_model_work(
+                state, lambda: _prove_inkling(state, 0, lambda: time.monotonic() > until), batch_key="startup.warmup"
+            ).result()
     except BaseException as exc:
         status.update(
             {

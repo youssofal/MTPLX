@@ -437,6 +437,68 @@ def test_the_idle_server_goes_on_to_long_chats_where_memory_is_plentiful(monkeyp
     assert [s.get("rows") for s in server._BackgroundWarmup(make_state(scheduler), {}, [1]).steps] == [2048, 4096, None]
 
 
+@pytest.fixture
+def inkling(monkeypatch):
+    """A server with Inkling: the texts it writes for itself, and the sizes its prover is asked for."""
+
+    from mtplx.models.inkling.dflash2 import fast_verify
+
+    seen = SimpleNamespace(written=[], proved=[], waiting=0)
+
+    def prove(runtime, rows, should_stop):
+        assert rehearsal.active().context == rows and state.lock.locked()
+        if seen.waiting and rows:
+            seen.waiting -= 1
+            return None
+        seen.proved.append(rows)
+        return True
+
+    monkeypatch.setattr(fast_verify, "prove", prove, raising=False)
+    monkeypatch.setattr(server, "_run_generation", lambda state, prompt, **kw: seen.written.append(kw["max_tokens"]) or {})
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    monkeypatch.setattr(server, "_server_vision_spec", lambda state: object())
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: False)
+    for name in ("MTPLX_WARMUP_EXTENDED", "MTPLX_WARMUP_BACKGROUND"):
+        monkeypatch.delenv(name, raising=False)
+    state = make_state(FakeScheduler(), generation_mode="mtp")
+    state.lock = threading.Lock()
+    state.runtime = SimpleNamespace(
+        backend_id="inkling2_loop", dflash2=object(), dflash2_status={"enabled": True}, model=None, config={},
+        mtp_enabled=True, model_path="/no/such/pack", tokenizer=state.runtime.tokenizer)
+    seen.state = state
+    return seen
+
+
+def test_inkling_proves_its_steps_without_writing_for_it(inkling):
+    """Its loop takes no walk. A rehearsal of the common kind wrote for 5 s before ready and again for each of
+    12 sizes on the idle server, and proved none of its checks."""
+
+    status = server._run_startup_warmup(inkling.state)
+    assert status["ran"] and inkling.written == [16] and inkling.proved == [0]
+    inkling.state.model_scheduler.drain()
+    steps = status["background"]["steps"]
+    assert {s["kind"] for s in steps} == {"rehearsal"} and all(s["proved"] for s in steps)
+    assert inkling.proved[1:] == [s["rows"] for s in steps] == [4096, 16384, 20480, 24576, 28672, 32768, 8192, 12288]
+    assert inkling.written == [16] and status["background"]["state"] == "done"
+    # A chat that grows on finds the size it is in and the next one ready.
+    inkling.state.background_warmup.follow(40_000)
+    inkling.state.model_scheduler.drain()
+    assert inkling.proved[-2:] == [40960, 45056] and inkling.written == [16]
+
+
+def test_a_request_that_meets_inklings_prover_comes_first(inkling):
+    inkling.waiting = 2
+    status = server._run_startup_warmup(inkling.state)
+    inkling.state.model_scheduler.drain()
+    assert status["background"]["steps"][0]["yields"] == 2 and status["background"]["state"] == "done"
+
+
+def test_inkling_without_its_drafter_has_nothing_to_prove(inkling):
+    inkling.state.runtime.dflash2, inkling.state.runtime.dflash2_status = None, {"enabled": False}
+    status = server._run_startup_warmup(inkling.state)
+    assert inkling.written == [16] and not inkling.proved and not status["background"]["steps"]
+
+
 def test_a_lane_adds_its_own_rehearsal(monkeypatch):
     monkeypatch.setattr(rehearsal, "STEPS", [])
     rehearsal.add("later", 20, lambda state, stop: True)
