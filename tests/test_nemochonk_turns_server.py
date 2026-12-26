@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from mtplx import generation
+from mtplx.batching.layer_slices import current_slices
 from mtplx.model_scheduler import ModelWorkScheduler
 from mtplx.server import openai
 from mtplx.server.inkling_streams import StreamHub
@@ -25,6 +26,7 @@ def nano(monkeypatch):
     state.model_scheduler = ModelWorkScheduler(name="test-turns", idle_grace_s=0.0)
     log = []  # who wrote a round, in order; "read" steps carry their chat too
     state.on_read = lambda chat: None
+    state.round_s = 0.001
 
     def in_turns(runtime, prompt_ids, *, others_wait=lambda: False, **kwargs):
         chat, tokens = int(kwargs["seed"]), []
@@ -39,7 +41,7 @@ def nano(monkeypatch):
             if chat == 13 and len(tokens) >= 4:
                 raise FloatingPointError("non-finite logits row")
             log.append(("write", chat))
-            time.sleep(0.001)
+            time.sleep(state.round_s)
             new = [token_for(chat, len(prompt_ids) + len(tokens) + i) for i in range(2)]
             tokens += new
             kwargs["token_callback"](new)
@@ -94,6 +96,39 @@ def test_a_late_chat_is_read_between_the_writers_rounds(nano):
     assert done["w"]["tokens"] == words(1, 200) and done["late"]["tokens"] == words(2, 8, prompt=40)
     reads = [i for i, entry in enumerate(log) if entry == ("read", 2)]
     assert all(("write", 1) in log[a:b] for a, b in zip(reads, reads[1:])), "the writer stood still during the read"
+
+
+def test_a_prompt_read_beside_a_writer_shows_the_speed_of_the_reading(nano, monkeypatch):
+    """The app shows how fast a prompt was read. What the others wrote in the middle of it is not reading."""
+    state, log = nano
+    state.round_s = 0.06
+    plain, spent = generation.generate_mtpk_in_turns, {"reading": 0.0}
+
+    def with_a_chunk(runtime, prompt_ids, **kwargs):
+        if kwargs["seed"] == 2:
+            slices, began = current_slices(), time.perf_counter()
+            slices.begin(64, (1.0,) * 4)
+            for layer in range(4):
+                started = time.perf_counter()
+                time.sleep(0.01)
+                spent["reading"] += time.perf_counter() - started
+                if slices.ends_at(layer):
+                    for _ in slices.pause():
+                        slices.give_turn()
+            spent["wall"] = time.perf_counter() - began
+            kwargs["prefill_callback"]({"phase": "chunk", "chunk_size": 64, "chunk_elapsed_s": spent["wall"]})
+            kwargs["prefill_callback"]({"phase": "completed"})
+        return (yield from plain(runtime, prompt_ids, **kwargs))
+
+    monkeypatch.setattr(generation, "generate_mtpk_in_turns", with_a_chunk)
+    writer = threading.Thread(target=lambda: request(state, 1, max_tokens=40))
+    writer.start()
+    wait_for(lambda: len(log) > 6)
+    told = request(state, 2, max_tokens=4)["stats"]["prompt_eval_time_s"]
+    writer.join(90)
+    given = spent["wall"] - spent["reading"]
+    assert given > 0.05, "the writer wrote nothing in the middle of the prompt"
+    assert told == pytest.approx(spent["reading"], abs=given / 4)
 
 
 def test_a_chat_that_fails_or_leaves_takes_nobody_with_it(nano):

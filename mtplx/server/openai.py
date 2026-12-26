@@ -58443,9 +58443,10 @@ def _run_generation_steps(
             _chunks_s = _read_beside_group_s = 0.0
 
             def _guarded_prefill_callback(payload: dict[str, Any]) -> None:
-                nonlocal _settled_prefill_trimmed, _chunks_s, _read_beside_group_s
+                nonlocal _settled_prefill_trimmed, _chunks_s, _read_beside_group_s, _gave_turns
                 chunk_elapsed = float(payload.get("chunk_elapsed_s") or 0.0)
                 if _layer_slices is not None and (given_s := _layer_slices.take_given_s()) > 0.0:
+                    _gave_turns = _gave_turns or turns
                     chunk_elapsed = max(0.0, chunk_elapsed - given_s)
                     rate = int(payload.get("chunk_size") or 0) / chunk_elapsed if chunk_elapsed else None
                     payload = {
