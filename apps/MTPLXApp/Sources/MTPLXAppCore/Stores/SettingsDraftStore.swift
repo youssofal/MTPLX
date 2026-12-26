@@ -57,7 +57,9 @@ public final class SettingsDraftStore: ObservableObject {
     /// while it is visible.
     public func adoptIfUnedited(_ configuration: MTPLXAppConfiguration) {
         if draft == configuration {
-            lastSynced = configuration
+            // Every opening of the page comes by here: a value set again would
+            // announce a change and build the whole page a second time.
+            if lastSynced != configuration { lastSynced = configuration }
         } else if draft == lastSynced {
             draft = configuration
             lastSynced = configuration

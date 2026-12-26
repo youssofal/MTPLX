@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import MTPLXAppCore
@@ -46,6 +47,22 @@ final class SettingsDraftStoreTests: XCTestCase {
         XCTAssertEqual(drafts.draft.host, "0.0.0.0")
         XCTAssertTrue(drafts.hasUnsavedChanges, "and it still reads as unsaved")
         XCTAssertEqual(drafts.lastSynced, saved, "while the saved values are remembered for Revert")
+    }
+
+    /// A value set again announces a change all the same: the page was built
+    /// twice at every opening.
+    func testOpeningThePageAgainAnnouncesNoChange() {
+        let drafts = SettingsDraftStore()
+        TabScoped(drafts: drafts).appear(with: persisted())
+        var announced = 0
+        let watching = drafts.objectWillChange.sink { announced += 1 }
+        defer { watching.cancel() }
+
+        TabScoped(drafts: drafts).appear(with: persisted())
+        drafts.syncNonDraftedFields(from: persisted())
+
+        XCTAssertEqual(announced, 0)
+        XCTAssertEqual(drafts.lastSynced, persisted())
     }
 
     func testUneditedDraftFollowsAConfigurationChangedElsewhere() {
