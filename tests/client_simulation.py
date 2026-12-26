@@ -187,7 +187,6 @@ def _stand_in(swap, script):
     import mtplx.block_draft.serve_loop as loop
     import mtplx.kernels.gdn_recurrence_wide as wide
     from mtplx.batching.layer_slices import LayerCosts
-    from mtplx.block_draft.model import BlockProposal
     from mtplx.block_draft.runtime import FastBlockDrafterRuntime
     from mtplx.models import qwen4_exp as q4
     from mtplx.server import openai as oa
@@ -218,7 +217,7 @@ def _stand_in(swap, script):
         script.at = 1
         return script.word(script.own, 0)
 
-    def verdict(drafts, _rows, _step, _sampler, _rng):
+    def verdict(drafts, *_a):
         kept = 0
         while kept < len(drafts) and int(drafts[kept]) == script.word(script.own, script.at + kept):
             kept += 1
@@ -230,20 +229,21 @@ def _stand_in(swap, script):
         rows = int(output_drafts if output_drafts is not None else (block_size_override or self.spec.block_size) - 1)
         if on_submitted is not None:
             on_submitted()
-        words = [[script.word(script.own, script.at + i)] for i in range(rows)]
-        return BlockProposal(np.array(words, np.int64), np.zeros((rows, 1, 1), np.float32), False, VOCAB)
+        block = [int(anchor), *(script.word(script.own, script.at + i) for i in range(rows))]
+        return mx.array([block], dtype=mx.int32), block, None, None
 
     def with_its_words(steps):
         def run(state, prompt_ids, **kwargs):
             script.entry = (kwargs.get("request_observability") or {}).get("request_client_entry_id")
             script.own, script.at = script.of(script.entry), 0
-            return (yield from steps(state, prompt_ids, **kwargs))
+            return (yield from steps(state, prompt_ids, **{**kwargs, "temperature": 0.0}))  # the check gets the drafts by hand
 
         return run
 
-    swap(loop, "_sample_single_row", lambda _: first_word)
-    swap(loop, "_accept_verify_step", lambda _: verdict)
-    swap(FastBlockDrafterRuntime, "propose", lambda _: drafts)
+    for name, ours in {"_sample_single_row": first_word, "_draw_word": first_word, "_accept_verify_step": verdict, "_accept_greedy": verdict}.items():
+        if hasattr(loop, name):  # the second and fourth are their names once the samplers are part of the round
+            swap(loop, name, lambda _, ours=ours: ours)
+    swap(FastBlockDrafterRuntime, "propose_chain", lambda _: drafts)
     swap(oa, "_run_generation_steps", with_its_words)
 
     # Several together: a round reads up to BLOCK words of every answer and keeps each chat's books as the real one does.
