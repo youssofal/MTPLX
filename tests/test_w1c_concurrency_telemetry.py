@@ -530,6 +530,7 @@ def test_batched_decode_fn_isolates_ineligible_slot_without_dropping_cohort() ->
     """When 2 slots are MTP-eligible and 1 is trunk-only, the 2 eligible slots keep batched MTP."""
     drv = object.__new__(openai_mod._Qwen4BatchedExecutionDriver)
     drv._lock = threading.RLock()
+    drv.state = None
     drv._active_cache = [object()]
     drv._active_mtp_cache = [object()]
     drv._active_slot_ids = (1, 2)

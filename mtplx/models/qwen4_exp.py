@@ -9299,9 +9299,8 @@ class PagedBatchedQSACache(BatchedQSACache):
             return 0
         if not (self._native_bucketed and self.batch_size):
             return live
-        live = max(live, min(live + self._awaited, int(self._pool_cap)))
-        usual = _bucket_pool_cap(live)
-        return min(usual, live + 2 * self.batch_size) if tight else usual
+        usual = _bucket_pool_cap(max(live, min(live + self._awaited, int(self._pool_cap))))
+        return min(usual, live + max(self._awaited, 2 * self.batch_size)) if tight else usual
 
     @property
     def compacted_pool_cap(self) -> int:

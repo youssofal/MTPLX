@@ -260,6 +260,25 @@ def test_an_agent_finds_its_pages_ready_when_its_prompt_is_read(driver, writing,
     assert left == [56 + 2 * 2] * 3  # it is gone, and so are its pages
 
 
+def test_agents_that_write_find_their_next_pages_ready(driver, writing, cost) -> None:
+    """The pool was full about once a minute, and every layer moved inside one round: 270 to 390 ms for everybody."""
+
+    def write(tokens):
+        for bank in (driver._active_cache[::2], driver._active_mtp_cache):
+            for pool in bank:
+                pool.ensure_tail_pages_writable(4)
+                pool.offsets = [n + tokens for n in pool.offsets]
+        return writing.round(1, 2)
+
+    rounds = []
+    for _ in range(12):  # from 56 pages to 64
+        cost.waits = 0
+        rounds.append((write(100), cost.waits, driver._active_cache[0].total_live_pages))
+    grew = [r for r in rounds if r[1]]
+    assert [caps for caps, _, _ in grew] == [[128, 64, 64], [128, 128, 64], [128] * 3]  # one layer between two rounds
+    assert max(pages for _, _, pages in grew) < 64  # while there was still room
+
+
 def test_pages_are_not_ready_early_where_their_memory_is_not_free_twice(driver, writing) -> None:
     writing.free.pages = 56  # it needs 57, and has rows of its own until it joins
     driver.arrive(3, 14_000)
@@ -271,10 +290,13 @@ def test_nobody_who_writes_ends_when_there_is_no_memory_for_pages_early(driver, 
     def full(*_a, **_kw):
         raise RuntimeError("no memory")
 
+    tries = []
     driver.arrive(3, 14_000)
     with monkeypatch.context() as patch:
-        patch.setattr(q4.PagedBatchedQSACache, "_grow_pool", full)
-        assert writing.round(1, 2) == [64] * 3
+        patch.setattr(q4.PagedBatchedQSACache, "_grow_pool", lambda *_a, **_kw: (tries.append(1), full()))
+        for _ in range(20):
+            assert writing.round(1, 2) == [64] * 3
+    assert len(tries) == 1  # not again before every round
     assert _same(driver._active_cache[0].extract_slot(0), _bank(7_000, 10))
 
 
@@ -329,6 +351,23 @@ def test_a_prompt_takes_the_pages_of_a_group_that_ends_while_it_is_read(driver, 
     driver._sync_active_cohort((3,))
     assert all(a is b for a, b in zip(_pools(driver), pages, strict=True))
     assert driver._ready_pools == (None, ()) and _same(driver._active_cache[0].extract_slot(0), _bank(9_000, 30))
+
+
+def test_pages_made_for_a_first_agent_go_when_the_mac_asks_and_are_not_made_again(driver, free) -> None:
+    """The store was told that nothing could come back, and dropped a saved chat instead."""
+
+    for sid in (1, 2):
+        driver.arrive(sid, 9_000)
+    made = lambda: len(list(driver._make_first_pools(1, driver._slot_single_caches[1])))
+    assert made() == 2
+    pools = [weakref.ref(pool) for pool in driver._ready_pools[1] if pool is not None]
+    assert driver.spare_page_bytes() == sum(pool().nbytes for pool in pools) > 0
+    driver.give_pages_back()
+    gc.collect()
+    assert driver.spare_page_bytes() == 0 and not any(pool() for pool in pools)
+    assert made() == 0
+    driver.release_slot(1)
+    assert driver._ready_pools == (None, ()) and len(list(driver._make_first_pools(2, driver._slot_single_caches[2]))) == 0
 
 
 def test_the_pages_made_for_a_first_agent_are_not_asked_for_again_when_it_joins(driver, monkeypatch) -> None:
