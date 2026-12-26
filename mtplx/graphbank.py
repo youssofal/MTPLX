@@ -2937,14 +2937,8 @@ def materialize_paged_offsets(entries: Any) -> None:
 
 
 def _ccopy_bank_max_len() -> int:
-    """Ceiling for extended-window (context-copy block) compiled dispatch.
+    """The most rows of a copied round that runs compiled: 128, the widest there is (``copied_rounds.ladder``)."""
 
-    Copy blocks are proposed at their native ladder lengths (block 8-32 ->
-    T=9-33); the bank verifies them one-shot so the trajectory is byte-equal
-    to the eager copy lane (v1's cap-to-bank-window changed the proposal and
-    was falsified as a net win, MEASUREMENTS 2026-08-25 12:05). Default 128:
-    the widest copied round (``copied_rounds.ladder``).
-    """
     raw = os.environ.get("MTPLX_CCOPY_BANK_MAX_LEN", "").strip()
     try:
         return max(1, int(raw)) if raw else 128
@@ -4420,35 +4414,23 @@ class CompiledVerifyBank:
         )
         return fetched
 
-    def reserve_fixed_m4_round(
-        self,
-        cache: Any,
-        *,
-        committed_count: int,
-        copy_window: int = 0,
-    ) -> None:
+    def reserve_fixed_m4_round(self, cache: Any, *, committed_count: int) -> None:
         """Grow an installed fixed-M4 bank for the round about to run, first.
 
         The verify's own reservation (a four-row window at the same committed
         count) is made here, before the round samples, drafts or writes, so
-        every forward sees the capacity it saw before. On the rows-gather
-        lane, where the bank's capacity changes no value, the widest copy
-        window is reserved too. A refusal (``FixedM4GrowthRefused``) then
-        comes between rounds, with the committed state untouched.
+        every forward sees the capacity it saw before. A refusal
+        (``FixedM4GrowthRefused``) then comes between rounds, with the
+        committed state untouched. A copied round reserves its rows itself.
         """
 
         dispatch = self._fixed_m4_dispatch
         if dispatch is None:
             return
-        window = 4
-        if int(copy_window) > window and all(
-            entry.fixed_rows_gather for entry in dispatch["qsa_entries"]
-        ):
-            window = int(copy_window)
         self.reserve_fixed_m4_window(
             cache,
             committed_count=committed_count,
-            window_tokens=window,
+            window_tokens=4,
             for_deferred_m4=bool(dispatch.get("deferred_gdn")),
         )
 
@@ -6190,8 +6172,8 @@ class CompiledVerifyBank:
 
     # -- copy windows on the installed bank (MTPLX_FIXED_M4_COPY_WINDOWS=1) -----
     #
-    # A context-copy block round forwards the primary and a block of prompt
-    # tokens (9, 13, 17 or 25 rows by default) over the conversation. The
+    # A copied round forwards the primary and a passage the answer repeats
+    # (9 or 13 rows, ``copied_rounds.ladder``) over the conversation. The
     # four-row replay was this lane's only compiled forward, so every block
     # round built the eager graph of the whole model and paid the eager bank
     # write's two syncs per QSA layer (the offset read and the rollback copy):

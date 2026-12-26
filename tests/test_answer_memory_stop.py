@@ -81,44 +81,6 @@ def test_growing_at_the_top_of_the_round_changes_no_token(pack, lane, gather):
 
 
 @pytest.mark.parametrize("gather", [False, True], ids=["dense", "gather"])
-def test_a_copy_window_is_reserved_ahead_only_where_capacity_changes_no_value(
-    pack, lane, gather
-):
-    """The copy lane's block rounds (up to 25 rows at the default K) reserve
-    their own window inside the round. On the rows-gather lane the round's
-    reservation covers that window too, so a refusal still comes between
-    rounds; on the dense lane, where the capacity is the attention's key
-    length, the round reserves only what its verify reserved before."""
-
-    from mtplx.qwen4_fixed_verify import install_qwen4_fixed_verify_route
-
-    import mlx.core as mx
-
-    smoke, model = pack
-    lane.setenv("MTPLX_QSA_GATHER", "1")
-    lane.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", "16" if gather else "16384")
-    lane.setenv("MTPLX_QWEN4_FIXED_M4_CAPACITY_BUCKET", "256")
-    lane.setenv("MTPLX_COMPILED_VERIFY_GROWTH_RESERVE", "16")
-    rt = smoke._tiny_runtime(model)
-    install_qwen4_fixed_verify_route(rt)
-    prompt = _prompt(1000)
-    cache = model.make_cache()
-    rt.forward_ar(mx.array([prompt]), cache=cache, return_hidden=True)
-    plan = graphbank.FixedM4CapacityPlan.for_request(MAX_TOKENS, runtime=rt)
-    bank = graphbank.CompiledVerifyBank(
-        rt, max_verify_len=4, request_max_tokens=MAX_TOKENS, capacity_plan=plan
-    )
-    bank.install_fixed_m4(cache, prompt_ids=prompt, hidden_variant=None)
-    qsa = next(e for e in cache if isinstance(e, graphbank.TensorOffsetQSACache))
-    capacity = int(qsa.dense_capacity)
-    # Four rows still fit; a 25-row window does not.
-    committed = capacity - 1000 - 10
-    bank.reserve_fixed_m4_round(cache, committed_count=committed, copy_window=25)
-    grew = int(qsa.dense_capacity) > capacity
-    assert grew is gather
-
-
-@pytest.mark.parametrize("gather", [False, True], ids=["dense", "gather"])
 @pytest.mark.parametrize("grants", [0, 1])
 def test_a_refused_growth_ends_the_answer_between_rounds(pack, lane, gather, grants):
     prompt = _prompt(1000)
