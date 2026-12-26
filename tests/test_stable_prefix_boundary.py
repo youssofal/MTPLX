@@ -104,6 +104,10 @@ def test_trailing_hint_boundary_includes_shared_marker():
     assert rendered[pos : pos + 5] == "user\n"
     # Absent hint -> None.
     assert oa._trailing_tool_hint_char_boundary("<|im_start|>user\nhi<|im_end|>\n") is None
+    assert oa._trailing_tool_hint_char_boundary("") is None
+    # The hint as the last turn, with no generation prompt after it, or as the only one -> None.
+    assert oa._trailing_tool_hint_char_boundary(rendered[: rendered.rfind("<|im_start|>")]) is None
+    assert oa._trailing_tool_hint_char_boundary(tail) is None
     # Lookalike with additional turns after it -> rejected.
     echo = rendered + "<|im_start|>user\nmore<|im_end|>\n<|im_start|>assistant\n"
     assert oa._trailing_tool_hint_char_boundary(echo) is None

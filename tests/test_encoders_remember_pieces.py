@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from mtplx.chat_encode_cache import (
-    GLOBAL_CHAT_SEGMENT_MEMO, PieceMemo, clear_piece_memos, line_runs, remembering,
+    GLOBAL_CHAT_SEGMENT_MEMO, PieceMemo, TurnTextMemo, clear_piece_memos, line_runs, remembering,
 )
 from mtplx.server import openai as oa
 from mtplx.tokenizers import qwen4_encoder as q4
@@ -245,7 +245,8 @@ def test_what_is_handed_out_is_the_callers_own():
 
 @pytest.mark.parametrize("family", ["qwen4", "nano"])
 def test_a_stream_reads_the_same_turn_by_turn(family):
-    """Any ids at all: turns cut inside a character, an empty turn, an open end."""
+    """Any ids at all: turns cut inside a character, an empty turn, an open end,
+    an image's rows, and a client that goes back and continues elsewhere."""
     if family == "qwen4":
         class Wrapped:  # as the served tokenizer holds the Rust one
             _tokenizer = _build_qwen4_rust_tokenizer()
@@ -265,12 +266,41 @@ def test_a_stream_reads_the_same_turn_by_turn(family):
     state = SimpleNamespace(runtime=SimpleNamespace(tokenizer=tokenizer), args=SimpleNamespace(), vision_spec=None)
     memo = oa._turn_text_memo(tokenizer)
     assert memo is not None and memo is oa._turn_text_memo(tokenizer)
-    rng, stream = random.Random(3), []
-    for _step in range(60):
-        stream += [rng.choice(words) for _ in range(rng.randrange(12))] + [close] * rng.randrange(3)
-        assert oa._committed_stream_text(state, tuple(stream)) == tokenizer.decode(list(stream))
-    assert len(memo._turns) > 10 and memo._tokens == sum(map(len, memo._turns))
-    assert memo.clear() > 10 and memo._tokens == 0
+    rng, stream, image_row = random.Random(3), [], (1 << 62) | 77
+    for step in range(60):
+        if step % 9 == 8:
+            del stream[rng.randrange(len(stream)) :]
+        stream += [rng.choice([*words, image_row]) for _ in range(rng.randrange(12))] + [close] * rng.randrange(3)
+        spoken = [token for token in stream if token != image_row]
+        assert oa._committed_stream_text(state, tuple(stream)) == tokenizer.decode(spoken)
+    assert 1 < len(memo._recent) < 60  # the branches, not every step
+    assert memo.clear() > 10 and not memo._recent
+
+
+def test_a_stream_is_decoded_only_where_it_is_new():
+    memo, decoded = TurnTextMemo(1), []
+
+    def decode(ids):
+        decoded.append(list(ids))
+        return "".join(chr(96 + i) for i in ids)
+
+    stream = [5, 1, 6, 6, 1]
+    assert memo.text(stream, decode) == "eaffa"
+    assert decoded == [[5, 1], [6, 6, 1]]
+    assert memo.text(stream + [7, 1, 8], decode) == "eaffagah"
+    assert decoded[2:] == [[7, 1], [8]]
+    # Another branch of it, and the first one again.
+    assert memo.text([5, 1, 9, 1], decode) == "eaia"
+    assert decoded[4:] == [[9, 1]]
+    assert memo.text(stream + [7, 1], decode) == "eaffaga"
+    assert len(decoded) == 5
+    memo.MAX_TOKENS = 4
+    memo.text([5, 1, 9, 1, 4, 1], decode)
+    assert len(memo._recent) == 1
+    memo.MAX_TOKENS, memo.MAX_STREAMS = 1000, 3
+    for start in range(10, 20):
+        memo.text([start, 1], decode)
+    assert [kept[0][0] for kept in memo._recent] == [17, 18, 19]
 
 
 def test_a_decoder_that_looks_across_tokens_reads_the_stream_whole():

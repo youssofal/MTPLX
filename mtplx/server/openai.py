@@ -19903,8 +19903,8 @@ def _splice_committed_token_ids(
             return None
         return text
 
-    out = as_token_list(prompt)
-    del out[common:]
+    # Always the committed stream up to ``c``.
+    out = as_token_list(prompt[:common])
     p = common
     c = common
     spans = 0
@@ -19975,7 +19975,7 @@ def _splice_committed_token_ids(
     receipt["spans"] = spans
     if spans:
         receipt["first_divergence"] = int(common)
-        receipt["cp_after"] = int(common_prefix_len(out, stream))
+        receipt["cp_after"] = c
     if include_stopped_reason:
         receipt["stopped_reason"] = stopped_reason
     if spans > _COMMITTED_SPLICE_WARN_SPANS:
@@ -21047,6 +21047,8 @@ def _splice_prompt_onto_committed(
             visible_gate=visible_gate,
             reconcile_tool_headers=reconcile_tool_headers,
         )
+    elif cp_before >= min(len(prompt_ids), len(committed)):
+        return None  # one of the two holds the other whole
     else:
         spliced_ids, receipt = _splice_committed_token_ids(
             prompt_ids,
@@ -21125,7 +21127,7 @@ def _encode_rendered_chat_text_segmented(
         encode_segment = _chat_segment_encoder(
             tokenizer, template_observability, snapshot
         )
-        token_ids: list[int] = []
+        token_ids = TokenList()
         start = 0
         for boundary in sorted(set(int(boundary) for boundary in boundaries)):
             if boundary <= start or boundary >= len(rendered):
@@ -21308,6 +21310,22 @@ def _chat_turn_boundaries(rendered: str) -> list[int]:
         boundaries.append(at)
         at = rendered.find(_CHAT_TURN_OPEN, at + 1)
     return boundaries
+
+
+def _chat_turns_remembered(
+    tokenizer: Any, messages: Sequence[Any], snapshot: _ChatEncodeSnapshot
+) -> bool:
+    """Whether this chat has answers in it and the segment memo keeps its turns.
+
+    Then the whole request is not looked up as well: that writes and hashes
+    all of its text, twice a turn, and such a chat has grown by the next
+    request. Of 2,197 prompts over 32K tokens two came again word for word.
+    """
+    return (
+        any(getattr(message, "role", None) == "assistant" for message in messages)
+        and _chat_turn_segments_allowed()
+        and _chat_turn_segments_proven(tokenizer, snapshot.fingerprint)[0]
+    )
 
 
 def _chat_turn_segments_allowed() -> bool:
@@ -21711,19 +21729,15 @@ def _trailing_tool_hint_char_boundary(rendered: str) -> int | None:
     both sides: specials never merge with neighbors.
     """
     turn_open = "<|im_start|>"
-    best: int | None = None
+    prompt_at = max(0, rendered.rfind(turn_open))
+    turn_at = rendered.rfind(turn_open, 0, prompt_at)
+    if turn_at <= 0:
+        return None
     for sentinel_text in _transient_trailing_user_sentinel_texts():
         marker = turn_open + "user\n" + sentinel_text[:48]
-        pos = rendered.rfind(marker)
-        if pos <= 0:
-            continue
-        if rendered.count(turn_open, pos + len(marker)) != 1:
-            continue
-        if best is None or pos > best:
-            best = pos
-    if best is None:
-        return None
-    return best + len(turn_open)
+        if rendered.startswith(marker, turn_at) and not rendered.startswith(marker, prompt_at):
+            return turn_at + len(turn_open)
+    return None
 
 
 _CHAT_ENCODE_TOKENIZER_IDS: "weakref.WeakKeyDictionary[Any, str]" = (
@@ -21997,7 +22011,9 @@ def _encode_messages(
             tokenizer_key = _chat_encode_tokenizer_key(
                 tokenizer, encoding_fingerprint=snapshot.fingerprint
             )
-            if tokenizer_key is None:
+            if tokenizer_key is None or _chat_turns_remembered(
+                tokenizer, messages, snapshot
+            ):
                 key = None
             else:
                 stored_reasoning_key: Any = None

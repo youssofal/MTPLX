@@ -25,10 +25,11 @@ import os
 import threading
 import weakref
 from array import array
+from bisect import bisect_right
 from collections import OrderedDict
 from typing import Any, Callable
 
-from mtplx.token_ids import TokenList
+from mtplx.token_ids import TokenList, token_array
 from mtplx.token_prefix import common_prefix_len
 
 
@@ -378,54 +379,67 @@ class TurnTextMemo:
     read before a turn's first token and again twice after its answer: 18 ms
     a time at 120K tokens. Where decoding joins each token's own bytes (byte
     level BPE), the text after a turn's closing token does not depend on what
-    stands before it, so a conversation's text is its turns' texts one after
-    another. The ids themselves are the key, so nothing can be mistaken.
+    stands before it, so ids that begin with the finished turns of a stream
+    read before begin with its text. The ids themselves are compared, so
+    nothing can be mistaken.
     """
 
+    # Of all the streams kept, 8 bytes of ids and about 4 of text a token.
     MAX_TOKENS = 1 << 20
+    MAX_STREAMS = 32
 
     def __init__(self, close_id: int) -> None:
         self._close_id = int(close_id)
         self._lock = threading.Lock()
-        self._turns: OrderedDict[tuple[int, ...], str] = OrderedDict()
-        self._tokens = 0
+        # (ids, text, where each finished turn ends in the ids, and in the text), oldest first.
+        self._recent: list[tuple[array, str, list[int], list[int]]] = []
         _PIECE_MEMOS.add(self)
 
     def text(self, ids: list[int] | tuple[int, ...], decode: Callable[[Any], str]) -> str:
-        parts: list[str] = []
-        start = 0
+        numbers = token_array(ids)
+        with self._lock:
+            recent = list(self._recent)
+        turns, source = 0, None
+        for entry in reversed(recent):
+            shared = bisect_right(entry[2], common_prefix_len(entry[0], numbers))
+            if shared and (source is None or entry[2][shared - 1] > source[2][turns - 1]):
+                turns, source = shared, entry
+        ends, marks, parts = [], [], []
+        if source is not None:
+            ends, marks = source[2][:turns], source[3][:turns]
+            parts.append(source[1][: marks[-1]])
+        start, length = (ends[-1], marks[-1]) if ends else (0, 0)
         while True:
             try:
                 end = ids.index(self._close_id, start) + 1
             except ValueError:
                 break
-            parts.append(self._turn(tuple(ids[start:end]), decode))
-            start = end
+            parts.append(decode(ids[start:end]))
+            start, length = end, length + len(parts[-1])
+            ends.append(end)
+            marks.append(length)
+        if ends and (source is None or len(ends) > turns):
+            self._keep((numbers, "".join(parts), ends, marks), source, turns)
         if start < len(ids):
             parts.append(decode(ids[start:]))
         return "".join(parts)
 
-    def _turn(self, turn: tuple[int, ...], decode: Callable[[Any], str]) -> str:
+    def _keep(self, entry: Any, source: Any, turns: int) -> None:
         with self._lock:
-            text = self._turns.get(turn)
-            if text is not None:
-                self._turns.move_to_end(turn)
-                return text
-        text = decode(turn)
-        with self._lock:
-            if turn not in self._turns:
-                self._tokens += len(turn)
-            self._turns[turn] = text
-            while self._tokens > self.MAX_TOKENS and len(self._turns) > 1:
-                dropped, _ = self._turns.popitem(last=False)
-                self._tokens -= len(dropped)
-        return text
+            if source is not None and turns == len(source[2]):
+                # The same conversation, one turn on.
+                self._recent = [kept for kept in self._recent if kept is not source]
+            self._recent.append(entry)
+            while len(self._recent) > self.MAX_STREAMS or (
+                len(self._recent) > 1
+                and sum(len(kept[0]) for kept in self._recent) > self.MAX_TOKENS
+            ):
+                self._recent.pop(0)
 
     def clear(self) -> int:
         with self._lock:
-            cleared = len(self._turns)
-            self._turns.clear()
-            self._tokens = 0
+            cleared = sum(len(kept[2]) for kept in self._recent)
+            self._recent = []
             return cleared
 
 

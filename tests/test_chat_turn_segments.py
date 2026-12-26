@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 import mtplx.server.openai as oa
-from mtplx.chat_encode_cache import ChatSegmentEncodeMemo
+from mtplx.chat_encode_cache import ChatEncodeCache, ChatSegmentEncodeMemo
 
 
 @dataclass
@@ -109,6 +109,30 @@ def test_turns_are_encoded_separately_and_memoized(memo):
         "misses": 1,
         "reused_tokens": len(RENDER),
     }
+
+
+class TemplateTokenizer(TurnTokenizer):
+    chat_template = "one turn after another"
+
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, **_kwargs):
+        text = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+        text += "<|im_start|>assistant\n" * add_generation_prompt
+        return [ord(char) for char in text] if tokenize else text
+
+
+@pytest.mark.parametrize("turn_open, looked_up", [("<|im_start|>", False), ("<|im_end|>", True)])
+def test_a_chat_whose_turns_are_remembered_is_not_looked_up_as_a_whole(memo, monkeypatch, turn_open, looked_up):
+    """Writing and hashing all of a long chat to look it up cost 9 ms an encode at 250K tokens."""
+    whole = ChatEncodeCache(max_entries=8)
+    monkeypatch.setattr(oa, "GLOBAL_CHAT_ENCODE_CACHE", whole)
+    tok = TemplateTokenizer(FakeAddedToken(turn_open))
+    chat = [oa.ChatMessage(role="user", content="hi")]
+    first = oa._encode_messages(tok, chat, enable_thinking=False)
+    assert whole.stats()["entries"] == 1  # a first question may well come twice
+    chat += [oa.ChatMessage(role="assistant", content="hello"), oa.ChatMessage(role="user", content="more")]
+    second = oa._encode_messages(tok, chat, enable_thinking=False)
+    assert second[: len(first)] == first and second == oa._encode_messages_uncached(tok, chat, enable_thinking=False)
+    assert whole.stats()["entries"] == 1 + looked_up
 
 
 @pytest.mark.parametrize(

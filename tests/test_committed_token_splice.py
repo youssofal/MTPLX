@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from mtplx.server import openai as oa
 from mtplx.server.openai import ChatMessage, _store_generation_final_history_snapshot
 
@@ -40,6 +42,16 @@ def test_a_single_non_canonical_spot_is_spliced_to_the_committed_ids():
     assert receipt["spans"] == 1
     assert receipt["tokens_in"] == 2 and receipt["tokens_out"] == 1
     assert receipt["first_divergence"] == 3 and receipt["cp_after"] == 6
+
+
+def test_a_prompt_that_holds_the_whole_stream_is_not_walked(monkeypatch):
+    """Nor one the stream holds: the walk would convert both and change nothing."""
+    monkeypatch.setattr(oa, "_splice_committed_token_ids", lambda *_a, **_k: pytest.fail("walked"))
+    state = SimpleNamespace(runtime=SimpleNamespace(tokenizer=VocabTokenizer(VOCAB)))
+    for prompt, stream in (([1, 2, 3, 5], [1, 2, 3]), ([1, 2, 3], [1, 2, 3, 5])):
+        outcome: dict = {}
+        assert oa._splice_prompt_onto_committed(state, [], prompt, stream, 3, outcome) is None
+        assert outcome == {}
 
 
 def test_a_real_edit_ends_the_splice_and_keeps_the_prompt():
