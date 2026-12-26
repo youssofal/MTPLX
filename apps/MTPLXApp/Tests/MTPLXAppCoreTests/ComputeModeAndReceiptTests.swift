@@ -192,8 +192,6 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertEqual(active.effectiveEnergySource, "ioreport")
         XCTAssertEqual(active.effectiveEnergyJoules, 4.25)
         XCTAssertEqual(active.formattedEnergyReadout, "4.25 J (IOREPORT)")
-        XCTAssertEqual(active.effectiveEnergyJoulesPerToken(completionTokens: 100) ?? -1, 0.0425, accuracy: 1e-6)
-        XCTAssertEqual(active.formattedEnergyPerTokenReadout(completionTokens: 100), "0.043 J/tok")
 
         // Inactive native engine + unavailable energy telemetry must fail closed cleanly.
         let fallbackJSON = """
@@ -226,9 +224,7 @@ final class ComputeModeAndReceiptTests: XCTestCase {
         XCTAssertNil(fallback.effectiveNativeRoundPct)
         XCTAssertEqual(fallback.effectiveTopDeclineReason, "module_missing")
         XCTAssertNil(fallback.effectiveEnergyJoules)
-        XCTAssertNil(fallback.effectiveEnergyJoulesPerToken(completionTokens: 100))
         XCTAssertEqual(fallback.formattedEnergyReadout, "Unavailable")
-        XCTAssertEqual(fallback.formattedEnergyPerTokenReadout(completionTokens: 100), "Unavailable")
     }
 
     /// A drafting daemon unless told otherwise, as the default launch is.

@@ -2118,3 +2118,5 @@
 "Set up fan control" = "إعداد التحكم في المروحة";
 "Saving your chats" = "جارٍ حفظ محادثاتك";
 "Saving your chats…" = "جارٍ حفظ محادثاتك…";
+"SoC energy since the start" = "طاقة الشريحة (SoC) منذ البدء";
+"What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "ما استهلكته الشريحة كلها أثناء عملها على إجاباتك، بما في ذلك قراءة المطالبات، لكل رمز كتبته منذ البدء.";

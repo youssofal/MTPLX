@@ -991,6 +991,69 @@ def test_a_finished_turn_says_what_was_written_beside_it():
     assert "together_tok_s" not in state.last_metrics[-1]
 
 
+def test_the_energy_of_a_token_counts_every_joule_once(monkeypatch):
+    """26 Dec: the System page said 4.346 joules a token after five agents; the chip's counter said 0.25."""
+    state = _fake_state()
+    chip = {"energy_source": "ioreport", "energy_basis": "clpc_package", "energy_joules": 1000.0, "gpu_energy_joules": 0.0, "cpu_energy_joules": 0.0}
+    monkeypatch.setattr(openai, "_request_energy_sample", lambda: dict(chip))
+    clock, started, agents, spoken = [5000.0], {}, {}, {}
+
+    def begin(*names):
+        for name in names:
+            agents.update(_agents_at_work(state, [name]))
+            started[name], spoken[name] = openai._capture_request_telemetry_baseline(state, name), 0
+
+    def work(seconds, *names, watts=60.0):
+        """``names`` write 30 tokens a second each while the chip draws ``watts``."""
+        for _ in range(10 * seconds):
+            clock[0] += 0.1
+            for key, share in (("energy_joules", 1.0), ("gpu_energy_joules", 0.6), ("cpu_energy_joules", 0.3)):
+                chip[key] += share * watts / 10
+            for name in names:
+                spoken[name] += 3
+                agents[name].on_tokens(3, clock[0], session_id=name)
+
+    def finish(name, late=0):
+        """The answer is done with ``late`` tokens still on their way to the dashboard."""
+        row = {"request_id": name, "completion_tokens": spoken[name] + late, "decode_tok_s": 30.0, "runtime_receipt": {},
+               **openai._request_energy_delta(started[name])}
+        openai._stamp_request_energy(row)
+        openai._dashboard_record_completion(state, envelope=row, stats={})
+        openai._record_request_metrics(state, row)
+        return state.last_metrics[-1]
+
+    average = state.dashboard.in_flight.joules_per_token
+    assert average() is None
+    begin("j-alone")
+    work(1)  # its prompt
+    work(4, "j-alone")
+    row = finish("j-alone", late=5)
+    assert row["joules_per_token"] == pytest.approx(300 / 125) == average()
+    work(600, watts=9.0)  # ten minutes in which nobody asks
+
+    # Three at once. A row alone cannot say what a token cost: its joules wrote everybody's.
+    begin("j-one", "j-two", "j-three")
+    work(6, "j-one", "j-two", "j-three")
+    row = finish("j-one")
+    assert row["joules_per_token"] == row["runtime_receipt"]["joules_per_token"] == pytest.approx(360 / 540)
+    assert row["gpu_joules_per_token"] == pytest.approx(0.6 * 360 / 540)
+    # Right with the first of them, though two still write.
+    assert average() == pytest.approx((300 + 360) / (125 + 540))
+
+    # One reads a long prompt while two small answers come after each other: nobody writes beside another.
+    openai._dashboard_record_completion(state, envelope={"request_id": "j-two", "completion_tokens": 180}, stats={})
+    state.dashboard.in_flight.deregister("j-three")  # stopped
+    begin("j-reader")
+    for name in ("j-small", "j-next"):
+        begin(name)
+        work(5, name)
+        finish(name)
+    work(3, "j-reader")
+    finish("j-reader")
+    assert average() == pytest.approx((300 + 360 + 600 + 180) / (125 + 540 + 300 + 90))
+    assert openai._mtplx_dashboard_snapshot(state)["lifetime"]["joules_per_token"] == average()
+
+
 def test_dashboard_live_history_is_bounded_and_downsampled():
     rolling = RollingMetrics()
     original_interval = rolling.LIVE_SAMPLE_MIN_INTERVAL_S

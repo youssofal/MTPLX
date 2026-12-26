@@ -154,12 +154,14 @@ struct RuntimeReceiptReadout: Equatable {
     let settings: [Setting]
     /// "12.40 J (IOREPORT)", only when energy is measured.
     let energy: String?
+    /// "0.474 J/tok": the energy of the answers over the tokens they wrote.
+    /// Not a share of `energy`, which also counts the time without an answer.
     let energyPerToken: String?
 
     init(
         health: HealthPayload,
         activeComputeMode: MTPLXComputeMode,
-        completionTokens: Int? = nil
+        joulesPerToken: Double? = nil
     ) {
         nativeEngineActive = health.effectiveNativeEngineActive
         engineFallback = NativeEngineFallbackNotice.from(health)
@@ -196,15 +198,10 @@ struct RuntimeReceiptReadout: Equatable {
         }
         settings = rows
 
-        if let joules = health.effectiveEnergyJoules {
-            energy = String(format: "%.2f J (%@)", joules, health.effectiveEnergySource.uppercased())
-            energyPerToken = health
-                .effectiveEnergyJoulesPerToken(completionTokens: completionTokens)
-                .map { String(format: "%.3f J/tok", $0) }
-        } else {
-            energy = nil
-            energyPerToken = nil
+        energy = health.effectiveEnergyJoules.map {
+            String(format: "%.2f J (%@)", $0, health.effectiveEnergySource.uppercased())
         }
+        energyPerToken = joulesPerToken.map { String(format: "%.3f J/tok", $0) }
     }
 
     private static func stage(_ id: String, _ label: String, _ pct: Double?) -> Stage {
@@ -227,11 +224,11 @@ struct RuntimeReceiptReadout: Equatable {
 struct RuntimeReceiptHUD: View {
     let readout: RuntimeReceiptReadout
 
-    init(health: HealthPayload, activeComputeMode: MTPLXComputeMode, completionTokens: Int? = nil) {
+    init(health: HealthPayload, activeComputeMode: MTPLXComputeMode, joulesPerToken: Double? = nil) {
         readout = RuntimeReceiptReadout(
             health: health,
             activeComputeMode: activeComputeMode,
-            completionTokens: completionTokens
+            joulesPerToken: joulesPerToken
         )
     }
 
@@ -267,10 +264,11 @@ struct RuntimeReceiptHUD: View {
                         fact(label: setting.label, value: setting.value)
                     }
                     if let energy = readout.energy {
-                        fact(label: tr("SoC Energy"), value: energy)
+                        fact(label: tr("SoC energy since the start"), value: energy)
                     }
                     if let perToken = readout.energyPerToken {
                         fact(label: tr("Energy per token"), value: perToken)
+                            .help(tr("What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start."))
                     }
                 }
             }

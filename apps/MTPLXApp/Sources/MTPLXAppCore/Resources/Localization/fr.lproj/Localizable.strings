@@ -2118,3 +2118,5 @@
 "Set up fan control" = "Configurer le contrôle des ventilateurs";
 "Saving your chats" = "Enregistrement de vos discussions";
 "Saving your chats…" = "Enregistrement de vos discussions…";
+"SoC energy since the start" = "Énergie du SoC depuis le démarrage";
+"What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "Ce que toute la puce a consommé pendant qu'elle travaillait à vos réponses, lecture des invites comprise, pour chaque token écrit depuis le démarrage.";

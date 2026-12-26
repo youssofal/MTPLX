@@ -2118,3 +2118,5 @@
 "Set up fan control" = "Siapkan kontrol kipas";
 "Saving your chats" = "Menyimpan obrolan Anda";
 "Saving your chats…" = "Menyimpan obrolan Anda…";
+"SoC energy since the start" = "Energi SoC sejak mulai";
+"What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "Yang dipakai seluruh chip saat mengerjakan jawaban Anda, termasuk membaca prompt, untuk setiap token yang ditulis sejak mulai.";

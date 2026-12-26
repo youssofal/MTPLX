@@ -23112,6 +23112,11 @@ def _capture_request_telemetry_baseline(
     rid = str(request_id or "").strip()
     if not rid:
         return start
+    if start:
+        try:
+            state.dashboard.in_flight.began(rid, start["energy_joules"])
+        except Exception:
+            pass
     stage_start: dict[str, Any] | None = None
     try:
         native_health = _native_engine_health(state)
@@ -23327,14 +23332,17 @@ def _stamp_splice_telemetry(record: dict[str, Any]) -> None:
 
 def _add_turn_together(state: "ServerState", record: dict[str, Any]) -> None:
     """What all requests wrote while this one did, when it did not write alone: the speed of the Mac,
-    where ``decode_tok_s`` is the speed of one answer."""
+    where ``decode_tok_s`` is the speed of one answer, and the energy of one token of all of them."""
 
     try:
-        rate = state.dashboard.in_flight.turn_together_tok_s(str(record["request_id"]))
+        in_flight, request_id = state.dashboard.in_flight, str(record["request_id"])
+        rate, tokens = in_flight.turn_together_tok_s(request_id), in_flight.turn_together_tokens(request_id)
     except Exception:
         return
     if rate is not None:
         record["together_tok_s"] = rate
+    if tokens:
+        _stamp_request_energy(record, tokens)
 
 
 def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> bool:
@@ -25551,7 +25559,9 @@ def _dashboard_record_completion(
         request_id = envelope.get("request_id") or stats.get("request_id")
         if isinstance(request_id, str) and request_id:
             _add_turn_together(state, envelope)
-            dashboard.in_flight.deregister(request_id)
+            dashboard.in_flight.deregister(
+                request_id, int(envelope.get("completion_tokens") or 0), envelope.get("energy_joules")
+            )
             dashboard.progress_events.forget(request_id)
         prompt_tokens = int(envelope.get("prompt_tokens") or 0)
         completion_tokens = int(envelope.get("completion_tokens") or 0)
@@ -27795,7 +27805,10 @@ def _mtplx_dashboard_snapshot(
         "recent": state.last_metrics[-32:] if rows else [],
         "prefill_rates": dashboard.prefill_history.rates(),
         "rolling": dashboard.rolling.snapshot(),
-        "lifetime": dashboard.lifetime.snapshot(),
+        "lifetime": {
+            **dashboard.lifetime.snapshot(),
+            "joules_per_token": dashboard.in_flight.joules_per_token(),
+        },
         "sessions": sessions_dict,
         "session_bank": bank_dict,
         "mem": {**_mlx_memory_stats_live(), **_memory_attribution(state)},
@@ -35363,9 +35376,11 @@ def _request_energy_delta(start: dict[str, Any] | None) -> dict[str, Any]:
     return {"energy_source": start["energy_source"], "energy_basis": basis, **measured}
 
 
-def _stamp_request_energy(row: dict[str, Any]) -> None:
-    """Use the actual completion count, including a partial stream on cancel."""
-    tokens = row.get("completion_tokens")
+def _stamp_request_energy(row: dict[str, Any], tokens: int | None = None) -> None:
+    """Use the actual completion count, including a partial stream on cancel, or ``tokens``: what
+    everybody wrote in this interval, because its energy is everybody's."""
+    if tokens is None:
+        tokens = row.get("completion_tokens")
     has_tokens = type(tokens) is int and tokens > 0
     fields = {}
     for prefix in ("", "gpu_", "cpu_"):

@@ -2118,3 +2118,5 @@
 "Set up fan control" = "팬 제어 설정";
 "Saving your chats" = "채팅 저장 중";
 "Saving your chats…" = "채팅 저장 중…";
+"SoC energy since the start" = "시작 이후 SoC 에너지";
+"What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "프롬프트 읽기를 포함해 답변을 처리하는 동안 칩 전체가 사용한 에너지를 시작 이후 작성한 토큰 하나당으로 나타냅니다.";

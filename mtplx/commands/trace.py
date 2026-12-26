@@ -1841,9 +1841,11 @@ def _history_row(receipt: dict) -> dict:
         row["energy_basis"] = "gpu_only" if energy == row["gpu_energy_joules"] else "legacy_unverified"
     if not measured or energy is None or energy <= 0 or row["energy_basis"] == "gpu_only":
         row["energy_joules"] = None
-    row["joules_per_token"] = (
-        energy / tokens if row["energy_joules"] is not None and tokens is not None and tokens > 0 else None
-    )
+    row["joules_per_token"] = None
+    if row["energy_joules"] is not None and tokens is not None and tokens > 0:
+        # The server counts what other requests wrote on the same energy.
+        stamped = receipt.get("joules_per_token")
+        row["joules_per_token"] = stamped if _is_finite_number(stamped) else energy / tokens
     for source, dest, denominator in (
         ("native_program_launches", "native_launches_per_token", tokens),
         ("native_command_buffers", "native_command_buffers_per_token", tokens),

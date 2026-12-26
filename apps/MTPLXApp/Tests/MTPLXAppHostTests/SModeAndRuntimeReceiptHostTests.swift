@@ -306,7 +306,7 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
           },
           "energy_source": "ioreport", "energy_joules": 12.4
         """)
-        let readout = RuntimeReceiptReadout(health: busy, activeComputeMode: .smodeStandard, completionTokens: 400)
+        let readout = RuntimeReceiptReadout(health: busy, activeComputeMode: .smodeStandard, joulesPerToken: 0.2847)
         XCTAssertTrue(readout.nativeEngineActive)
         XCTAssertEqual(readout.stages.map(\.value), ["90.0%", "100.0%", "90.0%", "99.5%"])
         // Native rounds is the weaker of draft and verify, and it is drawn as short.
@@ -323,7 +323,11 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
         )
         XCTAssertEqual(readout.settings.map(\.value), ["S-Mode", "mtp", "hc-q8", "off", "RAM"])
         XCTAssertEqual(readout.energy, "12.40 J (IOREPORT)")
-        XCTAssertEqual(readout.energyPerToken, "0.031 J/tok")
+        // The engine's own figure. 12.4 J is everything since the start, the
+        // time without an answer included: over one answer's tokens it was
+        // shown as 4.346 J/tok where 0.285 was right.
+        XCTAssertEqual(readout.energyPerToken, "0.285 J/tok")
+        XCTAssertNil(RuntimeReceiptReadout(health: busy, activeComputeMode: .lossless).energyPerToken)
     }
 
     func testRuntimeReceiptRendersForBothEngineStates() async throws {
@@ -347,7 +351,7 @@ final class SModeAndRuntimeReceiptHostTests: XCTestCase {
             for appearance in [NSAppearance.Name.darkAqua, NSAppearance.Name.aqua] {
                 for width in [CGFloat(920), 420] {
                     XCTAssertNotNil(Self.renderHostedView(
-                        RuntimeReceiptHUD(health: active, activeComputeMode: .smodeStandard, completionTokens: 250),
+                        RuntimeReceiptHUD(health: active, activeComputeMode: .smodeStandard, joulesPerToken: 0.285),
                         size: CGSize(width: width, height: 260),
                         appearanceName: appearance
                     ))

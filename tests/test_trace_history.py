@@ -51,10 +51,11 @@ def test_history_pre_index_projects_metrics_and_preserves_missing_energy(logs, c
     requests.write_text("\n".join(json.dumps(dict(base, **extra)) for extra in (
         dict(request_id="empty", completion_tokens=0),
         dict(request_id="missing", energy_source="unavailable"),
+        dict(request_id="one_of_five", joules_per_token=.05),  # 40 tokens were written on its 2 joules
     )) + "\n{")
     rows = _json(capsys, "history")["requests"]
     assert [(r["request_id"], r["joules_per_token"]) for r in rows] == [
-        ("missing", None), ("empty", None), ("ok", .25),
+        ("one_of_five", .05), ("missing", None), ("empty", None), ("ok", .25),
     ]
     assert "private" not in json.dumps(rows)
 

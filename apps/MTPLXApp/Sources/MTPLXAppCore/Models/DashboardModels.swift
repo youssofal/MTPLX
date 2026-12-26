@@ -870,6 +870,10 @@ public struct LifetimeSnapshot: Codable, Equatable, Sendable {
     public var prefillReadSecondsTotal: Double?
     public var prefillReadPeakTokS: Double?
     public var prefillThrottledReadsTotal: Int?
+    /// Whole-chip energy of the answers since the server started, for each
+    /// token they wrote. Nil before the first one, where energy is not
+    /// measured, and from older servers.
+    public var joulesPerToken: Double?
 
     enum CodingKeys: String, CodingKey {
         case startedAtS = "started_at_s"
@@ -885,6 +889,7 @@ public struct LifetimeSnapshot: Codable, Equatable, Sendable {
         case prefillReadSecondsTotal = "prefill_read_seconds_total"
         case prefillReadPeakTokS = "prefill_read_peak_tok_s"
         case prefillThrottledReadsTotal = "prefill_throttled_reads_total"
+        case joulesPerToken = "joules_per_token"
     }
 }
 
@@ -1519,7 +1524,6 @@ public struct HealthPayload: Codable, Equatable, Sendable {
     public var pipelinesCreatedWhileServing: Int?
     public var energySource: String?
     public var energyJoules: Double?
-    public var energyJoulesPerToken: Double?
     /// Stage coverage (`/health` `prefill_native_pct`, `draft_native_pct`,
     /// `verify_native_pct` and their counts), each read leniently. The same
     /// keys inside `runtime_receipt` win when both are sent.
@@ -1629,7 +1633,6 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         public var pipelinesCreatedWhileServing: Int?
         public var energySource: String?
         public var energyJoules: Double?
-        public var energyJoulesPerToken: Double?
         public var prefillNativeSteps: LenientHealthValue<Int>?
         public var prefillTotalSteps: LenientHealthValue<Int>?
         public var prefillNativePct: LenientHealthValue<Double>?
@@ -1667,8 +1670,7 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             rerecordCount: Int? = nil,
             pipelinesCreatedWhileServing: Int? = nil,
             energySource: String? = nil,
-            energyJoules: Double? = nil,
-            energyJoulesPerToken: Double? = nil
+            energyJoules: Double? = nil
         ) {
             self.abiVersion = abiVersion
             self.engineActive = engineActive
@@ -1695,7 +1697,6 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             self.pipelinesCreatedWhileServing = pipelinesCreatedWhileServing
             self.energySource = energySource
             self.energyJoules = energyJoules
-            self.energyJoulesPerToken = energyJoulesPerToken
         }
 
         enum CodingKeys: String, CodingKey {
@@ -1724,7 +1725,6 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             case pipelinesCreatedWhileServing = "pipelines_created_while_serving"
             case energySource = "energy_source"
             case energyJoules = "energy_joules"
-            case energyJoulesPerToken = "energy_joules_per_token"
             case prefillNativeSteps = "prefill_native_steps"
             case prefillTotalSteps = "prefill_total_steps"
             case prefillNativePct = "prefill_native_pct"
@@ -1877,29 +1877,14 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         return raw.isEmpty ? "unavailable" : raw
     }
 
-    /// Resolved whole-chip SoC energy (CPU + GPU + DRAM + ANE) in joules,
-    /// or `nil` when unavailable.
+    /// Resolved whole-chip SoC energy (CPU + GPU + DRAM + ANE) in joules since
+    /// the engine started, idle time included, or `nil` when unavailable.
     public var effectiveEnergyJoules: Double? {
         guard effectiveEnergySource != "unavailable" else { return nil }
         guard let joules = runtimeReceipt?.energyJoules ?? energyJoules, joules.isFinite else {
             return nil
         }
         return joules
-    }
-
-    /// Resolved whole-chip SoC energy per generated token (J/tok), from
-    /// explicit telemetry or `energyJoules / completionTokens` when both are available.
-    public func effectiveEnergyJoulesPerToken(completionTokens: Int? = nil) -> Double? {
-        guard effectiveEnergySource != "unavailable" else { return nil }
-        if let direct = runtimeReceipt?.energyJoulesPerToken ?? energyJoulesPerToken,
-           direct.isFinite, direct >= 0 {
-            return direct
-        }
-        guard let joules = effectiveEnergyJoules, let tokens = completionTokens, tokens > 0 else {
-            return nil
-        }
-        let ratio = joules / Double(tokens)
-        return ratio.isFinite ? ratio : nil
     }
 
     /// Formatted energy readout with explicit `"Unavailable"` fallback when telemetry is absent.
@@ -1911,14 +1896,6 @@ public struct HealthPayload: Codable, Equatable, Sendable {
             return String(format: "%.2f J (%@)", joules, effectiveEnergySource.uppercased())
         }
         return "Unavailable"
-    }
-
-    /// Formatted energy-per-token readout (`"0.123 J/tok"` or `"Unavailable"`).
-    public func formattedEnergyPerTokenReadout(completionTokens: Int? = nil) -> String {
-        guard let jpt = effectiveEnergyJoulesPerToken(completionTokens: completionTokens) else {
-            return "Unavailable"
-        }
-        return String(format: "%.3f J/tok", jpt)
     }
 
     /// What Claude Code and the Claude app are told about tool search
@@ -1992,7 +1969,6 @@ public struct HealthPayload: Codable, Equatable, Sendable {
         case pipelinesCreatedWhileServing = "pipelines_created_while_serving"
         case energySource = "energy_source"
         case energyJoules = "energy_joules"
-        case energyJoulesPerToken = "energy_joules_per_token"
         case prefillNativeSteps = "prefill_native_steps"
         case prefillTotalSteps = "prefill_total_steps"
         case prefillNativePct = "prefill_native_pct"

@@ -2,6 +2,9 @@
 
 import json
 import time
+from concurrent.futures import Future
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,6 +45,48 @@ def test_request_interval_reaches_receipt_and_one_log_row(monkeypatch, tmp_path,
         assert fields["cpu_energy_joules"] == 3 and fields["cpu_joules_per_token"] == 1.5
     if stream:
         assert row["first_visible_kind"] == "text"
+    # What the System page shows: the same two readings, the same two tokens.
+    assert client.get("/v1/mtplx/snapshot").json()["lifetime"]["joules_per_token"] == 5
+
+
+def test_the_page_counts_the_time_agents_share_once(monkeypatch):
+    """On the shared route, one agent's answer begins and ends while another is at work."""
+    chip = {"energy_source": "ioreport", "energy_basis": "clpc_package",
+            "energy_joules": 500.0, "gpu_energy_joules": 300.0, "cpu_energy_joules": 90.0}
+    monkeypatch.setattr(srv, "_request_energy_sample", lambda: dict(chip))
+    state = _fake_state()
+    state.context_window = 8192
+
+    def use(joules):
+        for key in ("energy_joules", "gpu_energy_joules", "cpu_energy_joules"):
+            chip[key] += joules
+
+    def submit(spec):
+        now = time.perf_counter()
+        use(60)
+        if spec.request_id == "outer-agent":
+            ask("inner-agent")
+        use(20)
+        done = Future()
+        done.set_result(SimpleNamespace(
+            slot_id=1, prompt_len=50, prompt_tokens_done=50, prefix_restored_tokens=0, prefill_chunks_run=1, cancel_event=Event(),
+            admitted_s=now, submitted_s=now, first_token_s=now + 0.1, finished_s=now + 1.1, emitted_tokens=list(range(20)),
+            metadata={"token_times": [now + 0.1, now + 1.1]},
+        ))
+        return done
+
+    def ask(name):
+        state.dashboard.in_flight.register(srv.InFlightHandle(request_id=name, cancel_event=Event(), started_s=time.time()))
+        srv._run_v3_scheduler_generation_dispatched(
+            state, list(range(50)), response_id=name, kwargs={"generation_mode": "mtp"}
+        )
+
+    state.v3_scheduler = SimpleNamespace(
+        model_scheduler=SimpleNamespace(submit_foreground=lambda: None), submit_request=submit
+    )
+    ask("outer-agent")
+    assert [row["energy_joules"] for row in state.last_metrics[-2:]] == [80, 160]
+    assert state.dashboard.in_flight.joules_per_token() == 160 / 40
 
 
 @pytest.mark.parametrize("tokens, expected", [(4, 2.0), (0, None)])

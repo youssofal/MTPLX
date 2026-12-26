@@ -144,6 +144,9 @@ class InFlightHandle:
     wrote_first: tuple[float, int] | None = None
     wrote_last: tuple[float, int] | None = None
     wrote_beside_others: bool = False
+    tokens: int = 0
+    # (the chip's energy counter, tokens written by everybody so far) when work on this request began.
+    began: tuple[float, int] | None = None
 
     def writing(self, now_s: float) -> bool:
         """Writes now: for a second at least, which a chat's title never does, and without the two
@@ -173,7 +176,7 @@ class InFlightHandle:
 
 class InFlightRegistry:
     """Tracks active generation requests for cancellation + a live panel,
-    and how fast they write together.
+    how fast they write together, and what a token of theirs costs in energy.
 
     The registry is thread-safe and exposes a stale-handle reaper so
     bugs that leak handles cannot starve the dashboard's request panel.
@@ -187,6 +190,10 @@ class InFlightRegistry:
     def __init__(self) -> None:
         self._handles: dict[str, InFlightHandle] = {}
         self._lock = threading.Lock()
+        self._total = 0
+        # Joules and tokens: up to the last reading of the chip's counter (_mark), of the work since
+        # an answer was last done (_open), and of all the work before (_used).
+        self._mark = self._open = self._used = (0.0, 0)
         # (when, tokens written by everybody so far), as far back as the live total looks.
         self._written: deque[tuple[float, int]] = deque()
 
@@ -194,9 +201,18 @@ class InFlightRegistry:
         with self._lock:
             self._handles[handle.request_id] = handle
 
-    def deregister(self, request_id: str) -> None:
+    def deregister(self, request_id: str, tokens: int = 0, joules: float | None = None) -> None:
+        """``request_id`` leaves. When it is done, it wrote ``tokens`` in all, ``joules`` after work on it began."""
         with self._lock:
-            self._handles.pop(request_id, None)
+            handle = self._handles.get(request_id)
+            if handle is None:
+                return
+            self._total += max(0, tokens - handle.tokens)  # its last words are on their way to wrote()
+            if joules and handle.began is not None:
+                self._read_locked(handle.began[0] + joules)
+                self._used = (self._used[0] + self._open[0], self._used[1] + self._open[1])
+                self._open = (0.0, 0)
+            del self._handles[request_id]
 
     def get(self, request_id: str) -> InFlightHandle | None:
         with self._lock:
@@ -233,7 +249,9 @@ class InFlightRegistry:
             if handle.wrote_last is None and not others:
                 self._written.clear()  # nobody was writing: the silence before is nobody's speed
             when_s = max(when_s, self._written[-1][0]) if self._written else when_s
-            now = (when_s, tokens + (self._written[-1][1] if self._written else 0))
+            handle.tokens += tokens
+            self._total += tokens
+            now = (when_s, self._total)
             self._written.append(now)
             while len(self._written) > 1 and self._written[1][0] <= when_s - self.TOTAL_WINDOW_S:
                 self._written.popleft()
@@ -261,6 +279,36 @@ class InFlightRegistry:
             if until - since < self.TOTAL_MIN_SPAN_S:
                 return self._total_locked()  # a few words: too short for a speed of its own
             return (after - before) / (until - since)
+
+    def turn_together_tokens(self, request_id: str) -> int | None:
+        """Tokens everybody wrote since work on ``request_id`` began. None when it wrote alone all the time."""
+        with self._lock:
+            handle = self._handles.get(request_id)
+            if handle is None or handle.began is None or not handle.wrote_beside_others:
+                return None
+            return self._total - handle.began[1]
+
+    def began(self, request_id: str, joules: float) -> None:
+        """Work on ``request_id`` begins, and the chip's energy counter reads ``joules``."""
+        with self._lock:
+            handle = self._handles.get(request_id)
+            if handle is not None:
+                self._read_locked(joules)
+                handle.began = self._mark
+
+    def _read_locked(self, joules: float) -> None:
+        """The chip's counter reads ``joules``. What came since the last reading counts, once, if anybody was at work."""
+        if any(handle.began is not None for handle in self._handles.values()):
+            used, wrote = max(0.0, joules - self._mark[0]), self._total - self._mark[1]
+            self._open = (self._open[0] + used, self._open[1] + wrote)
+        self._mark = (max(joules, self._mark[0]), self._total)
+
+    def joules_per_token(self) -> float | None:
+        """What the chip used while requests were at work, reading their prompts included, for each token they
+        wrote since the start. Each joule counts once, however many shared it; the time between counts not at all."""
+        with self._lock:
+            joules, tokens = self._used
+            return joules / tokens if tokens else None
 
     def _total_locked(self) -> float | None:
         (since, before), (until, after) = self._written[0], self._written[-1]

@@ -46,9 +46,7 @@ struct SystemTab: View {
                             RuntimeReceiptHUD(
                                 health: health,
                                 activeComputeMode: backend.activeComputeMode,
-                                completionTokens: backend.latest?.completionTokens
-                                    ?? backend.latest?.generatedTokens
-                                    ?? backend.snapshot?.lifetime.completionTokensTotal
+                                joulesPerToken: backend.snapshot?.lifetime.joulesPerToken
                             )
                         }
                         memoryStackedCard

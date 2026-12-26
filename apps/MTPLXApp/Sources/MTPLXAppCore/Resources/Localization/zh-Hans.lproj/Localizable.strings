@@ -2118,3 +2118,5 @@
 "Set up fan control" = "设置风扇控制";
 "Saving your chats" = "正在保存聊天";
 "Saving your chats…" = "正在保存聊天…";
+"SoC energy since the start" = "启动以来的 SoC 能耗";
+"What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "整颗芯片在处理你的回答时（包括读取提示词）所用的能量，按启动以来生成的每个 token 计算。";

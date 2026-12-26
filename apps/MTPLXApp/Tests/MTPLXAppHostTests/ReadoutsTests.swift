@@ -97,9 +97,10 @@ final class ReadoutsTests: XCTestCase {
          "requests_total": 43, "cancelled_total": 0,
          "prefill_reads_total": 2, "prefill_read_tokens_total": 56843,
          "prefill_read_seconds_total": 30.611, "prefill_read_peak_tok_s": 2200,
-         "prefill_throttled_reads_total": 0}
+         "prefill_throttled_reads_total": 0, "joules_per_token": 0.2847}
         """
         let lifetime = try JSONDecoder().decode(LifetimeSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(lifetime.joulesPerToken, 0.2847)
         let summary = try XCTUnwrap(PrefillSpeedSummary(lifetime: lifetime))
         XCTAssertEqual(summary.averageTokS, 56_843 / 30.611, accuracy: 0.001)
         XCTAssertEqual(summary.turns, 2)
@@ -110,6 +111,7 @@ final class ReadoutsTests: XCTestCase {
          "cached_tokens_total": 0, "tokens_total": 0, "requests_total": 0, "cancelled_total": 0}
         """.utf8))
         XCTAssertNil(PrefillSpeedSummary(lifetime: old))
+        XCTAssertNil(old.joulesPerToken)
     }
 
     // MARK: Engine memory

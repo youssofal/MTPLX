@@ -2118,3 +2118,5 @@
 "Set up fan control" = "फ़ैन नियंत्रण सेट करें";
 "Saving your chats" = "आपकी चैट सहेजी जा रही हैं";
 "Saving your chats…" = "आपकी चैट सहेजी जा रही हैं…";
+"SoC energy since the start" = "शुरू होने के बाद से SoC ऊर्जा";
+"What the whole chip used while it worked on your answers, reading the prompts included, for each token it wrote since the start." = "आपके उत्तरों पर काम करते समय पूरी चिप ने जितनी ऊर्जा ली, प्रॉम्प्ट पढ़ने सहित, शुरू होने के बाद से लिखे गए हर टोकन के लिए।";
