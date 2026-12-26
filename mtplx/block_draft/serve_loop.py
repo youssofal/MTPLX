@@ -11527,7 +11527,9 @@ def generate_block_draft(
             demoted_cache = adapter.demote_final_cache()
             mx.async_eval([entry.state for entry in demoted_cache if hasattr(entry, "state")])
             final_state_out["trunk_cache"] = demoted_cache
-            final_state_out["logits"] = last_logits if rounds == 0 else None
+            # The scores belong to the prompt's end. No round is not enough to be there: a forced
+            # end of thinking writes word by word and counts none.
+            final_state_out["logits"] = last_logits if kept == len(prompt_ids) else None
             final_state_out["length"] = kept
             if ring is not None:
                 try:
