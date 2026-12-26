@@ -180,9 +180,11 @@ def test_closing_an_unadopted_early_gather_does_not_wait_for_it():
 
 def test_a_closed_early_gather_never_queues_the_rest_of_prompt_warm():
     release = threading.Event()
+    started = threading.Event()
     calls: list[str] = []
 
     def slow_prepare(ids, a, b, record):
+        started.set()
         release.wait(timeout=10)
         calls.append("span0")
         return ("rows", {})
@@ -200,6 +202,7 @@ def test_a_closed_early_gather_never_queues_the_rest_of_prompt_warm():
             submit=pool.submit,
             prefetch_rest=prefetch_rest,
         )
+        assert started.wait(timeout=5)  # closed before it began, it would never run
         early.close()
         release.set()
         pool.shutdown(wait=True)
