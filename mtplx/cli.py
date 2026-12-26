@@ -4565,6 +4565,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --update or --install-drafter: emit pull-style JSON progress events (one per line)",
     )
     models_p.add_argument(
+        "--download-backend",
+        choices=("auto", "python", "aria2"),
+        default="python",
+        help="With --update or --install-drafter: download engine, as in `mtplx pull`",
+    )
+    models_p.add_argument(
         "--installed-path",
         help="With one --update REPO: update this exact installed pack directory",
     )
@@ -5374,7 +5380,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="python",
         help=(
             "Download engine: python (the built-in downloader, default), "
-            "aria2 (requires aria2c), or auto (aria2c when installed)."
+            "aria2 (requires aria2c), or auto (aria2c when installed). "
+            "Every download command can use a mirror: set HF_ENDPOINT, "
+            "for example to https://hf-mirror.com."
         ),
     )
     pull_p.add_argument(

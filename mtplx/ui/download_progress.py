@@ -23,6 +23,7 @@ typically from ``mtplx.hf_loader`` heartbeat callbacks.
 from __future__ import annotations
 
 import time
+from datetime import timedelta
 from typing import Any
 
 
@@ -62,12 +63,10 @@ class RichDownloadProgress:
             from rich.console import Console
 
             self._console = Console()
+            # In a pipe, a log or a dumb terminal Rich prints the bar once, at the end (#801).
+            self._fallback = not self._console.is_interactive
         except ImportError:
             self._fallback = True
-        # Rich handles non-terminal output gracefully — it emits static
-        # final frames instead of carriage-return animations — so we don't
-        # disable it just because stdout is captured. The fallback path
-        # is reserved for environments where ``rich`` itself can't import.
 
     # ---------- lifecycle --------------------------------------------------
     def start(self, *, started_bytes: int = 0) -> None:
@@ -187,20 +186,21 @@ class RichDownloadProgress:
             )
 
     def _fallback_update(self, current_bytes: int) -> None:
-        # Coalesce: only print every ~5s in the fallback path so non-tty
-        # logs don't get spammed once per 0.4s heartbeat.
+        # A line for every percent, never two in 5 seconds; on a slow line one a minute.
         now = time.monotonic()
-        if now - self._last_log_at < 5.0:
+        a_percent_more = 100 * (current_bytes - self._last_log_bytes) >= (self.total_bytes or float("inf"))
+        if now - self._last_log_at < (5.0 if a_percent_more else 60.0):
             return
         delta_t = now - self._last_log_at
         delta_b = current_bytes - self._last_log_bytes
         speed = delta_b / delta_t if delta_t > 0 else 0
         if self.total_bytes:
             pct = 100.0 * current_bytes / max(self.total_bytes, 1)
+            left = timedelta(seconds=max(0, self.total_bytes - current_bytes) // speed) if speed > 0 else "?"
             print(
                 f"  {self.repo_id}: {pct:5.1f}%  "
                 f"{_format_bytes(current_bytes)} / {_format_bytes(self.total_bytes)}  "
-                f"@ {_format_bytes(speed)}/s",
+                f"@ {_format_bytes(speed)}/s  {left} left",
                 flush=True,
             )
         else:

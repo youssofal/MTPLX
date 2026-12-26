@@ -896,6 +896,7 @@ def update_cached_model(
     manifest: dict[str, Any] | None | str = "auto",
     progress_callback: Any = None,
     progress_interval_s: float = 10.0,
+    download_backend: str = "python",
     repair_files: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Sync one cached pack to its published revision via the pull path.
@@ -1002,6 +1003,7 @@ def update_cached_model(
             "revision": target_revision,
             "progress_callback": progress_callback,
             "progress_interval_s": progress_interval_s,
+            "download_backend": download_backend,
             "force_sync": True,
             "destination": None,
         }
@@ -1126,6 +1128,7 @@ def update_cached_model(
                 "revision": target_revision,
                 "progress_callback": _rewritten_progress if progress_callback is not None else None,
                 "progress_interval_s": progress_interval_s,
+                "download_backend": download_backend,
                 "force_sync": True,
                 "destination": staging_dir,
             }

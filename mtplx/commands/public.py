@@ -8496,6 +8496,7 @@ def _cmd_models_install_drafter(args: Any, target: str) -> int:
             dry_run=dry_run,
             progress_callback=callback,
             progress_interval_s=0.4 if callback else 10.0,
+            download_backend=getattr(args, "download_backend", "python"),
         )
     except KeyboardInterrupt as exc:
         finalize()
@@ -8686,6 +8687,7 @@ def _cmd_models_update(args: Any, targets: list[str]) -> int:
                 "manifest": manifest,
                 "progress_callback": callback,
                 "progress_interval_s": 0.4 if callback else 10.0,
+                "download_backend": getattr(args, "download_backend", "python"),
             }
             if repair_files:
                 update_kwargs["repair_files"] = repair_files
