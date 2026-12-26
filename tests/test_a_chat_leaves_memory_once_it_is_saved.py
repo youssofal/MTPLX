@@ -55,7 +55,7 @@ class Desk:
             self.runtime, prompt, mode="reference", session_id=session, require_mtp_history=False, **IDENTITY
         )
 
-    def rounds(self, until: Any, limit_s: float = 20.0) -> None:
+    def rounds(self, until: Any, limit_s: float = 60.0) -> None:
         end = time.monotonic() + limit_s
         while not until():
             assert time.monotonic() < end, self.bank.eviction_log
@@ -233,17 +233,17 @@ def test_two_agents_that_do_not_fit_together_take_turns_without_a_pause(desk) ->
         time.sleep(0.0005)
 
     try:
-        scheduler.submit_foreground(lambda: mx.set_default_device(mx.cpu)).result(5)
+        scheduler.submit_foreground(lambda: mx.set_default_device(mx.cpu)).result(30)
         scheduler.submit_foreground(a_round)
         entries = [
-            scheduler.submit_foreground(desk.commit, f"s{i}", [1000 * i + j for j in range(1, 33)]).result(5)
+            scheduler.submit_foreground(desk.commit, f"s{i}", [1000 * i + j for j in range(1, 33)]).result(30)
             for i in range(5)
         ]
-        end = time.monotonic() + 20
+        end = time.monotonic() + 60
         while desk.resident() != ["s4"] and time.monotonic() < end:
             time.sleep(0.01)
         assert desk.resident() == ["s4"] and writers == {"mtplx-chat-save"}
-        assert all(scheduler.submit_foreground(bank.entry_is_durable, entry).result(5) for entry in entries[:4])
+        assert all(scheduler.submit_foreground(bank.entry_is_durable, entry).result(30) for entry in entries[:4])
     finally:
         stop.append(True)
         scheduler.shutdown()

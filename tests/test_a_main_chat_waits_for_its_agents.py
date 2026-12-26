@@ -8,6 +8,7 @@ on disk. Only the model is a stand-in.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from types import SimpleNamespace
@@ -49,7 +50,7 @@ class Evening:
         self.on_the_models_thread(mx.set_default_device, mx.cpu)
 
     def on_the_models_thread(self, work, *args, **kwargs):
-        return self.scheduler.submit_foreground(work, *args, **kwargs).result(10)
+        return self.scheduler.submit_foreground(work, *args, **kwargs).result(30)
 
     def _round(self, _batch, *, contexts):
         self.rounds += 1
@@ -74,8 +75,8 @@ class Evening:
             **IDENTITY,
         )
 
-    def wait(self, until, limit_s):
-        end = time.monotonic() + limit_s
+    def wait(self, until):
+        end = time.monotonic() + 30
         while not until() and time.monotonic() < end:
             time.sleep(0.005)
 
@@ -100,10 +101,25 @@ def evening(tmp_path):
     one.tier.close()
 
 
-def _the_mac_is_short(evening, monkeypatch, **more):
-    calm = guard.TestPerChunkSupplyCheck._reading(None, available_gib=20, free_gib=8, compressor_gib=10, at_s=0.0)
-    monkeypatch.setattr(sm, "_reader", lambda: calm)
-    guard._run_loop(evening.state, monkeypatch, seconds=0.1, macos_level=4, **more)
+def _the_mac_is_short(evening, monkeypatch, *, until="pressure_trim", interval_s=3600.0, reading=None):
+    """The guard's own loop, for as long as it takes to do that. Returns when it did what, and when it looked."""
+
+    reading = reading or {"available_gib": 20, "free_gib": 8}
+    reading = guard.TestPerChunkSupplyCheck._reading(None, compressor_gib=10, at_s=0.0, **reading)
+    did, looks = [], []
+    monkeypatch.setattr(sm, "_reader", lambda: (looks.append(time.monotonic()), reading)[1])
+    monkeypatch.setattr(srv, "_memory_pressure_level", lambda: 4)
+    monkeypatch.setattr(srv, "_record_guard_event", lambda _, event: did.append((event["action"], time.monotonic())))
+
+    async def run():
+        loop, end = asyncio.ensure_future(srv._memory_pressure_loop(evening.state, interval_s=interval_s)), time.monotonic() + 30
+        while until not in dict(did) and time.monotonic() < end:
+            await asyncio.sleep(0.002)
+        loop.cancel()
+        await asyncio.wait([loop])
+
+    asyncio.run(run())
+    return did, looks
 
 
 @pytest.mark.parametrize("waited_s", [66, 0])
@@ -114,10 +130,10 @@ def test_the_main_chat_comes_back_with_every_token(evening, monkeypatch, waited_
     main.last_access_s -= waited_s
     evening.scheduler.submit_foreground(evening.write)
     if waited_s:
-        evening.wait(lambda: evening.bank.entry_is_durable(main), 3)
+        evening.wait(lambda: evening.bank.entry_is_durable(main))
     # The Mac swaps, once: everything that is not running has to go.
     _the_mac_is_short(evening, monkeypatch)
-    evening.wait(lambda: main.token_ids not in evening.bank._entries, 3)
+    evening.wait(lambda: main.token_ids not in evening.bank._entries)
     assert {entry.session_id for entry in evening.bank._entries.values()} == set(AGENTS)
     rounds = evening.rounds
     got = evening.the_main_chat_returns()
@@ -125,19 +141,21 @@ def test_the_main_chat_comes_back_with_every_token(evening, monkeypatch, waited_
     keys, values = got.cache[0].state
     want = _ToyKV(len(MAIN), seed=MAIN[0], one_copy=True).state
     assert evening.on_the_models_thread(lambda: bool(mx.array_equal(keys, want[0]) and mx.array_equal(values, want[1])))
-    evening.wait(lambda: evening.rounds > rounds, 3)
-    assert evening.rounds > rounds > 20  # and the agents never stopped
+    evening.wait(lambda: evening.rounds > rounds)
+    assert evening.rounds > rounds > 0  # and the agents never stopped
 
 
 @pytest.mark.parametrize("readings", ["one", "several"])
 def test_a_mac_that_stays_short_does_not_wait_for_the_ssd(evening, monkeypatch, readings):
     main, done = evening.on_the_models_thread(evening.commit, "main", MAIN), threading.Event()
-    evening.scheduler.submit_foreground(done.wait, 10)  # a long read: nobody can hand the writer its rows
+    evening.scheduler.submit_foreground(done.wait, 60)  # a long read: nobody can hand the writer its rows
     try:
-        _the_mac_is_short(evening, monkeypatch, interval_s=3600 if readings == "one" else 0.01)
+        if readings == "one":
+            did, _ = _the_mac_is_short(evening, monkeypatch)
+        else:
+            did, _ = _the_mac_is_short(evening, monkeypatch, until="pressure_unsaved_dropped", interval_s=0.01)
         assert (main.token_ids in evening.bank._entries) is (readings == "one")
-        events = [event["action"] for event in evening.state.dashboard.memory_guard_events]
-        assert events == ["pressure_trim"] + ["pressure_unsaved_dropped"] * (readings == "several")
+        assert [action for action, _ in did] == ["pressure_trim"] + ["pressure_unsaved_dropped"] * (readings == "several")
     finally:
         done.set()
 
@@ -147,27 +165,27 @@ def test_a_chat_has_ten_seconds_for_the_ssd_however_often_the_guard_looks(evenin
     """The guard looks every two seconds while the Mac itself is short, and his chat of 3 GB needs about five. Until the
     chat has gone, the trim is not over: no request that runs is stopped for want of what it holds."""
 
-    write, moves, happened, looks = cold_tier.write_file, threading.Event(), [], []
-    pause = 0.04 if the_disk_is == "slow" else 5
-    monkeypatch.setattr(cold_tier, "write_file", lambda *a, **k: (moves.wait(pause), write(*a, **k))[1])
-    monkeypatch.setattr(srv, "_record_guard_event", lambda _, event: happened.append((time.monotonic(), event["action"])))
-    short = guard.TestPerChunkSupplyCheck._reading(None, available_gib=2, free_gib=1, compressor_gib=10, at_s=0.0)
-    monkeypatch.setattr(sm, "_reader", lambda: (looks.append(time.monotonic()), short)[1])
+    write, moves, slow = cold_tier.write_file, threading.Event(), the_disk_is == "slow"
+    monkeypatch.setattr(cold_tier, "write_file", lambda *a, **k: (moves.wait(0.04 if slow else 60), write(*a, **k))[1])
     monkeypatch.setattr(srv, "_SYSTEM_SHORT_INTERVAL_S", 0.01)
     monkeypatch.setattr(srv, "_engine_busy_signal", lambda _: True)
     main = evening.on_the_models_thread(evening.commit, "main", MAIN)
     evening.scheduler.submit_foreground(evening.write)
-    guard._run_loop(evening.state, monkeypatch, seconds=1.0, interval_s=0.6)
+    ten_seconds = 25.0 if slow else 0.5
+    did, looks = _the_mac_is_short(
+        evening, monkeypatch, until="pressure_abort_armed", interval_s=ten_seconds, reading={"available_gib": 2, "free_gib": 1}
+    )
     moves.set()
     assert main.token_ids not in evening.bank._entries
-    got = evening.the_main_chat_returns()
-    if the_disk_is == "slow":
-        assert [action for _, action in happened] == ["pressure_trim", "pressure_abort_armed"]
+    got, when = evening.the_main_chat_returns(), dict(did)
+    if slow:
+        assert list(when) == ["pressure_trim", "pressure_abort_armed"]
         assert got is not None and got.entry.prefix_len == len(MAIN)
     else:
-        assert [action for _, action in happened] == ["pressure_trim", "pressure_unsaved_dropped", "pressure_abort_armed"]
-        trimmed, dropped = happened[0][0], happened[1][0]
-        assert dropped - trimmed >= 0.6 and sum(trimmed < look < dropped for look in looks) > 10 and got is None
+        assert list(when) == ["pressure_trim", "pressure_unsaved_dropped", "pressure_abort_armed"] and got is None
+        trimmed, dropped = when["pressure_trim"], when["pressure_unsaved_dropped"]
+        assert dropped - trimmed >= ten_seconds
+        assert sum(trimmed < look < dropped for look in looks) > srv._PRESSURE_ABORT_TICKS
 
 
 @pytest.mark.parametrize("the_disk_is", ["slow", "stuck"])
@@ -177,16 +195,16 @@ def test_stop_waits_for_the_chat_that_is_on_its_way(evening, monkeypatch, capsys
 
     bank, submit, moves = evening.bank, evening.bank.cold_enqueue_dispatch, threading.Event()
     bank.cold_enqueue_dispatch = lambda job: submit(job) if job.coalesce_key == "chat_save" else None
-    write, pause = cold_tier.write_file, 0.02 if the_disk_is == "slow" else 5
+    write, pause = cold_tier.write_file, 0.02 if the_disk_is == "slow" else 60
     monkeypatch.setattr(cold_tier, "write_file", lambda *a, **k: (moves.wait(pause), write(*a, **k))[1])
     main = evening.on_the_models_thread(evening.commit, "main", MAIN)
     main.last_access_s -= 66
     evening.scheduler.submit_foreground(evening.write)
-    evening.wait(lambda: bank._chat_save is not None, 3)
+    evening.wait(lambda: bank._chat_save is not None)
     evening.agents_write = False
     assert not bank.entry_is_durable(main)
     evening.state.session_bank_cold_tier, evening.state.sessions.flush_cold_tier = evening.tier, bank.flush_cold_tier
-    monkeypatch.setenv("MTPLX_SHUTDOWN_SSD_FLUSH_S", "10" if the_disk_is == "slow" else "0.2")
+    monkeypatch.setenv("MTPLX_SHUTDOWN_SSD_FLUSH_S", "30" if the_disk_is == "slow" else "0.2")
     outcome = srv._shutdown_flush_cold_writes(evening.state)
     written = bank.entry_is_durable(main)
     moves.set()

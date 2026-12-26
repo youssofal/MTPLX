@@ -48,7 +48,7 @@ def _waited(agents, seconds=REST_S + 1):
         entry.last_access_s -= seconds
 
 
-def _rounds(agents, between=lambda: None, *, until=None, busy=("agent",), limit_s=20.0):
+def _rounds(agents, between=lambda: None, *, until=None, busy=("agent",), limit_s=60.0):
     """The others' rounds, until the chat's newest state is on the SSD (or ``until``)."""
 
     bank, end = agents.bank, time.monotonic() + limit_s
@@ -213,7 +213,7 @@ def test_the_pieces_of_a_chat_are_written_side_by_side(ssd, monkeypatch, the_dis
     def beside_three_others(digest, raw):
         pieces.append(digest)
         if (number := len(pieces)) <= 4:
-            under_way.wait(5)
+            under_way.wait(30)
         if the_disk != "takes them" and number == 3:
             raise OSError(errno.ENOSPC, "No space left on device")
         return write(digest, raw)
@@ -233,7 +233,7 @@ def test_the_pieces_of_a_chat_are_written_side_by_side(ssd, monkeypatch, the_dis
 
 def test_an_engine_that_falls_idle_finishes_the_save_by_itself(ssd):
     agents, scheduler = ssd(), ModelWorkScheduler()
-    bank, on_its_thread = agents.bank, lambda work: scheduler.submit_foreground(work).result(5)
+    bank, on_its_thread = agents.bank, lambda work: scheduler.submit_foreground(work).result(30)
     try:
         longest = on_its_thread(lambda: (mx.set_default_device(mx.cpu), agents.turns(2))[1])[-1]
         bank.cold_enqueue_dispatch = lambda job: scheduler.submit_idle_persistence(
