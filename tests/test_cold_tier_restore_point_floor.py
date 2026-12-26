@@ -12,8 +12,10 @@ payload.json already says where that boundary is.
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import mlx.core as mx
+import pytest
 
 from mtplx.cache_bank import cold_tier
 from mtplx.cache_bank.cold_tier import SessionBankColdTier
@@ -123,8 +125,11 @@ def test_a_boundary_at_or_above_the_floor_still_decodes(tmp_path):
     assert tier.stats().get("prefix_restores_below_caller_floor", 0) == 0
 
 
-def test_the_next_ranked_row_serves_when_the_longest_lands_below_the_floor(tmp_path):
+@pytest.mark.parametrize("indexed", [True, False])
+def test_the_next_ranked_row_serves_when_the_longest_lands_below_the_floor(tmp_path, monkeypatch, indexed):
     tier = _tier(tmp_path)
+    if not indexed:
+        monkeypatch.setattr(tier, "_row_boundary_index", lambda *args, **kwargs: None)
     attention = list(range(1200)) + [5555] * 100
     _store(tier, _entry(HYBRID, boundaries=(512,)), _entry(attention))
 
@@ -132,12 +137,40 @@ def test_the_next_ranked_row_serves_when_the_longest_lands_below_the_floor(tmp_p
     assert hit is not None
     assert hit.record.token_ids == tuple(attention)
     assert hit.matched_tokens == 1200
-    assert tier.stats()["prefix_restores_below_caller_floor"] == 1
+    assert tier.stats().get("prefix_restores_below_caller_floor", 0) == (0 if indexed else 1)
+    tier.close()
 
 
-def test_the_bank_passes_the_near_lane_floor_to_the_tier(tmp_path, monkeypatch):
+def test_a_row_is_ranked_by_where_it_goes_on_not_by_the_words_it_shares(tmp_path, monkeypatch):
+    """The saved chat that shares most may go on from further back than another one, or than memory does. Nothing is
+    read to find that out: every search opened the payload.json of every saved chat, 7 ms each at 50,000 tokens."""
+    tier = _tier(tmp_path)
+    near = HYBRID[:1200] + [5555] * 100
+    _store(tier, _entry(HYBRID, boundaries=(512,)), _entry(near, boundaries=(512, 1150)))
+    opened, read_text = [], Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *args, **kwargs: opened.append(self.name) or read_text(self, *args, **kwargs))
+
+    for bar in (0, 1150):
+        hit = _lookup(tier, QUERY, min_useful_matched_tokens=bar)
+        assert hit.record.token_ids == tuple(near) and hit.record.cache_snapshot_prefix_len == 1150
+    assert opened == ["payload.json"] * 2  # of the row that serves
+
+    whole = tuple(near) + (9999,) * 64  # all of it lies in this prompt, so it counts to its end, not to its checkpoint
+    assert _lookup(tier, whole, min_useful_matched_tokens=1300).record.token_ids == tuple(near)
+
+    opened.clear()
+    _no_decode(monkeypatch)
+    assert _lookup(tier, QUERY, min_useful_matched_tokens=1151) is None
+    assert opened == [] and tier.stats()["last_miss_reason"] == "ssd_prefix_not_better_than_ram"
+    tier.close()
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_the_bank_passes_the_near_lane_floor_to_the_tier(tmp_path, monkeypatch, indexed):
     monkeypatch.setenv("MTPLX_SESSION_BLOCK_PREFIX_RESTORE", "1")
     tier = _tier(tmp_path)
+    if not indexed:
+        monkeypatch.setattr(tier, "_row_boundary_index", lambda *args, **kwargs: None)
     try:
         _store(tier, _entry(HYBRID, boundaries=(512,)))
         bank = SessionBank(
@@ -154,6 +187,6 @@ def test_the_bank_passes_the_near_lane_floor_to_the_tier(tmp_path, monkeypatch):
             min_restore_tokens=600,
         )
         assert found == []
-        assert tier.stats()["prefix_restores_below_caller_floor"] == 1
+        assert tier.stats()["prefix_lookups_not_better_than_ram" if indexed else "prefix_restores_below_caller_floor"] == 1
     finally:
         tier.close()

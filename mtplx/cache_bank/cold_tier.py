@@ -3491,7 +3491,7 @@ class SessionBankColdTier:
                 min_prefix_len=floor,
             )
 
-            from mtplx.session_bank import bank_header_mismatch_reason
+            from mtplx.session_bank import _boundary_true_restore_enabled, bank_header_mismatch_reason
             from mtplx.vision.splice import (
                 image_key_runs,
                 image_safe_restore_len,
@@ -3698,42 +3698,26 @@ class SessionBankColdTier:
                         exact_point = exact
                 else:
                     return None
-                row_possible_matched = max(int(candidate_matched), int(exact_point or 0))
-                preloaded_payload: dict[str, Any] | None = None
-                if exact_point is not None:
-                    # Inspect payload.json metadata (zero tensor reads) so
-                    # ranking uses the row's true achievable exact checkpoint:
-                    # pure-KV block rows cannot use exact_point (they stay at
-                    # safe_block), while hybrid rows carrying a higher exact
-                    # recurrent checkpoint rank ahead of shorter near-matches
-                    # and can never be skipped by an early exit.
-                    try:
-                        entry_dir = self.base_dir / str(row["entry_dir"])
-                        payload_path = entry_dir / "payload.json"
-                        if payload_path.exists():
-                            payload = json.loads(payload_path.read_text(encoding="utf-8"))
-                            preloaded_payload = payload
-                            payload_spec = payload.get("payload_spec") or {}
-                            if bool(payload_spec.get("has_recurrent", False)):
-                                exact_b = _payload_boundary_at_or_below(
-                                    payload_spec,
-                                    int(exact_point),
-                                    token_ids=tokens,
-                                    require_hidden=need_committed,
-                                )
-                                if exact_b is not None:
-                                    row_possible_matched = max(
-                                        int(candidate_matched), int(exact_b)
-                                    )
-                                else:
-                                    row_possible_matched = int(candidate_matched)
-                            else:
-                                row_possible_matched = int(candidate_matched)
-                        else:
-                            row_possible_matched = int(candidate_matched)
-                    except Exception:
-                        # Unreadable metadata: keep conservative upper bound.
-                        pass
+                # Where the row really goes on ranks it and has to beat memory: a hybrid row at its newest checkpoint at
+                # or below the match, unless all of it lies in the prompt. Ranked by the words it shares, a row was read
+                # and then dropped for the checkpoint it has. The manifest knows the checkpoints: opening payload.json
+                # for them cost 25 ms for every saved chat of 100,000 tokens, on every search.
+                row_possible_matched = int(candidate_matched)
+                index = None if matched == len(prefix) else self._row_boundary_index(
+                    row,
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    eff_strict_v3=eff_strict_v3,
+                    require_hidden=need_committed,
+                )
+                if index is not None and index[0]:
+                    checkpoint = _boundary_pos_at_or_below(
+                        index[2] if need_committed else index[1], max(row_possible_matched, int(exact_point or 0)), token_ids=tokens
+                    )
+                    if checkpoint is not None or _boundary_true_restore_enabled():
+                        row_possible_matched = int(checkpoint or 0)
                 return (
                     (row_possible_matched, candidate_matched, int(matched), len(prefix)),
                     row,
@@ -3743,7 +3727,7 @@ class SessionBankColdTier:
                     exact_point,
                     need_committed,
                     False,
-                    preloaded_payload,
+                    None,
                 )
 
             ranked: list[
@@ -3789,10 +3773,7 @@ class SessionBankColdTier:
                 self._set_last_miss(first_header_miss or "ssd_prefix_miss")
                 return None
             ranked.sort(key=lambda item: item[0], reverse=True)
-            best_possible_matched = max(
-                max(int(item[0][0]), int(item[2]))
-                for item in ranked
-            )
+            best_possible_matched = int(ranked[0][0][0])
             if int(min_useful_matched_tokens) > 0 and best_possible_matched < int(
                 min_useful_matched_tokens
             ):
@@ -3833,8 +3814,7 @@ class SessionBankColdTier:
             ) in ranked:
                 if rows_tried >= _PREFIX_BOUNDARY_ROWS_TRIED:
                     break
-                row_possible_matched = max(int(key[0]), int(candidate_matched))
-                if row_possible_matched < int(min_useful_matched_tokens):
+                if int(key[0]) < int(min_useful_matched_tokens):
                     # Skip rows that cannot beat the caller's RAM match without
                     # terminating the scan early — a later row may carry a
                     # higher achievable exact checkpoint.
