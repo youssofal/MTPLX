@@ -12690,6 +12690,8 @@ class SessionBank:
         protected_donor_keys: Any = None,
         protect_session_ids: Any = None,
         spare_unsaved: bool = False,
+        save_first: Callable[[SessionBankEntry], bool] | None = None,
+        patient: bool = False,
     ) -> tuple[int, int]:
         """Escalating eviction for the admission shed (#447).
 
@@ -12719,6 +12721,10 @@ class SessionBank:
         ``spare_unsaved`` leaves a conversation whose own SSD write is still
         queued to the caller's next step, which writes it out before letting
         it go (``release_sessions``); dropped here it would be read again.
+        ``save_first`` names the conversations whose only copy this walk
+        writes to the SSD before they go, for a caller that has no such step.
+        ``patient`` has them written between the rounds of the answers that
+        run, and they go when that is done (``_let_go``).
         Returns ``(non_terminal_evicted, terminal_evicted)``.
         """
         target = max(0, int(target_bytes))
@@ -12732,7 +12738,7 @@ class SessionBank:
 
         def _walk(candidates_fn, order_key_fn) -> int:
             evicted = 0
-            while self._entries and self.total_nbytes > target:
+            while self._entries and self.total_nbytes - (self.leaving_nbytes if patient else 0) > target:
                 candidates = candidates_fn()
                 if not candidates:
                     break
@@ -12747,6 +12753,11 @@ class SessionBank:
                     ),
                 )
                 before = len(self._entries)
+                if save_first is not None and save_first(victim) and self._only_copy(victim):
+                    if patient:
+                        self._let_go(victim, reason=reason)
+                        continue
+                    self._write_out_before_release(victim, reason=reason)
                 try:
                     self._evict_entry(
                         victim, reason=reason, cancel_queued_persistence=True
@@ -12774,14 +12785,14 @@ class SessionBank:
             # or live-ref entries during Phase 1.
             if entry.session_id and entry.session_id in busy_sessions:
                 return False
-            if self._persistence_active_for(entry):
+            if self._persistence_active_for(entry) or (patient and entry.leaves):
                 return False
             return entry.cache_ref is None and not entry.live_ref_only
 
         def _evictable_under_deficit(entry) -> bool:
             if entry.session_id and entry.session_id in busy_sessions:
                 return False
-            if self._persistence_active_for(entry):
+            if self._persistence_active_for(entry) or (patient and entry.leaves):
                 return False
             if spare_unsaved and self._awaits_queued_write(entry):
                 return False

@@ -2745,6 +2745,8 @@ def test_growth_fits_sheds_decoding_sessions_under_high_b_deficit(
             protect_keys: Any = None,
             protect_session_ids: Any = None,
             reason: str = "",
+            save_first: Any = None,
+            patient: bool = False,
         ) -> tuple[int, int]:
             shrink_log.append(
                 {

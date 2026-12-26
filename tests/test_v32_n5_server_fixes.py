@@ -3142,6 +3142,8 @@ def test_v3_growth_fits_narrows_busy_set_and_protects_union_donor_keys_identical
                 protect_keys: Any = None,
                 protect_session_ids: Any = None,
                 reason: str = "",
+                save_first: Any = None,
+                patient: bool = False,
             ) -> tuple[int, int]:
                 shrink_calls.append(
                     {

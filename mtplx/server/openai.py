@@ -39563,10 +39563,15 @@ class _Qwen4BatchedExecutionDriver:
                             can_reclaim = reclaimable >= deficit
                         if not can_reclaim:
                             return False
+                        save = _should_write_out_before_release(reading=_read_system_memory())
                         shrink_kw: dict[str, Any] = {
                             "protect_tokens": protect_toks,
                             "protect_session_ids": keep_sids,
                             "reason": "qwen4_batch_growth",
+                            # A chat that waits for the helpers it sent out may be in RAM only.
+                            "save_first": lambda entry: save and entry.session_id not in writing,
+                            # A newcomer waits beside running answers. One that cannot grow would be stopped.
+                            "patient": save and bool(writing) and not int(getattr(slot, "slot_id", 0) or 0),
                         }
                         if _callable_accepts_keyword(bank.shrink_for_admission, "protect_keys"):
                             shrink_kw["protect_keys"] = donor_keys

@@ -8,6 +8,7 @@ used up, so that one goes, not the other chat's.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -120,3 +121,56 @@ def test_nothing_goes_when_everything_would_not_be_enough(desk: Any) -> None:
     desk.short_by(drv, int(desk.bank.total_nbytes) + 500)
     assert drv.growth_fits(GROWTH, slots[1]) is False
     assert desk.resident() == {"writing", "just ended"}
+
+
+def test_a_chat_that_waits_for_its_helpers_is_on_the_ssd_before_it_goes(desk: Any) -> None:
+    """A long chat sends out its helpers a second after its own answer, before it was saved. They need its
+    room. Dropped, all of it is read again when they are done: 251,961 tokens on Flash-Next."""
+
+    chat = desk.save("waits for its helpers", 100, at=1_000.0)
+    drv, slots = desk.driver("helper")
+    desk.short_by(drv, 500)
+    assert drv.growth_fits(GROWTH, slots[1]) is True
+    assert desk.resident() == set()
+    assert desk.bank.entry_is_durable(chat)
+
+
+def test_a_newcomer_waits_while_the_chat_is_saved_between_the_rounds(desk: Any) -> None:
+    """Writing 8 GB in one go would hold up every answer for nine seconds. A newcomer can wait for its turn."""
+
+    chat = desk.save("waits for its helpers", 100, at=1_000.0)
+    also_idle = desk.save("needs no longer go", 300, at=1_010.0)
+    drv, _slots = desk.driver("first helper")
+    desk.short_by(drv, 500)
+    newcomer = _slot("second helper", 0)
+    assert drv.growth_fits(GROWTH, newcomer) is False
+    assert drv.growth_fits(GROWTH, newcomer) is False
+    assert chat.leaves and not also_idle.leaves
+    assert desk.resident() == {"waits for its helpers", "needs no longer go"}
+    end = time.monotonic() + 60
+    while "waits for its helpers" in desk.resident():
+        assert time.monotonic() < end, desk.bank.eviction_log
+        desk.bank.save_between_rounds(set)
+        time.sleep(0.0005)
+    assert desk.bank.entry_is_durable(chat)
+    assert drv.growth_fits(GROWTH, newcomer) is True
+    assert desk.resident() == {"needs no longer go"}
+
+
+def test_the_used_up_state_of_a_running_turn_is_not_written(desk: Any) -> None:
+    used_up = desk.save("writing", 100, at=1_000.0)
+    desk.save("just ended", 200, at=1_060.0)
+    drv, slots = desk.driver("writing")
+    desk.short_by(drv, 500)
+    assert drv.growth_fits(GROWTH, slots[1]) is True
+    assert desk.resident() == {"just ended"}
+    assert not desk.bank.entry_is_durable(used_up)
+
+
+def test_a_mac_that_is_out_of_memory_does_not_wait_for_the_write(desk: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    chat = desk.save("waits for its helpers", 100, at=1_000.0)
+    drv, slots = desk.driver("helper")
+    desk.short_by(drv, 500)
+    monkeypatch.setattr(srv, "_should_write_out_before_release", lambda **_: False)
+    assert drv.growth_fits(GROWTH, slots[1]) is True
+    assert desk.resident() == set() and not desk.bank.entry_is_durable(chat)
