@@ -1,0 +1,8659 @@
+{
+ "Qwen4-35B-A3B-MTPLX-Bare-Speed": {
+  "config.json": {
+   "architectures": [
+    "Qwen4MoeForConditionalGeneration"
+   ],
+   "hadamard": {
+    "block_size": 32,
+    "enabled": true,
+    "mode": "lut4_lm",
+    "shared_gate_up_signs": true,
+    "sign_mode": "pre",
+    "signless": false,
+    "signs_dtype": "int8",
+    "signs_suffix": "hadamard_in_signs",
+    "weight_key": "lut4_weight"
+   },
+   "image_token_id": 248056,
+   "language_model_only": false,
+   "mlx_lm_extra_tensors": {
+    "mtp_file": "mtp.safetensors",
+    "ngram_file": "ngram-table.safetensors"
+   },
+   "model_type": "qwen4_moe",
+   "mtplx_recipe": {
+    "awq": false,
+    "base": {
+     "bits": 4,
+     "group_size": 32
+    },
+    "dn8_layers": [
+     11,
+     8,
+     28
+    ],
+    "gptq": true,
+    "mtp": {
+     "bits": 4,
+     "group_size": 32
+    },
+    "name": "b4_plus_dn3_v6_qad",
+    "ngram": {
+     "bits": 4,
+     "group_size": 32
+    },
+    "routed_mode": "lut4_lm",
+    "signless": false,
+    "track": "track_b_lm4",
+    "body_dtype": "bf16"
+   },
+   "quantization": {
+    "bits": 4,
+    "group_size": 32,
+    "language_model.lm_head": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.embed_tokens": {
+     "bits": 6,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.layers.0.mlp.switch_mlp.down_proj": {
+     "bits": 4,
+     "group_size": 32,
+     "hadamard_block": 32,
+     "mode": "lut4_lm",
+     "sign_mode": "pre",
+     "weight_key": "lut4_weight"
+    },
+    "mode": "affine"
+   },
+   "quantization_config": {
+    "bits": 4,
+    "group_size": 32,
+    "language_model.lm_head": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.layers.0.mlp.switch_mlp.down_proj": {
+     "bits": 4,
+     "group_size": 32,
+     "hadamard_block": 32,
+     "mode": "lut4_lm",
+     "sign_mode": "pre",
+     "weight_key": "lut4_weight"
+    },
+    "mode": "affine"
+   },
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "bos_token_id": 248044,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "hc_count": 4,
+    "hc_lowrank": 256,
+    "head_dim": 256,
+    "heads_per_ngram": 8,
+    "hidden_act": "silu",
+    "hidden_size": 2048,
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "indexer_head_dim": 128,
+    "indexer_kv_heads": 1,
+    "indexer_n_heads": 4,
+    "initializer_range": 0.02,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_value_head_dim": 128,
+    "make_ngram_vocab_size_divisible_by": 512,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 1048576,
+    "model_type": "qwen4_moe_text",
+    "moe_intermediate_size": 512,
+    "mtp": {
+     "hybrid": true,
+     "layer_types": [
+      "full_attention"
+     ],
+     "mtp_use_hidden_state_from_layer": null,
+     "num_hidden_layers": 1,
+     "rope_theta": 10000000
+    },
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "ngram_sidecar": true,
+    "ngram_size": 3,
+    "ngram_vocab_size_base": 10000000,
+    "num_attention_heads": 16,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 2,
+    "output_gate_type": "sigmoid",
+    "output_router_logits": false,
+    "pad_token_id": null,
+    "partial_rotary_factor": 0.25,
+    "ple_conv_kernel_size": 4,
+    "ple_embed_dim": 2048,
+    "ple_layer_ids": [
+     2
+    ],
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "rope_type": "default"
+    },
+    "router_aux_loss_coef": 0.001,
+    "shared_expert_intermediate_size": 512,
+    "split_ngram_parts": 128,
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "tie_word_embeddings": false,
+   "transformers_version": "5.26.0.dev0",
+   "video_token_id": 248057,
+   "vision_config": {
+    "deepstack_visual_indexes": [],
+    "depth": 27,
+    "hidden_act": "gelu_pytorch_tanh",
+    "hidden_size": 1152,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4304,
+    "model_type": "qwen4_moe_vision",
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 2048,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+   },
+   "vision_end_token_id": 248054,
+   "vision_start_token_id": 248053
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen4-next",
+   "artifact_role": "local_forged_rc",
+   "base_trunk": "Qwen/Qwen4-35B-A3B",
+   "forge_provenance": {
+    "calib_corpus_sha256": null,
+    "calib_overlap_16gram_count": 0,
+    "calib_path": "calib_64k_leakfree.npz",
+    "forge_recipe": {
+     "awq": false,
+     "body_bits": 4,
+     "body_dtype": "bf16",
+     "body_group_size": 32,
+     "body_mode": "lut4_lm",
+     "dn8_layers": [
+      11,
+      8,
+      28
+     ],
+     "embed_bits": 6,
+     "embed_group_size": 64,
+     "gptq": true,
+     "hadamard_block": 32,
+     "hc_bits": 8,
+     "hc_group_size": 64,
+     "lm_head_mode": "affine",
+     "mhc_float": false,
+     "name": "b4_plus_dn3_v6_qad",
+     "ngram": {
+      "bits": 4,
+      "group_size": 32
+     },
+     "ple_float": true,
+     "qad": {
+      "method": "pure_kl_scale_rmsnorm_distillation_frozen_lut4_nibbles_plus_top3_dn8",
+      "optimizer": "nesterov_sgd",
+      "train_tokens": 3072000,
+      "val_kl_best": 0.09509,
+      "val_kl_init": 0.113324,
+      "val_kl_rel_pct": -16.09
+     },
+     "qwen4_mtp_bits": 4,
+     "qwen4_mtp_group_size": 32,
+     "qwen4_qsa_8bit": true,
+     "scale_dtype": "float16",
+     "sign_mode": "pre",
+     "signless": false,
+     "track": "track_b_lm4"
+    },
+    "forged_locally": true,
+    "mtplx_version": "3.0.0",
+    "published_to_hf": "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+    "source_format": "bf16_native",
+    "source_repo": "Qwen/Qwen4-35B-A3B",
+    "source_sha": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+    "vision_policy": "law1_untouched_bf16_333_tensors"
+   },
+   "hadamard": {
+    "enabled": true,
+    "expert_block_size": 32,
+    "shared_gate_up_signs": true,
+    "sign_mode": "pre",
+    "signless": false,
+    "signs_dtype": "int8",
+    "signs_suffix": "hadamard_in_signs",
+    "version": 2
+   },
+   "kl_vs_fp32_compute": {
+    "status": "pending_eval"
+   },
+   "lut4_lm": {
+    "biases_omitted": true,
+    "codebook_f16": [
+     0.12841796875,
+     0.387939453125,
+     0.65673828125,
+     0.9423828125,
+     1.255859375,
+     1.6181640625,
+     2.068359375,
+     2.732421875
+    ],
+    "enabled": true,
+    "group_size": 32,
+    "nibble_encoding": "bit3_sign_1neg_bits0_2_mag",
+    "scale_dtype": "float16",
+    "weight_key": "lut4_weight"
+   },
+   "model_family": "qwen4_moe",
+   "mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "cache",
+    "mtp_quant_group_size": 32,
+    "mtp_quant_mode": "affine"
+   },
+   "mtp_depth_max": 3,
+   "mtp_sidecar": "prequantized-mlx-affine-qwen-moe-switch-mlx",
+   "mtplx_version": "3.0.0",
+   "public_model_id": "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed",
+   "recommended_profile": "turbo",
+   "sampler": {
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 0.95
+   },
+   "served_model_id": "Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed"
+  },
+  "generation_config.json": {
+   "bos_token_id": 248044,
+   "do_sample": true,
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "pad_token_id": 248044,
+   "temperature": 1.0,
+   "top_k": 20,
+   "top_p": 0.95
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen4VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast",
+   "auto_map": {
+    "AutoProcessor": "processing_qwen4.Qwen4VLProcessor"
+   }
+  },
+  "processor_config.json": {
+   "processor_class": "Qwen4VLProcessor",
+   "auto_map": {
+    "AutoProcessor": "processing_qwen4.Qwen4VLProcessor"
+   }
+  },
+  "mtp.safetensors": {
+   "mtp.fc_embedding.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "mtp.fc_hidden.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "mtp.hyper_connection_mixer.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.hyper_connection_mixer.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.hyper_connection_mixer.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [
+    "BF16",
+    [
+     4,
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.biases": [
+    "BF16",
+    [
+     256,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.scales": [
+    "BF16",
+    [
+     256,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.weight": [
+    "U32",
+    [
+     256,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.biases": [
+    "BF16",
+    [
+     2048,
+     8
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.scales": [
+    "BF16",
+    [
+     2048,
+     8
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.weight": [
+    "U32",
+    [
+     2048,
+     128
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.biases": [
+    "BF16",
+    [
+     1,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.scales": [
+    "BF16",
+    [
+     1,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.weight": [
+    "U32",
+    [
+     1,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.biases": [
+    "BF16",
+    [
+     256,
+     2048,
+     16
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.scales": [
+    "BF16",
+    [
+     256,
+     2048,
+     16
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.weight": [
+    "U32",
+    [
+     256,
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.biases": [
+    "BF16",
+    [
+     256,
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.scales": [
+    "BF16",
+    [
+     256,
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.weight": [
+    "U32",
+    [
+     256,
+     512,
+     256
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.biases": [
+    "BF16",
+    [
+     256,
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.scales": [
+    "BF16",
+    [
+     256,
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.weight": [
+    "U32",
+    [
+     256,
+     512,
+     256
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [
+    "BF16",
+    [
+     4,
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.biases": [
+    "BF16",
+    [
+     640,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.scales": [
+    "BF16",
+    [
+     640,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": [
+    "U32",
+    [
+     640,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.q_layernorm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.biases": [
+    "BF16",
+    [
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.scales": [
+    "BF16",
+    [
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "U32",
+    [
+     2048,
+     1024
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.biases": [
+    "BF16",
+    [
+     8192,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.scales": [
+    "BF16",
+    [
+     8192,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "U32",
+    [
+     8192,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "vision_tower.merger.linear_fc1.bias": [
+    "BF16",
+    [
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.weight": [
+    "BF16",
+    [
+     4608,
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.bias": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.weight": [
+    "BF16",
+    [
+     2048,
+     4608
+    ]
+   ],
+   "vision_tower.merger.norm.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.merger.norm.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.weight": [
+    "BF16",
+    [
+     1152,
+     3,
+     2,
+     16,
+     16
+    ]
+   ],
+   "vision_tower.pos_embed.weight": [
+    "BF16",
+    [
+     2304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.weight": [
+    "BF16",
+    [
+     1152,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.bias": [
+    "BF16",
+    [
+     3456
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.weight": [
+    "BF16",
+    [
+     3456,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.bias": [
+    "BF16",
+    [
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.weight": [
+    "BF16",
+    [
+     4304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.weight": [
+    "BF16",
+    [
+     1152,
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ]
+  },
+  "block_drafter/model.safetensors": {
+   "candidate_selector.hidden_projection.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ],
+   "candidate_selector.predecessor_codebook": [
+    "BF16",
+    [
+     248320,
+     256
+    ]
+   ],
+   "candidate_selector.successor_codebook": [
+    "BF16",
+    [
+     248320,
+     256
+    ]
+   ],
+   "fc.weight": [
+    "BF16",
+    [
+     2048,
+     10240
+    ]
+   ],
+   "hidden_norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.attention_conv.base_kernel": [
+    "BF16",
+    [
+     2,
+     2,
+     2048
+    ]
+   ],
+   "layers.{5}.attention_conv.kernel_projection.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "layers.{5}.input_layernorm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.mlp.down_proj.weight": [
+    "BF16",
+    [
+     2048,
+     6144
+    ]
+   ],
+   "layers.{5}.mlp.gate_proj.weight": [
+    "BF16",
+    [
+     6144,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp.up_proj.weight": [
+    "BF16",
+    [
+     6144,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp_conv.base_kernel": [
+    "BF16",
+    [
+     2,
+     2,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp_conv.kernel_projection.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "layers.{5}.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{5}.self_attn.k_proj.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.o_proj.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{5}.self_attn.q_proj.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.v_proj.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ]
+  },
+  "ngram-table.safetensors": {
+   "ngram.weight": [
+    "U32",
+    [
+     160003584,
+     16
+    ]
+   ],
+   "ngram.scales": [
+    "BF16",
+    [
+     160003584,
+     4
+    ]
+   ],
+   "ngram.biases": [
+    "BF16",
+    [
+     160003584,
+     4
+    ]
+   ]
+  },
+  "other_files": [
+   "README-tokenizer.md",
+   "README.md",
+   "block_drafter/.gitattributes",
+   "block_drafter/README.md",
+   "block_drafter/config.json",
+   "configuration.json",
+   "forge_manifest.json",
+   "m5u_sha256_manifest.txt",
+   "tokenizer-compat/chat_template.jinja",
+   "tokenizer-compat/merges.txt",
+   "tokenizer-compat/tokenizer.json",
+   "tokenizer-compat/tokenizer_config.json",
+   "tokenizer-compat/vocab.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json"
+  ]
+ },
+ "Qwen4-35B-A3B-MTPLX-Optimized-Speed": {
+  "config.json": {
+   "architectures": [
+    "Qwen4MoeForConditionalGeneration"
+   ],
+   "hadamard": {
+    "block_size": 32,
+    "enabled": true,
+    "mode": "lut4_lm",
+    "shared_gate_up_signs": true,
+    "sign_mode": "pre",
+    "signless": false,
+    "signs_dtype": "int8",
+    "signs_suffix": "hadamard_in_signs",
+    "weight_key": "lut4_weight"
+   },
+   "image_token_id": 248056,
+   "language_model_only": false,
+   "mlx_lm_extra_tensors": {
+    "mtp_file": "mtp.safetensors",
+    "ngram_file": "ngram-table.safetensors"
+   },
+   "model_type": "qwen4_moe",
+   "mtplx_recipe": {
+    "awq": false,
+    "base": {
+     "bits": 4,
+     "group_size": 32
+    },
+    "dn8_layers": [
+     0,
+     2,
+     4,
+     8,
+     10,
+     11,
+     12,
+     13,
+     15,
+     19,
+     22,
+     23,
+     26,
+     27,
+     28,
+     31,
+     32,
+     33,
+     34
+    ],
+    "gptq": true,
+    "gu8_layers": [],
+    "mtp": {
+     "bits": 4,
+     "group_size": 32
+    },
+    "name": "b4_plus_dn19_v6",
+    "ngram": {
+     "bits": 4,
+     "group_size": 32
+    },
+    "routed_mode": "lut4_lm",
+    "signless": false,
+    "strategy_name": "dn_only_greedy19",
+    "track": "track_b_lm4"
+   },
+   "quantization": {
+    "bits": 4,
+    "group_size": 32,
+    "language_model.lm_head": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.layers.0.mlp.switch_mlp.gate_proj": {
+     "bits": 4,
+     "group_size": 32,
+     "hadamard_block": 32,
+     "mode": "lut4_lm",
+     "sign_mode": "pre",
+     "weight_key": "lut4_weight"
+    },
+    "mode": "affine"
+   },
+   "quantization_config": {
+    "bits": 4,
+    "group_size": 32,
+    "language_model.lm_head": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.layers.0.mlp.switch_mlp.gate_proj": {
+     "bits": 4,
+     "group_size": 32,
+     "hadamard_block": 32,
+     "mode": "lut4_lm",
+     "sign_mode": "pre",
+     "weight_key": "lut4_weight"
+    },
+    "mode": "affine"
+   },
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "bos_token_id": 248044,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "hc_count": 4,
+    "hc_lowrank": 256,
+    "head_dim": 256,
+    "heads_per_ngram": 8,
+    "hidden_act": "silu",
+    "hidden_size": 2048,
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "indexer_head_dim": 128,
+    "indexer_kv_heads": 1,
+    "indexer_n_heads": 4,
+    "initializer_range": 0.02,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_value_head_dim": 128,
+    "make_ngram_vocab_size_divisible_by": 512,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 1048576,
+    "model_type": "qwen4_moe_text",
+    "moe_intermediate_size": 512,
+    "mtp": {
+     "hybrid": true,
+     "layer_types": [
+      "full_attention"
+     ],
+     "mtp_use_hidden_state_from_layer": null,
+     "num_hidden_layers": 1,
+     "rope_theta": 10000000
+    },
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "ngram_sidecar": true,
+    "ngram_size": 3,
+    "ngram_vocab_size_base": 10000000,
+    "num_attention_heads": 16,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 2,
+    "output_gate_type": "sigmoid",
+    "output_router_logits": false,
+    "pad_token_id": null,
+    "partial_rotary_factor": 0.25,
+    "ple_conv_kernel_size": 4,
+    "ple_embed_dim": 2048,
+    "ple_layer_ids": [
+     2
+    ],
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "rope_type": "default"
+    },
+    "router_aux_loss_coef": 0.001,
+    "shared_expert_intermediate_size": 512,
+    "split_ngram_parts": 128,
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "tie_word_embeddings": false,
+   "transformers_version": "5.26.0.dev0",
+   "video_token_id": 248057,
+   "vision_config": {
+    "deepstack_visual_indexes": [],
+    "depth": 27,
+    "hidden_act": "gelu_pytorch_tanh",
+    "hidden_size": 1152,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4304,
+    "model_type": "qwen4_moe_vision",
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 2048,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+   },
+   "vision_end_token_id": 248054,
+   "vision_start_token_id": 248053
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen4-next",
+   "artifact_role": "local_forged_opt_v6_candidate",
+   "base_trunk": "Qwen/Qwen4-35B-A3B",
+   "forge_provenance": {
+    "calib_corpus_sha256": "2ab1afd85d38e8f8efb0f454149f88810111a1dff02db513d0a3683092113ff3",
+    "calib_overlap_16gram_count": 0,
+    "calib_path": "calib_64k_leakfree.npz",
+    "forge_recipe": {
+     "awq": false,
+     "body_bits": 4,
+     "body_dtype": "bf16",
+     "body_group_size": 32,
+     "body_mode": "lut4_lm",
+     "dn8_layers": [
+      39,
+      38,
+      37,
+      26,
+      36,
+      35,
+      23,
+      22
+     ],
+     "embed_bits": 8,
+     "embed_group_size": 64,
+     "gptq": true,
+     "hadamard_block": 32,
+     "lm_head_mode": "affine",
+     "mhc_float": true,
+     "name": "b4_plus_dn8",
+     "ngram": {
+      "bits": 4,
+      "group_size": 32
+     },
+     "ple_float": true,
+     "qwen4_mtp_bits": 4,
+     "qwen4_mtp_group_size": 32,
+     "qwen4_qsa_8bit": true,
+     "scale_dtype": "float16",
+     "sign_mode": "pre",
+     "signless": false,
+     "track": "track_b_lm4"
+    },
+    "forged_locally": true,
+    "mtplx_version": "3.0.0",
+    "source_format": "bf16_native",
+    "source_repo": "Qwen/Qwen4-35B-A3B",
+    "source_sha": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+    "vision_policy": "law1_untouched_bf16_333_tensors"
+   },
+   "hadamard": {
+    "enabled": true,
+    "expert_block_size": 32,
+    "shared_gate_up_signs": true,
+    "sign_mode": "pre",
+    "signless": false,
+    "signs_dtype": "int8",
+    "signs_suffix": "hadamard_in_signs",
+    "version": 2
+   },
+   "kl_vs_fp32_compute": {
+    "status": "pending_eval"
+   },
+   "lut4_lm": {
+    "biases_omitted": true,
+    "codebook_f16": [
+     0.12841796875,
+     0.387939453125,
+     0.65673828125,
+     0.9423828125,
+     1.255859375,
+     1.6181640625,
+     2.068359375,
+     2.732421875
+    ],
+    "enabled": true,
+    "group_size": 32,
+    "nibble_encoding": "bit3_sign_1neg_bits0_2_mag",
+    "scale_dtype": "float16",
+    "weight_key": "lut4_weight"
+   },
+   "model_family": "qwen4_moe",
+   "mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "cache",
+    "mtp_quant_group_size": 32,
+    "mtp_quant_mode": "affine"
+   },
+   "mtp_depth_max": 3,
+   "mtp_sidecar": "prequantized-mlx-affine-qwen-moe-switch-mlx",
+   "mtplx_version": "3.0.0",
+   "public_model_id": "mtplx-qwen4-35b-a3b-b4-plus-dn8",
+   "recommended_profile": "turbo",
+   "sampler": {
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 0.95
+   },
+   "served_model_id": "mtplx-qwen4-35b-a3b-b4-plus-dn8"
+  },
+  "generation_config.json": {
+   "bos_token_id": 248044,
+   "do_sample": true,
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "pad_token_id": 248044,
+   "temperature": 1.0,
+   "top_k": 20,
+   "top_p": 0.95
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen4VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast",
+   "auto_map": {
+    "AutoProcessor": "processing_qwen4.Qwen4VLProcessor"
+   }
+  },
+  "processor_config.json": {
+   "processor_class": "Qwen4VLProcessor",
+   "auto_map": {
+    "AutoProcessor": "processing_qwen4.Qwen4VLProcessor"
+   }
+  },
+  "mtp.safetensors": {
+   "mtp.fc_embedding.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "mtp.fc_hidden.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "mtp.hyper_connection_mixer.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.hyper_connection_mixer.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.hyper_connection_mixer.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [
+    "BF16",
+    [
+     4,
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.biases": [
+    "BF16",
+    [
+     256,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.scales": [
+    "BF16",
+    [
+     256,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.weight": [
+    "U32",
+    [
+     256,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.biases": [
+    "BF16",
+    [
+     2048,
+     8
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.scales": [
+    "BF16",
+    [
+     2048,
+     8
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.weight": [
+    "U32",
+    [
+     2048,
+     128
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.biases": [
+    "BF16",
+    [
+     1,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.scales": [
+    "BF16",
+    [
+     1,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.weight": [
+    "U32",
+    [
+     1,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.biases": [
+    "BF16",
+    [
+     256,
+     2048,
+     16
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.scales": [
+    "BF16",
+    [
+     256,
+     2048,
+     16
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.weight": [
+    "U32",
+    [
+     256,
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.biases": [
+    "BF16",
+    [
+     256,
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.scales": [
+    "BF16",
+    [
+     256,
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.weight": [
+    "U32",
+    [
+     256,
+     512,
+     256
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.biases": [
+    "BF16",
+    [
+     256,
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.scales": [
+    "BF16",
+    [
+     256,
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.weight": [
+    "U32",
+    [
+     256,
+     512,
+     256
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [
+    "BF16",
+    [
+     4,
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.biases": [
+    "BF16",
+    [
+     640,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.scales": [
+    "BF16",
+    [
+     640,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": [
+    "U32",
+    [
+     640,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.q_layernorm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.biases": [
+    "BF16",
+    [
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.scales": [
+    "BF16",
+    [
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "U32",
+    [
+     2048,
+     1024
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.biases": [
+    "BF16",
+    [
+     8192,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.scales": [
+    "BF16",
+    [
+     8192,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "U32",
+    [
+     8192,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "vision_tower.merger.linear_fc1.bias": [
+    "BF16",
+    [
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.weight": [
+    "BF16",
+    [
+     4608,
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.bias": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.weight": [
+    "BF16",
+    [
+     2048,
+     4608
+    ]
+   ],
+   "vision_tower.merger.norm.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.merger.norm.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.weight": [
+    "BF16",
+    [
+     1152,
+     3,
+     2,
+     16,
+     16
+    ]
+   ],
+   "vision_tower.pos_embed.weight": [
+    "BF16",
+    [
+     2304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.weight": [
+    "BF16",
+    [
+     1152,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.bias": [
+    "BF16",
+    [
+     3456
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.weight": [
+    "BF16",
+    [
+     3456,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.bias": [
+    "BF16",
+    [
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.weight": [
+    "BF16",
+    [
+     4304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.weight": [
+    "BF16",
+    [
+     1152,
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ]
+  },
+  "block_drafter/model.safetensors": {
+   "candidate_selector.hidden_projection.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ],
+   "candidate_selector.predecessor_codebook": [
+    "BF16",
+    [
+     248320,
+     256
+    ]
+   ],
+   "candidate_selector.successor_codebook": [
+    "BF16",
+    [
+     248320,
+     256
+    ]
+   ],
+   "fc.weight": [
+    "BF16",
+    [
+     2048,
+     10240
+    ]
+   ],
+   "hidden_norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.attention_conv.base_kernel": [
+    "BF16",
+    [
+     2,
+     2,
+     2048
+    ]
+   ],
+   "layers.{5}.attention_conv.kernel_projection.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "layers.{5}.input_layernorm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.mlp.down_proj.weight": [
+    "BF16",
+    [
+     2048,
+     6144
+    ]
+   ],
+   "layers.{5}.mlp.gate_proj.weight": [
+    "BF16",
+    [
+     6144,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp.up_proj.weight": [
+    "BF16",
+    [
+     6144,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp_conv.base_kernel": [
+    "BF16",
+    [
+     2,
+     2,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp_conv.kernel_projection.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "layers.{5}.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{5}.self_attn.k_proj.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.o_proj.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{5}.self_attn.q_proj.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.v_proj.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ]
+  },
+  "ngram-table.safetensors": {
+   "ngram.weight": [
+    "U32",
+    [
+     160003584,
+     16
+    ]
+   ],
+   "ngram.scales": [
+    "BF16",
+    [
+     160003584,
+     4
+    ]
+   ],
+   "ngram.biases": [
+    "BF16",
+    [
+     160003584,
+     4
+    ]
+   ]
+  },
+  "other_files": [
+   "LICENSE",
+   "README-tokenizer.md",
+   "README.md",
+   "block_drafter/.gitattributes",
+   "block_drafter/README.md",
+   "block_drafter/config.json",
+   "configuration.json",
+   "opt_v6_forge_receipt.json",
+   "tokenizer-compat/chat_template.jinja",
+   "tokenizer-compat/merges.txt",
+   "tokenizer-compat/tokenizer.json",
+   "tokenizer-compat/tokenizer_config.json",
+   "tokenizer-compat/vocab.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json"
+  ]
+ },
+ "Qwen4-35B-A3B-MTPLX-Optimized-Quality": {
+  "config.json": {
+   "architectures": [
+    "Qwen4MoeForConditionalGeneration"
+   ],
+   "image_token_id": 248056,
+   "language_model_only": false,
+   "mlx_lm_extra_tensors": {
+    "mtp_file": "mtp.safetensors",
+    "ngram_file": "ngram-table.safetensors"
+   },
+   "model_type": "qwen4_moe",
+   "mtplx_recipe": {
+    "base": {
+     "bits": 8,
+     "group_size": 64
+    },
+    "lane": "qwen4_exp",
+    "mtp": {
+     "bits": 8,
+     "group_size": 64
+    },
+    "name": "qwen4-optimized-quality",
+    "ngram": {
+     "bits": 4,
+     "group_size": 32
+    },
+    "qsa_8bit": true
+   },
+   "quantization": {
+    "bits": 8,
+    "group_size": 64,
+    "language_model.lm_head": {
+     "bits": 8,
+     "group_size": 64
+    },
+    "language_model.model.layers.11.self_attn.k_proj": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "mode": "affine"
+   },
+   "quantization_config": {
+    "bits": 8,
+    "group_size": 64,
+    "language_model.lm_head": {
+     "bits": 8,
+     "group_size": 64
+    },
+    "language_model.model.layers.11.self_attn.k_proj": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "mode": "affine"
+   },
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "bos_token_id": 248044,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "hc_count": 4,
+    "hc_lowrank": 256,
+    "head_dim": 256,
+    "heads_per_ngram": 8,
+    "hidden_act": "silu",
+    "hidden_size": 2048,
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "indexer_head_dim": 128,
+    "indexer_kv_heads": 1,
+    "indexer_n_heads": 4,
+    "initializer_range": 0.02,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_value_head_dim": 128,
+    "make_ngram_vocab_size_divisible_by": 512,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 1048576,
+    "model_type": "qwen4_moe_text",
+    "moe_intermediate_size": 512,
+    "mtp": {
+     "hybrid": true,
+     "layer_types": [
+      "full_attention"
+     ],
+     "mtp_use_hidden_state_from_layer": null,
+     "num_hidden_layers": 1,
+     "rope_theta": 10000000
+    },
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "ngram_sidecar": true,
+    "ngram_size": 3,
+    "ngram_vocab_size_base": 10000000,
+    "num_attention_heads": 16,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 2,
+    "output_gate_type": "sigmoid",
+    "output_router_logits": false,
+    "pad_token_id": null,
+    "partial_rotary_factor": 0.25,
+    "ple_conv_kernel_size": 4,
+    "ple_embed_dim": 2048,
+    "ple_layer_ids": [
+     2
+    ],
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "rope_type": "default"
+    },
+    "router_aux_loss_coef": 0.001,
+    "shared_expert_intermediate_size": 512,
+    "split_ngram_parts": 128,
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "tie_word_embeddings": false,
+   "transformers_version": "5.26.0.dev0",
+   "video_token_id": 248057,
+   "vision_config": {
+    "deepstack_visual_indexes": [],
+    "depth": 27,
+    "hidden_act": "gelu_pytorch_tanh",
+    "hidden_size": 1152,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4304,
+    "model_type": "qwen4_moe_vision",
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 2048,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+   },
+   "vision_end_token_id": 248054,
+   "vision_start_token_id": 248053
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen4-next",
+   "artifact_role": "published",
+   "base_trunk": "Qwen/Qwen4-35B-A3B",
+   "forge_provenance": {
+    "forge_recipe": {
+     "body_bits": 8,
+     "body_group_size": 64,
+     "body_mode": "affine",
+     "name": "qwen4-optimized-quality",
+     "ngram": {
+      "bits": 4,
+      "group_size": 32
+     },
+     "qwen4_mtp_bits": 8,
+     "qwen4_qsa_8bit": true
+    },
+    "forged_locally": true,
+    "mtplx_version": "2.13.3",
+    "published_to_hf": "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Quality",
+    "source_format": "bf16_native",
+    "source_repo": "Qwen/Qwen4-35B-A3B",
+    "source_sha": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+    "vision_policy": "law1_untouched_bf16_333_tensors"
+   },
+   "model_family": "qwen4_moe",
+   "mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "cache",
+    "mtp_quant_group_size": 64,
+    "mtp_quant_mode": "affine"
+   },
+   "mtp_depth_max": 3,
+   "mtp_sidecar": "prequantized-mlx-affine-qwen-moe-switch-mlx",
+   "mtplx_version": "3.0.0",
+   "public_model_id": "mtplx-qwen4-35b-a3b-optimized-quality",
+   "recommended_profile": "turbo",
+   "sampler": {
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 0.95
+   },
+   "served_model_id": "mtplx-qwen4-35b-a3b-optimized-quality"
+  },
+  "generation_config.json": {
+   "bos_token_id": 248044,
+   "do_sample": true,
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "pad_token_id": 248044,
+   "temperature": 1.0,
+   "top_k": 20,
+   "top_p": 0.95
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen4VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast",
+   "auto_map": {
+    "AutoProcessor": "processing_qwen4.Qwen4VLProcessor"
+   }
+  },
+  "processor_config.json": {
+   "processor_class": "Qwen4VLProcessor",
+   "auto_map": {
+    "AutoProcessor": "processing_qwen4.Qwen4VLProcessor"
+   }
+  },
+  "mtp.safetensors": {
+   "mtp.fc_embedding.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "mtp.fc_hidden.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "mtp.hyper_connection_mixer.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.hyper_connection_mixer.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.hyper_connection_mixer.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [
+    "BF16",
+    [
+     4,
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.biases": [
+    "BF16",
+    [
+     256,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.scales": [
+    "BF16",
+    [
+     256,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.weight": [
+    "U32",
+    [
+     256,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.biases": [
+    "BF16",
+    [
+     2048,
+     8
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.scales": [
+    "BF16",
+    [
+     2048,
+     8
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.weight": [
+    "U32",
+    [
+     2048,
+     128
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.biases": [
+    "BF16",
+    [
+     1,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.scales": [
+    "BF16",
+    [
+     1,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.weight": [
+    "U32",
+    [
+     1,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.biases": [
+    "BF16",
+    [
+     256,
+     2048,
+     8
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.scales": [
+    "BF16",
+    [
+     256,
+     2048,
+     8
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.weight": [
+    "U32",
+    [
+     256,
+     2048,
+     128
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.biases": [
+    "BF16",
+    [
+     256,
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.scales": [
+    "BF16",
+    [
+     256,
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.weight": [
+    "U32",
+    [
+     256,
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.biases": [
+    "BF16",
+    [
+     256,
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.scales": [
+    "BF16",
+    [
+     256,
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.weight": [
+    "U32",
+    [
+     256,
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [
+    "BF16",
+    [
+     4,
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     256,
+     8192
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     8192,
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.biases": [
+    "BF16",
+    [
+     640,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.scales": [
+    "BF16",
+    [
+     640,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": [
+    "U32",
+    [
+     640,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.q_layernorm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.biases": [
+    "BF16",
+    [
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.scales": [
+    "BF16",
+    [
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "U32",
+    [
+     2048,
+     1024
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.biases": [
+    "BF16",
+    [
+     8192,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.scales": [
+    "BF16",
+    [
+     8192,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "U32",
+    [
+     8192,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.biases": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.scales": [
+    "BF16",
+    [
+     512,
+     32
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "U32",
+    [
+     512,
+     512
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "BF16",
+    [
+     8192
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "vision_tower.merger.linear_fc1.bias": [
+    "BF16",
+    [
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.weight": [
+    "BF16",
+    [
+     4608,
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.bias": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.weight": [
+    "BF16",
+    [
+     2048,
+     4608
+    ]
+   ],
+   "vision_tower.merger.norm.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.merger.norm.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.weight": [
+    "BF16",
+    [
+     1152,
+     3,
+     2,
+     16,
+     16
+    ]
+   ],
+   "vision_tower.pos_embed.weight": [
+    "BF16",
+    [
+     2304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.weight": [
+    "BF16",
+    [
+     1152,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.bias": [
+    "BF16",
+    [
+     3456
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.weight": [
+    "BF16",
+    [
+     3456,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.bias": [
+    "BF16",
+    [
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.weight": [
+    "BF16",
+    [
+     4304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.weight": [
+    "BF16",
+    [
+     1152,
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ]
+  },
+  "block_drafter/model.safetensors": {
+   "candidate_selector.hidden_projection.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ],
+   "candidate_selector.predecessor_codebook": [
+    "BF16",
+    [
+     248320,
+     256
+    ]
+   ],
+   "candidate_selector.successor_codebook": [
+    "BF16",
+    [
+     248320,
+     256
+    ]
+   ],
+   "fc.weight": [
+    "BF16",
+    [
+     2048,
+     10240
+    ]
+   ],
+   "hidden_norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.attention_conv.base_kernel": [
+    "BF16",
+    [
+     2,
+     2,
+     2048
+    ]
+   ],
+   "layers.{5}.attention_conv.kernel_projection.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "layers.{5}.input_layernorm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.mlp.down_proj.weight": [
+    "BF16",
+    [
+     2048,
+     6144
+    ]
+   ],
+   "layers.{5}.mlp.gate_proj.weight": [
+    "BF16",
+    [
+     6144,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp.up_proj.weight": [
+    "BF16",
+    [
+     6144,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp_conv.base_kernel": [
+    "BF16",
+    [
+     2,
+     2,
+     2048
+    ]
+   ],
+   "layers.{5}.mlp_conv.kernel_projection.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "layers.{5}.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{5}.self_attn.k_proj.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.o_proj.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{5}.self_attn.q_proj.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "layers.{5}.self_attn.v_proj.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ]
+  },
+  "ngram-table.safetensors": {
+   "ngram.weight": [
+    "U32",
+    [
+     160003584,
+     16
+    ]
+   ],
+   "ngram.scales": [
+    "BF16",
+    [
+     160003584,
+     4
+    ]
+   ],
+   "ngram.biases": [
+    "BF16",
+    [
+     160003584,
+     4
+    ]
+   ]
+  },
+  "other_files": [
+   "LICENSE",
+   "README-tokenizer.md",
+   "README-upstream-qwen.md",
+   "README.md",
+   "block_drafter/.gitattributes",
+   "block_drafter/README.md",
+   "block_drafter/config.json",
+   "configuration.json",
+   "encoding_qwen4.py",
+   "processing_qwen4.py",
+   "qwen4_detector.py",
+   "tiktoken.model",
+   "tokenization_qwen4.py",
+   "tokenizer-compat/chat_template.jinja",
+   "tokenizer-compat/merges.txt",
+   "tokenizer-compat/tokenizer.json",
+   "tokenizer-compat/tokenizer_config.json",
+   "tokenizer-compat/vocab.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json"
+  ]
+ },
+ "Qwen3.8-Flash-Next-MTPLX-Bare-Speed": {
+  "config.json": {
+   "architectures": [
+    "Qwen4ExpForConditionalGeneration"
+   ],
+   "image_token_id": 248056,
+   "language_model_only": false,
+   "mlx_lm_extra_tensors": {
+    "mtp_file": "mtp.safetensors",
+    "ngram_file": "ngram-table.safetensors",
+    "vision_file": "model-vision.safetensors"
+   },
+   "model_type": "qwen4_exp",
+   "mtplx_recipe": {
+    "base": {
+     "bits": 4,
+     "group_size": 64
+    },
+    "eight_bit": [
+     "mlp.gate",
+     "indexer.index_qk_proj"
+    ],
+    "kept_bf16": [
+     "input_mix_weight_down",
+     "input_mix_weight_up",
+     "block_inject_weight",
+     "ple.key_proj",
+     "ple.value_proj"
+    ],
+    "ngram": {
+     "bits": 4,
+     "group_size": 32
+    }
+   },
+   "mtplx_source_repo": "Qwen/Qwen3.8-Flash-Next",
+   "quantization": {
+    "bits": 4,
+    "group_size": 64,
+    "language_model.lm_head": {
+     "bits": 4,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.hyper_connection_mixer.input_mix_weight_down": false,
+    "language_model.model.layers.0.mlp.gate": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "mode": "affine"
+   },
+   "quantization_config": {
+    "bits": 4,
+    "group_size": 64,
+    "language_model.lm_head": {
+     "bits": 4,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.hyper_connection_mixer.input_mix_weight_down": false,
+    "language_model.model.layers.0.mlp.gate": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "mode": "affine"
+   },
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "bos_token_id": 248044,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "hc_count": 4,
+    "hc_lowrank": 320,
+    "head_dim": 256,
+    "heads_per_ngram": 8,
+    "hidden_act": "silu",
+    "hidden_size": 2560,
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "indexer_head_dim": 128,
+    "indexer_kv_heads": 1,
+    "indexer_n_heads": 4,
+    "initializer_range": 0.02,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 48,
+    "linear_value_head_dim": 128,
+    "make_ngram_vocab_size_divisible_by": 128,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 262144,
+    "model_type": "qwen4_exp_text",
+    "moe_intermediate_size": 640,
+    "mtp": {
+     "hybrid": true,
+     "layer_types": [
+      "full_attention"
+     ],
+     "mtp_use_hidden_state_from_layer": null,
+     "num_hidden_layers": 1,
+     "rope_theta": 10000000
+    },
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "ngram_sidecar": true,
+    "ngram_size": 3,
+    "ngram_vocab_size_base": 20000000,
+    "num_attention_heads": 24,
+    "num_experts": 512,
+    "num_experts_per_tok": 10,
+    "num_hidden_layers": 48,
+    "num_key_value_heads": 2,
+    "output_gate_type": "sigmoid",
+    "output_router_logits": false,
+    "pad_token_id": null,
+    "partial_rotary_factor": 0.25,
+    "ple_conv_kernel_size": 4,
+    "ple_embed_dim": 2560,
+    "ple_layer_ids": [
+     2
+    ],
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "rope_type": "default"
+    },
+    "router_aux_loss_coef": 0.001,
+    "shared_expert_intermediate_size": 640,
+    "split_ngram_parts": 128,
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "tie_word_embeddings": false,
+   "transformers_version": "5.8.0.dev0",
+   "video_token_id": 248057,
+   "vision_config": {
+    "deepstack_visual_indexes": [],
+    "depth": 27,
+    "hidden_act": "gelu_pytorch_tanh",
+    "hidden_size": 1152,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4304,
+    "model_type": "qwen4_exp",
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 2560,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+   },
+   "vision_end_token_id": 248054,
+   "vision_start_token_id": 248053
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen4-next",
+   "artifact_role": "forge-local",
+   "base_trunk": "Qwen/Qwen3.8-Flash-Next",
+   "forge_provenance": {
+    "forge_inputs": {
+     "lane": "verify-stamp"
+    },
+    "forge_recipe": {},
+    "forged_locally": true,
+    "mtp_contract": {
+     "base_hidden_variant": "post_norm",
+     "concat_order": "embedding_hidden",
+     "hidden_variant": "post_norm",
+     "mtp_position_mode": "cache",
+     "mtp_quant_group_size": 64,
+     "mtp_quant_mode": "affine"
+    },
+    "mtplx_version": "2.9.3",
+    "published_to_hf": null,
+    "source_format": "mlx_affine_with_mtp",
+    "source_repo": "Qwen/Qwen3.8-Flash-Next",
+    "source_sha": null
+   },
+   "mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "cache",
+    "mtp_quant_group_size": 64,
+    "mtp_quant_mode": "affine"
+   },
+   "mtp_depth_max": 3,
+   "mtp_sidecar": "prequantized-mlx-affine-qwen-moe-switch-mlx",
+   "mtplx_version": "2.9.3",
+   "public_model_id": "mtplx-flash-next-bare-speed",
+   "recommended_profile": "turbo",
+   "sampler": {
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 0.95
+   }
+  },
+  "generation_config.json": {
+   "bos_token_id": 248044,
+   "do_sample": true,
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "pad_token_id": 248044,
+   "temperature": 1.0,
+   "top_k": 20,
+   "top_p": 0.95
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen3VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast"
+  },
+  "processor_config.json": {
+   "image_processor": {
+    "image_processor_type": "Qwen2VLImageProcessor",
+    "size": {
+     "longest_edge": 16777216,
+     "shortest_edge": 65536
+    }
+   },
+   "processor_class": "Qwen3VLProcessor",
+   "video_processor": {
+    "size": {
+     "longest_edge": 25165824,
+     "shortest_edge": 4096
+    },
+    "video_processor_type": "Qwen3VLVideoProcessor"
+   }
+  },
+  "mtp.safetensors": {
+   "mtp.fc_embedding.weight": [
+    "BF16",
+    [
+     2560,
+     2560
+    ]
+   ],
+   "mtp.fc_hidden.weight": [
+    "BF16",
+    [
+     2560,
+     2560
+    ]
+   ],
+   "mtp.hyper_connection_mixer.hc_norm.weight": [
+    "BF16",
+    [
+     10240
+    ]
+   ],
+   "mtp.hyper_connection_mixer.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     320,
+     10240
+    ]
+   ],
+   "mtp.hyper_connection_mixer.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     10240,
+     320
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [
+    "BF16",
+    [
+     4,
+     10240
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.hc_norm.weight": [
+    "BF16",
+    [
+     10240
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     320,
+     10240
+    ]
+   ],
+   "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     10240,
+     320
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.biases": [
+    "BF16",
+    [
+     512,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.scales": [
+    "BF16",
+    [
+     512,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.weight": [
+    "U32",
+    [
+     512,
+     640
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.biases": [
+    "BF16",
+    [
+     2560,
+     10
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.scales": [
+    "BF16",
+    [
+     2560,
+     10
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.weight": [
+    "U32",
+    [
+     2560,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.biases": [
+    "BF16",
+    [
+     640,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.scales": [
+    "BF16",
+    [
+     640,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [
+    "U32",
+    [
+     640,
+     320
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.biases": [
+    "BF16",
+    [
+     640,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.scales": [
+    "BF16",
+    [
+     640,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.weight": [
+    "U32",
+    [
+     640,
+     320
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.biases": [
+    "BF16",
+    [
+     1,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.scales": [
+    "BF16",
+    [
+     1,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.weight": [
+    "U32",
+    [
+     1,
+     320
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.biases": [
+    "BF16",
+    [
+     512,
+     2560,
+     20
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.scales": [
+    "BF16",
+    [
+     512,
+     2560,
+     20
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.down_proj.weight": [
+    "U32",
+    [
+     512,
+     2560,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.biases": [
+    "BF16",
+    [
+     512,
+     640,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.scales": [
+    "BF16",
+    [
+     512,
+     640,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.gate_proj.weight": [
+    "U32",
+    [
+     512,
+     640,
+     320
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.biases": [
+    "BF16",
+    [
+     512,
+     640,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.scales": [
+    "BF16",
+    [
+     512,
+     640,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.switch_mlp.up_proj.weight": [
+    "U32",
+    [
+     512,
+     640,
+     320
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [
+    "BF16",
+    [
+     4,
+     10240
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": [
+    "BF16",
+    [
+     10240
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": [
+    "BF16",
+    [
+     320,
+     10240
+    ]
+   ],
+   "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": [
+    "BF16",
+    [
+     10240,
+     320
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.biases": [
+    "BF16",
+    [
+     640,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.scales": [
+    "BF16",
+    [
+     640,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": [
+    "U32",
+    [
+     640,
+     640
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "mtp.layers.0.self_attn.indexer.q_layernorm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.biases": [
+    "BF16",
+    [
+     512,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.scales": [
+    "BF16",
+    [
+     512,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "U32",
+    [
+     512,
+     320
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.biases": [
+    "BF16",
+    [
+     2560,
+     96
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.scales": [
+    "BF16",
+    [
+     2560,
+     96
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "U32",
+    [
+     2560,
+     768
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.biases": [
+    "BF16",
+    [
+     12288,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.scales": [
+    "BF16",
+    [
+     12288,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "U32",
+    [
+     12288,
+     320
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.biases": [
+    "BF16",
+    [
+     512,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.scales": [
+    "BF16",
+    [
+     512,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "U32",
+    [
+     512,
+     320
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "BF16",
+    [
+     2560
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "BF16",
+    [
+     10240
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "vision_tower.merger.linear_fc1.bias": [
+    "BF16",
+    [
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.weight": [
+    "BF16",
+    [
+     4608,
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.bias": [
+    "BF16",
+    [
+     2560
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.weight": [
+    "BF16",
+    [
+     2560,
+     4608
+    ]
+   ],
+   "vision_tower.merger.norm.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.merger.norm.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.weight": [
+    "BF16",
+    [
+     1152,
+     3,
+     2,
+     16,
+     16
+    ]
+   ],
+   "vision_tower.pos_embed.weight": [
+    "BF16",
+    [
+     2304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.weight": [
+    "BF16",
+    [
+     1152,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.bias": [
+    "BF16",
+    [
+     3456
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.weight": [
+    "BF16",
+    [
+     3456,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.bias": [
+    "BF16",
+    [
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.weight": [
+    "BF16",
+    [
+     4304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.weight": [
+    "BF16",
+    [
+     1152,
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ]
+  },
+  "ngram-table.safetensors": {
+   "ngram.weight": [
+    "U32",
+    [
+     320001536,
+     20
+    ]
+   ],
+   "ngram.scales": [
+    "BF16",
+    [
+     320001536,
+     5
+    ]
+   ],
+   "ngram.biases": [
+    "BF16",
+    [
+     320001536,
+     5
+    ]
+   ]
+  },
+  "other_files": [
+   "LICENSE",
+   "README-upstream-qwen.md",
+   "README.md",
+   "chat_template.jinja",
+   "merges.txt",
+   "tokenizer.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json",
+   "vocab.json"
+  ]
+ },
+ "Mistral-5-Nano-MTPLX-Bare-Speed": {
+  "config.json": {
+   "architectures": [
+    "NemoChonkForConditionalGeneration"
+   ],
+   "converted": {
+    "PackMxfp4RoutedExperts": true
+   },
+   "dim": 3072,
+   "dsa": {
+    "fp8_indexer": true,
+    "fp8_kv_cache": true,
+    "head_dim": 128,
+    "match_nope": true,
+    "n_heads": 4,
+    "norm_eps": 1e-06,
+    "rope_head_dim": 0,
+    "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
+    "ssmax_scaling": false,
+    "topk": 2048
+   },
+   "ffn_type": "squared_relu",
+   "gdp": {
+    "conv_kernel_size": 4,
+    "decay": {
+     "activation": "softplus",
+     "lower_bound": null
+    },
+    "n_qk_heads": 24,
+    "n_v_heads": 24,
+    "num_householder": 3,
+    "output_gate": "mamba2",
+    "qk_head_dim": 128,
+    "v_head_dim": 64
+   },
+   "hadamard": {
+    "block_size": 32,
+    "enabled": true,
+    "online_input_rotation": true,
+    "sign_mode": "sandwich",
+    "signs_dtype": "int8",
+    "signs_suffix": "hadamard_in_signs"
+   },
+   "head_dim": 256,
+   "hidden_dim": 12288,
+   "hidden_size": 3072,
+   "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+   "kv_lora_rank": null,
+   "kv_sharing": null,
+   "layer_naming_convention": "megatron",
+   "lerope": false,
+   "llama_4_scaling": null,
+   "max_position_embeddings": 1048576,
+   "model_type": "nemochonk",
+   "moe": {
+    "expert_hidden_dim": 4096,
+    "expert_latent_dim": 768,
+    "expert_latent_rms_norm": true,
+    "expert_model_parallel": 1,
+    "expert_parallel": 1,
+    "experts_fake_quant": "mxfp4",
+    "first_k_dense_replace": 0,
+    "num_expert_groups": 1,
+    "num_expert_groups_per_tok": 1,
+    "num_experts": 512,
+    "num_experts_per_tok": 10,
+    "num_shared_experts": 1,
+    "renorm_strategy": "NORMALIZED_SIGMOID",
+    "route_every_n": 1,
+    "routed_scale": 3.16,
+    "router_bias_space": "score",
+    "shortcut_moe_pos1": true,
+    "use_load_balancing_bias": true
+   },
+   "mtp": {
+    "depth": 3,
+    "dsa": {
+     "fp8_indexer": true,
+     "fp8_kv_cache": false,
+     "head_dim": 128,
+     "match_nope": true,
+     "n_heads": 4,
+     "norm_eps": 1e-06,
+     "rope_head_dim": 0,
+     "sharing": null,
+     "ssmax_scaling": false,
+     "topk": 2048
+    },
+    "dspark": null,
+    "is_moe": true,
+    "n_layers": 1,
+    "nope": "nope",
+    "norm_strategy": "megatron",
+    "ragged_attention": null,
+    "shortcut_moe": true,
+    "target_activation_layers": "-1"
+   },
+   "mtplx_nemochonk_precision": {
+    "layers.0.attention.wk.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.0.attention.in"
+    },
+    "layers.0.attention.wo.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.0.attention.wo"
+    },
+    "layers.1.ffn.ffn.w1.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.1.ffn.w1"
+    },
+    "layers.1.ffn.ffn.w2.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.1.ffn.w2"
+    },
+    "layers.11.attention.wk.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.11.attention.in"
+    },
+    "layers.11.attention.wo.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.11.attention.wo"
+    },
+    "layers.12.attention.indexer.wq_b.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.12.attention.indexer.wq_b"
+    },
+    "layers.12.attention.wk.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.12.attention.in"
+    },
+    "layers.12.attention.wo.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.12.attention.wo"
+    },
+    "layers.12.routed_expert_down_proj.weight": {
+     "bits": 8,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.12.latent_down"
+    },
+    "layers.12.routed_expert_up_proj.weight": {
+     "bits": 8,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.12.latent_up"
+    },
+    "layers.12.shared_experts.w1.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.12.shared_experts.w1"
+    },
+    "layers.12.shared_experts.w2.weight": {
+     "bits": 4,
+     "group_size": 64,
+     "hadamard_block": 32,
+     "mode": "affine",
+     "sign_mode": "sandwich",
+     "sign_seed": "nemochonk:h32:layers.12.shared_experts.w2"
+    }
+   },
+   "mtplx_precision_variant": "bf16",
+   "n_heads": 16,
+   "n_kv_heads": 1,
+   "n_layers": 72,
+   "nope": "nope",
+   "norm_eps": 1e-05,
+   "num_attention_heads": 16,
+   "num_hidden_layers": 72,
+   "num_key_value_heads": 1,
+   "q_lora_rank": null,
+   "qk_nope_head_dim": null,
+   "qk_rope_head_dim": null,
+   "quantization": {
+    "block_size_in": 32,
+    "block_size_out": 1,
+    "qdynamic_act": true,
+    "qformat_act": "fp8_e4m3",
+    "qformat_weight": "fp8_e4m3",
+    "qscheme_act": "BLOCK",
+    "qscheme_weight": "BLOCK",
+    "quantize_attn_projections": true,
+    "quantize_indexer_q_projection": true,
+    "quantize_kv_a": false,
+    "use_ue8m0_for_qscales": true
+   },
+   "ragged_attention": null,
+   "residual": {
+    "residual_discount": null,
+    "wide_residual": {
+     "num_residuals": 3,
+     "retention": {
+      "init": 0.999,
+      "max_forget": 0.1
+     },
+     "wide_embedding": false,
+     "write_init_scale": 0.01
+    }
+   },
+   "rope_theta": 10000.0,
+   "softmax_tanh_gating": null,
+   "squared_relu_tanh_clamp_scale": 16.0,
+   "ssmax_scaling": false,
+   "tied_embeddings": false,
+   "unemb_logits_in_fp32": true,
+   "v_head_dim": null,
+   "vision_config": {
+    "adapter_bias": false,
+    "add_pre_mm_projector_layer_norm": true,
+    "hidden_size": 2048,
+    "image_break_token_id": 12,
+    "image_end_token_id": 13,
+    "image_size": 1540,
+    "image_token_id": 10,
+    "intermediate_size": 6144,
+    "max_image_size": 1540,
+    "mm_projector_id": "patch_merge",
+    "model_type": "pixtral",
+    "num_attention_heads": 16,
+    "num_channels": 3,
+    "num_hidden_layers": 30,
+    "patch_size": 14,
+    "projector_gelu_tanh_approximate": true,
+    "rope_theta": 10000.0,
+    "spatial_merge_size": 2
+   },
+   "vision_encoder": {
+    "adapter_bias": false,
+    "add_pre_mm_projector_layer_norm": true,
+    "hidden_size": 2048,
+    "image_break_token_id": 12,
+    "image_end_token_id": 13,
+    "image_size": 1540,
+    "image_token_id": 10,
+    "intermediate_size": 6144,
+    "max_image_size": 1540,
+    "mm_projector_id": "patch_merge",
+    "num_attention_heads": 16,
+    "num_channels": 3,
+    "num_hidden_layers": 30,
+    "patch_size": 14,
+    "projector_gelu_tanh_approximate": true,
+    "rope_theta": 10000.0,
+    "spatial_merge_size": 2
+   },
+   "vocab_size": 262144,
+   "yarn": null
+  },
+  "mtplx-pack.json": {
+   "dflash2": {
+    "enabled": true,
+    "repo_id": "TensorFold/NemoChonk-Nano-95B-A7B-DFlash2",
+    "revision": "58774b4a72a121a0ed1dfdb33de1504649b11a3f",
+    "source_dir": "58774b4a72a121a0ed1dfdb33de1504649b11a3f",
+    "weight_bytes": 1843449008
+   },
+   "display_name": "Mistral 5 Nano Bare Speed",
+   "family": "nemochonk",
+   "h32_rotated_tensors": 321,
+   "intact_expert_tensors": 59392,
+   "mtp": {
+    "depth": 3,
+    "n_layers": 1
+   },
+   "mxfp8_converted_tensors": 0,
+   "precision_variant": null,
+   "recipe": "bare-speed",
+   "row_tile": 4096,
+   "sampler": {
+    "min_p": 0.005,
+    "temperature": 1.0,
+    "top_k": 0,
+    "top_p": 1.0
+   },
+   "source": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+   "source_revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+   "vision_dtypes": {
+    "BF16": 276
+   },
+   "vision_tensors": 276
+  },
+  "params.json": {
+   "dim": 3072,
+   "n_layers": 72,
+   "head_dim": 256,
+   "hidden_dim": 12288,
+   "n_heads": 16,
+   "n_kv_heads": 1,
+   "rope_theta": 10000.0,
+   "norm_eps": 1e-05,
+   "vocab_size": 262144,
+   "tied_embeddings": false,
+   "max_position_embeddings": 1048576,
+   "ragged_attention": null,
+   "nope": "nope",
+   "softmax_tanh_gating": null,
+   "llama_4_scaling": null,
+   "q_lora_rank": null,
+   "qk_rope_head_dim": null,
+   "qk_nope_head_dim": null,
+   "kv_lora_rank": null,
+   "v_head_dim": null,
+   "ssmax_scaling": false,
+   "lerope": false,
+   "dsa": {
+    "topk": 2048,
+    "n_heads": 4,
+    "head_dim": 128,
+    "rope_head_dim": 0,
+    "match_nope": true,
+    "ssmax_scaling": false,
+    "norm_eps": 1e-06,
+    "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
+    "fp8_indexer": true,
+    "fp8_kv_cache": true
+   },
+   "yarn": null,
+   "kv_sharing": null,
+   "moe": {
+    "expert_parallel": 1,
+    "expert_model_parallel": 1,
+    "route_every_n": 1,
+    "first_k_dense_replace": 0,
+    "num_experts": 512,
+    "num_experts_per_tok": 10,
+    "num_expert_groups": 1,
+    "num_expert_groups_per_tok": 1,
+    "routed_scale": 3.16,
+    "expert_hidden_dim": 4096,
+    "num_shared_experts": 1,
+    "expert_latent_dim": 768,
+    "expert_latent_rms_norm": true,
+    "shortcut_moe_pos1": true,
+    "experts_fake_quant": "mxfp4",
+    "renorm_strategy": "NORMALIZED_SIGMOID",
+    "use_load_balancing_bias": true,
+    "router_bias_space": "score"
+   },
+   "vision_encoder": {
+    "image_token_id": 10,
+    "image_break_token_id": 12,
+    "image_end_token_id": 13,
+    "intermediate_size": 6144,
+    "num_hidden_layers": 30,
+    "num_attention_heads": 16,
+    "mm_projector_id": "patch_merge",
+    "spatial_merge_size": 2,
+    "hidden_size": 2048,
+    "num_channels": 3,
+    "image_size": 1540,
+    "max_image_size": 1540,
+    "patch_size": 14,
+    "rope_theta": 10000.0,
+    "add_pre_mm_projector_layer_norm": true,
+    "adapter_bias": false,
+    "projector_gelu_tanh_approximate": true
+   },
+   "mtp": {
+    "n_layers": 1,
+    "depth": 3,
+    "ragged_attention": null,
+    "target_activation_layers": "-1",
+    "norm_strategy": "megatron",
+    "dspark": null,
+    "is_moe": true,
+    "nope": "nope",
+    "shortcut_moe": true,
+    "dsa": {
+     "topk": 2048,
+     "n_heads": 4,
+     "head_dim": 128,
+     "rope_head_dim": 0,
+     "match_nope": true,
+     "ssmax_scaling": false,
+     "norm_eps": 1e-06,
+     "sharing": null,
+     "fp8_indexer": true,
+     "fp8_kv_cache": false
+    }
+   },
+   "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+   "layer_naming_convention": "megatron",
+   "ffn_type": "squared_relu",
+   "squared_relu_tanh_clamp_scale": 16.0,
+   "unemb_logits_in_fp32": true,
+   "gdp": {
+    "n_qk_heads": 24,
+    "n_v_heads": 24,
+    "qk_head_dim": 128,
+    "v_head_dim": 64,
+    "conv_kernel_size": 4,
+    "output_gate": "mamba2",
+    "decay": {
+     "activation": "softplus",
+     "lower_bound": null
+    },
+    "num_householder": 3
+   },
+   "residual": {
+    "residual_discount": null,
+    "wide_residual": {
+     "num_residuals": 3,
+     "wide_embedding": false,
+     "write_init_scale": 0.01,
+     "retention": {
+      "init": 0.999,
+      "max_forget": 0.1
+     }
+    }
+   },
+   "quantization": {
+    "qscheme_act": "BLOCK",
+    "qformat_weight": "fp8_e4m3",
+    "qdynamic_act": true,
+    "qscheme_weight": "BLOCK",
+    "use_ue8m0_for_qscales": true,
+    "block_size_out": 1,
+    "block_size_in": 32,
+    "quantize_kv_a": false,
+    "qformat_act": "fp8_e4m3",
+    "quantize_attn_projections": true,
+    "quantize_indexer_q_projection": true
+   },
+   "converted": {
+    "PackMxfp4RoutedExperts": true
+   }
+  },
+  "draft_names": [
+   "mtp_layers.0.attention.indexer.k_norm.bias",
+   "mtp_layers.0.attention.indexer.k_norm.weight",
+   "mtp_layers.0.attention.indexer.q_input_norm.bias",
+   "mtp_layers.0.attention.indexer.q_input_norm.weight",
+   "mtp_layers.0.attention.indexer.weights_proj.weight",
+   "mtp_layers.0.attention.indexer.wk.weight",
+   "mtp_layers.0.attention.indexer.wq_b.qscale_weight",
+   "mtp_layers.0.attention.indexer.wq_b.weight",
+   "mtp_layers.0.attention.wk.qscale_weight",
+   "mtp_layers.0.attention.wk.weight",
+   "mtp_layers.0.attention.wo.qscale_weight",
+   "mtp_layers.0.attention.wo.weight",
+   "mtp_layers.0.attention.wq.qscale_weight",
+   "mtp_layers.0.attention.wq.weight",
+   "mtp_layers.0.attention.wv.qscale_weight",
+   "mtp_layers.0.attention.wv.weight",
+   "mtp_layers.0.attention_norm.weight",
+   "mtp_layers.0.experts.{512}.w1.weight",
+   "mtp_layers.0.experts.{512}.w1.weight_scale",
+   "mtp_layers.0.experts.{512}.w2.weight",
+   "mtp_layers.0.experts.{512}.w2.weight_scale",
+   "mtp_layers.0.ffn_norm.weight",
+   "mtp_layers.0.gate.weight",
+   "mtp_layers.0.routed_expert_down_proj.weight",
+   "mtp_layers.0.routed_expert_norm.weight",
+   "mtp_layers.0.routed_expert_up_proj.weight",
+   "mtp_layers.0.router_biases",
+   "mtp_layers.0.shared_experts.w1.qscale_weight",
+   "mtp_layers.0.shared_experts.w1.weight",
+   "mtp_layers.0.shared_experts.w2.qscale_weight",
+   "mtp_layers.0.shared_experts.w2.weight",
+   "mtp_layers.0.shortcut_moe_pre_norm.weight",
+   "mtp_linear.qscale_weight",
+   "mtp_linear.weight",
+   "mtp_norm.weight",
+   "mtp_norm_e.weight",
+   "mtp_norm_h.weight"
+  ],
+  "vision_tensors": {
+   "patch_merger.merging_layer.weight": [
+    "BF16",
+    [
+     2048,
+     8192
+    ]
+   ],
+   "pre_mm_projector_norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "vision_encoder.ln_pre.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "vision_encoder.patch_conv.weight": [
+    "BF16",
+    [
+     2048,
+     3,
+     14,
+     14
+    ]
+   ],
+   "vision_language_adapter.w_in.weight": [
+    "BF16",
+    [
+     3072,
+     2048
+    ]
+   ],
+   "vision_language_adapter.w_out.weight": [
+    "BF16",
+    [
+     3072,
+     3072
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.attention.wk.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.attention.wo.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.attention.wq.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.attention.wv.weight": [
+    "BF16",
+    [
+     2048,
+     2048
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.attention_norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.feed_forward.w1.weight": [
+    "BF16",
+    [
+     6144,
+     2048
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.feed_forward.w2.weight": [
+    "BF16",
+    [
+     2048,
+     6144
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.feed_forward.w3.weight": [
+    "BF16",
+    [
+     6144,
+     2048
+    ]
+   ],
+   "vision_encoder.transformer.layers.{30}.ffn_norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ]
+  },
+  "block_drafter/model.safetensors": {
+   "candidate_selector.hidden_projection.weight": [
+    "BF16",
+    [
+     256,
+     3072
+    ]
+   ],
+   "candidate_selector.predecessor_codebook": [
+    "BF16",
+    [
+     262144,
+     256
+    ]
+   ],
+   "candidate_selector.successor_codebook": [
+    "BF16",
+    [
+     262144,
+     256
+    ]
+   ],
+   "fc.weight": [
+    "BF16",
+    [
+     3072,
+     15360
+    ]
+   ],
+   "hidden_norm.weight": [
+    "BF16",
+    [
+     3072
+    ]
+   ],
+   "norm.weight": [
+    "BF16",
+    [
+     3072
+    ]
+   ],
+   "layers.{5}.attention_conv.base_kernel": [
+    "BF16",
+    [
+     2,
+     4,
+     3072
+    ]
+   ],
+   "layers.{5}.attention_conv.kernel_projection.weight": [
+    "BF16",
+    [
+     1536,
+     3072
+    ]
+   ],
+   "layers.{5}.input_layernorm.weight": [
+    "BF16",
+    [
+     3072
+    ]
+   ],
+   "layers.{5}.mlp.down_proj.weight": [
+    "BF16",
+    [
+     3072,
+     12288
+    ]
+   ],
+   "layers.{5}.mlp.gate_proj.weight": [
+    "BF16",
+    [
+     12288,
+     3072
+    ]
+   ],
+   "layers.{5}.mlp.up_proj.weight": [
+    "BF16",
+    [
+     12288,
+     3072
+    ]
+   ],
+   "layers.{5}.mlp_conv.base_kernel": [
+    "BF16",
+    [
+     2,
+     4,
+     3072
+    ]
+   ],
+   "layers.{5}.mlp_conv.kernel_projection.weight": [
+    "BF16",
+    [
+     1536,
+     3072
+    ]
+   ],
+   "layers.{5}.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     3072
+    ]
+   ],
+   "layers.{5}.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{5}.self_attn.k_proj.weight": [
+    "BF16",
+    [
+     1024,
+     3072
+    ]
+   ],
+   "layers.{5}.self_attn.o_proj.weight": [
+    "BF16",
+    [
+     3072,
+     3072
+    ]
+   ],
+   "layers.{5}.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{5}.self_attn.q_proj.weight": [
+    "BF16",
+    [
+     3072,
+     3072
+    ]
+   ],
+   "layers.{5}.self_attn.v_proj.weight": [
+    "BF16",
+    [
+     1024,
+     3072
+    ]
+   ]
+  },
+  "other_files": [
+   "LICENSE.md",
+   "block_drafter/.gitattributes",
+   "block_drafter/LICENSE.md",
+   "block_drafter/README.md",
+   "block_drafter/config.json",
+   "tekken.json",
+   "vision-audit.json"
+  ]
+ },
+ "Inkling-2-Mini-MTPLX-Bare-Speed": {
+  "config.json": {
+   "architectures": [
+    "Inkling2LoopForConditionalGeneration"
+   ],
+   "model_type": "inkling2_loop",
+   "eos_token_id": 200006,
+   "text_config": {
+    "model_type": "inkling2_loop_text",
+    "model_max_length": 1048576,
+    "torch_dtype": "bfloat16",
+    "hidden_size": 2304,
+    "num_hidden_layers": 24,
+    "vocab_size": 201024,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "d_rel": 16,
+    "rel_extent": 1024,
+    "q_bias": false,
+    "o_bias": false,
+    "log_scaling_n_floor": 8192,
+    "log_scaling_alpha": 0.1,
+    "rms_norm_eps": 1e-06,
+    "use_value_norm_no_gamma": true,
+    "qk_l2_clip_threshold": 22.627416997969522,
+    "rel_l2_clip_threshold": 8.0,
+    "local_layer_ids": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     6,
+     7,
+     8,
+     9,
+     10,
+     12,
+     13,
+     14,
+     15,
+     16,
+     18,
+     19,
+     20,
+     21,
+     22
+    ],
+    "sconv_kernel_size": 4,
+    "unpadded_vocab_size": 200058,
+    "final_logit_softcapping": 30.0,
+    "swa_head_dim": 128,
+    "swa_num_attention_heads": 24,
+    "swa_num_key_value_heads": 8,
+    "sliding_window_size": 1024,
+    "n_layers_per_attn_res_block": 6,
+    "attn_res_normalize_values": true,
+    "n_routed_experts": 128,
+    "num_experts_per_tok": 8,
+    "n_shared_experts": 0,
+    "intermediate_size": 1152,
+    "mlp_gate_softcap": 4.0,
+    "mlp_up_softcap": 25.0,
+    "route_scale": 8.0,
+    "use_gate_bias": true,
+    "loop_config": {
+     "core_start": 6,
+     "core_end": 18,
+     "num_passes": 3,
+     "gate_rank": 64,
+     "is_varloop": false
+    }
+   },
+   "vision_config": {
+    "model_type": "inkling2_vision",
+    "text_hidden_size": 2304,
+    "temporal_patch_size": 2,
+    "native_patch_size": 20,
+    "adapter_merge_size": 2,
+    "projection_hidden_dim": 4096,
+    "projector_bias": false,
+    "hidden_size": 1024,
+    "num_hidden_layers": 23,
+    "num_attention_heads": 16,
+    "mlp_ratio": 4.0,
+    "posemb_grid_size": 32,
+    "layer_norm_eps": 1e-05
+   },
+   "mtp_config": {
+    "hidden_size": 2304,
+    "num_hidden_layers": 3,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "intermediate_size": 9216,
+    "max_position_embeddings": 1048576,
+    "torch_dtype": "bfloat16",
+    "q_bias": false,
+    "o_bias": false,
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 1000000.0,
+    "local_layer_ids": [
+     0,
+     2
+    ],
+    "sliding_window_size": 1024,
+    "block_size": 8,
+    "markov_rank": 256,
+    "markov_head_type": "rnn_hidden",
+    "target_layer_ids": [
+     5,
+     23,
+     41,
+     48
+    ]
+   },
+   "quantization_config": {
+    "quant_method": "modelopt",
+    "quant_algo": "NVFP4"
+   },
+   "mtplx_inkling_precision": {
+    "model.llm.embed.weight": {
+     "bits": 4,
+     "group_size": 64
+    }
+   }
+  },
+  "mtplx-pack.json": {
+   "display_name": "Inkling 2 Mini Bare Speed",
+   "recipe": "bare-speed",
+   "source": "thinkingmachines/Inkling-2-Mini",
+   "source_revision": "6e7c8248f75265bdd4fbab5273304243b5d8c2cb",
+   "source_weights_sha256": {
+    "model-00001-of-00001.safetensors": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+    "mtp.safetensors": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2"
+   },
+   "target_tensors": 1552,
+   "vision_tensors": 422,
+   "draft_tensors": 54,
+   "weight_bytes": 15993374536,
+   "matrix_bit_counts": {
+    "4": 146
+   }
+  },
+  "generation_config.json": {
+   "do_sample": true,
+   "temperature": 1.0,
+   "eos_token_id": 200006,
+   "pad_token_id": 199999
+  },
+  "processor_config.json": {
+   "image_processor": {
+    "do_convert_rgb": true,
+    "do_normalize": true,
+    "do_rescale": true,
+    "image_mean": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "image_processor_type": "Inkling2ImageProcessor",
+    "image_std": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "rescale_factor": 0.00392156862745098,
+    "size": {
+     "height": 40,
+     "width": 40
+    }
+   },
+   "image_token": "<|unused_200054|>",
+   "processor_class": "Inkling2Processor"
+  },
+  "mtp.safetensors": {
+   "fuse_weight": [
+    "BF16",
+    [
+     4,
+     4
+    ]
+   ],
+   "markov_head.dflare_norm.weight": [
+    "BF16",
+    [
+     2304
+    ]
+   ],
+   "markov_head.hidden_out.bias": [
+    "BF16",
+    [
+     2304
+    ]
+   ],
+   "markov_head.hidden_out.weight": [
+    "BF16",
+    [
+     2304,
+     256
+    ]
+   ],
+   "markov_head.markov_w1.weight": [
+    "BF16",
+    [
+     201024,
+     256
+    ]
+   ],
+   "markov_head.rnn_proj.bias": [
+    "BF16",
+    [
+     768
+    ]
+   ],
+   "markov_head.rnn_proj.weight": [
+    "BF16",
+    [
+     768,
+     5120
+    ]
+   ],
+   "mask_embed": [
+    "BF16",
+    [
+     2304
+    ]
+   ],
+   "norm.weight": [
+    "BF16",
+    [
+     2304
+    ]
+   ],
+   "layers.{3}.dflare_norm.weight": [
+    "BF16",
+    [
+     2304
+    ]
+   ],
+   "layers.{3}.input_layernorm.weight": [
+    "BF16",
+    [
+     2304
+    ]
+   ],
+   "layers.{3}.mlp.down_proj.weight": [
+    "BF16",
+    [
+     2304,
+     9216
+    ]
+   ],
+   "layers.{3}.mlp.gate_proj.weight": [
+    "BF16",
+    [
+     9216,
+     2304
+    ]
+   ],
+   "layers.{3}.mlp.up_proj.weight": [
+    "BF16",
+    [
+     9216,
+     2304
+    ]
+   ],
+   "layers.{3}.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     2304
+    ]
+   ],
+   "layers.{3}.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{3}.self_attn.k_norm_ctx.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{3}.self_attn.k_proj.weight": [
+    "BF16",
+    [
+     1024,
+     2304
+    ]
+   ],
+   "layers.{3}.self_attn.k_proj_ctx.weight": [
+    "BF16",
+    [
+     1024,
+     2304
+    ]
+   ],
+   "layers.{3}.self_attn.o_proj.weight": [
+    "BF16",
+    [
+     2304,
+     3072
+    ]
+   ],
+   "layers.{3}.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     128
+    ]
+   ],
+   "layers.{3}.self_attn.q_proj.weight": [
+    "BF16",
+    [
+     3072,
+     2304
+    ]
+   ],
+   "layers.{3}.self_attn.v_proj.weight": [
+    "BF16",
+    [
+     1024,
+     2304
+    ]
+   ],
+   "layers.{3}.self_attn.v_proj_ctx.weight": [
+    "BF16",
+    [
+     1024,
+     2304
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "model.visual.backbone.embeddings.class_embedding": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.embeddings.cls_position_embedding": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.embeddings.patch_embedding.weight": [
+    "BF16",
+    [
+     1024,
+     1200
+    ]
+   ],
+   "model.visual.backbone.embeddings.position_embedding": [
+    "BF16",
+    [
+     1024,
+     1024
+    ]
+   ],
+   "model.visual.backbone.ln_pre.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.ln_pre.weight": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.proj_in.weight": [
+    "BF16",
+    [
+     4096,
+     4096
+    ]
+   ],
+   "model.visual.proj_out.weight": [
+    "BF16",
+    [
+     2304,
+     4096
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.ln_1.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.ln_1.weight": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.ln_2.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.ln_2.weight": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.ls_1.gamma": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.ls_2.gamma": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.mlp.c_fc.bias": [
+    "BF16",
+    [
+     4096
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.mlp.c_fc.weight": [
+    "BF16",
+    [
+     4096,
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.mlp.c_proj.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.mlp.c_proj.weight": [
+    "BF16",
+    [
+     1024,
+     4096
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.self_attn.k_proj.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.self_attn.k_proj.weight": [
+    "BF16",
+    [
+     1024,
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.self_attn.out_proj.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.self_attn.out_proj.weight": [
+    "BF16",
+    [
+     1024,
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.self_attn.q_proj.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.self_attn.q_proj.weight": [
+    "BF16",
+    [
+     1024,
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.self_attn.v_proj.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "model.visual.backbone.layers.{23}.self_attn.v_proj.weight": [
+    "BF16",
+    [
+     1024,
+     1024
+    ]
+   ]
+  },
+  "other_files": [
+   "README.md",
+   "SHA256SUMS",
+   "chat_template.jinja",
+   "hf_quant_config.json",
+   "special_tokens_map.json",
+   "tiktoken/tokenizer.model",
+   "tokenizer.json",
+   "tokenizer_config.json",
+   "vision-audit.json"
+  ]
+ },
+ "Qwen3.8-27B-MTPLX-Optimized-Speed": {
+  "config.json": {
+   "architectures": [
+    "Qwen3_5ForConditionalGeneration"
+   ],
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "image_token_id": 248056,
+   "language_model_only": false,
+   "mlx_lm_extra_tensors": {
+    "mtp_file": "mtp.safetensors"
+   },
+   "model_type": "qwen3_5",
+   "mtplx_mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "local",
+    "mtp_quant_group_size": 64,
+    "mtp_quant_mode": "affine"
+   },
+   "mtplx_mtp_payload_audit": {
+    "mtp_file": "mtp.safetensors",
+    "nonzero_payload_tensor_count": 8,
+    "passed": true,
+    "payload_tensor_count": 8,
+    "problems": [],
+    "scale_tensor_count": 0,
+    "tensor_count": 15,
+    "zero_payload_sample": [],
+    "zero_scale_sample": []
+   },
+   "quantization": {
+    "bits": 4,
+    "group_size": 32,
+    "language_model.lm_head": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "mode": "affine"
+   },
+   "quantization_config": {
+    "bits": 4,
+    "group_size": 32,
+    "language_model.lm_head": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "mode": "affine"
+   },
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attn_output_gate": true,
+    "bos_token_id": 248044,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "head_dim": 256,
+    "hidden_act": "silu",
+    "hidden_size": 5120,
+    "initializer_range": 0.02,
+    "intermediate_size": 17408,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 48,
+    "linear_value_head_dim": 128,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 262144,
+    "model_type": "qwen3_5_text",
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "num_attention_heads": 24,
+    "num_hidden_layers": 64,
+    "num_key_value_heads": 4,
+    "output_gate_type": "swish",
+    "pad_token_id": null,
+    "partial_rotary_factor": 0.25,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "type": "default"
+    },
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "tie_word_embeddings": false,
+   "transformers_version": "5.8.0.dev0",
+   "video_token_id": 248057,
+   "vision_config": {
+    "deepstack_visual_indexes": [],
+    "depth": 27,
+    "hidden_act": "gelu_pytorch_tanh",
+    "hidden_size": 1152,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4304,
+    "model_type": "qwen3_5",
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 5120,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+   },
+   "vision_end_token_id": 248054,
+   "vision_start_token_id": 248053,
+   "mtplx_mtp_quantization": {
+    "bits": 4,
+    "group_size": 64,
+    "mode": "affine",
+    "policy": "all",
+    "prequantized": true,
+    "description": "All 8 MTP draft-head matrices (fc + attention q/k/v/o + MLP gate/up/down) packed MLX INT4/g64 affine from the released sidecar; head norms keep the pack's float dtype. Verified flat-or-better acceptance vs the unquantized head before publishing."
+   }
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen3-next-mtp",
+   "artifact_role": "forge-local",
+   "base_trunk": "Qwen/Qwen3.8-27B",
+   "forge_provenance": {
+    "forge_inputs": {
+     "mtp_source_path": "<redacted>/Qwen--Qwen3.8-27B",
+     "trunk_path": "<redacted>/Qwen3.8-27B-MTPLX-Optimized-Speed"
+    },
+    "forge_recipe": {
+     "body_bits": 4,
+     "body_group_size": 32,
+     "body_mode": "affine",
+     "module_overrides": [
+      {
+       "bits": 8,
+       "group_size": 64,
+       "suffix": "embed_tokens"
+      },
+      {
+       "bits": 8,
+       "group_size": 64,
+       "suffix": "lm_head"
+      },
+      {
+       "bits": 8,
+       "group_size": 64,
+       "suffix": "linear_attn.out_proj"
+      },
+      {
+       "bits": 8,
+       "group_size": 64,
+       "layers": [
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63
+       ],
+       "suffix": "mlp.gate_proj"
+      },
+      {
+       "bits": 8,
+       "group_size": 64,
+       "layers": [
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63
+       ],
+       "suffix": "mlp.up_proj"
+      },
+      {
+       "bits": 8,
+       "group_size": 64,
+       "layers": [
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63
+       ],
+       "suffix": "mlp.down_proj"
+      }
+     ],
+     "mtp_policy": "keep_bf16"
+    },
+    "forged_locally": true,
+    "head_quantization": {
+     "bits": 4,
+     "group_size": 64,
+     "mode": "affine",
+     "note": "Structural head quantization of the released sidecar; no calibration, no training. Trunk weights unchanged.",
+     "policy": "all",
+     "quantized_at": "2026-08-20T04:49:54Z",
+     "quantized_sidecar_bytes": 238934249,
+     "source_sidecar_bytes": 849400403,
+     "tool": "scripts/build_qwen38_q4head_sidecar.py"
+    },
+    "mtp_contract": {
+     "base_hidden_variant": "post_norm",
+     "concat_order": "embedding_hidden",
+     "hidden_variant": "post_norm",
+     "mtp_position_mode": "local",
+     "mtp_quant_group_size": 64,
+     "mtp_quant_mode": "affine"
+    },
+    "mtplx_version": "2.6.0",
+    "published_to_hf": null,
+    "recommended_profile_note": "Restamped sustained->turbo 2026-08-14 23:50 (mirrors the OQ restamp): the sustai",
+    "source_format": "bf16_native",
+    "source_repo": "Qwen/Qwen3.8-27B",
+    "source_sha": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+   },
+   "mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "local",
+    "mtp_quant_group_size": 64,
+    "mtp_quant_mode": "affine"
+   },
+   "mtp_depth_default": 3,
+   "mtp_depth_max": 3,
+   "mtp_sidecar": "int4-g64-prequantized",
+   "mtplx_version": "2.9.0",
+   "recommended_draft_sampler": {
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 0.95
+   },
+   "recommended_profile": "turbo",
+   "release_validation": {
+    "dropday_draft_sampler_abba": {
+     "basis": "dropday uncapped ABBA campaign (clean-receipts.jsonl, temp 1.0 xhigh/medium, die-gated, max fans verified)",
+     "decode_tps_blended_draft_0_6": [
+      30.4,
+      33.6
+     ],
+     "decode_tps_blended_draft_1_0": [
+      35.1,
+      37.3
+     ],
+     "stamped_at": "2026-08-14T21:45:00-07:00",
+     "verdict": "draft_temperature_1_0 (+13% blended)",
+     "workload": "simple flappy xhigh uncapped (20k-44k tokens, EOS stop)"
+    }
+   },
+   "sampler": {
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 0.95
+   }
+  },
+  "generation_config.json": {
+   "bos_token_id": 248044,
+   "do_sample": true,
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "pad_token_id": 248044,
+   "temperature": 1.0,
+   "top_k": 20,
+   "top_p": 0.95
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen3VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast"
+  },
+  "processor_config.json": {
+   "image_processor": {
+    "image_processor_type": "Qwen2VLImageProcessor",
+    "size": {
+     "longest_edge": 16777216,
+     "shortest_edge": 65536
+    }
+   },
+   "processor_class": "Qwen3VLProcessor",
+   "video_processor": {
+    "size": {
+     "longest_edge": 25165824,
+     "shortest_edge": 4096
+    },
+    "video_processor_type": "Qwen3VLVideoProcessor"
+   }
+  },
+  "mtp.safetensors": {
+   "mtp.fc.biases": [
+    "BF16",
+    [
+     5120,
+     160
+    ]
+   ],
+   "mtp.fc.scales": [
+    "BF16",
+    [
+     5120,
+     160
+    ]
+   ],
+   "mtp.fc.weight": [
+    "U32",
+    [
+     5120,
+     1280
+    ]
+   ],
+   "mtp.layers.0.input_layernorm.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.biases": [
+    "BF16",
+    [
+     5120,
+     272
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.scales": [
+    "BF16",
+    [
+     5120,
+     272
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.weight": [
+    "U32",
+    [
+     5120,
+     2176
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.biases": [
+    "BF16",
+    [
+     17408,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.scales": [
+    "BF16",
+    [
+     17408,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.weight": [
+    "U32",
+    [
+     17408,
+     640
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.biases": [
+    "BF16",
+    [
+     17408,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.scales": [
+    "BF16",
+    [
+     17408,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.weight": [
+    "U32",
+    [
+     17408,
+     640
+    ]
+   ],
+   "mtp.layers.0.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.biases": [
+    "BF16",
+    [
+     1024,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.scales": [
+    "BF16",
+    [
+     1024,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "U32",
+    [
+     1024,
+     640
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.biases": [
+    "BF16",
+    [
+     5120,
+     96
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.scales": [
+    "BF16",
+    [
+     5120,
+     96
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "U32",
+    [
+     5120,
+     768
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.biases": [
+    "BF16",
+    [
+     12288,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.scales": [
+    "BF16",
+    [
+     12288,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "U32",
+    [
+     12288,
+     640
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.biases": [
+    "BF16",
+    [
+     1024,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.scales": [
+    "BF16",
+    [
+     1024,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "U32",
+    [
+     1024,
+     640
+    ]
+   ],
+   "mtp.norm.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "vision_tower.merger.linear_fc1.bias": [
+    "BF16",
+    [
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.weight": [
+    "BF16",
+    [
+     4608,
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.bias": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.weight": [
+    "BF16",
+    [
+     5120,
+     4608
+    ]
+   ],
+   "vision_tower.merger.norm.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.merger.norm.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.weight": [
+    "BF16",
+    [
+     1152,
+     3,
+     2,
+     16,
+     16
+    ]
+   ],
+   "vision_tower.pos_embed.weight": [
+    "BF16",
+    [
+     2304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.weight": [
+    "BF16",
+    [
+     1152,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.bias": [
+    "BF16",
+    [
+     3456
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.weight": [
+    "BF16",
+    [
+     3456,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.bias": [
+    "BF16",
+    [
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.weight": [
+    "BF16",
+    [
+     4304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.weight": [
+    "BF16",
+    [
+     1152,
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ]
+  },
+  "other_files": [
+   ".mtplx-source.json",
+   "README.md",
+   "chat_template.jinja",
+   "tokenizer.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json"
+  ]
+ },
+ "Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed": {
+  "config.json": {
+   "schema_version": 2,
+   "model_type": "prism_hadamard_qwen35",
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attn_output_gate": true,
+    "bos_token_id": 248044,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "head_dim": 256,
+    "hidden_act": "silu",
+    "hidden_size": 5120,
+    "initializer_range": 0.02,
+    "intermediate_size": 17408,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 48,
+    "linear_value_head_dim": 128,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 262144,
+    "model_type": "qwen3_5_text",
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "num_attention_heads": 24,
+    "num_hidden_layers": 64,
+    "num_key_value_heads": 4,
+    "output_gate_type": "swish",
+    "pad_token_id": null,
+    "partial_rotary_factor": 0.25,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "rope_type": "default"
+    },
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "modules": [
+    {
+     "path": "lm_head",
+     "block": 1024,
+     "embedding": false,
+     "dtype": "float16"
+    },
+    {
+     "path": "model.layers.63.mlp.up_proj",
+     "block": 1024,
+     "embedding": false,
+     "dtype": "float16"
+    },
+    {
+     "path": "model.layers.63.mlp.down_proj",
+     "block": 1024,
+     "embedding": false,
+     "dtype": "float16"
+    },
+    {
+     "path": "model.layers.63.mlp.gate_proj",
+     "block": 1024,
+     "embedding": false,
+     "dtype": "float16"
+    }
+   ],
+   "quantization": {
+    "bits": 2,
+    "group_size": 128,
+    "mode": "affine"
+   },
+   "requires_runtime": "runtime/artifact.py",
+   "hadamard_config": "hadamard.json",
+   "tensor_namespace": "mlx-vlm-qwen3_5",
+   "gdn_activation_layout": "grouped",
+   "components": {
+    "text": true,
+    "vision": true,
+    "mtp": true
+   },
+   "base_model_type": "qwen3_5",
+   "vision_config": {
+    "deepstack_visual_indexes": [],
+    "depth": 27,
+    "hidden_act": "gelu_pytorch_tanh",
+    "hidden_size": 1152,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4304,
+    "model_type": "qwen3_5",
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 5120,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+   },
+   "image_token_id": 248056,
+   "video_token_id": 248057,
+   "vision_start_token_id": 248053,
+   "vision_end_token_id": 248054,
+   "tie_word_embeddings": false,
+   "mlx_lm_extra_tensors": {
+    "mtp_file": "mtp.safetensors"
+   },
+   "mtplx_mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "local",
+    "mtp_quant_group_size": 64,
+    "mtp_quant_mode": "affine"
+   },
+   "mtplx_mtp_quantization": {
+    "bits": 4,
+    "group_size": 64,
+    "mode": "affine",
+    "policy": "all",
+    "prequantized": true
+   },
+   "model_family": "qwen3_8"
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen3-next-mtp",
+   "artifact_role": "mtplx-pack",
+   "base_trunk": "Qwen/Qwen3.8-27B",
+   "source_repo": "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
+   "public_model_id": "mtplx-bonsai-2-27b-optimized-speed",
+   "mtplx_version": "2.11.3",
+   "precision_variant": "fp16",
+   "precision_policy": {
+    "variant": "fp16",
+    "note": "The pack is float16 scaled. Every chip runs it in float16; there is no bfloat16 tensor in it, so M1 and M2 need no sibling."
+   },
+   "capabilities": {
+    "vision": true,
+    "mtp": true
+   },
+   "sampler": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20
+   },
+   "recommended_draft_sampler": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20
+   },
+   "recommended_profile": "turbo",
+   "mtp_depth_default": 1,
+   "mtp_depth_max": 3,
+   "mtp_sidecar": "int4-g64-prequantized",
+   "mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "local",
+    "mtp_quant_bits": 4,
+    "mtp_quant_group_size": 64,
+    "mtp_quant_mode": "affine",
+    "mtp_quant_policy": "all",
+    "mtp_prequantized": true
+   },
+   "forge_provenance": {
+    "built_at": "2026-09-18T04:31:47-0700",
+    "builder": "scripts/build_bonsai_mtplx_pack.py",
+    "source_repo": "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
+    "source_model_sha256": "130de5925082c168b7866b2e91b52e44abbafc99017e3ca352b77b5b55a269ed",
+    "source_model_sha256_published_by_prism": "130de5925082c168b7866b2e91b52e44abbafc99017e3ca352b77b5b55a269ed",
+    "source_model_bytes": 8595477990,
+    "trunk_tensors": 2057,
+    "vision_tensors": 333,
+    "mtp_head_from": "Qwen3.8-27B-MTPLX-Optimized-Speed-FP16",
+    "mtp_head": {
+     "action": "hardlink",
+     "cast_from": null
+    },
+    "requantized": false
+   },
+   "recommended_generation_mode": "mtp",
+   "recommended_generation_mode_evidence": {
+    "measured_at": "2026-09-22",
+    "rows": [
+     {
+      "hardware": "M5 Max 128 GB, MTP depth 1",
+      "context_tokens": 4061,
+      "ar_tokens_per_second": 38.75,
+      "mtp_tokens_per_second": 50.01,
+      "accepted_tokens_per_step": 0.747,
+      "peak_memory_gb": 11.6
+     },
+     {
+      "hardware": "M5 Max 128 GB, MTP depth 1",
+      "context_tokens": 16350,
+      "ar_tokens_per_second": 34.26,
+      "mtp_tokens_per_second": 42.61,
+      "accepted_tokens_per_step": 0.732,
+      "peak_memory_gb": 14.76
+     }
+    ]
+   },
+   "pack_name": "Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed",
+   "hf_repo": "Youssofal/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed",
+   "model_family": "qwen3_8",
+   "min_engine_version": "2.12.0",
+   "quantization": {
+    "format": "prism_hadamard_qwen35",
+    "bits": 2,
+    "group_size": 128,
+    "mode": "affine",
+    "weight_values": "ternary"
+   },
+   "restamp_provenance": {
+    "source_pack": "Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed",
+    "source_manifest_sha256": "9e4ab2594e7d1bf8340619586b496d4675434629628d29f9f84324a163379041",
+    "restamped_at": "2026-09-22T03:37:44-0700",
+    "weights_changed": false
+   },
+   "recommended_generation_mode_reason": "Measured on an M5 Max with 128 GB on 22 September 2026 at temperature 1.0, top-p"
+  },
+  "generation_config.json": {
+   "bos_token_id": 248044,
+   "eos_token_id": 248046,
+   "padding_token_id": 248044
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen3VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast"
+  },
+  "processor_config.json": {
+   "image_processor": {
+    "image_processor_type": "Qwen2VLImageProcessor",
+    "size": {
+     "longest_edge": 16777216,
+     "shortest_edge": 65536
+    }
+   },
+   "processor_class": "Qwen3VLProcessor",
+   "video_processor": {
+    "size": {
+     "longest_edge": 25165824,
+     "shortest_edge": 4096
+    },
+    "video_processor_type": "Qwen3VLVideoProcessor"
+   }
+  },
+  "mtp.safetensors": {
+   "mtp.fc.biases": [
+    "F16",
+    [
+     5120,
+     160
+    ]
+   ],
+   "mtp.fc.scales": [
+    "F16",
+    [
+     5120,
+     160
+    ]
+   ],
+   "mtp.fc.weight": [
+    "U32",
+    [
+     5120,
+     1280
+    ]
+   ],
+   "mtp.layers.0.input_layernorm.weight": [
+    "F16",
+    [
+     5120
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.biases": [
+    "F16",
+    [
+     5120,
+     272
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.scales": [
+    "F16",
+    [
+     5120,
+     272
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.weight": [
+    "U32",
+    [
+     5120,
+     2176
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.biases": [
+    "F16",
+    [
+     17408,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.scales": [
+    "F16",
+    [
+     17408,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.weight": [
+    "U32",
+    [
+     17408,
+     640
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.biases": [
+    "F16",
+    [
+     17408,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.scales": [
+    "F16",
+    [
+     17408,
+     80
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.weight": [
+    "U32",
+    [
+     17408,
+     640
+    ]
+   ],
+   "mtp.layers.0.post_attention_layernorm.weight": [
+    "F16",
+    [
+     5120
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "F16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.biases": [
+    "F16",
+    [
+     1024,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.scales": [
+    "F16",
+    [
+     1024,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "U32",
+    [
+     1024,
+     640
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.biases": [
+    "F16",
+    [
+     5120,
+     96
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.scales": [
+    "F16",
+    [
+     5120,
+     96
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "U32",
+    [
+     5120,
+     768
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "F16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.biases": [
+    "F16",
+    [
+     12288,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.scales": [
+    "F16",
+    [
+     12288,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "U32",
+    [
+     12288,
+     640
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.biases": [
+    "F16",
+    [
+     1024,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.scales": [
+    "F16",
+    [
+     1024,
+     80
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "U32",
+    [
+     1024,
+     640
+    ]
+   ],
+   "mtp.norm.weight": [
+    "F16",
+    [
+     5120
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "F16",
+    [
+     5120
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "F16",
+    [
+     5120
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "vision_tower.merger.linear_fc1.bias": [
+    "F16",
+    [
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.weight": [
+    "F16",
+    [
+     4608,
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.bias": [
+    "F16",
+    [
+     5120
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.weight": [
+    "F16",
+    [
+     5120,
+     4608
+    ]
+   ],
+   "vision_tower.merger.norm.bias": [
+    "F16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.merger.norm.weight": [
+    "F16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.bias": [
+    "F16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.weight": [
+    "F16",
+    [
+     1152,
+     2,
+     16,
+     16,
+     3
+    ]
+   ],
+   "vision_tower.pos_embed.weight": [
+    "F16",
+    [
+     2304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.bias": [
+    "F16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.weight": [
+    "F16",
+    [
+     1152,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.bias": [
+    "F16",
+    [
+     3456
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.weight": [
+    "F16",
+    [
+     3456,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.bias": [
+    "F16",
+    [
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.weight": [
+    "F16",
+    [
+     4304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.bias": [
+    "F16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.weight": [
+    "F16",
+    [
+     1152,
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.bias": [
+    "F16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.weight": [
+    "F16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.bias": [
+    "F16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.weight": [
+    "F16",
+    [
+     1152
+    ]
+   ]
+  },
+  "other_files": [
+   ".mtplx-source.json",
+   "LICENSE",
+   "MTPLX_PACK_MANIFEST.json",
+   "NOTICE.txt",
+   "README.md",
+   "chat_template.jinja",
+   "hadamard.json",
+   "tokenizer.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json"
+  ]
+ },
+ "Qwen3.5-4B-MTPLX-Optimized-Speed-V2": {
+  "config.json": {
+   "architectures": [
+    "Qwen3_5ForConditionalGeneration"
+   ],
+   "image_token_id": 248056,
+   "mlx_lm_extra_tensors": {
+    "mtp_file": "mtp.safetensors"
+   },
+   "model_type": "qwen3_5",
+   "mtplx_mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "local",
+    "mtp_quant_group_size": 64,
+    "mtp_quant_mode": "affine"
+   },
+   "mtplx_mtp_payload_audit": {
+    "mtp_file": "mtp.safetensors",
+    "nonzero_payload_tensor_count": 8,
+    "passed": true,
+    "payload_tensor_count": 8,
+    "problems": [],
+    "scale_tensor_count": 7,
+    "tensor_count": 29,
+    "zero_payload_sample": [],
+    "zero_scale_sample": []
+   },
+   "mtplx_mtp_quantization": {
+    "bits": 4,
+    "description": "MTP layer-0 attention/MLP linears quantized to MLX affine INT4 group64; mtp.fc and norms stay BF16 (final +1.0 convention).",
+    "group_size": 64,
+    "mode": "affine",
+    "policy": "prequantized-int4",
+    "prequantized": true
+   },
+   "mtplx_policy": {
+    "name": "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-6bit",
+    "recipe": {
+     "attention_bits": 8,
+     "basis_sha256": "5e2a522159755578bb32a6e933097bf79e51a8d7cbae854c3f2b20262492adf6",
+     "body_bits": 6,
+     "body_group_size": 64,
+     "body_mode": "affine",
+     "calibration_sha256": "1701fae5d7ceddc9863078f72d7e56edc5109c0db9b5c55ebd8c2678ddf1cfb7",
+     "draft_bits": 4,
+     "mlp_rounding": "calibrated WLS with 3 ALS steps",
+     "rotation": "folded signed Walsh-Hadamard",
+     "tied_embedding_bits": 6
+    }
+   },
+   "public_model_id": "Qwen3.5-4B-MTPLX-Optimized-Speed-V2-6bit",
+   "quantization": {
+    "bits": 6,
+    "group_size": 64,
+    "language_model.model.embed_tokens": {
+     "bits": 6,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.layers.0.linear_attn.in_proj_a": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "mode": "affine"
+   },
+   "quantization_config": {
+    "bits": 6,
+    "group_size": 64,
+    "language_model.model.embed_tokens": {
+     "bits": 6,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "language_model.model.layers.0.linear_attn.in_proj_a": {
+     "bits": 8,
+     "group_size": 64,
+     "mode": "affine"
+    },
+    "mode": "affine"
+   },
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attn_output_gate": true,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "head_dim": 256,
+    "hidden_act": "silu",
+    "hidden_size": 2560,
+    "initializer_range": 0.02,
+    "intermediate_size": 9216,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_value_head_dim": 128,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 262144,
+    "mlp_only_layers": [],
+    "model_type": "qwen3_5_text",
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "num_attention_heads": 16,
+    "num_hidden_layers": 32,
+    "num_key_value_heads": 4,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "rope_type": "default"
+    },
+    "tie_word_embeddings": true,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "tie_word_embeddings": true,
+   "transformers_version": "4.57.0.dev0",
+   "video_token_id": 248057,
+   "vision_config": {
+    "deepstack_visual_indexes": [],
+    "depth": 24,
+    "hidden_act": "gelu_pytorch_tanh",
+    "hidden_size": 1024,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4096,
+    "model_type": "qwen3_5",
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 2560,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+   },
+   "vision_end_token_id": 248054,
+   "vision_start_token_id": 248053
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen3-next-mtp",
+   "artifact_role": "forge-local",
+   "base_trunk": "Qwen/Qwen3.5-4B",
+   "mtp_depth_default": 3,
+   "mtp_depth_max": 3,
+   "mtp_contract": {
+    "base_hidden_variant": "post_norm",
+    "concat_order": "embedding_hidden",
+    "hidden_variant": "post_norm",
+    "mtp_position_mode": "local",
+    "mtp_quant_group_size": 64,
+    "mtp_quant_mode": "affine"
+   },
+   "mtp_sidecar": "mtp.safetensors",
+   "mtplx_version": "3.0.1",
+   "public_model_id": "Qwen3.5-4B-MTPLX-Optimized-Speed-V2",
+   "recommended_profile": "sustained",
+   "sampler": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20
+   },
+   "vision": {
+    "tensor_count": 297,
+    "prefix": "vision_tower.",
+    "shards": [
+     "model-vision.safetensors"
+    ]
+   },
+   "forge_provenance": {
+    "forged_locally": true,
+    "source_repo": "Qwen/Qwen3.5-4B",
+    "source_sha": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "source_format": "bf16_native",
+    "forge_recipe": {
+     "body_bits": 6,
+     "body_group_size": 64,
+     "body_mode": "affine",
+     "rotation": "folded signed Walsh-Hadamard",
+     "basis_sha256": "5e2a522159755578bb32a6e933097bf79e51a8d7cbae854c3f2b20262492adf6",
+     "mlp_rounding": "calibrated WLS with 3 ALS steps",
+     "attention_bits": 8,
+     "tied_embedding_bits": 6,
+     "draft_bits": 4,
+     "calibration_sha256": "1701fae5d7ceddc9863078f72d7e56edc5109c0db9b5c55ebd8c2678ddf1cfb7"
+    }
+   }
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen3VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast"
+  },
+  "processor_config.json": {
+   "image_processor": {
+    "image_processor_type": "Qwen2VLImageProcessor",
+    "size": {
+     "longest_edge": 16777216,
+     "shortest_edge": 65536
+    }
+   },
+   "processor_class": "Qwen3VLProcessor",
+   "video_processor": {
+    "size": {
+     "longest_edge": 25165824,
+     "shortest_edge": 4096
+    },
+    "video_processor_type": "Qwen3VLVideoProcessor"
+   }
+  },
+  "mtp.safetensors": {
+   "mtp.fc.weight": [
+    "BF16",
+    [
+     2560,
+     5120
+    ]
+   ],
+   "mtp.layers.0.input_layernorm.weight": [
+    "BF16",
+    [
+     2560
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.biases": [
+    "BF16",
+    [
+     2560,
+     144
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.scales": [
+    "BF16",
+    [
+     2560,
+     144
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.weight": [
+    "U32",
+    [
+     2560,
+     1152
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.biases": [
+    "BF16",
+    [
+     9216,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.scales": [
+    "BF16",
+    [
+     9216,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.weight": [
+    "U32",
+    [
+     9216,
+     320
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.biases": [
+    "BF16",
+    [
+     9216,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.scales": [
+    "BF16",
+    [
+     9216,
+     40
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.weight": [
+    "U32",
+    [
+     9216,
+     320
+    ]
+   ],
+   "mtp.layers.0.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     2560
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.biases": [
+    "BF16",
+    [
+     1024,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.scales": [
+    "BF16",
+    [
+     1024,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "U32",
+    [
+     1024,
+     320
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.biases": [
+    "BF16",
+    [
+     2560,
+     64
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.scales": [
+    "BF16",
+    [
+     2560,
+     64
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "U32",
+    [
+     2560,
+     512
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.biases": [
+    "BF16",
+    [
+     8192,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.scales": [
+    "BF16",
+    [
+     8192,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "U32",
+    [
+     8192,
+     320
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.biases": [
+    "BF16",
+    [
+     1024,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.scales": [
+    "BF16",
+    [
+     1024,
+     40
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "U32",
+    [
+     1024,
+     320
+    ]
+   ],
+   "mtp.norm.weight": [
+    "BF16",
+    [
+     2560
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "BF16",
+    [
+     2560
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "BF16",
+    [
+     2560
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "vision_tower.pos_embed.weight": [
+    "BF16",
+    [
+     2304,
+     1024
+    ]
+   ],
+   "vision_tower.merger.norm.weight": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "vision_tower.merger.norm.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.weight": [
+    "BF16",
+    [
+     2560,
+     4096
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.weight": [
+    "BF16",
+    [
+     4096,
+     4096
+    ]
+   ],
+   "vision_tower.patch_embed.proj.weight": [
+    "BF16",
+    [
+     1024,
+     3,
+     2,
+     16,
+     16
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.bias": [
+    "BF16",
+    [
+     4096
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.bias": [
+    "BF16",
+    [
+     2560
+    ]
+   ],
+   "vision_tower.patch_embed.proj.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.norm2.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.norm1.weight": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.mlp.linear_fc1.weight": [
+    "BF16",
+    [
+     4096,
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.mlp.linear_fc1.bias": [
+    "BF16",
+    [
+     4096
+    ]
+   ],
+   "vision_tower.blocks.{24}.attn.qkv.weight": [
+    "BF16",
+    [
+     3072,
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.attn.proj.weight": [
+    "BF16",
+    [
+     1024,
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.norm1.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.mlp.linear_fc2.weight": [
+    "BF16",
+    [
+     1024,
+     4096
+    ]
+   ],
+   "vision_tower.blocks.{24}.attn.qkv.bias": [
+    "BF16",
+    [
+     3072
+    ]
+   ],
+   "vision_tower.blocks.{24}.norm2.weight": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.mlp.linear_fc2.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ],
+   "vision_tower.blocks.{24}.attn.proj.bias": [
+    "BF16",
+    [
+     1024
+    ]
+   ]
+  },
+  "other_files": [
+   "LICENSE",
+   "README.md",
+   "chat_template.jinja",
+   "merges.txt",
+   "tokenizer.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json",
+   "vocab.json"
+  ]
+ },
+ "Qwen3.6-35B-A3B-MTPLX-Optimized-Speed": {
+  "config.json": {
+   "architectures": [
+    "Qwen3_5MoeForConditionalGeneration"
+   ],
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "image_token_id": 248056,
+   "library_name": "mlx",
+   "mlx_lm_extra_tensors": {
+    "mtp_file": "mtp.safetensors",
+    "mtp_tensor_count": 2321
+   },
+   "model_type": "qwen3_5_moe",
+   "mtplx_mtp_expected_keys": [
+    "mtp.fc.weight",
+    "mtp.layers.0.input_layernorm.weight",
+    "mtp.layers.0.mlp.experts.0.down_proj.biases",
+    "mtp.layers.0.mlp.experts.0.down_proj.scales"
+   ],
+   "mtplx_mtp_quantization": {
+    "bits": 4,
+    "converted_tensor_count": 2321,
+    "description": "Load calibrated calibrated numbered-expert MoE MTP tensors as packed MLX INT4; keep plain MTP tensors BF16.",
+    "group_size": 32,
+    "mode": "affine",
+    "policy": "prequantized-int4",
+    "prequantized": true,
+    "quantized_modules": 768,
+    "source_format": "compressed-tensors-awq",
+    "source_tensor_count": 2321
+   },
+   "mtplx_policy": {
+    "artifact_materialization": "hardlinked trunk files plus hardlinked mtp.safetensors; no symlink wrapper",
+    "base_trunk": "models/Qwen3.6-35B-A3B-MTPLX-Official-4bit-BodyG64",
+    "converted_mtp_tensors": 2321,
+    "description": "35B clean-recipe candidate: 35B body-g64 MLX trunk with the calibrated calibrated numbered-expert INT4 MoE MTP sidecar grafted as a standalone MTPLX sidecar.",
+    "main_policy": "official-bodyg64-q4-router-gates-q8",
+    "main_quantization": {
+     "default_bits": 4,
+     "default_group_size": 64,
+     "default_mode": "affine"
+    },
+    "mtp_policy": "prequantized-int4",
+    "name": "qwen36-35b-official4-bodyg64-calibrated-moe-mtp-cleanrecipe",
+    "source_mtp_keys": 2321
+   },
+   "quantization": {
+    "bits": 4,
+    "group_size": 64,
+    "language_model.model.layers.0.mlp.gate": {
+     "bits": 8,
+     "group_size": 64
+    },
+    "mode": "affine"
+   },
+   "quantization_config": {
+    "bits": 4,
+    "group_size": 64,
+    "language_model.model.layers.0.mlp.gate": {
+     "bits": 8,
+     "group_size": 64
+    },
+    "mode": "affine"
+   },
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attn_output_gate": true,
+    "bos_token_id": 248044,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "head_dim": 256,
+    "hidden_act": "silu",
+    "hidden_size": 2048,
+    "initializer_range": 0.02,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_value_head_dim": 128,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 262144,
+    "model_type": "qwen3_5_moe_text",
+    "moe_intermediate_size": 512,
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "num_attention_heads": 16,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 2,
+    "output_router_logits": false,
+    "pad_token_id": null,
+    "partial_rotary_factor": 0.25,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "rope_type": "default"
+    },
+    "router_aux_loss_coef": 0.001,
+    "shared_expert_intermediate_size": 512,
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "tie_word_embeddings": false,
+   "transformers_version": "4.57.1",
+   "video_token_id": 248057,
+   "vision_config": {
+    "deepstack_visual_indexes": [],
+    "depth": 27,
+    "hidden_act": "gelu_pytorch_tanh",
+    "hidden_size": 1152,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4304,
+    "model_type": "qwen3_5_moe",
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 2048,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+   },
+   "vision_end_token_id": 248054,
+   "vision_start_token_id": 248053
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen3-next-mtp",
+   "artifact_role": "qwen36-35b-a3b-optimized-speed-cleanrecipe",
+   "base_trunk": "Qwen3.6-35B-A3B-MTPLX-Official-4bit-BodyG64",
+   "forge_provenance": {
+    "forge_inputs": {},
+    "forge_recipe": {
+     "body_bits": 4,
+     "body_group_size": 64,
+     "body_mode": "affine",
+     "mtp_bits": 4,
+     "mtp_group_size": 32,
+     "mtp_mode": "affine",
+     "mtp_policy": "prequantized-int4"
+    },
+    "forged_locally": true,
+    "mtp_contract": {
+     "base_hidden_variant": "pre_norm",
+     "concat_order": "embedding_hidden",
+     "hidden_variant": "post_norm",
+     "mtp_position_mode": "local",
+     "mtp_prequantized": true,
+     "mtp_quant_bits": 4,
+     "mtp_quant_group_size": 32,
+     "mtp_quant_mode": "affine",
+     "mtp_quant_policy": "prequantized-int4"
+    },
+    "mtplx_version": "0.3.8",
+    "published_to_hf": "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+    "source_format": "mlx_affine_with_mtp"
+   },
+   "hub": {
+    "published_name": "Qwen3.6-35B-A3B-MTPLX-Optimized-Speed",
+    "repo_id": "Youssofal/Qwen3.6-35B-A3B-MTPLX-Optimized-Speed"
+   },
+   "mtp_depth_max": 3,
+   "mtp_sidecar": "native MTP sidecar",
+   "mtplx_version": "0.3.8",
+   "public_model_id": "mtplx-qwen36-35b-a3b-optimized-speed",
+   "recommended_draft_lm_head": {
+    "bits": 4,
+    "group_size": 64,
+    "mode": "affine"
+   },
+   "recommended_draft_sampler": {
+    "temperature": 0.6,
+    "top_k": 20,
+    "top_p": 0.95
+   },
+   "recommended_profile": "sustained",
+   "sampler": {
+    "temperature": 0.6,
+    "top_k": 20,
+    "top_p": 0.95
+   },
+   "served_model_id": "mtplx-qwen36-35b-a3b-optimized-speed"
+  },
+  "generation_config.json": {
+   "bos_token_id": 248044,
+   "do_sample": true,
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "pad_token_id": 248044,
+   "temperature": 1.0,
+   "top_k": 20,
+   "top_p": 0.95
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen3VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast"
+  },
+  "processor_config.json": {
+   "image_processor": {
+    "do_convert_rgb": true,
+    "do_normalize": true,
+    "do_rescale": true,
+    "do_resize": true,
+    "image_mean": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "image_processor_type": "Qwen2VLImageProcessor",
+    "image_std": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "max_pixels": 16777216,
+    "merge_size": 2,
+    "min_pixels": 65536,
+    "patch_size": 16,
+    "resample": 3,
+    "rescale_factor": 0.00392156862745098,
+    "size": {
+     "longest_edge": 16777216,
+     "shortest_edge": 65536
+    },
+    "temporal_patch_size": 2
+   },
+   "processor_class": "Qwen3VLProcessor",
+   "video_processor": {
+    "data_format": "channels_first",
+    "default_to_square": true,
+    "do_convert_rgb": true,
+    "do_normalize": true,
+    "do_rescale": true,
+    "do_resize": true,
+    "do_sample_frames": true,
+    "fps": 2,
+    "image_mean": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "image_std": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "max_frames": 768,
+    "merge_size": 2,
+    "min_frames": 4,
+    "patch_size": 16,
+    "resample": 3,
+    "rescale_factor": 0.00392156862745098,
+    "return_metadata": false,
+    "size": {
+     "longest_edge": 25165824,
+     "shortest_edge": 4096
+    },
+    "temporal_patch_size": 2,
+    "video_processor_type": "Qwen3VLVideoProcessor"
+   }
+  },
+  "mtp.safetensors": {
+   "mtp.fc.weight": [
+    "BF16",
+    [
+     2048,
+     4096
+    ]
+   ],
+   "mtp.layers.0.input_layernorm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "mtp.layers.0.mlp.gate.weight": [
+    "BF16",
+    [
+     256,
+     2048
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.down_proj.weight": [
+    "BF16",
+    [
+     2048,
+     512
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert.up_proj.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "mtp.layers.0.mlp.shared_expert_gate.weight": [
+    "BF16",
+    [
+     1,
+     2048
+    ]
+   ],
+   "mtp.layers.0.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "BF16",
+    [
+     2048,
+     4096
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "BF16",
+    [
+     8192,
+     2048
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "BF16",
+    [
+     512,
+     2048
+    ]
+   ],
+   "mtp.norm.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.down_proj.biases": [
+    "BF16",
+    [
+     2048,
+     16
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.down_proj.scales": [
+    "BF16",
+    [
+     2048,
+     16
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.down_proj.weight": [
+    "U32",
+    [
+     2048,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.gate_proj.biases": [
+    "BF16",
+    [
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.gate_proj.scales": [
+    "BF16",
+    [
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.gate_proj.weight": [
+    "U32",
+    [
+     512,
+     256
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.up_proj.biases": [
+    "BF16",
+    [
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.up_proj.scales": [
+    "BF16",
+    [
+     512,
+     64
+    ]
+   ],
+   "mtp.layers.0.mlp.experts.{256}.up_proj.weight": [
+    "U32",
+    [
+     512,
+     256
+    ]
+   ]
+  },
+  "vision_tensors": {
+   "vision_tower.merger.linear_fc1.bias": [
+    "BF16",
+    [
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc1.weight": [
+    "BF16",
+    [
+     4608,
+     4608
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.bias": [
+    "BF16",
+    [
+     2048
+    ]
+   ],
+   "vision_tower.merger.linear_fc2.weight": [
+    "BF16",
+    [
+     2048,
+     4608
+    ]
+   ],
+   "vision_tower.merger.norm.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.merger.norm.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.patch_embed.proj.weight": [
+    "BF16",
+    [
+     1152,
+     2,
+     16,
+     16,
+     3
+    ]
+   ],
+   "vision_tower.pos_embed.weight": [
+    "BF16",
+    [
+     2304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.proj.weight": [
+    "BF16",
+    [
+     1152,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.bias": [
+    "BF16",
+    [
+     3456
+    ]
+   ],
+   "vision_tower.blocks.{27}.attn.qkv.weight": [
+    "BF16",
+    [
+     3456,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.bias": [
+    "BF16",
+    [
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc1.weight": [
+    "BF16",
+    [
+     4304,
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.mlp.linear_fc2.weight": [
+    "BF16",
+    [
+     1152,
+     4304
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm1.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.bias": [
+    "BF16",
+    [
+     1152
+    ]
+   ],
+   "vision_tower.blocks.{27}.norm2.weight": [
+    "BF16",
+    [
+     1152
+    ]
+   ]
+  },
+  "other_files": [
+   "MTPLX_PUBLISH_MANIFEST.json",
+   "README.md",
+   "chat_template.jinja",
+   "configuration.json",
+   "merges.txt",
+   "mtplx_runtime.json.clobbered-by-experience-assembly-20260726.bak",
+   "mtplx_runtime.json.pre-body-repair-20260810.bak",
+   "tokenizer.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json",
+   "vocab.json"
+  ]
+ },
+ "Qwen3.6-27B-MTPLX-Optimized-Speed-V2": {
+  "config.json": {
+   "architectures": [
+    "Qwen3_5ForConditionalGeneration"
+   ],
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "image_token_id": 248056,
+   "language_model_only": false,
+   "model_type": "qwen3_5",
+   "quantization": {
+    "group_size": 32,
+    "bits": 4,
+    "mode": "affine",
+    "language_model.model.embed_tokens": {
+     "group_size": 64,
+     "bits": 8,
+     "mode": "affine"
+    },
+    "language_model.model.layers.0.linear_attn.in_proj_qkv": {
+     "group_size": 32,
+     "bits": 4,
+     "mode": "affine"
+    }
+   },
+   "quantization_config": {
+    "group_size": 32,
+    "bits": 4,
+    "mode": "affine",
+    "language_model.model.embed_tokens": {
+     "group_size": 64,
+     "bits": 8,
+     "mode": "affine"
+    },
+    "language_model.model.layers.0.linear_attn.in_proj_qkv": {
+     "group_size": 32,
+     "bits": 4,
+     "mode": "affine"
+    }
+   },
+   "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attn_output_gate": true,
+    "bos_token_id": 248044,
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "head_dim": 256,
+    "hidden_act": "silu",
+    "hidden_size": 5120,
+    "initializer_range": 0.02,
+    "intermediate_size": 17408,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 48,
+    "linear_value_head_dim": 128,
+    "mamba_ssm_dtype": "float32",
+    "max_position_embeddings": 262144,
+    "model_type": "qwen3_5_text",
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": false,
+    "num_attention_heads": 24,
+    "num_hidden_layers": 64,
+    "num_key_value_heads": 4,
+    "output_gate_type": "swish",
+    "pad_token_id": null,
+    "partial_rotary_factor": 0.25,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+     "mrope_interleaved": true,
+     "mrope_section": [
+      11,
+      11,
+      10
+     ],
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000000,
+     "type": "default"
+    },
+    "tie_word_embeddings": false,
+    "use_cache": true,
+    "vocab_size": 248320
+   },
+   "tie_word_embeddings": false,
+   "transformers_version": "4.57.1",
+   "video_token_id": 248057,
+   "vision_end_token_id": 248054,
+   "vision_start_token_id": 248053
+  },
+  "mtplx_runtime.json": {
+   "arch_id": "qwen3-next-mtp",
+   "artifact_role": "optimized-speed-v2",
+   "public_model_id": "mtplx-qwen36-27b-optimized-speed-v2",
+   "served_model_id": "mtplx-qwen36-27b-optimized-speed-v2",
+   "mtp_depth_max": 3,
+   "mtp_sidecar": "native MTP sidecar",
+   "mtp_file": "mtp/weights.safetensors",
+   "mtp_sidecar_file": "mtp/weights.safetensors",
+   "mtplx_version": "2.5.1",
+   "generic_vlm_loader_compatible": true,
+   "recommended_profile": "turbo",
+   "sampler": {
+    "temperature": 0.6,
+    "top_k": 20,
+    "top_p": 0.95
+   },
+   "quantization_description": "Dynamic 4-bit hybrid quantization with hand-tuned sensitive layers and tensors preserved at up to 16-bit.",
+   "built": {
+    "timestamp": "2026-07-19T06:04:42-0700",
+    "method": "V2 overnight 2026-07-19: calibrated affine trunk (clip-search + weighted-LS refit) + retrained MTP head (acceptance-objective finetune on agent-shaped corpus, H100)"
+   }
+  },
+  "generation_config.json": {
+   "bos_token_id": 248044,
+   "do_sample": true,
+   "eos_token_id": [
+    248046,
+    248044
+   ],
+   "pad_token_id": 248044,
+   "temperature": 1.0,
+   "top_k": 20,
+   "top_p": 0.95
+  },
+  "preprocessor_config.json": {
+   "size": {
+    "longest_edge": 16777216,
+    "shortest_edge": 65536
+   },
+   "patch_size": 16,
+   "temporal_patch_size": 2,
+   "merge_size": 2,
+   "image_mean": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "image_std": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "processor_class": "Qwen3VLProcessor",
+   "image_processor_type": "Qwen2VLImageProcessorFast"
+  },
+  "processor_config.json": {
+   "image_processor": {
+    "do_convert_rgb": true,
+    "do_normalize": true,
+    "do_rescale": true,
+    "do_resize": true,
+    "image_mean": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "image_processor_type": "Qwen2VLImageProcessor",
+    "image_std": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "max_pixels": 16777216,
+    "merge_size": 2,
+    "min_pixels": 65536,
+    "patch_size": 16,
+    "resample": 3,
+    "rescale_factor": 0.00392156862745098,
+    "size": {
+     "longest_edge": 16777216,
+     "shortest_edge": 65536
+    },
+    "temporal_patch_size": 2
+   },
+   "processor_class": "Qwen3VLProcessor",
+   "video_processor": {
+    "data_format": "channels_first",
+    "default_to_square": true,
+    "do_convert_rgb": true,
+    "do_normalize": true,
+    "do_rescale": true,
+    "do_resize": true,
+    "do_sample_frames": true,
+    "fps": 2,
+    "image_mean": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "image_std": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "max_frames": 768,
+    "merge_size": 2,
+    "min_frames": 4,
+    "patch_size": 16,
+    "resample": 3,
+    "rescale_factor": 0.00392156862745098,
+    "return_metadata": false,
+    "size": {
+     "longest_edge": 25165824,
+     "shortest_edge": 4096
+    },
+    "temporal_patch_size": 2,
+    "video_processor_type": "Qwen3VLVideoProcessor"
+   }
+  },
+  "mtp/weights.safetensors": {
+   "mtp.fc.weight": [
+    "BF16",
+    [
+     5120,
+     10240
+    ]
+   ],
+   "mtp.layers.0.input_layernorm.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.biases": [
+    "BF16",
+    [
+     5120,
+     544
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.scales": [
+    "BF16",
+    [
+     5120,
+     544
+    ]
+   ],
+   "mtp.layers.0.mlp.down_proj.weight": [
+    "U32",
+    [
+     5120,
+     2176
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.biases": [
+    "BF16",
+    [
+     17408,
+     160
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.scales": [
+    "BF16",
+    [
+     17408,
+     160
+    ]
+   ],
+   "mtp.layers.0.mlp.gate_proj.weight": [
+    "U32",
+    [
+     17408,
+     640
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.biases": [
+    "BF16",
+    [
+     17408,
+     160
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.scales": [
+    "BF16",
+    [
+     17408,
+     160
+    ]
+   ],
+   "mtp.layers.0.mlp.up_proj.weight": [
+    "U32",
+    [
+     17408,
+     640
+    ]
+   ],
+   "mtp.layers.0.post_attention_layernorm.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.biases": [
+    "BF16",
+    [
+     1024,
+     160
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.scales": [
+    "BF16",
+    [
+     1024,
+     160
+    ]
+   ],
+   "mtp.layers.0.self_attn.k_proj.weight": [
+    "U32",
+    [
+     1024,
+     640
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.biases": [
+    "BF16",
+    [
+     5120,
+     192
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.scales": [
+    "BF16",
+    [
+     5120,
+     192
+    ]
+   ],
+   "mtp.layers.0.self_attn.o_proj.weight": [
+    "U32",
+    [
+     5120,
+     768
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_norm.weight": [
+    "BF16",
+    [
+     256
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.biases": [
+    "BF16",
+    [
+     12288,
+     160
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.scales": [
+    "BF16",
+    [
+     12288,
+     160
+    ]
+   ],
+   "mtp.layers.0.self_attn.q_proj.weight": [
+    "U32",
+    [
+     12288,
+     640
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.biases": [
+    "BF16",
+    [
+     1024,
+     160
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.scales": [
+    "BF16",
+    [
+     1024,
+     160
+    ]
+   ],
+   "mtp.layers.0.self_attn.v_proj.weight": [
+    "U32",
+    [
+     1024,
+     640
+    ]
+   ],
+   "mtp.norm.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "mtp.pre_fc_norm_embedding.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ],
+   "mtp.pre_fc_norm_hidden.weight": [
+    "BF16",
+    [
+     5120
+    ]
+   ]
+  },
+  "other_files": [
+   "README.md",
+   "chat_template.jinja",
+   "configuration.json",
+   "tokenizer.json",
+   "tokenizer_config.json",
+   "video_preprocessor_config.json",
+   "vocab.json"
+  ]
+ }
+}
