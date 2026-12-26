@@ -113,6 +113,16 @@ def test_every_setting_reaches_the_answer_on_every_route(monkeypatch, path, body
     assert captured["client_controls"] == {"min_p": 0.1, "repetition_penalty": 1.3, "logit_bias": ((5, -7.0),)}
 
 
+def test_a_seed_below_zero_means_any_and_no_seed_is_too_large():
+    state = _fake_state()
+    seed, chosen = openai._resolve_seed(state, -1)
+    assert seed >= 0 and not chosen
+    assert openai._resolve_seed(state, 0) == (0, True)
+    assert openai._resolve_seed(state, 2**64 + 5) == (5, True)
+    state.args.seed = 7
+    assert openai._resolve_seed(state, -1) == openai._resolve_seed(state, None) == (7, True)
+
+
 @PATHS
 def test_a_setting_under_another_servers_name_is_honoured_or_named(monkeypatch, path, body):
     response, captured = _post(monkeypatch, path, {**body, "repeat_penalty": 1.2, "typical_p": 0.9, "tfs_z": 1.0, "mirostat": 2})

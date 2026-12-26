@@ -790,9 +790,12 @@ def test_generation_exact_route_never_engages_with_penalties() -> None:
     the compiled factory, while a penalty cohort worked fine via the batch
     scheduler's dense host fallback."""
     from mtplx import generation
+    from mtplx.kernels import sampler_law
 
+    for setting in ({"presence_penalty": 0.5}, {"frequency_penalty": 0.5}, {"repetition_penalty": 1.1}, {"logit_bias": ((1, 2.0),)}):
+        assert sampler_law.law_row(SamplerConfig(**setting))[7]
     source = inspect.getsource(generation.generate_mtpk)
-    assert "_penalty_bearing_request = bool(sampler.presence_penalty) or bool(" in source
+    assert "sampler_law.law_row(sampler)[7] or (client_controls(sampler)" in source.split("_penalty_bearing_request = bool(", 1)[1][:80]
     factory_block = source[
         source.index("exact_a3b_target_prefix_factory = (") : source.index(
             "exact_a3b_target_prefix = "

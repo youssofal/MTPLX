@@ -54501,10 +54501,11 @@ def _session_bank_restore_mode(mode: str | None) -> str:
 
 
 def _resolve_seed(state: ServerState, request_seed: int | None) -> tuple[int, bool]:
-    if request_seed is not None:
-        return int(request_seed), True
-    if state.args.seed is not None:
-        return int(state.args.seed), True
+    """The request's seed, the server's or a fresh one, and whether somebody chose it. Below zero means any seed,
+    as many local servers have it."""
+    for seed in (request_seed, state.args.seed):
+        if seed is not None and int(seed) >= 0:
+            return int(seed) % 2**64, True
     return _fresh_seed(), False
 
 

@@ -303,7 +303,7 @@ def _resolve_client_controls(
         if getattr(request, name, None) is not None
     }
     if "repetition_penalty" not in sent and getattr(request, "repeat_penalty", None) is not None:
-        sent["repetition_penalty"] = request.repeat_penalty  # its name in Ollama and llama.cpp
+        sent["repetition_penalty"] = request.repeat_penalty  # its name in many local servers
     if not sent:
         return {}
     if not client_controls_allowed:
