@@ -1,4 +1,4 @@
-"""Self-test of this Mac: the native executor, and every kernel next to the library's own result.
+"""Self-test of this Mac: the native executor, and the main kernels next to the library's own result.
 
 ``python -m mtplx.engine.selftest`` records a handful of small MLX graphs,
 replays each on other inputs and compares every output bit for bit with what
@@ -7,8 +7,10 @@ on any Mac can say in one paste whether the engine works there.  Runs in about
 a second.  Exit status: 0 pass, 1 a case failed, 2 the engine is unavailable.
 
 ``mtplx doctor kernels`` (:func:`check_mac`) goes on to the kernels: what a
-start of MTPLX proves by itself, then each kernel of a decode round beside the
-library calls it replaces, bits and GPU time, at the widths this Mac serves.
+start of MTPLX proves by itself, then the main kernels of a decode round and of
+a prompt, each beside the library calls it replaces, bits and GPU time, at the
+widths this Mac serves.  Not in it: the block drafter and the small kernels
+around attention and sampling.
 It takes 3 minutes at most and returns one report for one Mac.  The report
 holds the engine's two result files as this Mac wrote them, so a release can
 ship them.
@@ -226,7 +228,7 @@ def run(*, verbose: bool = True) -> dict:
     return report
 
 
-# ------------------------------------------------------- every kernel beside the library
+# ---------------------------------------------------- the main kernels beside the library
 
 #: Seconds for the whole check, so that an owner is done in 3 minutes, and how long the last kernel may still take.
 SECONDS, GRACE = 165, 10

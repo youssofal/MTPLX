@@ -2995,7 +2995,7 @@ def _compiled_verify_fence_report(args: Any, health: dict[str, Any] | None = Non
 
 
 def _cmd_doctor_kernels(args: Any) -> int:
-    """``mtplx doctor kernels``: the compiled engine and every kernel, tested on this Mac."""
+    """``mtplx doctor kernels``: the compiled engine and the main kernels, tested on this Mac."""
 
     from mtplx.engine import selftest
 

@@ -4,7 +4,7 @@ name: kernel-matrix
 # Apple Silicon M1 (7 GB RAM) — the exact GPU family the 2.0.1 turbo-default
 # promotion must not break. Three jobs:
 #
-# 1. kernel-exactness: `mtplx doctor kernels` (every kernel at the widths of an
+# 1. kernel-exactness: `mtplx doctor kernels` (the main kernels at the widths of an
 #    M1 beside the library, what a start proves, the compiled engine), plus the
 #    load-time selfcheck suites. No model download needed. Its report is kept.
 # 2. small-model-smoke: download the 4B q4 artifact (~3.3 GB, fits 7 GB RAM),
@@ -69,7 +69,7 @@ jobs:
             tests/test_exactness_320_319.py
       # The runner's virtual GPU calls itself air64_v27. That name has no
       # generation in it, so MLX and MTPLX both leave their M1 kernels out.
-      - name: Every kernel of an M1, beside the library
+      - name: The main kernels of an M1, beside the library
         shell: bash
         env:
           MLX_METAL_GPU_ARCH: applegpu_g13g
