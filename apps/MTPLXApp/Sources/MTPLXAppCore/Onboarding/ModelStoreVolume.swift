@@ -53,8 +53,18 @@ public enum ModelStoreVolume {
     }
 
     static func freeGiB(at url: URL) -> Double {
-        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        let bytes = values?.volumeAvailableCapacityForImportantUsage ?? 0
-        return Double(bytes) / 1_073_741_824.0
+        let values = try? url.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        )
+        return freeGiB(
+            withWhatCanBeCleared: values?.volumeAvailableCapacityForImportantUsage,
+            plain: values?.volumeAvailableCapacity
+        )
+    }
+
+    /// macOS counts what it could clear by itself for the startup disk only.
+    /// For any other drive that figure is 0 with hundreds of gigabytes free.
+    static func freeGiB(withWhatCanBeCleared important: Int64?, plain: Int?) -> Double {
+        Double(max(important ?? 0, Int64(plain ?? 0))) / 1_073_741_824.0
     }
 }
