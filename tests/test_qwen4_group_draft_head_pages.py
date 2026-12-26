@@ -7,9 +7,12 @@ import numpy as np
 import pytest
 
 from mtplx.batching.qwen4_mtp_graph import RoundGraph
-from mtplx.engine.site import ReadPastItsRows
+from mtplx.engine.site import ReadPastItsRows, load_early
 from mtplx.models import qwen4_exp as q4
 from tests.test_v321_w2a3_native_ar_64lane import _build_mini_qwen4_lm
+
+# The engine must see every kernel this process compiles, or it refuses the steps that launch it.
+load_early()
 
 PAGE = 16
 

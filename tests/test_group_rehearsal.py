@@ -11,7 +11,11 @@ from mtplx import system_memory
 from mtplx.batching import group_rehearsal as gr
 from mtplx.batching import qwen4_mtp
 from mtplx.batching.mtp_group_planner import MtpGroupPlanner, most_drafts
+from mtplx.engine.site import load_early
 from tests.test_v321_w2a3_native_ar_64lane import _build_mini_qwen4_lm
+
+# The engine must see every kernel this process compiles, or it refuses the steps that launch it.
+load_early()
 
 
 def _server(lm, *, lanes: int = 32, drafts: int = 2):
