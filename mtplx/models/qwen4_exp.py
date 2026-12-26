@@ -3808,7 +3808,7 @@ class _FusedGateUpSwitchGLU(nn.Module):
         (optionally pre-weighted by ``scores`` in the same epilogue).
         """
 
-        from mtplx.kernels import prefill_moe_tiles
+        from mtplx.kernels import prefill_moe_tiles, prompt_expert_rows
 
         schedule = None
         if scores is not None:
@@ -3832,6 +3832,10 @@ class _FusedGateUpSwitchGLU(nn.Module):
             # Prefill chunks: either product on per-expert tiles when its switch is
             # set (mtplx.kernels.prefill_moe_tiles; None, the shipped call, otherwise).
             h = prefill_moe_tiles.switch_gate_up(self, tokens, row_map, idx, verify_schedule=schedule)
+        # Below four rows an expert MLX adds every row up by itself; the same sums, several rows at a time.
+        few = prompt_expert_rows.stretches_of(idx, int(self.down_proj.num_experts))
+        if h is None and self.mode != "lut4_lm":
+            h = prompt_expert_rows.gate_up(self, tokens, row_map, idx, few, sorted_scores)
         if h is None:
             if self.mode == "lut4_lm":
                 k_dim = int(self.gu_lut4_weight.shape[2]) * 8
@@ -3882,7 +3886,9 @@ class _FusedGateUpSwitchGLU(nn.Module):
             if str(getattr(self.down_proj, "mode", "affine")) == "lut4_lm":
                 y = self.down_proj(h, idx, sorted_indices=True)
             else:
-                y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
+                y = prompt_expert_rows.down(self.down_proj, h, idx, few)
+                if y is None:
+                    y = moe_sorted_gather.switch_linear(self.down_proj, h, idx, sorted_indices=True)
         return y, inv_order
 
     def sorted_experts(self, x, indices, *, scores: Optional[mx.array] = None):

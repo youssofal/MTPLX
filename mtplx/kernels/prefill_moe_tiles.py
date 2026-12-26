@@ -2467,6 +2467,13 @@ def warmup_affine_canary(
                 if passed:
                     verified += 1
 
+    from mtplx.kernels import prompt_expert_rows  # and the product below four rows an expert
+
+    bank = dict(dtype=dtype, group_size=gs, bits=b, experts=experts)
+    if gate_up_enabled(mode="affine"):
+        verified += prompt_expert_rows.warm(**bank, columns=hidden_size, outs=2 * inter_size, paired=True)
+    if warm_down and down_enabled(mode="affine"):
+        verified += prompt_expert_rows.warm(**bank, columns=inter_size, outs=hidden_size, paired=False)
     return verified
 
 
