@@ -517,7 +517,9 @@ def test_text_that_is_looked_up_keeps_to_the_widths_the_server_proves(tmp_path, 
     monkeypatch.setattr(rehearsal, "invented_tokens", prompt)  # the tiny model knows 256 words
     with rehearsal.rehearsing(100) as invented:
         walked = _answer(rt, sampler=sampler, max_tokens=4000)
-    assert invented.walk.proved and widths(walked) == ready
+    assert widths(walked) == ready and native_report(walked)["programs_live"] == len(ready)
+    # (No draft step for a head this small, so the walk cannot call the drafted rounds proved. The copied ones have none.)
+    assert not [pair for pair in invented.walk.unproved if pair[1] < 0]
     monkeypatch.setattr(LookupChainSlot, "propose", propose)
     answer = _answer(rt, sampler=sampler, max_tokens=300)
     assert len(answer.tokens) == 300 and len(asked) > 31

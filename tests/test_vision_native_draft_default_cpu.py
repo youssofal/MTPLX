@@ -585,3 +585,24 @@ def test_generate_mtpk_expected_value_policy_sampled_and_greedy(monkeypatch):
     assert sg.draft_total_rounds > 1 and sg.draft_native_rounds == sg.draft_total_rounds - 1
     assert _draft_declines(sg) == {"native_site:warming": 1}
     assert sg.v3_runtime_receipt["draft_site_lifecycle"] == {"warming": 3}
+
+
+@pytest.mark.parametrize("long_chat", [False, True])
+def test_the_chain_drafts_every_round_the_last_single_word_and_a_long_chat_too(monkeypatch, long_chat):
+    """One draft, and a history of 128 MiB (a chat past 28,672 tokens on the 27B, 9B and 4B), went step by step through Python."""
+
+    monkeypatch.setattr(draft_step, "_room_for", lambda nbytes: True)
+    if long_chat:
+        monkeypatch.setattr(sampling, "INPLACE_WAIT_BYTES", 1)
+    site, asked = _FakeDraftSite(), set()
+    chain = _proposal_chain_runner(site=site)
+
+    def run(rt, plan, hidden, token, cache, uniforms, *rest):
+        asked.add(len(uniforms))
+        return chain(rt, plan, hidden, token, cache, uniforms, *rest)
+
+    monkeypatch.setattr(proposal_chain, "run", run)
+    for limit in range(14, 22):  # some of them leave one word for the last round
+        stats = _run_generate(_make_runtime(site=site), max_tokens=limit, seed=limit).stats
+        assert stats.draft_native_rounds == stats.draft_total_rounds > 0 and _draft_declines(stats) == {}
+    assert {1, 3} <= asked

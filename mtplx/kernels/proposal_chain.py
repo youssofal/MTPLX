@@ -95,7 +95,7 @@ def _qualify(step, rt, entry, head, plan, positions, inputs, extents, order, var
 
 def run(rt, plan, hidden, token, cache, uniforms, positions, variant):
     """Return the three support arrays, predicted token and hidden at every issued depth."""
-    if len(uniforms) < 2 or not launch_cuts.serves(CUT):
+    if not uniforms or not launch_cuts.serves(CUT):
         return None
 
     def decline(why):

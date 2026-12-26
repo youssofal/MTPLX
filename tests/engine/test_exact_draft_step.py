@@ -103,8 +103,8 @@ def test_one_program_preserves_each_compact_row_and_live_history(tmp_path, monke
     assert right.keys is borrowed and launch_cuts.report()[draft_step.CUT]["declined"]["draft history arrays are borrowed"] > 0
 
 
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_sampled_chain_replays_changed_draws_and_preserves_the_committed_prefix(tmp_path, monkeypatch, dtype):
+@pytest.mark.parametrize("dtype,drafts", [(mx.bfloat16, 3), (mx.float16, 3), (mx.float16, 1)])
+def test_sampled_chain_replays_changed_draws_and_preserves_the_committed_prefix(tmp_path, monkeypatch, dtype, drafts):
     import numpy as np
     from mtplx import qwen4_draft_device_chain as sampling
     from mtplx.kernels import proposal_chain
@@ -129,8 +129,8 @@ def test_sampled_chain_replays_changed_draws_and_preserves_the_committed_prefix(
     for i in range(18):
         h = mx.random.normal((1, 1, 256), key=mx.random.key(81 + i)).astype(dtype)
         t = mx.array([[i + 11]], mx.int32)
-        draws = list(rng.random(3))
-        rows = proposal_chain.run(rt, plan, h, t, [right], draws, [None] * 3, "post_norm")
+        draws = list(rng.random(drafts))  # (One: the last round before an answer's limit.)
+        rows = proposal_chain.run(rt, plan, h, t, [right], draws, [None] * drafts, "post_norm")
         assert rows is not None, launch_cuts.report()[proposal_chain.CUT]
         for result, u in zip(rows, draws):
             logits, h = model.mtp_forward(h, t, mtp_cache=[left], return_hidden=True,

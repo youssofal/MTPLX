@@ -28315,13 +28315,9 @@ def generate_mtpk(
                 _sc_wait_in_place = _sc_pipeline and _qwen4_sampled_chain.writes_wait(
                     mtp_cache
                 )
-            if (
-                not _sc_used_native_prog
-                and _q35_proposal_chain is not None
-                and _sc_issue_to == cycle_depth
-                and cycle_depth > 1
-                and not _sc_wait_in_place
-            ):
+            # (One draft too: the last round before a limit. And however long the chat is: a recorded
+            # chain writes in place, so ``_sc_wait_in_place`` is only for the steps issued one by one.)
+            if not _sc_used_native_prog and _q35_proposal_chain is not None and _sc_issue_to == cycle_depth:
                 positions = [mtp_position_offset_for_cache(mtp_cache, j) for j in range(cycle_depth)]
                 start = _mtp_cache_offset(mtp_cache)
                 _pc_mark = _draft_site_mark()
