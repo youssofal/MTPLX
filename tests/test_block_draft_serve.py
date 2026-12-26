@@ -279,6 +279,66 @@ def _build_widened_qwen4_runtime(
     )
 
 
+def _build_packed_qwen4_runtime(tmp_path: Path) -> SimpleNamespace:
+    """A tiny widened Qwen4 with an n-gram layer whose recurrent layers are packed as in the released packs, so that
+    a check commits the rows of the check before it."""
+
+    import mtplx.models.qwen4_exp as qwen4_exp
+
+    mx.random.seed(507)
+    args = qwen4_exp.TextArgs(
+        hidden_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=VOCAB,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        hc_count=4,
+        hc_lowrank=16,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_budget=64,
+        indexer_compress_ratio=2,
+        ple_layer_ids=[1],
+        tie_word_embeddings=False,
+        partial_rotary_factor=1.0,
+        mrope_section=[6, 5, 5],
+    )
+    model = qwen4_exp.TextModel(args)
+    params = [
+        (k, v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v)
+        for k, v in tree_flatten(model.parameters())
+    ]
+    model.update(tree_unflatten(params))
+    for layer in model.model.layers:
+        if layer.is_linear:
+            gdn = layer.linear_attn
+            gdn.A_log = gdn.A_log.astype(mx.float32)
+            projs = [gdn.in_proj_qkv, gdn.in_proj_z, gdn.in_proj_b, gdn.in_proj_a]
+            q_parts = [mx.quantize(p.weight, group_size=64, bits=4, mode="affine") for p in projs]
+            rows = [int(w.shape[0]) for w, _, _ in q_parts]
+            splits = [rows[0], rows[0] + rows[1], rows[0] + rows[1] + rows[2]]
+            f_w = mx.concatenate([w for w, _, _ in q_parts], axis=0)
+            f_s = mx.concatenate([s for _, s, _ in q_parts], axis=0)
+            f_b = mx.concatenate([b for _, _, b in q_parts], axis=0)
+            gdn.in_proj_fused = qwen4_exp._FusedGDNInProj(f_w, f_s, f_b, 64, 4, "affine", splits)
+            for sub in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
+                gdn.pop(sub, None)
+    model.eval()
+    mx.eval(model.parameters())
+
+    return SimpleNamespace(model=model, tokenizer=None, model_path=tmp_path, make_cache=model.make_cache)
+
+
 def _greedy_ar_reference(
     text_model,
     prompt_ids: list[int],
@@ -1848,70 +1908,11 @@ def test_deferred_ple_and_zero_copy_width_switch_bit_exact(tmp_path, monkeypatch
     """Widened Qwen4 trunk WITH a PLE layer runs in-graph deferred PLE commit across
     both single-CB greedy round and sampled M=8 <-> M=4 switches, bit-exact with eager AR."""
 
-    from mlx.utils import tree_flatten, tree_unflatten
-
-    import mtplx.models.qwen4_exp as qwen4_exp
     from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
 
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
-
-    mx.random.seed(507)
-    args = qwen4_exp.TextArgs(
-        hidden_size=128,
-        num_hidden_layers=4,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=32,
-        vocab_size=VOCAB,
-        linear_num_value_heads=4,
-        linear_num_key_heads=2,
-        linear_key_head_dim=128,
-        linear_value_head_dim=128,
-        num_experts=4,
-        num_experts_per_tok=2,
-        moe_intermediate_size=64,
-        shared_expert_intermediate_size=64,
-        hc_count=4,
-        hc_lowrank=16,
-        indexer_n_heads=2,
-        indexer_kv_heads=1,
-        indexer_head_dim=32,
-        indexer_budget=64,
-        indexer_compress_ratio=2,
-        ple_layer_ids=[1],
-        tie_word_embeddings=False,
-        partial_rotary_factor=1.0,
-        mrope_section=[6, 5, 5],
-    )
-    model = qwen4_exp.TextModel(args)
-    params = [
-        (k, v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v)
-        for k, v in tree_flatten(model.parameters())
-    ]
-    model.update(tree_unflatten(params))
-    for layer in model.model.layers:
-        if layer.is_linear:
-            gdn = layer.linear_attn
-            gdn.A_log = gdn.A_log.astype(mx.float32)
-            projs = [gdn.in_proj_qkv, gdn.in_proj_z, gdn.in_proj_b, gdn.in_proj_a]
-            q_parts = [mx.quantize(p.weight, group_size=64, bits=4, mode="affine") for p in projs]
-            rows = [int(w.shape[0]) for w, _, _ in q_parts]
-            splits = [rows[0], rows[0] + rows[1], rows[0] + rows[1] + rows[2]]
-            f_w = mx.concatenate([w for w, _, _ in q_parts], axis=0)
-            f_s = mx.concatenate([s for _, s, _ in q_parts], axis=0)
-            f_b = mx.concatenate([b for _, _, b in q_parts], axis=0)
-            gdn.in_proj_fused = qwen4_exp._FusedGDNInProj(f_w, f_s, f_b, 64, 4, "affine", splits)
-            for sub in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
-                gdn.pop(sub, None)
-    model.eval()
-    mx.eval(model.parameters())
-
-    rt = SimpleNamespace(
-        model=model,
-        tokenizer=None,
-        model_path=tmp_path,
-        make_cache=model.make_cache,
-    )
+    rt = _build_packed_qwen4_runtime(tmp_path)
+    model = rt.model
     drafter = _make_drafter(
         "pairwise",
         seed=509,
@@ -2001,6 +2002,46 @@ def test_deferred_ple_and_zero_copy_width_switch_bit_exact(tmp_path, monkeypatch
     assert sink_fused.get("trunk_cache") is not None
     assert sink_fused.get("ring") is not None
     assert sink_fused["ring"].end == sink_fused["length"] == len(prompt) + len(res_s.tokens) - 1
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal GPU required for native ReplaySite")
+def test_a_check_of_another_size_needs_no_step_in_between(tmp_path, monkeypatch):
+    """Every size after every other one, any number of words kept: the scores of plain writing, and after the first
+    rounds of each pair everything in the engine, without working out the state on its own before it."""
+
+    from mtplx.block_draft.serve_loop import BlockDraftTargetAdapter
+
+    monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
+    rt = _build_packed_qwen4_runtime(tmp_path)
+    prompt = [3, 9, 4, 22, 17, 8, 30, 31, 2, 64]
+    cache = rt.model.make_cache()
+    plain, scores = [int(mx.argmax(rt.model(mx.array([prompt]), cache=cache)[0, -1]).item())], []
+    for _ in range(300):
+        scores.append(np.asarray(rt.model(mx.array([[plain[-1]]]), cache=cache)[0, -1].astype(mx.float32)))
+        plain.append(int(scores[-1].argmax()))
+    turns = [2, 2, 4, 4, 8, 8, 2, 8, 4]  # in a ring: all nine pairs
+    adapter = BlockDraftTargetAdapter(rt, tap_layers=(0, 2), block_size=8, verify_quiet=False)
+    adapter.prefill(prompt, tail=8, reserve_tokens=400)
+    assert adapter._deferred_gdn_enabled and adapter._deferred_ple_enabled
+    worked_out, flush = [], adapter.flush_deferred_gdn
+    monkeypatch.setattr(adapter, "flush_deferred_gdn", lambda: worked_out.append(flush()) or worked_out[-1])
+    at, routes, off = 1, [], []
+    for turn in range(7 * len(turns)):
+        rows = turns[turn % len(turns)]
+        right = turn % rows  # how many drafted words are those of plain writing
+        drafted = [word if k < right else (word + 1) % VOCAB for k, word in enumerate(plain[at : at + rows - 1])]
+        step = adapter.verify([plain[at - 1], *drafted], sampler=Sampler(temperature=0.0, top_p=1.0, top_k=0), committed_tokens=at)
+        said = np.asarray(step.logits.astype(mx.float32)).reshape(rows, -1)[: right + 1]
+        off.append(float(np.abs(said - np.stack(scores[at - 1 : at + right])).max()))
+        at += right + 1
+        adapter.commit(right + 1, committed_tokens=at)
+        routes.append(step.route)
+    # The last bits differ with the size of a check. Two places next to each other are 20 times further apart, and a
+    # state that misses one word five times.
+    apart = np.median([np.abs(a - b).max() for a, b in zip(scores, scores[1:])])
+    assert max(off) < 0.05 * apart, (max(off), apart, int(np.argmax(off)))
+    assert not any(worked_out)
+    assert set(routes[-2 * len(turns) :]) == {"native"}, routes
 
 
 def test_power_of_two_qsa_capacity_growth_helper():

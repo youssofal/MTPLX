@@ -6737,10 +6737,11 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
         use_deferred_gdn = bool(
             self._deferred_gdn_enabled and 2 <= int(width) <= self.block_size
         )
-        if not use_deferred_gdn or (
-            self._deferred_pending_keep > 0 and self._deferred_prev_width != width
-        ):
+        if not use_deferred_gdn:
             self.flush_deferred_gdn()
+        # The rows the last check left to commit come in as they are. After one of another size this is another
+        # program (``kin``), and nothing has to be worked out in between.
+        prev_rows = int(self._deferred_prev_width if self._deferred_pending_keep > 0 else width)
 
         use_deferred_ple = bool(use_deferred_gdn and self._deferred_ple_enabled)
         fast_deferred = bool(
@@ -6865,7 +6866,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 bool(row_stable_flag),
                 smode_tag,
             )
-            kin = (*family, int(width))
+            kin = (*family, int(width), prev_rows)
             geometry = (*kin, cap_sig)
 
             site = self._verify_site
@@ -6983,7 +6984,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                         dirty_inputs=dirty_prefix if v_trusted else None,
                     )
 
-            identity = (id(fn), tuple(input_ids.shape))
+            identity = (id(fn), tuple(input_ids.shape), prev_rows)
             use_sb_scope = (
                 self.smode_session is not None
                 and not self.is_widened
