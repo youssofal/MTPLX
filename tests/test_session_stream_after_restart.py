@@ -14,6 +14,7 @@ from mtplx.cache_bank import SessionBankColdTier
 from mtplx.cache_state import CacheSnapshot
 from mtplx.server import openai as oa
 from mtplx.session_bank import SessionBank
+from mtplx.tokenizers.qwen4_encoder import QWEN4_CONTROL_TOKENS
 
 from tests.test_inkling_committed_turns import PREFIX, RESULT, InklingTokenizer, answer
 
@@ -124,6 +125,70 @@ def test_other_families_recover_bank_stream_after_restart(monkeypatch):
     # Fail closed when the bank holds no stream for the restarted non-Inkling session.
     result_empty, outcome_empty = _gate(_restarted((), tokenizer=plain), PREFIX + answer(model=False) + RESULT)
     assert result_empty is None and outcome_empty is None
+
+
+class Qwen4Tokenizer:
+    """One id a character, and one for each of Qwen4's marks."""
+
+    marks = {mark: 0x110000 + index for index, mark in enumerate(QWEN4_CONTROL_TOKENS)}
+    signs = {number: mark for mark, number in marks.items()}
+
+    def convert_tokens_to_ids(self, mark):
+        return self.marks.get(mark)
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(sign) for sign in text]
+
+    def decode(self, ids, **_kwargs):
+        return "".join(self.signs.get(number) or chr(number) for number in ids)
+
+
+def test_a_qwen4_chat_gets_its_thinking_back_after_a_restart():
+    """The app sends its chats without the thinking. While the server runs, a store puts it back; after a
+    start that store is empty, and a chat of any length was read again from its first answer on, saved or not."""
+    tokenizer = Qwen4Tokenizer()
+    call = {"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path": "mars.txt"}'}}
+    talk = [
+        {"role": "user", "content": "Why is the sky blue?"},
+        {"role": "assistant", "content": "Air scatters it.", "reasoning_content": "Rayleigh.\nShort waves."},
+        {"role": "user", "content": "And on Mars?"},
+        {"role": "assistant", "content": "I look it up.", "reasoning_content": "Dust?", "tool_calls": [call]},
+        {"role": "tool", "content": "Dust.", "tool_call_id": "c1"},
+        {"role": "user", "content": "And on Titan?"},
+    ]
+
+    def told(turns, *, thinking, **kwargs):
+        turns = [oa.ChatMessage(**{k: v for k, v in t.items() if thinking or k != "reasoning_content"}) for t in turns]
+        return turns, oa._encode_messages(
+            tokenizer, turns, enable_thinking=True, reasoning_effort="xhigh", qwen4_model_type="qwen4_moe", **kwargs)
+
+    def ask(turns, *, session=None):
+        saved = told(talk[:4], thinking=True, add_generation_prompt=False)[1]
+        state = _restarted(saved, tokenizer=tokenizer)
+        state.runtime.config = {"model_type": "qwen4_moe"}
+        state.sessions.peek = lambda sid: session and SimpleNamespace(committed_token_ids=saved)
+        messages, prompt = told(turns, thinking=False)
+        observed: dict = {}
+        result = oa._maybe_canonicalize_committed_reasoning(
+            state, messages=messages, prompt_ids=prompt, headers={"x-mtplx-session-id": "s1"}, metadata={},
+            request=oa.ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "x"}]),
+            thinking_enabled=True, reasoning_effort="xhigh", tools=None, tool_choice=None, tool_prompt_mode="native",
+            template_observability={}, request_observability=observed, session_id="s1", session_source="header.x-mtplx-session-id")
+        store, later = oa._qwen4_reasoning_store(state), [*turns, {"role": "assistant", "content": "Haze."}, {"role": "user", "content": "And Venus?"}]
+        return result, observed.get("committed_reasoning_canonicalization"), store.lookup_for_messages(told(later, thinking=False)[0], session_id="s1")
+
+    result, outcome, next_turn = ask(talk)
+    assert result[1] == told(talk, thinking=True)[1]  # what the server would have been asked without the restart
+    assert outcome["applied"] and outcome["committed_source"] == "bank" and outcome["turns_substituted"] == 2
+    assert next_turn == {1: "Rayleigh.\nShort waves.", 3: "Dust?"}
+
+    edited = [*talk[:3], {**talk[3], "content": "Something else."}, *talk[4:]]
+    result, outcome, next_turn = ask(edited)
+    assert result[1] == told([*edited[:3], {**edited[3], "reasoning_content": ""}, *edited[4:]], thinking=True)[1]
+    assert outcome["turns_substituted"] == 1 and next_turn == {1: "Rayleigh.\nShort waves."}
+
+    # While the server runs, the store has done it before this gate, which stays out of it.
+    assert ask(talk, session=True)[2] == {}
 
 
 def test_an_image_conversation_restored_after_a_restart_keeps_its_repair():

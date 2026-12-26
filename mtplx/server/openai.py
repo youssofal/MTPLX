@@ -19924,6 +19924,7 @@ def _committed_assistant_turns(
     committed_text: str,
     *,
     gemma4: bool | None = None,
+    qwen4: bool = False,
 ) -> list[tuple[str | None, str, str]]:
     """Per assistant turn of a decoded committed stream, in order:
     (think_interior, visible_content_gate, tool_call_markup).
@@ -19940,7 +19941,9 @@ def _committed_assistant_turns(
     marker-based on the same template specials the boundary helpers above
     rely on. Gemma 4 uses model turns and native channel markers instead of
     ChatML assistant turns and ``<think>`` tags; both shapes reduce to this
-    same positional representation.
+    same positional representation. ``qwen4``: the thinking stands between the
+    tags without lines of its own, and the calls are written from their parsed
+    form, so such a turn has no ``body``.
     """
     if gemma4 is None:
         # Callers that know the runtime pass its parser (a Qwen stream that
@@ -19950,6 +19953,8 @@ def _committed_assistant_turns(
     turn_open = _COMMITTED_GEMMA4_TURN_OPEN if gemma4 else _COMMITTED_TURN_OPEN
     turn_close = _COMMITTED_GEMMA4_TURN_CLOSE if gemma4 else _COMMITTED_TURN_CLOSE
     think_open = _COMMITTED_GEMMA4_THINK_OPEN if gemma4 else _COMMITTED_THINK_OPEN
+    if qwen4:
+        think_open = think_open.rstrip()
     think_close = (
         _COMMITTED_GEMMA4_THINK_CLOSE if gemma4 else _COMMITTED_THINK_CLOSE
     )
@@ -19977,6 +19982,8 @@ def _committed_assistant_turns(
                 # byte-exactly with rc stripped of the single trailing newline.
                 if gemma4:
                     think_interior = interior
+                elif qwen4:
+                    think_interior = interior.strip()
                 else:
                     think_interior = (
                         interior[:-1] if interior.endswith("\n") else interior
@@ -19989,7 +19996,7 @@ def _committed_assistant_turns(
         else:
             gate = content_part.strip()
             tool_markup = ""
-        turns.append(_CommittedTurn(think_interior, gate, tool_markup, content_part))
+        turns.append(_CommittedTurn(think_interior, gate, tool_markup, "" if qwen4 else content_part))
         search_from = body_start if turn_end < 0 else turn_end
         if turn_end < 0:
             break
@@ -20586,6 +20593,9 @@ def _maybe_canonicalize_committed_reasoning(
     committed_turns = _committed_assistant_turns(
         committed_text,
         gemma4=_reasoning_parser_for_state(state) == "gemma4",
+        # While the server runs, Qwen4's thinking is back before this gate, out of its
+        # own store. That store is empty after a restart; the banked stream has it.
+        qwen4=committed_source == "bank" and _qwen4_model_type_for_state(state) is not None,
     )
     if not any(interior for interior, _gate, _markup in committed_turns):
         spliced = _splice_prompt_onto_committed(
@@ -20602,6 +20612,18 @@ def _maybe_canonicalize_committed_reasoning(
         strip_tool_call_preamble_text=strip_tool_call_preamble_text,
     )
     outcome["turns_substituted"] = int(substituted)
+
+    def _keep_qwen4_reasoning() -> None:
+        # The turns after this one find it in the store, as before the restart.
+        for index, message in enumerate(canon_messages if committed_source == "bank" else ()):
+            _record_qwen4_stored_reasoning(
+                state,
+                session_id=_qwen4_early_session_id(headers, metadata, request),
+                content=message.content,
+                tool_calls=message.tool_calls,
+                reasoning=_message_extra(message, _COMMITTED_REASONING_FIELD),
+                preceding_messages=messages[:index],
+            )
 
     if substituted == 0:
         spliced = _splice_prompt_onto_committed(
@@ -20661,6 +20683,7 @@ def _maybe_canonicalize_committed_reasoning(
             outcome["token_splice"] = receipt
             outcome["cp_spliced"] = int(cp_after)
             outcome["canonical_won_after_splice"] = True
+            _keep_qwen4_reasoning()
             template_observability.clear()
             template_observability.update(canon_observability)
             _record(template_observability)
@@ -20673,6 +20696,7 @@ def _maybe_canonicalize_committed_reasoning(
         _record(request_observability)
         return spliced
     outcome["applied"] = True
+    _keep_qwen4_reasoning()
     template_observability.clear()
     template_observability.update(canon_observability)
     # The substituted encode can still carry a non-canonical spot of the

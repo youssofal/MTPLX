@@ -758,7 +758,7 @@ def test_non_inkling_post_restart_vision_splice_parity_and_fail_closed(
     monkeypatch.setattr(openai_mod, "_reasoning_parser_for_state", lambda st: "qwen4")
     monkeypatch.setattr(openai_mod, "_decodable_ids", lambda st, ids: [i for i in ids if not is_image_key(i)])
     monkeypatch.setattr(openai_mod, "_scrub_inbound_committed_reasoning", lambda m: m)
-    monkeypatch.setattr(openai_mod, "_committed_assistant_turns", lambda txt, gemma4=False: [])
+    monkeypatch.setattr(openai_mod, "_committed_assistant_turns", lambda txt, **_kwargs: [])
     monkeypatch.setattr(openai_mod, "_shared_streams_from_bank", lambda st, ids: [])
 
     def _fake_splice(st, messages, compare_ids, committed, cp_raw, outcome):
