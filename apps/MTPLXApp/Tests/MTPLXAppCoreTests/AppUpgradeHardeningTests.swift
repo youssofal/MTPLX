@@ -80,6 +80,9 @@ final class AppUpgradeHardeningTests: XCTestCase {
         /// The same refusal for the current venv only, so a rebuild from
         /// scratch clears it: a foreign pip that moved a dependency.
         var engineBroken: URL { runtimeDir.appendingPathComponent("engine-broken") }
+
+        /// While this file exists, `pip` fails with the text it holds when it is given exact versions.
+        var pinnedInstallFails: URL { home.appendingPathComponent("pinned-install-fails") }
     }
 
     private static let engineRefusal = "module_unusable: built for mlx 0.32.2, running mlx 0.33.0"
@@ -147,6 +150,14 @@ final class AppUpgradeHardeningTests: XCTestCase {
           fi
           sleep 0.2
           rmdir '\(pipBusy.path)' 2>/dev/null
+          case "$*" in
+            *" -c "*)
+              if [ -f '\(home.path)/pinned-install-fails' ]; then
+                cat '\(home.path)/pinned-install-fails' >&2
+                exit 1
+              fi
+              ;;
+          esac
           case "$*" in
             *\(wheelName)*)
               cat > "$here/mtplx" <<'MTPLX'
@@ -257,6 +268,45 @@ final class AppUpgradeHardeningTests: XCTestCase {
                 "a caller that waited reuses the venv the first one installed"
             )
         }
+    }
+
+    // MARK: - The dependency versions a release was tested with
+
+    func testTheAppInstallsTheVersionsTheReleaseWasTestedWith() throws {
+        let fixture = try makeRuntimeFixture()
+        let tested = fixture.home.appendingPathComponent(MTPLXRuntimeBootstrapper.testedVersionsName)
+        try Data("fastapi==0.168.5\n".utf8).write(to: tested)
+
+        _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
+
+        let calls = pipInvocations(fixture)
+        XCTAssertEqual(calls.count, 3, "\(calls)")
+        XCTAssertTrue(calls[1].hasSuffix("[server] -c \(tested.path)"), calls[1])
+    }
+
+    func testAMirrorWithoutATestedVersionStillInstalls() throws {
+        let fixture = try makeRuntimeFixture()
+        let tested = fixture.home.appendingPathComponent(MTPLXRuntimeBootstrapper.testedVersionsName)
+        try Data("fastapi==0.168.5\n".utf8).write(to: tested)
+        try Data("ERROR: No matching distribution found for fastapi==0.168.5\n".utf8)
+            .write(to: fixture.pinnedInstallFails)
+
+        _ = try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate()
+
+        let calls = pipInvocations(fixture)
+        XCTAssertEqual(calls.count, 4, "\(calls)")
+        XCTAssertTrue(calls[1].contains(" -c "), calls[1])
+        XCTAssertTrue(calls[2].hasSuffix("[server]"), calls[2])
+    }
+
+    func testAnInstallStoppedByQuitIsNotStartedAgain() throws {
+        let fixture = try makeRuntimeFixture()
+        let tested = fixture.home.appendingPathComponent(MTPLXRuntimeBootstrapper.testedVersionsName)
+        try Data("fastapi==0.168.5\n".utf8).write(to: tested)
+        try Data("ERROR: Operation cancelled by user\n".utf8).write(to: fixture.pinnedInstallFails)
+
+        XCTAssertThrowsError(try MTPLXRuntimeBootstrapper(environment: fixture.environment).installOrUpdate())
+        XCTAssertEqual(pipInvocations(fixture).count, 2, "\(pipInvocations(fixture))")
     }
 
     func testTheInstallLockSitsBesideTheVenvAndIsReleasedOnReturn() throws {

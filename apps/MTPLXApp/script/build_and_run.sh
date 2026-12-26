@@ -381,6 +381,10 @@ if [[ -n "$RUNTIME_WHEEL_SOURCE" && -f "$RUNTIME_WHEEL_SOURCE" ]]; then
   /usr/bin/ditto --norsrc \
     "$RUNTIME_WHEEL_SOURCE" \
     "$BUNDLE_DIR/Contents/Resources/Runtime/$(basename "$RUNTIME_WHEEL_SOURCE")"
+  # What the app's pip installs with it: the dependency versions in uv.lock.
+  uv export --quiet --frozen --project "$REPO_ROOT" --extra server --no-emit-project \
+    --no-hashes --no-annotate --no-header \
+    --output-file "$BUNDLE_DIR/Contents/Resources/Runtime/tested-versions.txt"
 elif [[ "$REQUIRE_RUNTIME_WHEEL_RESOURCE" == "1" ]]; then
   echo "error: runtime wheel resource missing at $RUNTIME_WHEEL_SOURCE" >&2
   echo "set MTPLX_RUNTIME_WHEEL to the mtplx release wheel before building the release app" >&2

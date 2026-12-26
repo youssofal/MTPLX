@@ -25,6 +25,10 @@ dependencies = [
   "httpx>=0.27",
   # Use macOS keychain trust for managed corporate CAs in app and CLI downloads.
   "truststore>=0.10.5; sys_platform == 'darwin'",
+  # httpx hands this list to macOS as further trusted roots. Before 2026.10.19
+  # it holds one whose signing keys were stolen (CVE-2026-144304), and pip
+  # keeps an old list until a requirement refuses it.
+  "certifi>=2026.10.19",
   # Structured output (json_schema, json_object, strict tool calls) is a core
   # serving feature across the Mac app, Homebrew, and pip installs. Keeping
   # llguidance only in [server] caused `brew upgrade mtplx` and plain

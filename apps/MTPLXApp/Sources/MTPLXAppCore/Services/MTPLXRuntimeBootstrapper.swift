@@ -194,6 +194,9 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         return executable.resolvingSymlinksInPath().path == managed.path
     }
 
+    /// Beside the bundled wheel: one exact version for each dependency.
+    static let testedVersionsName = "tested-versions.txt"
+
     /// SHA-256 of the wheel file, hex-encoded.
     static func wheelFingerprint(of wheel: URL) throws -> String {
         let data = try Data(contentsOf: wheel, options: .mappedIfSafe)
@@ -754,11 +757,29 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             displayCommand: "runtime python -m pip install -U pip"
         )
         let wheel = try selectedBundledRuntimeWheel(fallback: fallback, python: venvPython)
-        _ = try run(
-            executable: venvPython,
-            arguments: ["-m", "pip", "install", "-U", "\(wheel.path)[server]"],
-            displayCommand: "runtime python -m pip install -U bundled MTPLX"
-        )
+        // The versions this release was tested with (uv.lock). Left to itself,
+        // pip renews nothing an owner already has, and gives a new one what
+        // PyPI got this morning: one such day broke every new install (#136).
+        let testedVersions = fallback.deletingLastPathComponent().appendingPathComponent(Self.testedVersionsName)
+        let pins = FileManager.default.fileExists(atPath: testedVersions.path) ? ["-c", testedVersions.path] : []
+        let install = ["-m", "pip", "install", "-U", "\(wheel.path)[server]"]
+        do {
+            _ = try run(
+                executable: venvPython,
+                arguments: install + pins,
+                displayCommand: "runtime python -m pip install -U bundled MTPLX"
+            )
+        } catch let MTPLXRuntimeBootstrapperError.commandFailed(_, _, output)
+            where !pins.isEmpty && output.contains("No matching distribution found") {
+            // Offline, or a mirror that lacks one of them. pip then takes what
+            // is there; any other failure, a quit among them, stays one.
+            Self.logger.error("Tested versions not available, pip chooses: \(output, privacy: .private)")
+            _ = try run(
+                executable: venvPython,
+                arguments: install,
+                displayCommand: "runtime python -m pip install -U bundled MTPLX"
+            )
+        }
         // pip skips a wheel whose version matches the installed one,
         // so -U alone is a no-op for same-version rebuilds - exactly
         // the case the fingerprint marker exists to catch. Force the

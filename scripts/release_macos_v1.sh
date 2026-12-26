@@ -137,7 +137,11 @@ fi
 # the suite would skip every engine test and still read green. With
 # INKLING_TEST_ENGINE such a skip is a failure (tests/conftest.py).
 echo "Release gate: this tree's packages and engine"
-MTPLX_REQUIRE_NATIVE=1 uv pip install --quiet --python "$ROOT/.venv/bin/python" -e "$ROOT[server,dev]"
+# The versions in uv.lock, which the app installs too.
+uv export --quiet --frozen --project "$ROOT" --all-extras --no-emit-project --no-hashes \
+  --output-file "$OUT_ROOT/tested-versions.txt"
+MTPLX_REQUIRE_NATIVE=1 uv pip install --quiet --python "$ROOT/.venv/bin/python" -e "$ROOT[server,dev]" \
+  --constraints "$OUT_ROOT/tested-versions.txt"
 TEST_ENGINE="$(ls "$ROOT"/mtplx/_engine"$("$ROOT/.venv/bin/python" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')")"
 echo "Release gate: pytest"
 (cd "$ROOT" && INKLING_TEST_ENGINE="$TEST_ENGINE" MTPLX_THERMALFORGE_FORBID_LIVE=1 "$ROOT/.venv/bin/python" -m pytest -q -rs)
