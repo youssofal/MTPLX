@@ -25441,6 +25441,8 @@ def generate_mtpk(
     _pending_greedy_primary: tuple[Any, int] | None = None
     _walk = _walk_width = _walk_mark = None
     if (_rehearsing := _rehearsal.active()) is not None:
+        from .kernels.dense_causal_attention import LONG_ROWS
+
         # An invented answer (mtplx/rehearsal.py): it proves the rounds people will need,
         # drafted ones and copied ones, and nothing but the walk ends it.
         # Fewer drafts than usual: the last round of an answer that reaches its limit, or one that
@@ -25449,9 +25451,10 @@ def generate_mtpk(
         if _nemochonk_verify:
             if ccopy_active and copy_bank_enabled and compiled_verify_bank is not None:
                 _copied = range(compiled_verify_bank.max_verify_len, 1, -1)
-        elif not _stepped_widths or _rehearsing.seconds is not None:
-            # The 35B's own heads check four rows whatever they draft. And before the server is
-            # ready these packs prove only what every first answer needs: the rest takes an M1 seconds.
+        elif not _stepped_widths or _rehearsing.seconds is not None or _rehearsing.context >= LONG_ROWS:
+            # The 35B's own heads check four rows whatever they draft. The older packs prove only what every
+            # first answer needs before the server is ready (the rest takes an M1 seconds), and what the engine
+            # takes at all in a chat past 65,536 rows.
             _drafted = [speculative_depth + 1]
         elif ccopy_active:
             # The one a copy starts with, then those it grows into.

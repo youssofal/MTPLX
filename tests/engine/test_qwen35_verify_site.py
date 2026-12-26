@@ -526,6 +526,24 @@ def test_text_that_is_looked_up_keeps_to_the_widths_the_server_proves(tmp_path, 
     assert max(asked) == max(copied - {24}) - 1  # the next ready length, not one short of it
 
 
+@gpu
+@pytest.mark.skipif(not real_engine_available(), reason="this proof needs the native executor")
+def test_a_longer_chat_of_a_dense_pack_is_not_a_stranger_to_the_engine(tmp_path, monkeypatch):
+    """The rows a dense step attends over are part of its key, so a longer chat asks for another program. It is the same
+    step all the same: a turn that opens on a new length waits for one call and one recording of a width, not for the
+    96 words and the two recordings of a step nobody has seen."""
+
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_WARM_CALLS")
+    monkeypatch.delenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS")
+    rt = MTPLXRuntime(tiny_model_with_draft_head(tmp_path, dense=True), _Tokenizer(), tmp_path, True, MTPContract(),
+                      dense_verify_default=True)
+    for first in (1100, 4200, 8300):
+        report = native_report(_answer(rt, prompt_tokens=first, max_tokens=200))
+        outside = {why: n for why, n in report["fallback"].items() if n}
+        if first > 1100:  # the first chat of all teaches the engine the step
+            assert sum(outside.values()) <= 3 * 3 + 1 and outside.get("request_start", 0) <= 1, (first, outside)
+
+
 @pytest.mark.parametrize("start,sizes", [
     (985, [(4096, 1023), (4096, 4095)]), (4055, [(4096, 4095), (8192, 8192)])], ids=["across 1,024", "across 4,096"])
 def test_an_answer_goes_from_one_size_to_the_next_and_meets_no_other(tmp_path, monkeypatch, start, sizes):

@@ -5440,12 +5440,10 @@ class CompiledVerifyBank:
         # recorded after a live family's short wait, not an answer's first 96
         # tokens and 24 warm calls (``ReplaySite.plan``, ``quiet_start``). A
         # copy-block window wider than the bank's verify length keeps a
-        # family of its own length.
-        family = (
-            self._traced_graph_identity((0, *key[1:]))
-            if int(key[0]) <= int(self.max_verify_len)
-            else geometry
-        )
+        # family of its own length. On a dense model the key also says how
+        # many rows the step attends over: that is a length as well.
+        step = key[:5] if self._dense_view_rows else key
+        family = self._traced_graph_identity((0, *step[1:]) if int(key[0]) <= int(self.max_verify_len) else step)
         # An unknown answer length is treated as an answer's start: nothing
         # is recorded or checked on such a call.
         quiet = (
@@ -5480,6 +5478,8 @@ class CompiledVerifyBank:
             ),
             lead=lead,
             own_copies=True,
+            # What a proven step launches at one length needs no second recording at the next.
+            kin=self._traced_graph_identity(step),
         )
 
     def _generic_native_site(self):
