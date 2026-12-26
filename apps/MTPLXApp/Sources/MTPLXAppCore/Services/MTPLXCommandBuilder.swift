@@ -2334,7 +2334,7 @@ private struct TargetPreset {
                 batchingPreset: "latency",
                 ssdSessionCache: "on",
                 temperature: 0.6,
-                topP: 1.0,
+                topP: 0.95,
                 topK: 20,
                 toolPromptMode: "hybrid",
                 chatTemplateProfile: "local_qwen36",

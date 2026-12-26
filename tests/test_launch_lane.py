@@ -371,7 +371,7 @@ def test_a_client_table_sampler_never_overrides_a_family_owned_sampler():
 
     args = argparse.Namespace(_cli_flags=set())
     public._apply_hermes_latency_defaults(args)
-    assert (args.temperature, args.top_p, args.top_k) == (0.6, 1.0, 20)
+    assert (args.temperature, args.top_p, args.top_k) == (0.6, 0.95, 20)
     assert args._client_table_sampler_flags == {"temperature", "top_p", "top_k"}
     assert ll.family_owned_sampler_overrides("qwen4_exp")
     assert ll.family_owned_sampler_overrides("qwen3_8")

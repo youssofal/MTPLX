@@ -2253,7 +2253,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-min-prefix-tokens", "512"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--reasoning", "auto"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--temperature", "0.6"]))
-        XCTAssertTrue(command.arguments.containsInOrder(["--top-p", "1.0"]))
+        XCTAssertTrue(command.arguments.containsInOrder(["--top-p", "0.95"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--top-k", "20"]))
         XCTAssertFalse(command.arguments.contains("--draft-temperature"))
         XCTAssertFalse(command.arguments.contains("--draft-top-p"))

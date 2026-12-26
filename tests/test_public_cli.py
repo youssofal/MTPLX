@@ -2133,7 +2133,7 @@ def test_start_hermes_dry_run_json_matches_native_agent_lane(
     assert "--ssd-session-cache-max-size auto" in command
     assert "--ssd-session-cache-min-prefix-tokens 512" in command
     assert "--temperature 0.6" in command
-    assert "--top-p 1.0" in command
+    assert "--top-p 0.95" in command
     # Draft sampler is family/stamp-owned; the serve correction chain
     # resolves it at launch, so the hermes writer emits no draft flags.
     assert "--draft-temperature" not in command

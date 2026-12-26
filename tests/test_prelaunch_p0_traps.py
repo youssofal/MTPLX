@@ -177,7 +177,8 @@ def test_hermes_sampler_clearing_uses_model_ref_for_qwen38() -> None:
     args = build_parser().parse_args(
         ["serve", "--model", "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"]
     )
-    public._apply_client_lane_table(args, public.HERMES_LATENCY_DEFAULTS)
+    # A table value unlike the family's own, so that the clearing shows.
+    public._apply_client_lane_table(args, {**public.HERMES_LATENCY_DEFAULTS, "top_p": 1.0})
     assert args.top_p == 1.0
     # Inspection omits repo/path hints so model_ref must supply the family.
     inspection = {"recommended_backend": "qwen3_next", "mtp_arch": "qwen3-next-mtp"}

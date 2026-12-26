@@ -139,7 +139,7 @@ def test_the_qwen_coding_preset_is_still_refused():
 def test_inkling_owns_its_sampler_on_every_entry_point():
     """A client table's sampler is a default, never a pin, on Inkling (as on Qwen 3.8).
 
-    `mtplx start hermes` writes top_p 1.0 and `mtplx start opencode` 0.6 / 0.95 / 20; they reached
+    `mtplx start hermes` and `mtplx start opencode` write 0.6 / 0.95 / 20; they reached
     Inkling's own sampler only because those values match the parser's unset markers. A daemon
     started without flags (`python -m mtplx.server.openai --backend-id inkling2_loop`) served the
     generic 0.6 / 0.95 / 20.

@@ -159,7 +159,7 @@ _CLIENT_LANES: dict[str, dict[str, Any]] = {
         "batching_preset": "latency",
         "ssd_session_cache": "on",
         "temperature": 0.6,
-        "top_p": 1.0,
+        "top_p": 0.95,
         "top_k": 20,
         "tool_prompt_mode": "hybrid",
         "chat_template_profile": "local_qwen36",
