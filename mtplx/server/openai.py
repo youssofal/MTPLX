@@ -137,6 +137,7 @@ from mtplx.chat_encode_cache import (
     ChatSegmentEncodeMemo,
 )
 from mtplx.chat_encoding import (
+    GEMMA4_TURN_OPEN,
     encode_chat_messages,
     is_gemma4_tokenizer,
     tekken_v15_tokenizer,
@@ -21313,6 +21314,8 @@ def _chat_turn_marker(tokenizer: Any) -> str:
     """The token this tokenizer's renders are cut before."""
     if getattr(tokenizer, "inkling_protocol", False) is True:
         return _INKLING_MESSAGE_END
+    if is_gemma4_tokenizer(tokenizer):
+        return GEMMA4_TURN_OPEN
     return _CHAT_TURN_OPEN
 
 
@@ -21408,18 +21411,28 @@ _CHAT_TURN_SEGMENT_PROBES = (
     "zero\u200b<|im_start|>\u200dwidth\u2060<|im_start|>\u00a0nbsp",
     "e\u0301<|im_start|>\u0301a\u0308<|im_start|>\u0640",
 )
-# The same for Inkling's marker: the shape of its agent turn, and parts of it.
-_INKLING_SEGMENT_PROBES = (
-    "<|message_system|>tool_declare<|content_xml|>[{\"name\":\"read\"}]"
-    "<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9"
-    "<|end_message|><|message_user|><|content_text|>Fix it.<|end_message|>"
-    "<|message_model|><|content_thinking|>Read it first.\n<|end_message|>"
-    "<|message_model|>read<|content_invoke_tool_json|>"
-    "{\"name\":\"read\",\"args\":{\"path\":\"a.py\"}}<|end_message|>"
-    "<|content_model_end_sampling|><|message_tool|>read<|content_text|>ok\n\n"
-    "<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|>",
-    "partial <|end_me<|end_message|>ssage|> <|<|end_message|>|> <|end_message|<|end_message|>",
-)
+# For the other markers beside these: the shape of the family's agent turn, and parts of the marker.
+_OTHER_SEGMENT_PROBES = {
+    _INKLING_MESSAGE_END: (
+        "<|message_system|>tool_declare<|content_xml|>[{\"name\":\"read\"}]"
+        "<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9"
+        "<|end_message|><|message_user|><|content_text|>Fix it.<|end_message|>"
+        "<|message_model|><|content_thinking|>Read it first.\n<|end_message|>"
+        "<|message_model|>read<|content_invoke_tool_json|>"
+        "{\"name\":\"read\",\"args\":{\"path\":\"a.py\"}}<|end_message|>"
+        "<|content_model_end_sampling|><|message_tool|>read<|content_text|>ok\n\n"
+        "<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|>",
+        "partial <|end_me<|end_message|>ssage|> <|<|end_message|>|> <|end_message|<|end_message|>",
+    ),
+    GEMMA4_TURN_OPEN: (
+        "<bos><|turn>system\n<|think|>\nYou are a coding agent.<turn|>\n"
+        "<|turn>user\nFix it.<turn|>\n<|turn>model\n"
+        "<|channel>thought\nRead it first.\n<channel|><tool_call>\n<function=read>\n"
+        "<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call><turn|>\n"
+        "<|turn>tool_response\nok<turn|>\n<|turn>model\n",
+        "partial <|tu<|turn>rn> <|<|turn>|> <|turn<|turn>",
+    ),
+}
 
 
 def _chat_turn_segments_proven(
@@ -21559,8 +21572,7 @@ def _chat_turn_segment_probes(tokenizer: Any) -> list[str]:
     newline or tab before it, after it, or both."""
     marker = _chat_turn_marker(tokenizer)
     probes = [p.replace(_CHAT_TURN_OPEN, marker) for p in _CHAT_TURN_SEGMENT_PROBES]
-    if marker == _INKLING_MESSAGE_END:
-        probes += _INKLING_SEGMENT_PROBES
+    probes += _OTHER_SEGMENT_PROBES.get(marker, ())
     for content in _chat_added_token_contents(tokenizer):
         for piece in _chat_turn_open_overlaps(content, marker):
             for left in ("", " ", "\n", "\t"):
@@ -22412,6 +22424,7 @@ def _encode_messages_uncached(
             add_generation_prompt=add_generation_prompt,
             preserve_thinking=not strip_assistant_reasoning_history,
             tools=native_tools,
+            encode_text=lambda text: _encode_rendered_chat_turns(tokenizer, text, template_observability),
         )
     template_tools = _template_tools_for_prompt_mode(
         tools,

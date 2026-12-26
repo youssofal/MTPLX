@@ -8,11 +8,12 @@ recreating Qwen-shaped assumptions.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable
 
 GEMMA4_THINK_OPEN = "<|channel>"
 GEMMA4_THINK_CLOSE = "<channel|>"
 GEMMA4_THOUGHT_PREFIX = "thought\n"
+GEMMA4_TURN_OPEN = "<|turn>"
 GEMMA4_EMPTY_THOUGHT_BLOCK = (
     f"{GEMMA4_THINK_OPEN}{GEMMA4_THOUGHT_PREFIX}{GEMMA4_THINK_CLOSE}"
 )
@@ -226,8 +227,12 @@ def encode_gemma4_messages(
     *,
     enable_thinking: bool,
     add_generation_prompt: bool,
+    encode_text: Callable[[str], list[int]] | None = None,
 ) -> list[int]:
-    """Encode Gemma 4 text chat turns when a converted artifact has no template."""
+    """Encode Gemma 4 text chat turns when a converted artifact has no template.
+
+    ``encode_text`` turns the written chat into ids (the server's keeps the
+    turns it has seen); without it the tokenizer reads all of it."""
 
     bos = str(getattr(tokenizer, "bos_token", None) or "<bos>")
     parts: list[str] = [bos]
@@ -292,6 +297,8 @@ def encode_gemma4_messages(
         if not enable_thinking:
             parts.append(GEMMA4_EMPTY_THOUGHT_BLOCK)
 
+    if encode_text is not None:
+        return encode_text("".join(parts))
     return encode_without_added_special_tokens(tokenizer, "".join(parts))
 
 
@@ -333,7 +340,10 @@ def encode_chat_messages(
     add_generation_prompt: bool = True,
     preserve_thinking: bool = True,
     tools: list[dict[str, Any]] | None = None,
+    encode_text: Callable[[str], list[int]] | None = None,
 ) -> list[int]:
+    """The chat's ids in the form of the tokenizer's family. ``encode_text``:
+    see ``encode_gemma4_messages``, the one family here that uses it."""
     if not messages:
         messages = [{"role": "user", "content": ""}]
     qwen4_mt = qwen4_tokenizer_model_type(tokenizer)
@@ -381,6 +391,7 @@ def encode_chat_messages(
             _prepend_tool_instruction(messages, tools),
             enable_thinking=thinking,
             add_generation_prompt=add_generation_prompt,
+            encode_text=encode_text,
         )
 
     template_kwargs: dict[str, Any] = {
