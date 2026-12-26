@@ -248,6 +248,13 @@ _FOREIGN_SAMPLERS = {
 }
 
 
+#: The sampler settings a request may carry beside ``temperature``, ``top_p`` and ``top_k``, by every name that is read.
+SAMPLER_FIELDS = frozenset({
+    "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "repeat_penalty", "logit_bias", "seed", "n", "best_of",
+    *_FOREIGN_SAMPLERS,
+})
+
+
 def _refuse_more_answers(request: Any) -> None:
     """One request, one answer: ``n`` or ``best_of`` above 1 is a 400, not one answer passed off as several."""
     from fastapi import HTTPException

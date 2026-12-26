@@ -193,6 +193,7 @@ from mtplx.sampling import (
     client_controls as _sampler_client_controls,
 )
 from mtplx.server.request_policy import (
+    SAMPLER_FIELDS,
     BackgroundBusyBypass,
     resolve_request_policy,
 )
@@ -10930,6 +10931,8 @@ def _anthropic_to_chat_request(
         output_config_effort = _anthropic_output_config_effort(request.output_config)
         if output_config_effort:
             extra_fields["reasoning_effort"] = output_config_effort
+    # Sampler settings that Anthropic's API does not have work here as on the other routes, or are named or refused there.
+    extra_fields.update({name: value for name, value in (request.model_extra or {}).items() if name in SAMPLER_FIELDS})
     disable_parallel = _anthropic_disable_parallel_tool_use(request.tool_choice)
     chat_request = ChatCompletionRequest(
         model=request.model,

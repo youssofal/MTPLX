@@ -108,6 +108,30 @@ observability records the requested and effective values plus whether the
 request was downgraded. The Responses payload echoes the client's requested
 reasoning configuration.
 
+## Sampler settings
+
+A request may send any of these. A field that is left out takes the server's value, which is the model's own unless you changed it.
+
+| Field | Values | What it does |
+|---|---|---|
+| `temperature` | 0 and up | 0 always takes the word with the highest score |
+| `top_p` | 0 to 1 | keeps the likeliest words that together hold this share; 1 is off, 0 keeps the likeliest word alone |
+| `top_k` | whole number | keeps this many of the likeliest words; 0 is off, there is no upper limit |
+| `min_p` | 0 to 1 | keeps the words at least this share as likely as the likeliest one; 0 is off |
+| `presence_penalty`, `frequency_penalty` | -2 to 2 | lower the score of words the answer already holds, once or for every time |
+| `repetition_penalty` (or `repeat_penalty`) | above 0 | weakens every word of the prompt and the answer; 1 is off |
+| `logit_bias` | word ids, each with -100 to 100 | is added to the score of these words |
+| `seed` | whole number | the same request gives the same answer again |
+| `response_format` | `json_object`, `json_schema` | only words that fit the format can come. Not on Gemma 4, which refuses it with 400 |
+
+They work in this order: format, bias, repetition penalty, presence and frequency penalty, temperature, then `top_p`, `top_k` and `min_p` together. Drafting and copied text do not change the odds of any word, and no setting switches them off. Two models draft with their older, slower heads for some settings: Qwen4-35B under a format, and Inkling 2 Mini under a format, a penalty or a bias. The request log and `/health` name it (`decline_counters`).
+
+- **Seeds** hold for a chat that writes alone. When several chats share rounds, another drafter works, and the same request can take other words that are just as likely.
+- **One answer per request:** `n` and `best_of` above 1 are refused with 400.
+- **Routes:** all of this holds on `/v1/chat/completions`, `/v1/completions` and `/v1/messages`. `/v1/responses` takes `temperature`, `top_p`, `top_k`, `seed` and the presence and frequency penalty, and refuses the others by name.
+- **Samplers MTPLX does not have** (typical-p, tail-free, top-a, Mirostat, DRY, XTC and the like) change nothing. The request log lists them under `client_sampler_fields_ignored`, because some clients send them with every request.
+- **Connected apps:** for the coding agents and chat apps that MTPLX sets up, the app's own settings count by default; see [Who controls connected-app settings](#who-controls-connected-app-settings).
+
 ## Reasoning effort
 
 Thinking depth is a request-level setting with a server-level default.
@@ -138,7 +162,7 @@ Supported now:
 
 - `system` as text or text content blocks
 - `messages[].content` as text or text/tool-result content blocks
-- `max_tokens`, `temperature`, `top_p`, and `top_k`
+- `max_tokens`, `temperature`, `top_p`, and `top_k` (and the other [sampler settings](#sampler-settings) as extra fields)
 - `tools`, `tool_choice`, `stop_sequences`, `thinking`, and `output_config.effort`
 - `stream=false`
 - `stream=true` server-sent events with `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, and `message_stop`

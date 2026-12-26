@@ -37,6 +37,7 @@ def _cpu():
 def _capture(captured):
     def fake_run_generation(_state, prompt_ids, **kwargs):
         captured["client_controls"] = kwargs.get("client_controls")
+        captured["sent"] = {name: kwargs.get(name) for name in ("seed", "presence_penalty", "frequency_penalty")}
         captured["observability"] = kwargs["request_observability"]
         return {"text": "ok", "tokens": [4], "stats": {"completion_tokens": 1},
                 "prompt_tokens": len(prompt_ids), "completion_tokens": 1, "finish_reason": "stop"}
@@ -99,7 +100,17 @@ def test_mixed_and_ignored_controls(monkeypatch):
 PATHS = pytest.mark.parametrize("path,body", [
     ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
     ("/v1/completions", {"prompt": "hi", "max_tokens": 4}),
+    ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
 ])
+
+
+@PATHS
+def test_every_setting_reaches_the_answer_on_every_route(monkeypatch, path, body):
+    sent = {"seed": 11, "presence_penalty": 0.5, "frequency_penalty": 0.25}
+    response, captured = _post(monkeypatch, path, {**body, **sent, "min_p": 0.1, "repetition_penalty": 1.3, "logit_bias": {"5": -7}})
+    assert response.status_code == 200, response.text
+    assert captured["sent"] == sent
+    assert captured["client_controls"] == {"min_p": 0.1, "repetition_penalty": 1.3, "logit_bias": ((5, -7.0),)}
 
 
 @PATHS
