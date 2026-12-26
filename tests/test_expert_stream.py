@@ -64,6 +64,19 @@ def test_the_app_states_the_same_sizes_and_speeds():
         assert tuple(tuple(map(int, pair.split(":"))) for pair in stated.split(",")) == row.streamed_speed, row.id
 
 
+def test_a_limit_runs_the_pack_as_the_smaller_mac_does(monkeypatch):
+    """The app offers three quarters of each Mac size as the memory limit and states that Mac's speed for it."""
+
+    for row in NANO:
+        tier = row.id.removeprefix("mistral5-nano-").removesuffix("-fp16")
+        for gib, percent in row.streamed_speed:
+            smaller = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=gib * GIB)
+            monkeypatch.setenv("MTPLX_MEMORY_LIMIT_BYTES", str(gib * GIB * 3 // 4))
+            limited = nano_placement(CONFIG, PACKS[tier], total_ram_bytes=128 * GIB)
+            monkeypatch.delenv("MTPLX_MEMORY_LIMIT_BYTES")
+            assert (limited.mode, limited.slots, limited.speed_percent) == (smaller.mode, smaller.slots, percent), (row.id, gib)
+
+
 def test_a_mac_that_holds_the_pack_is_left_alone():
     placement = nano_placement(CONFIG, PACKS["bare-speed"], total_ram_bytes=96 * GIB)
     assert placement.mode == "memory" and placement.streamed_bytes == 0
@@ -511,6 +524,13 @@ def test_start_and_serve_refuse_before_the_download(monkeypatch):
         _require_memory_to_run("Youssofal/Mistral-5-Nano-MTPLX-Optimized-Quality")
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "8G")
     _require_memory_to_run("Youssofal/Qwen4-35B-A3B-MTPLX-Bare-Speed")  # not this rule's to refuse
+    # Flash-Next is 106 GB to fetch, and the engine refuses it on a Mac this small too.
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", str(64 * GIB))
+    if next(m for m in OFFICIAL_CATALOG if m.id == "flash-next-bare-speed").streamed_speed is None:
+        with pytest.raises(ModelTooLargeError, match="96 GB of memory or more, so it was not downloaded"):
+            _require_memory_to_run("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", str(96 * GIB))
+    _require_memory_to_run("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed")
 
 
 def test_a_refusal_is_one_line_in_the_terminal_not_a_traceback(monkeypatch, capsys):

@@ -961,6 +961,8 @@ def test_every_official_catalog_pack_passes_hf_preflight_and_start_gate(
     tmp_path: Path,
 ) -> None:
     _install_hf_catalog_mocks(monkeypatch)
+    # A Mac that holds every pack: a smaller one is told so before the download, whatever Mac the test runs on.
+    monkeypatch.setattr("mtplx.memory_plan.detect_total_ram_bytes", lambda: 512 * 1024**3)
 
     inspection = artifacts.inspect_model(entry.hf_model_id).to_dict()
     violations = validate_official_pack_verdict(entry, inspection)

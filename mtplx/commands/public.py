@@ -16010,14 +16010,12 @@ def _require_memory_to_run(repo_id: str) -> None:
 
     from mtplx.errors import ModelTooLargeError
     from mtplx.memory_plan import effective_planning_ram_bytes
-    from mtplx.model_catalog import catalog_model_matching
+    from mtplx.model_catalog import catalog_model_matching, smallest_mac_gib
 
     pack = catalog_model_matching(repo_id)
     ram = effective_planning_ram_bytes()
-    if pack is None or pack.streamed_speed is None or not ram:
-        return
-    smallest = pack.streamed_speed[0][0]
-    if ram < smallest * 1024**3:
+    smallest = smallest_mac_gib(pack) if pack is not None else None
+    if smallest and ram and ram < smallest * 1024**3:
         raise ModelTooLargeError(
             f"This model needs a Mac with {smallest} GB of memory or more, "
             "so it was not downloaded. Pick a smaller model."

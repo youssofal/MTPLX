@@ -1637,6 +1637,17 @@ def default_catalog_model(
     return models[0] if models else None
 
 
+def smallest_mac_gib(pack: CatalogModel) -> int | None:
+    """The smallest Mac, in GB, the engine starts ``pack`` on; None for a pack that starts on every Mac.
+
+    Mirrors ``refusesSmallerMacs`` and ``smallestMacGiB`` in the app.
+    """
+    if pack.streamed_speed is None and not pack.id.startswith("flash-next"):
+        return None
+    sizes = (8, 16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512)
+    return next(size for size in sizes if size >= pack.effective_resident_memory_gib)
+
+
 @dataclass(frozen=True)
 class FeasibilityVerdict:
     """Single exhaustive verdict, mirroring ModelFeasibilityVerdict."""
