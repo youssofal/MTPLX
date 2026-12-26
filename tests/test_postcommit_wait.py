@@ -62,12 +62,15 @@ def test_wait_completes_when_postcommit_lands_inside_timeout() -> None:
         time.sleep(0.05)
         future.set_result("committed")
 
+    started = time.monotonic()
     Thread(target=producer, daemon=True).start()
     outcome = session.wait_for_pending_postcommit(timeout_s=2.0)
 
     assert outcome["outcome"] == "completed"
     assert outcome["waited"] is True
-    assert 0.04 < outcome["elapsed_s"] < 1.5
+    # It came back when the result was there. A busy Mac may begin to wait after the producer began to sleep.
+    assert 0 < outcome["elapsed_s"] <= time.monotonic() - started < 1.9
+    assert time.monotonic() - started >= 0.05
     # Reference must be cleared so a follow-up call does not double-wait.
     assert session.pending_postcommit is None
 
