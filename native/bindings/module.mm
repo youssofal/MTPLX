@@ -38,6 +38,8 @@ namespace nb = nanobind;
 using namespace nb::literals;
 using namespace mtplx_engine;
 
+void bind_copy_lane(nb::module_& m);  // copy_lane.cpp
+
 #ifndef MTPLX_ENGINE_VERSION
 #define MTPLX_ENGINE_VERSION "0.0.0"
 #endif
@@ -1423,6 +1425,7 @@ int count_loaded_mlx_images() {
 }  // namespace
 
 NB_MODULE(_engine, m) {
+  bind_copy_lane(m);
   m.doc() = "MTPLX native executor: records MLX's Metal launches and replays them";
   m.attr("NATIVE_API") = kNativeApi;
   m.attr("SUPPORTS_INDIRECT_DISPATCH") = true;
