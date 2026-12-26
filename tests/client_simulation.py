@@ -334,6 +334,7 @@ class Server:
         from mtplx.batching.v3_scheduler import device_work_profile_for_chip
         from mtplx.block_draft.runtime import FastBlockDrafterRuntime
         from mtplx.cache_bank import SessionBankColdTier
+        from mtplx.launch_lane import agent_env_block
         from mtplx.models import qwen4_exp as q4
         from mtplx.mtp_patch import MTPContract
         from mtplx.runtime import MTPLXRuntime
@@ -350,6 +351,9 @@ class Server:
             patch.setattr(owner, name, ours)
 
         patch.setenv("MTPLX_REQUEST_LOG_JSONL", "off")  # also by hand: never into the log of an app on this Mac
+        for name, value in agent_env_block("opencode", ram_gb << 30).items():  # as the app starts it for a coding client
+            if not name.startswith("MTPLX_SESSION_BANK_"):  # the store is made below
+                patch.setenv(name, value)
         self.tok, self.judge = Words(), Judge()
         self.script = Script(self.tok.eos_token_id)
         self._on_the_processor(patch)
