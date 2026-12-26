@@ -470,8 +470,9 @@ class ModelWorkScheduler:
         self.owner_priority: int | None = None
         # The user's agents compile and test while the model writes, and between two rounds the GPU
         # waits for Python: all of it ranks above that work.
-        if name := thread_class.chosen():
-            thread_class.give_every_new_thread(name)
+        self._thread_class = thread_class.chosen()
+        if self._thread_class:
+            thread_class.give_every_new_thread(self._thread_class)
         self._thread = Thread(
             target=self._run,
             name=f"{self.name}-owner",
@@ -1362,6 +1363,8 @@ class ModelWorkScheduler:
 
     def _run_loop(self) -> None:
         self._owner_thread_id = get_ident()
+        if self._thread_class:
+            thread_class.give_this_thread(self._thread_class)
         self.owner_priority = thread_class.priority()
         if self.owner_priority is not None and self.owner_priority < thread_class.ORDINARY:
             LOGGER.warning(

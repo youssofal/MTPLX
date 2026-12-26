@@ -57,8 +57,8 @@ def test_the_models_thread_ranks_above_a_compiler_and_says_so() -> None:
     assert out == "46 46"
 
 
-def test_every_thread_that_shares_pythons_lock_ranks_with_the_models() -> None:
-    """A lower one that loses its core while it holds the lock would hold up the model. Pools and the web server's workers too."""
+def test_every_thread_that_shares_pythons_lock_ranks_right_behind_the_models() -> None:
+    """A low one that loses its core while it holds the lock would hold up the model. Pools and the web server's workers too."""
 
     out = _run(
         "import anyio.to_thread, asyncio\n"
@@ -76,7 +76,25 @@ def test_every_thread_that_shares_pythons_lock_ranks_with_the_models() -> None:
         "print(seen)\n"
         "owner.shutdown()"
     )
-    assert out == "[46, 46, 46, 46, 46]"
+    assert out == "[45, 45, 45, 45, 45]"
+
+
+def test_a_thread_that_macos_refuses_once_still_does_its_work() -> None:
+    out = _run(
+        "tc.give_every_new_thread('user_interactive')\n"
+        "real, tries, seen = threading._start_joinable_thread, [], []\n"
+        "def start(*args, **kwargs):\n"
+        "    tries.append(1)\n"
+        "    if len(tries) == 1: raise RuntimeError('no thread left')\n"
+        "    return real(*args, **kwargs)\n"
+        "threading._start_joinable_thread = start\n"
+        "thread = threading.Thread(target=lambda: seen.append(tc.priority()))\n"
+        "try: thread.start()\n"
+        "except RuntimeError: pass\n"
+        "thread.start(); thread.join()\n"
+        "print(seen)"
+    )
+    assert out == "[45]"
 
 
 def test_a_finished_thread_is_not_kept_alive() -> None:

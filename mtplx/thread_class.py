@@ -8,7 +8,8 @@ above it, so its display and typing keep the right of way.
 
 The model's thread alone is not enough. Python threads share one lock, and one that loses its core to a
 compiler while it holds the lock holds up the model until it runs again: 15 to 90 ms, measured while a
-finished chat was being saved. So all of them rank alike.
+finished chat was being saved. So all of them rank above a compiler, one step behind the model's thread:
+on a Mac with four fast cores the threads that save a chat could otherwise take all of them.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ CLASSES = {
     "background": 0x09,
 }
 ORDINARY = 31  # what the kernel gives a program that asks for nothing
+_ONE_STEP_BEHIND = -3  # of 15 within a class: 45 instead of 46, 36 instead of 37
 _TASK_CATEGORY_POLICY = 1
 _TASK_UNSPECIFIED, _TASK_DEFAULT_APPLICATION = 0, 7
 _PROC_PIDTHREADID64INFO = 15
@@ -91,19 +93,19 @@ def priority(thread_id: int | None = None) -> int | None:
     return int(info.priority) if got == ctypes.sizeof(info) else None
 
 
-def give_this_thread(name: str) -> int | None:
-    """Put the calling thread into class ``name``. Returns the priority it really has now."""
+def give_this_thread(name: str, *, behind: bool = False) -> int | None:
+    """Put the calling thread into class ``name``, or one step behind it. Returns the priority it really has now."""
 
     if sys.platform != "darwin":
         return None
     _become_application()
-    _system().pthread_set_qos_class_self_np(CLASSES[name], 0)
+    _system().pthread_set_qos_class_self_np(CLASSES[name], _ONE_STEP_BEHIND if behind else 0)
     return priority()
 
 
 @functools.cache
 def give_every_new_thread(name: str) -> None:
-    """From now on every Python thread of this process starts in class ``name``, a library's too."""
+    """From now on every Python thread of this process starts one step behind class ``name``, a library's too."""
 
     start = threading.Thread.start
 
@@ -111,8 +113,8 @@ def give_every_new_thread(name: str) -> None:
         run = thread.run
 
         def run_in_class() -> None:
-            del thread.run  # or the thread would keep itself alive
-            give_this_thread(name)
+            thread.__dict__.pop("run", None)  # or the thread would keep itself alive
+            give_this_thread(name, behind=True)
             run()
 
         thread.run = run_in_class
