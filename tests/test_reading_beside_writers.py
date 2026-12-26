@@ -255,6 +255,21 @@ def test_one_slow_round_does_not_lengthen_the_pauses_after_it(_virtual_time):
     assert sum(gap > 0.080 for gap in gaps) == 3  # that round itself, once for each writer
 
 
+def test_a_chats_slow_first_round_does_not_stop_it_again(_virtual_time):
+    """The chat's first round records its steps. The prompts beside it then read 240 to 400 ms at a time,
+    and it stood still for 686 ms (26 December)."""
+    gpu = Gpu(_virtual_time, tokens_per_s=2430.0)
+    sched = _scheduler(_virtual_time, gpu)
+    gpu.solo_writing = True
+    newcomer = _submit(sched, "new", 12_000)
+    for round_s in (0.500, *[0.030] * 40):
+        _virtual_time.advance(round_s)
+        sched.record_external_decode(round_s)
+        sched.step()
+    reads = [seconds for _, seconds in gpu.runs]
+    assert newcomer.first_token_s is None and max(reads) <= 0.085 and max(reads[4:]) <= 0.060
+
+
 @pytest.mark.parametrize("tokens", [12_000, 60_000])
 def test_one_writer_and_a_newcomer_on_a_cool_mac_keep_both_limits(_virtual_time, tokens):
     alone = _alone_s(tokens)

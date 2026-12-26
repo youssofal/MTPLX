@@ -124,7 +124,8 @@ _WRITER_GAP_S: float = 0.075
 #: 70 ms up to the limit are left for a join, or a layer that takes longer than expected.
 _AGENTS_GAP_S: float = 0.180
 #: With many writers one round alone nears that pause. Reading still gets this much GPU time per
-#: second of writing, so a newcomer never waits for the others to finish.
+#: second of writing, but never more than that pause at once, so a newcomer does not wait for the
+#: others to finish and one slow round is not followed by a long read.
 _READ_PER_ROUND: float = 0.6
 #: A wide chunk. From this width on an M5 has the faster attention, at any depth.
 _WIDE_READ_TOKENS: int = 2048
@@ -2253,6 +2254,7 @@ class V3ContinuousScheduler:
         self._step_soft_probes_used: int = 0
         self._last_prefill_slot_id: int | None = None
         self._recent_rounds_s: deque[float] = deque(maxlen=5)
+        self._recent_solo_rounds_s: deque[float] = deque(maxlen=5)
         self._group_round_s = 0.0
         self._solo_round_s = 0.0
         # Writers that are owed a round since the last stretch of reading: "group", "solo".
@@ -4115,7 +4117,7 @@ class V3ContinuousScheduler:
             return 0.0, 0.0
         round_s = sum(self._group_round_s if who == "group" else self._solo_round_s for who in writers)
         gap = _WRITER_GAP_S if self._is_watched_locked() else _AGENTS_GAP_S
-        return max(gap - round_s, _READ_PER_ROUND * round_s), round_s
+        return max(gap - round_s, min(gap, _READ_PER_ROUND * round_s)), round_s
 
     def _is_watched_locked(self) -> bool:
         """Whether somebody watches one of the writers: a chat, not an agent of one."""
@@ -4199,7 +4201,8 @@ class V3ContinuousScheduler:
             dt = float(elapsed_s)
             if not math.isfinite(dt) or dt <= 0.0:
                 return
-            self._solo_round_s = dt if self._solo_round_s <= 0.0 else 0.7 * self._solo_round_s + 0.3 * dt
+            self._recent_solo_rounds_s.append(dt)
+            self._solo_round_s = median(self._recent_solo_rounds_s)
             self._take_round_locked("solo")
             self._cow_deferred_slot_ids.clear()
             self.stats.external_decode_rounds += 1
