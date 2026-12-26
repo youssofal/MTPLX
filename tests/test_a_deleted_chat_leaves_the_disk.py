@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from mtplx.cache_bank import SessionBankColdTier
 from mtplx.cache_state import CacheSnapshot
 from mtplx.engine_session import EngineSessionManager
+from mtplx.server import openai
 from mtplx.server.flight_recorder import FlightRecorder
 from mtplx.server.openai import create_app
 from mtplx.session_bank import SessionBank
@@ -77,7 +78,7 @@ def test_nothing_of_a_deleted_chat_can_be_read_from_the_ssd(cold):
     assert _on_disk(cold) == [KEPT, DELETED]
     assert _files_that_hold(cold.base_dir, b"7000123"), "the test must look where the chat is"
 
-    assert EngineSessionManager(bank=bank).clear_session(DELETED)["disk_entries_cleared"] == 1
+    assert cold.forget(DELETED) == 1
 
     assert _on_disk(cold) == [KEPT]
     assert _files_that_hold(cold.base_dir, b"7000123") == []
@@ -100,6 +101,7 @@ def test_a_save_that_is_on_its_way_is_refused_until_the_chat_is_used_again(cold,
     assert at_the_door.wait(10)
     _save(sessions.bank, DELETED, 7_000_000, 3.0)  # still in the queue
     sessions.clear_session(DELETED)
+    cold.forget(DELETED)
     open_the_door.set()
     assert cold.flush(timeout_s=10)
     assert _on_disk(cold) == []
@@ -118,7 +120,7 @@ def test_deleting_does_not_wait_for_a_running_answer(cold):
     assert cold.flush(timeout_s=10)
     cold.foreground_busy = lambda: True
     started = time.monotonic()
-    assert EngineSessionManager(bank=bank).forget_on_disk(DELETED) == 1
+    assert cold.forget(DELETED) == 1
     assert time.monotonic() - started < 5
     assert _blobs(cold) == set()
 
@@ -143,7 +145,7 @@ def test_the_text_of_stopped_answers_goes_with_the_chat(tmp_path):
 
 def test_the_routes_the_app_calls(cold, tmp_path):
     state = _fake_state()
-    state.sessions = EngineSessionManager(bank=SessionBank(cold_tier=cold))
+    state.sessions, state.session_bank_cold_tier = EngineSessionManager(bank=SessionBank(cold_tier=cold)), cold
     state.flight = FlightRecorder(str(tmp_path / "flight-1.jsonl"))
     client = TestClient(create_app(state))
     for session_id, first_token in ((DELETED, 7_000_000), (KEPT, 5_000_000)):
@@ -159,3 +161,28 @@ def test_the_routes_the_app_calls(cold, tmp_path):
     assert _on_disk(cold) == []
     state.flight.close(timeout_s=10)
     assert _files_that_hold(tmp_path, b"SECRET ANSWER") == [f"{KEPT}.txt"]
+
+
+@pytest.mark.parametrize("model_loaded", [True, False])
+def test_chats_saved_before_the_disk_cache_was_switched_off_can_be_deleted(cold, model_loaded):
+    bank = SessionBank(cold_tier=cold)
+    for session_id, first_token in ((DELETED, 7_000_000), (KEPT, 5_000_000)):
+        _save(bank, session_id, first_token, 1.0)
+    assert cold.flush(timeout_s=10)
+    cold.close()
+
+    state = _fake_state()
+    state.sessions = EngineSessionManager(bank=SessionBank()) if model_loaded else None
+    state.session_bank_cold_tier, state.args.ssd_session_cache_dir = None, str(cold.base_dir)
+    client = TestClient(create_app(state))
+    assert client.post(f"/admin/sessions/{DELETED}/clear").json()["disk_entries_cleared"] == 1
+    assert _files_that_hold(cold.base_dir, b"7000123") == [] and _on_disk(cold) == [KEPT]
+    assert client.post("/admin/cache/ssd/clear").json() == {"disk_entries_cleared": 1}
+    assert _files_that_hold(cold.base_dir, b"5000123") == [] and _blobs(cold) == set()
+
+
+def test_a_server_that_never_saved_a_chat_makes_no_folder_to_delete_one(tmp_path):
+    state = _fake_state()
+    state.session_bank_cold_tier, state.args.ssd_session_cache_dir = None, str(tmp_path / "bank")
+    assert openai._forget_on_disk(state, DELETED) == 0
+    assert not (tmp_path / "bank").exists()

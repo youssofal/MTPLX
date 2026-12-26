@@ -3474,7 +3474,7 @@ class EngineSessionManager:
         return len(stale_ids)
 
     def clear_session(self, session_id: str) -> dict[str, Any]:
-        """Forget one chat: its states in memory, the save still to come and its copies on the disk."""
+        """Forget one chat: its states in memory and the save still to come."""
 
         with self._lock:
             session = self._sessions.pop(session_id, None)
@@ -3484,14 +3484,7 @@ class EngineSessionManager:
             "session_id": session_id,
             "existed": session is not None,
             "bank_entries_cleared": self.bank.clear(session_id=session_id),
-            "disk_entries_cleared": self.forget_on_disk(session_id),
         }
-
-    def forget_on_disk(self, session_id: str | None = None) -> int:
-        """Delete what the disk holds of one chat, or of every chat."""
-
-        forget = getattr(getattr(self.bank, "cold_tier", None), "forget", None)
-        return int(forget(session_id)) if callable(forget) else 0
 
     def clear_all(self) -> dict[str, Any]:
         with self._lock:

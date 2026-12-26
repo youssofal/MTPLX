@@ -7615,6 +7615,27 @@ def _session_bank_cold_tier_from_args(
     )
 
 
+def _forget_on_disk(state: Any, session_id: str | None = None) -> int:
+    """Delete what the disk holds of one chat, or of every chat. Returns how many saved states went.
+
+    With the disk cache off, or no model loaded, the chats saved before are still there.
+    """
+
+    tier = getattr(state, "session_bank_cold_tier", None)
+    if tier is not None:
+        return tier.forget(session_id)
+    from mtplx.cache_bank import SessionBankColdTier
+
+    folder = Path(str(getattr(state.args, "ssd_session_cache_dir", None) or "")).expanduser()
+    if not (folder / "manifest.sqlite").is_file():
+        return 0
+    tier = SessionBankColdTier(base_dir=folder, mode="off")
+    try:
+        return tier.forget(session_id)
+    finally:
+        tier.close()
+
+
 # Session policy fingerprint components fixed for the life of this serving
 # process. An SSD entry that differs in one of them can never be restored by
 # this server (lookups match the full fingerprint). Request-level components
@@ -26018,6 +26039,7 @@ def _mtplx_app_capabilities() -> dict[str, Any]:
         "session_clear": "/admin/sessions/{session_id}/clear",
         "cache_clear": "/admin/cache/clear",
         "ssd_cache": "/admin/cache/ssd",
+        "ssd_cache_clear": "/admin/cache/ssd/clear",
         "ssd_cache_archive": "/admin/cache/ssd/archive",
         "snapshot": "/v1/mtplx/snapshot",
         "metrics_stream": "/v1/mtplx/metrics/stream",
@@ -68133,9 +68155,12 @@ def create_app(state: ServerState) -> FastAPI:
     def admin_clear_session(session_id: str) -> dict[str, Any]:
         """Forget one chat, in memory and on the disk. The app calls this when a chat is deleted."""
         _flight(state).forget(session_id)
-        if state.sessions is None:
-            return {"session_id": session_id, "existed": False, "bank_entries_cleared": 0}
-        return state.sessions.clear_session(session_id)
+        cleared = (
+            {"session_id": session_id, "existed": False, "bank_entries_cleared": 0}
+            if state.sessions is None
+            else state.sessions.clear_session(session_id)
+        )
+        return {**cleared, "disk_entries_cleared": _forget_on_disk(state, session_id)}
 
     @app.post("/admin/cache/clear")
     def admin_clear_cache() -> dict[str, Any]:
@@ -68196,7 +68221,7 @@ def create_app(state: ServerState) -> FastAPI:
     @app.post("/admin/cache/ssd/clear")
     def admin_clear_ssd_cache() -> dict[str, Any]:
         """Delete every chat saved on the disk. ``/admin/cache/clear`` gives memory back and keeps them."""
-        return {"disk_entries_cleared": 0 if state.sessions is None else state.sessions.forget_on_disk()}
+        return {"disk_entries_cleared": _forget_on_disk(state)}
 
     @app.post("/admin/cache/ssd/archive")
     def admin_archive_ssd_cache() -> dict[str, Any]:

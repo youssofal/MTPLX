@@ -4165,8 +4165,6 @@ class SessionBankColdTier:
         (``remember``).
         """
 
-        if self.mode == "off":
-            return 0
         which, chat = ("", ()) if session_id is None else (" WHERE session_id = ?", (str(session_id),))
         with self._base_lock:
             self._forgotten.update(chat)
