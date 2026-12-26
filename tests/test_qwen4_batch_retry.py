@@ -118,6 +118,30 @@ def _read(driver, sid, st, words):
     st.extra["committed_tokens"] = [*st.extra["committed_tokens"], *words]
 
 
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside_another"])
+def test_an_answer_of_one_word_leaves_its_prompt_ready_to_be_asked_again(beside):
+    with _stream() as (driver, _bank, prefill, ids, splice):
+        state, model = driver.state, driver.model
+        slot, st = prefill(1, ids)
+        if beside:
+            prefill(2, ids[:200] + [3] * 30, owner="peer")
+        driver.free_slot_state_fn(st)
+        assert slot.emitted_tokens == [2]
+        result = server._store_generation_final_history_snapshot(
+            state, session_id="owner", prompt_ids=ids, messages=[], assistant_content="a",
+            generated={"tokens": slot.emitted_tokens, "_final_state": slot.metadata["_final_state"]},
+            thinking_enabled=False, policy_fingerprint="policy", prompt_vision_splice=splice,
+        )
+        assert result["stored"] and result["prefix_len"] == len(ids)
+        state.sessions.get_or_create("owner").commit(prompt_ids=ids, generated_ids=[2], finish_reason="stop")
+        read = len(model.calls)
+        again, _ = prefill(3, ids)
+        assert again.prefix_restored_tokens == len(ids) and again.emitted_tokens == [2]
+        assert len(model.calls) == read, "the prompt was read again"
+        follow, _ = prefill(4, ids + [2, 5, 6])
+        assert follow.prefix_restored_tokens == len(ids) and model.calls[read:] == [3]
+
+
 @pytest.mark.parametrize("image,budget", [(False, None), (True, None), (False, 0)])
 def test_short_stream_repeat_restores_prompt_and_preserves_answer(image, budget):
     with _stream(image=image, budget=budget) as (driver, bank, prefill, ids, splice):

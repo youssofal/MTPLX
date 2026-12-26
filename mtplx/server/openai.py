@@ -46407,6 +46407,10 @@ class _Qwen4BatchedExecutionDriver:
                 ):
                     slot_mtp_cache = None
 
+                if last_logits is None and len(committed_tokens) == int(getattr(slot_state, "prompt_len", 0) or 0):
+                    # An answer of one word is kept as its prompt alone: its scores are the prompt's,
+                    # and the same prompt again starts from them.
+                    last_logits = slot_state.extra.get("prompt_boundary_logits")
                 if commit_ok and bank is not None and committed_tokens:
                     if vision is not None:
                         committed_tokens[:len(vision.keys)] = vision.keys
