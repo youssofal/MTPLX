@@ -60288,6 +60288,13 @@ def _block_drafter_drafts(state: Any, runtime: Any) -> bool:
     )
 
 
+def _settings_are_inputs(state: Any) -> bool:
+    """Whether a lone answer's steps read its sampler as numbers: the 35B's block drafter and Mistral 5 Nano. Only their
+    check at temperature 0 is a step of its own, with kernels of its own."""
+
+    return getattr(state.runtime, "backend_id", None) == "nemochonk" or _block_drafter_drafts(state, state.runtime)
+
+
 def _qwen4_heads_draft(state: Any) -> bool:
     """Whether a lone answer on this server is drafted by the heads built into the model: Flash-Next, and
     the 35B on Macs too small for the block drafter or because the user chose them."""
@@ -60555,7 +60562,7 @@ class _BackgroundWarmup:
         early = sum(s.order < 10 for s in _rehearsal.STEPS)
         self.steps[opening:opening] = lanes[:early]
         self.steps += lanes[early:]
-        if rehearsed is not None and state.args.temperature and not _proves_itself(state) and _block_drafter_drafts(state, state.runtime):
+        if rehearsed is not None and state.args.temperature and not _proves_itself(state) and _settings_are_inputs(state):
             # At temperature 0, which coding tools like to send, a check has kernels of its own.
             greedy = 0.0, *self._asked()[1:3]
             self.steps += [{**step, "sampler": greedy} for step in self.steps if step["kind"] == "rehearsal"]
@@ -60855,8 +60862,7 @@ class _BackgroundWarmup:
             sizes.append(self._rows_of(sizes[-1]))
         kind, own = "picture" if picture and self._shifted() else "rehearsal", None
         if sampler and None not in sampler and sampler != asked[:3] and not _proves_itself(self.state) and not (
-            # The 35B's drafter takes a setting as an input. Only its check at temperature 0 is a step of its own.
-            sampler[0] and _block_drafter_drafts(self.state, self.state.runtime)
+            sampler[0] and _settings_are_inputs(self.state)
         ):
             own = sampler if sampler[0] else (0.0, *asked[1:3])  # at temperature 0 nothing else counts
             if own not in (met := {s.get("sampler") for s in self.steps}) and len(met) > self.SAMPLERS:

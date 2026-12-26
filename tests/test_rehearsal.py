@@ -328,15 +328,15 @@ def test_a_server_started_with_a_sliders_number_prepares_what_agents_ask_for(mon
         assert server._qwen4_sampler_key(idle) == server._qwen4_sampler_key(agent)
 
 
-@pytest.mark.parametrize("block", [True, False], ids=["the 35B", "a smaller pack"])
-def test_temperature_0_finds_its_sizes_ready(block, monkeypatch):
-    """Its check has kernels of its own. The 35B proves them after every start, behind the first agents. The packs of small
-    Macs do once a chat has asked for it: a second plan of nine sizes is half a minute of full load on an M1."""
+@pytest.mark.parametrize("model", ["the 35B", "Nano", "a smaller pack"])
+def test_temperature_0_finds_its_sizes_ready(model, monkeypatch):
+    """Its check has kernels of its own. The 35B and Nano prove them after every start, behind the first agents. The packs of
+    small Macs do once a chat has asked for it: a second plan of nine sizes is half a minute of full load on an M1."""
 
     ran = []
     monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
     monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: (tokens // 4096 + 1) * 4096, (4096, 8192, 12288)))
-    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: block)
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda state, runtime: model == "the 35B")
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
     rehearsal.add("several agents", 20, lambda state, stop: ran.append("agents") or True)
 
@@ -347,20 +347,23 @@ def test_temperature_0_finds_its_sizes_ready(block, monkeypatch):
 
     monkeypatch.setattr(server, "_run_generation", generate)
     scheduler = FakeScheduler()
-    warming = server._BackgroundWarmup(make_state(scheduler), {}, [1])
+    state, ahead = make_state(scheduler), model != "a smaller pack"
+    if model == "Nano":
+        state.runtime.backend_id = "nemochonk"
+    warming = server._BackgroundWarmup(state, {}, [1])
     warming.submit(0)
     scheduler.drain()
     usual, greedy = [(4096, 0.6), (8192, 0.6), (12288, 0.6)], [(4096, 0.0), (8192, 0.0), (12288, 0.0)]
-    assert ran == [*usual, "agents", *(greedy if block else ())]
+    assert ran == [*usual, "agents", *(greedy if ahead else ())]
     ran.clear()
     for _ in range(2):
         warming.follow(5000, sampler=(0, 1.0, 0))  # the size it is in and the next one, then the others
         scheduler.drain()
-    assert ran == ([] if block else [greedy[1], greedy[2], greedy[0]])
+    assert ran == ([] if ahead else [greedy[1], greedy[2], greedy[0]])
     ran.clear()
-    warming.follow(5000, sampler=(0.7, 0.8, 20))  # an input of the 35B's steps, a name of the others'
+    warming.follow(5000, sampler=(0.7, 0.8, 20))  # an input of their steps, a name of the others'
     scheduler.drain()
-    assert ran == ([] if block else [(8192, 0.7), (12288, 0.7)])
+    assert ran == ([] if ahead else [(8192, 0.7), (12288, 0.7)])
 
 
 def test_a_clients_own_sampler_finds_its_rounds_ready_after_the_first_answer(monkeypatch):
