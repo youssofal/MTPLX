@@ -3871,6 +3871,10 @@ class _Qwen4StoredReasoningStore:
     recorded turn signature (never splicing stale reasoning onto edited turns).
     """
 
+    #: Without the thinking of its first answer a chat matches nothing that was saved of it, and all of it is read again
+    #: at every turn. A thought is a few KB, and the model had to write it first.
+    ANSWERS_A_CHAT = 2048
+
     def __init__(self, max_entries: int = 1024) -> None:
         self._max_entries = max(32, int(max_entries))
         self._lock = Lock()
@@ -4272,8 +4276,8 @@ class _Qwen4StoredReasoningStore:
                 # into the global sessionless map.
                 entries = self._by_session.setdefault(sid, [])
                 entries.append((sig, text))
-                if len(entries) > 256:
-                    del entries[:-256]
+                if len(entries) > self.ANSWERS_A_CHAT:
+                    del entries[: -self.ANSWERS_A_CHAT]
                 while len(self._by_session) > self._max_entries:
                     oldest_sid = next(iter(self._by_session))
                     del self._by_session[oldest_sid]

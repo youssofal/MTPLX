@@ -221,6 +221,16 @@ def test_a_chat_is_read_once_when_its_thinking_comes_back(monkeypatch):
     assert len(read) == 4
 
 
+def test_a_chat_of_more_than_256_answers_keeps_the_thinking_of_its_first():
+    """The store let go of it at the 257th, and from then on every turn read the whole chat again."""
+    store, talk = oa._Qwen4StoredReasoningStore(), []
+    for turn in range(300):
+        talk.append(oa.ChatMessage(role="user", content=f"Question {turn}"))
+        store.record(session_id="s", content=f"Answer {turn}", tool_calls=None, reasoning=f"thinking {turn}", preceding_messages=talk[-1:])
+        talk.append(oa.ChatMessage(role="assistant", content=f"Answer {turn}"))
+    assert store._by_session["s"][0][1] == "thinking 0" and len(store._by_session["s"]) == 300
+
+
 def test_a_thought_comes_back_only_where_everything_before_it_is_the_same():
     """Answers and calls are compared by their place, and short ones repeat. A thought about a question that was edited
     since, about another tool result, or from another chat of the same user stood before the new words, and the store
