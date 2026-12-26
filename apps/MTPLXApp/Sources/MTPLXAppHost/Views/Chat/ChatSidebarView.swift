@@ -58,7 +58,7 @@ struct ChatSidebarView: View {
         HStack(spacing: 8) {
             Text(tr("Chats"))
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.5)
+                .tracking(letterSpacing(1.5))
                 .foregroundStyle(Brand.typeTertiary)
             Spacer()
             Button {

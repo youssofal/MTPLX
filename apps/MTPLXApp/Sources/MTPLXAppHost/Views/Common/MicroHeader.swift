@@ -1,3 +1,4 @@
+import MTPLXAppCore
 import SwiftUI
 
 // MARK: - MicroHeader
@@ -23,7 +24,7 @@ struct MicroHeader: View {
             }
             Text(text.uppercased())
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.5)
+                .tracking(letterSpacing(1.5))
                 .foregroundStyle(Brand.typeTertiary)
         }
     }

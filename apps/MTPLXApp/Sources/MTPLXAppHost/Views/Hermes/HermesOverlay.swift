@@ -49,7 +49,7 @@ struct HermesOverlay: View {
                     .font(.system(size: 10, weight: .bold))
                 Text(on ? tr("YOLO") : tr("ASK FIRST"))
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(0.8)
+                    .tracking(letterSpacing(0.8))
             }
             .foregroundStyle(tint)
             .padding(.horizontal, 9)
@@ -882,7 +882,7 @@ struct HermesPanel: View {
     private func sectionLabel(_ text: String) -> some View {
         Text(text.uppercased())
             .font(.system(size: 9, weight: .heavy, design: .monospaced))
-            .tracking(1.5)
+            .tracking(letterSpacing(1.5))
             .foregroundStyle(Brand.typeTertiary)
             .padding(.horizontal, 4)
     }

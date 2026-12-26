@@ -16,7 +16,7 @@ struct DaemonStatePill: View {
                 .frame(width: 8, height: 8)
             Text(kind.label.uppercased())
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.5)
+                .tracking(letterSpacing(1.5))
             if let detail {
                 Text(verbatim: "·")
                     .foregroundStyle(Brand.textHighlight.opacity(0.4))
@@ -141,7 +141,7 @@ struct RunningIndicator: View {
                 .accessibilityHidden(true)
             Self.label(badge.label, ink: mark.ink)
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .tracking(0.5)
+                .tracking(letterSpacing(0.5))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -286,7 +286,7 @@ struct PerformanceLockToggle: View {
                     .font(.system(size: 11, weight: .medium))
                 Text(active ? tr("Locked") : tr("Lock"))
                     .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .tracking(1)
+                    .tracking(letterSpacing(1))
                 if isUpdating {
                     ProgressView().controlSize(.mini)
                 }

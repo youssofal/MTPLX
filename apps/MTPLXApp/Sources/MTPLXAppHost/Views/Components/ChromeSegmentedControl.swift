@@ -1,3 +1,4 @@
+import MTPLXAppCore
 import SwiftUI
 
 // MARK: - ChromeSegmentedControl
@@ -192,7 +193,7 @@ struct ChromeTag: View {
     static func labelText(_ text: String, uppercased: Bool) -> some View {
         Text(verbatim: uppercased ? text.uppercased() : text)
             .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-            .tracking(uppercased ? 1.1 : 0.2)
+            .tracking(letterSpacing(uppercased ? 1.1 : 0.2))
             .lineLimit(1)
             .fixedSize()
     }

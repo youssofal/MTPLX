@@ -102,7 +102,7 @@ struct BrandStage: View {
     private func sectionHeader(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .heavy, design: .monospaced))
-            .tracking(1.5)
+            .tracking(letterSpacing(1.5))
             .foregroundStyle(Brand.typeTertiary)
     }
 

@@ -62,7 +62,7 @@ struct BenchSummaryCard: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(stateLabel)
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.5)
+                .tracking(letterSpacing(1.5))
                 .foregroundStyle(stateColor)
             Text("\(score) / \(total)")
                 .font(.system(size: 56, weight: .heavy, design: .rounded))
@@ -116,7 +116,7 @@ struct BenchSummaryCard: View {
         HStack(spacing: 10) {
             Text(label)
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
+                .tracking(letterSpacing(1.4))
                 .foregroundStyle(Brand.typeTertiary)
                 .frame(width: 72, alignment: .leading)
             Text(value)

@@ -311,7 +311,7 @@ struct RuntimeReceiptHUD: View {
         return VStack(alignment: .leading, spacing: 7) {
             Text(stage.label.uppercased())
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
+                .tracking(letterSpacing(1.4))
                 .foregroundStyle(Brand.typeTertiary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -348,7 +348,7 @@ struct RuntimeReceiptHUD: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(tr("Fallbacks").uppercased())
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
+                .tracking(letterSpacing(1.4))
                 .foregroundStyle(Brand.warning)
             ForEach(readout.fallbacks) { fallback in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -389,7 +389,7 @@ struct RuntimeReceiptHUD: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(label.uppercased())
                 .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-                .tracking(1.2)
+                .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeTertiary)
             Text(verbatim: value)
                 .font(.system(size: 12, weight: .medium, design: .monospaced))

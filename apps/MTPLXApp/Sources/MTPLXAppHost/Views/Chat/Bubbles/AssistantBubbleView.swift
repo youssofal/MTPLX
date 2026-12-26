@@ -411,7 +411,7 @@ struct AssistantBubbleView: View {
                 .foregroundStyle(Brand.typeSecondary)
             Text(label)
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(0.6)
+                .tracking(letterSpacing(0.6))
                 .foregroundStyle(Brand.typeTertiary)
         }
     }
@@ -426,7 +426,7 @@ struct AssistantBubbleView: View {
                     .font(.system(size: 9, weight: .semibold))
                 Text(tr("copy"))
                     .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                    .tracking(0.6)
+                    .tracking(letterSpacing(0.6))
             }
             .foregroundStyle(Brand.typeTertiary)
             .contentShape(Rectangle())

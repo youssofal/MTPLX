@@ -1668,7 +1668,7 @@ private struct StreamingOpenCodeCardView: View, Equatable {
             HStack(spacing: 10) {
                 Text(language == .generic ? tr("CODE") : language.rawValue.uppercased())
                     .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                    .tracking(1.5)
+                    .tracking(letterSpacing(1.5))
                     .foregroundStyle(Brand.typeTertiary)
                 Spacer(minLength: 12)
                 Button {

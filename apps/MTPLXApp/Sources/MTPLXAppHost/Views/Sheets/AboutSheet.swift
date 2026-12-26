@@ -276,7 +276,7 @@ struct AboutSheet: View {
     private func sectionHeader(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 11, weight: .heavy, design: .monospaced))
-            .tracking(3)
+            .tracking(letterSpacing(3))
             .foregroundStyle(Brand.textHighlight.opacity(0.6))
     }
 

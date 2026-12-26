@@ -134,7 +134,7 @@ struct SettingsRowBadge: View {
     var body: some View {
         Text(text.uppercased())
             .font(.system(size: 9, weight: .heavy, design: .monospaced))
-            .tracking(1.1)
+            .tracking(letterSpacing(1.1))
             .foregroundStyle(Brand.warning)
             .lineLimit(1)
             .fixedSize()
@@ -323,7 +323,7 @@ struct SettingsSectionHeader<Trailing: View>: View {
                         .foregroundStyle(Brand.accentChrome)
                     Text(section.title.uppercased())
                         .font(.system(size: 13, weight: .heavy, design: .monospaced))
-                        .tracking(2.4)
+                        .tracking(letterSpacing(2.4))
                         .foregroundStyle(Brand.typeHi)
                 }
                 Text(section.subtitle)
@@ -395,7 +395,7 @@ private struct SettingsSidebarItem: View {
                     .foregroundStyle(isSelected ? Brand.accentChrome : Brand.typeSecondary)
                 Text(section.title)
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .tracking(0.4)
+                    .tracking(letterSpacing(0.4))
                     .foregroundStyle(isSelected ? Brand.typeHi : Brand.typeBody.opacity(0.8))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)

@@ -390,7 +390,7 @@ struct OverdriveTelemetryCard: View {
     private func microLabel(_ text: String) -> some View {
         Text(text.uppercased())
             .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-            .tracking(1.2)
+            .tracking(letterSpacing(1.2))
             .foregroundStyle(Brand.typeTertiary)
     }
 

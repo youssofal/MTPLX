@@ -785,7 +785,7 @@ private struct HiddenTranscriptSummaryView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(tr("Earlier heavy history hidden"))
                     .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .tracking(0.6)
+                    .tracking(letterSpacing(0.6))
                     .foregroundStyle(Brand.typeSecondary)
                 Text(tr("%lld messages · %@", summary.messageCount, Self.formatCount(summary.characterCount)))
                     .font(.system(size: 11, weight: .medium))

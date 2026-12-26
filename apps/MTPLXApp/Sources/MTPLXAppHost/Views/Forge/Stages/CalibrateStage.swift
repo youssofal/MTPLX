@@ -111,7 +111,7 @@ struct CalibrateStage: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label.uppercased())
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.2)
+                .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeTertiary)
             Text(value)
                 .font(.system(size: 13, weight: .semibold, design: .rounded))

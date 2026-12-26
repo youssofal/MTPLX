@@ -88,7 +88,7 @@ struct BenchEmptyState: View {
             HStack {
                 Text(tr("PREVIOUS RUNS"))
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(1.5)
+                    .tracking(letterSpacing(1.5))
                     .foregroundStyle(Brand.typeTertiary)
                 Spacer()
                 Text(tr("Saved on your Mac"))

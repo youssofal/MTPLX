@@ -442,7 +442,7 @@ struct ModelPickerOverlay: View, Equatable {
                 .font(.system(size: 9, weight: .semibold))
             Text(tr("Hidden").uppercased())
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.5)
+                .tracking(letterSpacing(1.5))
             Text(verbatim: "\(count)")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .monospacedDigit()
@@ -1943,7 +1943,7 @@ private struct ModelFamilyHeader: View {
     var body: some View {
         Text(title.uppercased())
             .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-            .tracking(1.5)
+            .tracking(letterSpacing(1.5))
             .foregroundStyle(Brand.typeTertiary)
             .lineLimit(1)
             .padding(.horizontal, ModelRowView.horizontalInset)
@@ -2348,7 +2348,7 @@ struct HiddenModelsHint: View {
                     .font(.system(size: 9, weight: .semibold))
                 Text(tr("%lld hidden", count))
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .tracking(0.4)
+                    .tracking(letterSpacing(0.4))
             }
             .foregroundStyle(hovering ? Brand.typeSecondary : Brand.typeTertiary)
             .padding(.horizontal, 9)

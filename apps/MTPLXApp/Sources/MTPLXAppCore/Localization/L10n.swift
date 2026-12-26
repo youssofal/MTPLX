@@ -138,3 +138,12 @@ public enum L10n {
 public func tr(_ key: String, _ arguments: CVarArg...) -> String {
     L10n.string(key, arguments: arguments)
 }
+
+/// The space between the letters of a spaced-out heading, in points. None
+/// in Hindi and Arabic: their letters join, and a gap pulls a word apart.
+public func letterSpacing(_ points: CGFloat) -> CGFloat {
+    switch L10n.language {
+    case .hindi, .arabic: 0
+    default: points
+    }
+}

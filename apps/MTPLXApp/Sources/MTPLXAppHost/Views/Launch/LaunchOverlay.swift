@@ -242,7 +242,7 @@ struct LaunchOverlay: View, Equatable {
             VStack(alignment: .leading, spacing: 8) {
                 Text(tr("CONNECT YOUR CLIENT TO"))
                     .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                    .tracking(1.5)
+                    .tracking(letterSpacing(1.5))
                     .foregroundStyle(Brand.typeTertiary)
                 endpointRow(label: "OpenAI", url: openAIBase)
                 endpointRow(label: "Anthropic", url: anthropicBase)
@@ -419,7 +419,7 @@ private struct LaunchRow: View {
                         if isLast {
                             Text(tr("LAST"))
                                 .font(.system(size: 8, weight: .heavy, design: .monospaced))
-                                .tracking(1)
+                                .tracking(letterSpacing(1))
                                 .foregroundStyle(Brand.typeBody)
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)

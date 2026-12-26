@@ -57,6 +57,28 @@ final class WholeWordsTests: XCTestCase {
         }
     }
 
+    /// Hindi and Arabic letters join: a spaced-out heading pulled its words
+    /// apart. Whoever spaces out translated words asks `letterSpacing`.
+    func testSpacedHeadingsKeepJoinedLettersTogether() throws {
+        for language in AppLanguage.allCases {
+            L10n.activate(language)
+            XCTAssertEqual(letterSpacing(1.5), language == .hindi || language == .arabic ? 0 : 1.5, language.rawValue)
+        }
+        let views = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/MTPLXAppHost")
+        var asked = 0
+        for case let file as URL in try XCTUnwrap(FileManager.default.enumerator(at: views, includingPropertiesForKeys: nil))
+        where file.pathExtension == "swift" {
+            let lines = try String(contentsOf: file, encoding: .utf8).components(separatedBy: "\n")
+            for (row, line) in lines.enumerated() where line.contains(".tracking(") {
+                if line.contains("letterSpacing(") { asked += 1; continue }
+                let words = lines[max(0, row - 14)..<row].last { $0.contains("Text(") } ?? ""
+                XCTAssertFalse(words.contains("tr("), "\(file.lastPathComponent):\(row + 1) spaces out translated words")
+            }
+        }
+        XCTAssertGreaterThan(asked, 80)
+    }
+
     /// "Predeterminado" and "По умолчанию" were cut beside the mode's knob,
     /// and three keys of that width made the model controls wider than their
     /// frame. A name has 64 points there and shrinks to four fifths; three

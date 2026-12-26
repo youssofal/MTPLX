@@ -46,7 +46,7 @@ struct LiveTile: View {
                 }
                 Text(label.uppercased())
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(2)
+                    .tracking(letterSpacing(2))
                     .foregroundStyle(Brand.typeTertiary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -62,7 +62,7 @@ struct LiveTile: View {
                     .contentTransition(.numericText())
                 Text(unit ?? " ")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .tracking(1)
+                    .tracking(letterSpacing(1))
                     .foregroundStyle(Brand.typeSecondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -77,7 +77,7 @@ struct LiveTile: View {
             // read as a jagged stair-step.
             Text(caption ?? " ")
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .tracking(0.5)
+                .tracking(letterSpacing(0.5))
                 .foregroundStyle(Brand.typeTertiary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)

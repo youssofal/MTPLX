@@ -201,7 +201,7 @@ struct ForgeMineView: View {
                             Text(fact.label)
                                 .textCase(.uppercase)
                                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                                .tracking(1.5)
+                                .tracking(letterSpacing(1.5))
                                 .foregroundStyle(Brand.typeTertiary)
                                 .gridColumnAlignment(.leading)
                             VStack(alignment: .leading, spacing: 2) {
@@ -242,7 +242,7 @@ struct ForgeMineView: View {
                 Text(tr("Runtime file"))
                     .textCase(.uppercase)
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(1.5)
+                    .tracking(letterSpacing(1.5))
                 Text(verbatim: "mtplx_runtime.json")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Brand.typeTertiary)

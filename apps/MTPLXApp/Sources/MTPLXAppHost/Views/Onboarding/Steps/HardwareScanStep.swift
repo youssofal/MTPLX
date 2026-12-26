@@ -104,7 +104,7 @@ struct HardwareScanStep: View {
                 .monospacedDigit()
             Text(label.uppercased())
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.0)
+                .tracking(letterSpacing(1.0))
                 .foregroundStyle(Brand.typeTertiary)
         }
         .accessibilityElement(children: .combine)

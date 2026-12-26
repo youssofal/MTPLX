@@ -130,7 +130,7 @@ struct ChatCloseButton: View {
                     .font(.system(size: 10, weight: .heavy))
                 Text(tr("Close chat"))
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .tracking(0.3)
+                    .tracking(letterSpacing(0.3))
             }
             .foregroundStyle(hovering ? Brand.typeBody : Brand.typeSecondary)
             .padding(.horizontal, 12)
@@ -182,7 +182,7 @@ struct SurfaceExpandTab: View {
                     .font(.system(size: 10, weight: .heavy))
                 Text(surface.expandLabel)
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .tracking(0.3)
+                    .tracking(letterSpacing(0.3))
             }
             .foregroundStyle(hovering ? Brand.typeBody : Brand.typeSecondary)
             .padding(.horizontal, 14)

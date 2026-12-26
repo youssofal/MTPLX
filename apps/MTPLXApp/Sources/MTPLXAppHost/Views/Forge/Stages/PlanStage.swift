@@ -390,7 +390,7 @@ struct PlanStage: View {
                         .rotationEffect(.degrees(showingAdvanced ? 90 : 0))
                     Text(tr("Advanced"))
                         .font(.system(size: 11, weight: .semibold))
-                        .tracking(0.4)
+                        .tracking(letterSpacing(0.4))
                 }
                 .foregroundStyle(Brand.typeSecondary)
                 .padding(.vertical, 4)
@@ -468,7 +468,7 @@ struct PlanStage: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title.uppercased())
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.5)
+                .tracking(letterSpacing(1.5))
                 .foregroundStyle(Brand.typeTertiary)
             content()
         }

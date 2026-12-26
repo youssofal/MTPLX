@@ -168,7 +168,7 @@ struct ChatComposerView: View {
                     .font(.system(size: 12, weight: .semibold))
                 Text(tr("Web"))
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .tracking(0.2)
+                    .tracking(letterSpacing(0.2))
             }
             .foregroundStyle(isOn ? Brand.accentChrome : Brand.typeSecondary)
             .padding(.horizontal, 10)

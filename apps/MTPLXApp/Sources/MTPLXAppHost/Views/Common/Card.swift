@@ -1,3 +1,4 @@
+import MTPLXAppCore
 import SwiftUI
 
 // MARK: - Card
@@ -55,7 +56,7 @@ struct Card<Content: View>: View {
                             Text(title)
                                 .textCase(.uppercase)
                                 .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                                .tracking(3)
+                                .tracking(letterSpacing(3))
                                 .foregroundStyle(Brand.textHighlight)
                                 .accessibilityAddTraits(.isHeader)
                         }

@@ -181,7 +181,7 @@ struct ForgeDiscoverView: View {
         } label: {
             Text(value.label)
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .tracking(0.2)
+                .tracking(letterSpacing(0.2))
                 .foregroundStyle(isSelected ? Brand.typeHi : Brand.typeSecondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)

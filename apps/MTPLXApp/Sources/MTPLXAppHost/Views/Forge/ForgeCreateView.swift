@@ -283,7 +283,7 @@ struct ForgeStageShell<Content: View, Footer: View>: View {
             Text(tr("%@  ·  Step %lld of %lld", progressLabel(for: step), stepIndex + 1, allCases.count))
                 .textCase(.uppercase)
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.5)
+                .tracking(letterSpacing(1.5))
                 .foregroundStyle(Brand.typeTertiary)
                 .contentTransition(.numericText())
                 .accessibilityLabel(tr("Step %lld of %lld", stepIndex + 1, allCases.count))

@@ -19,7 +19,7 @@ struct UpdateAvailableToast: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(tr("UPDATE AVAILABLE"))
                     .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .tracking(3)
+                    .tracking(letterSpacing(3))
                     .foregroundStyle(Brand.typeSecondary)
                 Text(tr("MTPLX %@ (%@)", update.version, update.build))
                     .font(.system(size: 13, weight: .semibold))

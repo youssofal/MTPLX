@@ -104,7 +104,7 @@ struct MenuBarDashboard: View {
     static func thermalStatusPill(_ text: String) -> some View {
         Text(verbatim: text)
             .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
-            .tracking(0.2)
+            .tracking(letterSpacing(0.2))
             .foregroundStyle(Brand.warning)
             .lineLimit(1)
             .minimumScaleFactor(0.72)
@@ -256,7 +256,7 @@ private struct MenuBarTile: View {
             Text(label)
                 .textCase(.uppercase)
                 .font(.system(size: 9, weight: .semibold))
-                .tracking(0.8)
+                .tracking(letterSpacing(0.8))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Text(value)
@@ -395,7 +395,7 @@ struct MenuBarSpeedometer: View {
                     .foregroundStyle(reading.live ? .primary : .secondary)
                 Text("\(tr("tok/s")) · \(reading.phase)")
                     .font(.system(size: 9, weight: .semibold))
-                    .tracking(1)
+                    .tracking(letterSpacing(1))
                     .foregroundStyle(.secondary)
             }
             .padding(.top, Self.pivotY + 10)

@@ -160,13 +160,13 @@ struct AcceptanceSection: View {
         HStack(spacing: 8) {
             Text(tr("ACCEPTANCE"))
                 .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                .tracking(3)
+                .tracking(letterSpacing(3))
                 .foregroundStyle(Brand.textHighlight)
                 .accessibilityHidden(true)
             if let drafterLane = changes.value.drafterLane {
                 Text(verbatim: drafterLane.label.uppercased())
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .tracking(1)
+                    .tracking(letterSpacing(1))
                     .foregroundStyle(Brand.textHighlight.opacity(0.55))
                     .lineLimit(1)
             }

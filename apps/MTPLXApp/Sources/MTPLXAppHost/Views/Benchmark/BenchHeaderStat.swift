@@ -1,3 +1,4 @@
+import MTPLXAppCore
 import SwiftUI
 
 // MARK: - BenchHeaderStat
@@ -15,7 +16,7 @@ struct BenchHeaderStat: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
+                .tracking(letterSpacing(1.4))
                 .foregroundStyle(Brand.typeTertiary)
             Text(value)
                 .font(.system(size: 17, weight: .heavy, design: .rounded))

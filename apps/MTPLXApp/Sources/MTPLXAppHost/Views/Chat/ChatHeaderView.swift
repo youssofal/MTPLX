@@ -141,7 +141,7 @@ struct ChatHeaderView: View {
                 .frame(width: 6, height: 6)
             Text(text)
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .tracking(0.2)
+                .tracking(letterSpacing(0.2))
                 .foregroundStyle(Brand.typeSecondary)
         }
         .padding(.horizontal, 8)

@@ -60,7 +60,7 @@ struct NewMaxToast: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(tr("NEW SPEED RECORD"))
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(2)
+                    .tracking(letterSpacing(2))
                     .foregroundStyle(Brand.textHighlight)
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(Format.tps(info.value))
@@ -69,7 +69,7 @@ struct NewMaxToast: View {
                         .foregroundStyle(Brand.chromeFill)
                     Text(tr("TPS"))
                         .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                        .tracking(1.5)
+                        .tracking(letterSpacing(1.5))
                         .foregroundStyle(Brand.textHighlight.opacity(0.65))
                 }
             }

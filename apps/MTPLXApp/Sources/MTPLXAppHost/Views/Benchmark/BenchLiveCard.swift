@@ -125,7 +125,7 @@ struct BenchLiveCard: View {
                             .font(.system(size: 11, weight: .heavy))
                         Text(tr("Checking"))
                             .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                            .tracking(1.1)
+                            .tracking(letterSpacing(1.1))
                             .foregroundStyle(Brand.accentChrome)
                     } else {
                         Image(systemName: verificationState.verificationIcon)
@@ -133,14 +133,14 @@ struct BenchLiveCard: View {
                             .font(.system(size: 11, weight: .heavy))
                         Text(verificationState.verificationLabel)
                             .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                            .tracking(1.1)
+                            .tracking(letterSpacing(1.1))
                             .foregroundStyle(verificationState.verificationTint)
                     }
                 } else {
                     ThinkingIndicatorDots(color: Brand.accentChrome)
                     Text(tr("Solving"))
                         .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .tracking(1.1)
+                        .tracking(letterSpacing(1.1))
                         .foregroundStyle(Brand.accentChrome)
                 }
             case .paused:
@@ -149,14 +149,14 @@ struct BenchLiveCard: View {
                     .font(.system(size: 11, weight: .heavy))
                 Text(tr("Paused"))
                     .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .tracking(1.1)
+                    .tracking(letterSpacing(1.1))
                     .foregroundStyle(Brand.warning)
             case .done:
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(Brand.success)
                 Text(tr("Done"))
                     .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .tracking(1.1)
+                    .tracking(letterSpacing(1.1))
                     .foregroundStyle(Brand.success)
             default:
                 EmptyView()
@@ -226,7 +226,7 @@ struct BenchLiveCard: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(tr("REASONING"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
+                .tracking(letterSpacing(1.4))
                 .foregroundStyle(Brand.typeTertiary)
             ReasoningStreamView(document: reasoningDocument, active: state == .running)
                 .frame(width: reasoningPanelWidth, alignment: .leading)
@@ -250,7 +250,7 @@ struct BenchLiveCard: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(tr("FINAL ANSWER"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
+                .tracking(letterSpacing(1.4))
                 .foregroundStyle(Brand.typeTertiary)
             VStack(spacing: 6) {
                 Spacer(minLength: 0)

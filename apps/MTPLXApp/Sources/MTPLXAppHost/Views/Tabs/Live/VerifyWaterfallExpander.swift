@@ -62,7 +62,7 @@ struct VerifyWaterfallExpander: View {
                         .foregroundStyle(Brand.textHighlight.opacity(0.6))
                     Text(tr("VERIFY WATERFALL"))
                         .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .tracking(3)
+                        .tracking(letterSpacing(3))
                         .foregroundStyle(Brand.textHighlight)
                     Spacer()
                     if let perCall = summary.msPerCallSeconds {

@@ -158,7 +158,7 @@ public struct AcceptanceRevealTPSPanel: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(tr("BEFORE"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.2)
+                .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeTertiary)
             Text(String(format: "%.1f", data.arTokS))
                 .font(.system(size: 22, weight: .medium, design: .rounded))
@@ -178,7 +178,7 @@ public struct AcceptanceRevealTPSPanel: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(tr("NOW"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.2)
+                .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeBody)
             Text(String(format: "%.1f", data.bestTokS))
                 .font(.system(size: 32, weight: .heavy, design: .rounded))
@@ -196,7 +196,7 @@ public struct AcceptanceRevealTPSPanel: View {
                 .contentTransition(.numericText())
             Text(tr("FASTER"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
+                .tracking(letterSpacing(1.4))
                 .foregroundStyle(Brand.typeSecondary)
         }
     }
@@ -238,7 +238,7 @@ public struct AcceptanceBarGrid: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(tr("MTP ACCEPTANCE"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.2)
+                .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeTertiary)
             VStack(spacing: 7) {
                 ForEach(data.rows) { row in

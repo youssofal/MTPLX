@@ -391,7 +391,7 @@ struct ActivityTab: View {
             Text(tr("Cache")).frame(width: 60, alignment: .trailing)
         }
         .font(.system(size: 10, weight: .semibold))
-        .tracking(0.6)
+        .tracking(letterSpacing(0.6))
         .foregroundStyle(.tertiary)
         .padding(.bottom, 4)
     }

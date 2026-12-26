@@ -36,7 +36,7 @@ struct WelcomeScreen: View {
 
                 Text(tr("RUNS ON YOUR MAC · 127.0.0.1:%@", String(backend.configuration.port)))
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .tracking(4)
+                    .tracking(letterSpacing(4))
                     .foregroundStyle(Brand.textHighlight.opacity(0.55))
                     .padding(.top, 6)
             }
@@ -73,7 +73,7 @@ struct WarmingScreen: View {
                         .frame(width: 320, height: 1)
                     Text(progressLabel)
                         .font(BrandFont.subtitle())
-                        .tracking(4)
+                        .tracking(letterSpacing(4))
                         .foregroundStyle(Brand.textHighlight)
                         .contentTransition(.opacity)
                 }

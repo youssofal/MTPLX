@@ -84,7 +84,7 @@ private struct RuntimeMetadataRow: View {
 
                 Text(key)
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(0.8)
+                    .tracking(letterSpacing(0.8))
                     .foregroundStyle(Brand.typeTertiary)
                     .frame(width: 180, alignment: .leading)
 

@@ -222,7 +222,7 @@ struct PublishStage: View {
                 HStack {
                     Text(tr("UPLOADING"))
                         .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                        .tracking(1.5)
+                        .tracking(letterSpacing(1.5))
                         .foregroundStyle(Brand.typeTertiary)
                     Spacer(minLength: 0)
                     Text(progress.label ?? "")
@@ -243,7 +243,7 @@ struct PublishStage: View {
     private func sectionHeader(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .heavy, design: .monospaced))
-            .tracking(1.5)
+            .tracking(letterSpacing(1.5))
             .foregroundStyle(Brand.typeTertiary)
     }
 

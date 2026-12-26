@@ -147,7 +147,7 @@ struct DecodeChart: View {
         HStack(spacing: 8) {
             Text(tr("DECODE TPS · LAST 5 MIN"))
                 .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                .tracking(3)
+                .tracking(letterSpacing(3))
                 .foregroundStyle(Brand.textHighlight)
             Spacer()
             if summary.sampleCount > 0 {

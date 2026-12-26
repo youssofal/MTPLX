@@ -168,7 +168,7 @@ struct OnboardingStepContainer<Content: View, Primary: View>: View {
             .accessibilityHidden(true)
             Text(tr("Step %lld of %lld", stepIndex + 1, stepCount))
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .tracking(0.6)
+                .tracking(letterSpacing(0.6))
                 .foregroundStyle(Brand.typeTertiary)
                 .contentTransition(.numericText())
                 .accessibilityLabel(tr("Step %lld of %lld", stepIndex + 1, stepCount))

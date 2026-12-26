@@ -124,7 +124,7 @@ struct BenchQuestionDetail: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.2)
+                .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeTertiary)
             Text(value)
                 .font(.system(size: 24, weight: .heavy, design: .rounded))
@@ -193,7 +193,7 @@ struct BenchQuestionDetail: View {
     private func sectionLabel(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 9, weight: .heavy, design: .monospaced))
-            .tracking(1.4)
+            .tracking(letterSpacing(1.4))
             .foregroundStyle(Brand.typeTertiary)
     }
 

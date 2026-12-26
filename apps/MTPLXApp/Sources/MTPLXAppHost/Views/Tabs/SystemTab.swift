@@ -599,12 +599,12 @@ struct FanRing: View {
                         .foregroundStyle(Brand.chromeFill)
                     Text(tr("rpm"))
                         .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                        .tracking(1.5)
+                        .tracking(letterSpacing(1.5))
                         .foregroundStyle(Brand.textHighlight.opacity(0.65))
                     if let mode {
                         Text(mode.uppercased())
                             .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                            .tracking(1.5)
+                            .tracking(letterSpacing(1.5))
                             .foregroundStyle(verifiedMax ? Brand.success : Brand.textHighlight.opacity(0.7))
                     }
                 }

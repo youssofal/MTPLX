@@ -56,7 +56,7 @@ struct BenchHistoryRow: View {
     private var accuracyTag: some View {
         Text(accuracyLabel)
             .font(.system(size: 10, weight: .heavy, design: .monospaced))
-            .tracking(0.5)
+            .tracking(letterSpacing(0.5))
             .foregroundStyle(Brand.typeTertiary)
             .frame(width: 48, alignment: .trailing)
     }

@@ -306,7 +306,7 @@ struct LiveHero: View {
                         .foregroundStyle(Brand.warning)
                     Text(tr("ALL-TIME MAX %@ TPS", Format.tps(max)))
                         .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .tracking(2)
+                        .tracking(letterSpacing(2))
                         .chromeText()
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
@@ -332,7 +332,7 @@ struct LiveHero: View {
             } else if let statusSubtitle = info.statusSubtitle {
                 Text(statusSubtitle)
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .tracking(0.8)
+                    .tracking(letterSpacing(0.8))
                     .foregroundStyle(Brand.textHighlight.opacity(0.68))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -547,7 +547,7 @@ struct PrefillTokenCaption: View {
                     .foregroundStyle(Brand.warning)
                 Text(progressText)
                     .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .tracking(1)
+                    .tracking(letterSpacing(1))
                     .foregroundStyle(Brand.textHighlight.opacity(0.75))
             }
             if !details.isEmpty {

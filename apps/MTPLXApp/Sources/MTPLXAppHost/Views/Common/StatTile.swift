@@ -1,3 +1,4 @@
+import MTPLXAppCore
 import SwiftUI
 
 // MARK: - StatTile
@@ -29,7 +30,7 @@ struct StatTile: View {
                 }
                 Text(label.uppercased())
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(1.5)
+                    .tracking(letterSpacing(1.5))
                     .foregroundStyle(Brand.typeTertiary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.65)
@@ -55,7 +56,7 @@ struct StatTile: View {
                 if let unit {
                     Text(unit)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(1)
+                        .tracking(letterSpacing(1))
                         .foregroundStyle(Brand.typeSecondary)
                 }
             }

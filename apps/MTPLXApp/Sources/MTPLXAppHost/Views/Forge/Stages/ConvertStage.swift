@@ -55,7 +55,7 @@ struct ConvertStage: View {
                 HStack(spacing: 6) {
                     Text(tr("DOWNLOAD"))
                         .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                        .tracking(1.5)
+                        .tracking(letterSpacing(1.5))
                         .foregroundStyle(Brand.typeTertiary)
                     Spacer(minLength: 0)
                     if let progress = orchestrator.downloadProgress,
@@ -225,7 +225,7 @@ struct ForgePhaseChecklist: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(heading.uppercased())
                     .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(1.5)
+                    .tracking(letterSpacing(1.5))
                     .foregroundStyle(Brand.typeTertiary)
                 VStack(spacing: 8) {
                     ForEach(rows) { row in

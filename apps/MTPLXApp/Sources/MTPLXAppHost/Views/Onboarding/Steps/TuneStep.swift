@@ -487,7 +487,7 @@ private struct TuneThroughputGrid: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(tr("THROUGHPUT"))
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.0)
+                .tracking(letterSpacing(1.0))
                 .foregroundStyle(Brand.typeSecondary)
             ForEach(Array(result.allCandidates.enumerated()), id: \.element.candidate) { index, candidate in
                 throughputBar(
@@ -626,7 +626,7 @@ private struct TuneResultReveal: View {
                 .strikethrough(true, color: Brand.typeTertiary.opacity(0.6))
             Text(tr("BEFORE · tok/s"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.0)
+                .tracking(letterSpacing(1.0))
                 .foregroundStyle(Brand.typeTertiary)
         }
         .opacity(revealStage >= 1 ? 1 : 0)
@@ -641,7 +641,7 @@ private struct TuneResultReveal: View {
                 .monospacedDigit()
             Text(tr("NOW · tok/s"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.0)
+                .tracking(letterSpacing(1.0))
                 .foregroundStyle(Brand.typeBody)
         }
         .opacity(revealStage >= 2 ? 1 : 0)
@@ -657,7 +657,7 @@ private struct TuneResultReveal: View {
                 .shadow(color: Brand.typeBody.opacity(0.20), radius: 18, x: 0, y: 6)
             Text(tr("FASTER"))
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.6)
+                .tracking(letterSpacing(1.6))
                 .foregroundStyle(Brand.typeSecondary)
         }
         .opacity(revealStage >= 3 ? 1 : 0)

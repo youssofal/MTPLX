@@ -1754,7 +1754,7 @@ struct InferenceParamsOverlay: View, Equatable {
         HStack {
             Text(title)
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .tracking(1.6)
+                .tracking(letterSpacing(1.6))
                 .foregroundStyle(Brand.typeSecondary)
             if let hint {
                 Text("\u{00B7} \(hint)")

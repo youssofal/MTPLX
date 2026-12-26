@@ -1,3 +1,4 @@
+import MTPLXAppCore
 import SwiftUI
 
 // MARK: - BenchTelemetryCell
@@ -40,7 +41,7 @@ struct BenchTelemetryCell: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                .tracking(1.4)
+                .tracking(letterSpacing(1.4))
                 .foregroundStyle(Brand.typeTertiary)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 valueText
@@ -50,7 +51,7 @@ struct BenchTelemetryCell: View {
                 if let unit {
                     Text(unit)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(0.8)
+                        .tracking(letterSpacing(0.8))
                         .foregroundStyle(Brand.typeSecondary)
                 }
             }

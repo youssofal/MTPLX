@@ -136,7 +136,7 @@ struct TabBarItem: View {
 
                 Text(tab.title)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .tracking(1.2)
+                    .tracking(letterSpacing(1.2))
                     .foregroundStyle(labelForeground)
 
                 // Selected underline. Only the selected tab renders

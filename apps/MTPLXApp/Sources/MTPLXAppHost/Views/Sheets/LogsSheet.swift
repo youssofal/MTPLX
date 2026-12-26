@@ -53,7 +53,7 @@ struct LogsSheet: View {
                 .foregroundStyle(Brand.accent)
             Text(tr("LOGS"))
                 .font(.system(size: 14, weight: .heavy, design: .monospaced))
-                .tracking(4)
+                .tracking(letterSpacing(4))
                 .foregroundStyle(Brand.textHighlight)
             Spacer()
             Button(tr("Close")) { dismiss() }
