@@ -828,3 +828,87 @@ def test_the_real_template_and_tokenizer_restore_a_banner_turn():
     out, receipt = oa._splice_committed_token_ids(after, committed, tok)
     assert out[: len(committed)] == committed and receipt["cp_after"] == len(committed)
     assert tok.decode(out) == tok.decode(after)
+
+
+class CountingTokenizer(InklingTokenizer):
+    def __init__(self):
+        self.decoded = 0
+
+    def decode(self, ids):
+        self.decoded += 1
+        return super().decode(ids)
+
+
+def long_chat(answers, *, model, changed=None, thinking=None):
+    """``answers`` tool rounds; the model's own stream, or what a client sends back without its thinking."""
+    ids = list(PREFIX)
+    for k in range(answers):
+        args = {"path": f"{k}.md", "content": BANNER if k != changed else "other"}
+        reasoning = f"Plan {k}.\n" if model or thinking else None
+        ids += answer(model=model, reasoning=reasoning, args=args, text=f"Part {k}." if k % 3 else None)
+        ids += message("tool", f"Result {k}.", name="write")
+    return ids
+
+
+def test_a_next_turn_reads_only_the_answers_that_are_new():
+    tok = CountingTokenizer()
+
+    def turn(answers, **sent):
+        before = tok.decoded
+        committed = long_chat(answers, model=True)
+        prompt = long_chat(answers, model=False, **sent) + message("user", "Go on.")
+        out, receipt = protocol.splice_committed(prompt, committed, tok, substitute_reasoning=True)
+        return out, committed, receipt, tok.decoded - before, prompt
+
+    out, committed, receipt, first, _ = turn(20)
+    assert out == committed + message("user", "Go on.") and receipt["put_back_turns"] == 20
+    out, committed, receipt, second, _ = turn(21)
+    assert out == committed + message("user", "Go on.") and receipt["put_back_turns"] == 21
+    assert first > 100 and second <= 12  # one answer, its two or three segments from both sides
+    # What was read before never stands for an answer that says something else now.
+    out, committed, receipt, _, prompt = turn(21, changed=9)
+    assert receipt["stopped"] == "tool_call_changed" and receipt["spans"] == 9
+    assert out != prompt and out[-len(prompt) // 2 :] == prompt[-len(prompt) // 2 :]
+
+
+def test_what_was_read_is_bounded_and_changes_no_answer(monkeypatch):
+    import random
+
+    monkeypatch.setattr(protocol.ReadTurns, "MAX_TOKENS", 900)
+    rng, kept = random.Random(3), InklingTokenizer()
+    for _ in range(150):
+        answers = rng.randint(1, 9)
+        committed = long_chat(answers, model=True)
+        prompt = long_chat(answers, model=False, changed=rng.choice([None, None, rng.randrange(answers)]), thinking=rng.random() < 0.3)
+        if rng.random() < 0.3:
+            committed = committed[: rng.randrange(len(PREFIX), len(committed))]  # cut at its length
+        flags = {"substitute_reasoning": rng.random() < 0.7}
+        assert protocol.splice_committed(prompt, committed, kept, **flags) == protocol.splice_committed(
+            prompt, committed, InklingTokenizer(), **flags
+        )
+        turns = protocol.dialect(kept).turns
+        assert turns._tokens <= 900 and turns._tokens == sum(len(key) // 8 for key in turns._turns)
+
+
+def test_a_turns_start_is_the_one_a_walk_back_finds():
+    import random
+
+    words = protocol.dialect(InklingTokenizer())
+
+    def walk_back(stream, at, floor):
+        start = None
+        for index in range(at - 1, floor - 1, -1):
+            token = stream[index]
+            if token == words.model:
+                start = index
+            elif token == words.turn_end or token in words.others:
+                break
+        return start
+
+    rng, marks = random.Random(5), (words.model, words.model, words.turn_end, *words.others, words.end)
+    for _ in range(400):
+        stream = tuple(rng.choice(marks) if rng.random() < 0.2 else rng.randrange(256) for _ in range(rng.randint(1, 60)))
+        headers = protocol._headers(stream, words)
+        for at in range(len(stream) + 1):
+            floor = rng.randint(0, at)
+            assert protocol._turn_start(stream, headers, at, floor, words) == walk_back(stream, at, floor)

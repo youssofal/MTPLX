@@ -2,6 +2,13 @@
 
 import json
 import re
+import threading
+from bisect import bisect_left
+from collections import OrderedDict
+
+import numpy as np
+
+from mtplx.token_ids import TokenList, TokenTuple, as_token_list, token_array, token_numbers
 
 CONTROL = re.compile(
     r"<\|(?:message_\w+|content_\w+|end_message|unused_200054|begin_of_text)\|>"
@@ -256,6 +263,7 @@ class Dialect:
         self.others = tuple(ids[name] for name in ("message_user", "message_system", "message_tool"))
         special = getattr(tokenizer, "all_special_ids", None) or ()
         self.control = frozenset(ids.values()).union(int(token) for token in special)
+        self.turns = ReadTurns()
 
 
 def dialect(tokenizer):
@@ -386,6 +394,38 @@ def _read_turn(stream, start, stop, words, tokenizer):
                  bool(segments) and not segments[-1][3])
 
 
+class ReadTurns:
+    """What answers say, by their ids, for the chats that come again.
+
+    A client that leaves the thinking out differs from the stored stream in
+    every answer. So each next turn read all answers of the chat again, from
+    both sides: 217 of them, twice, at 160,000 tokens, and only the last is
+    new. What a run of ids says never changes; nobody writes to a ``_Turn``.
+    """
+
+    MAX_TOKENS = 1 << 20
+
+    def __init__(self):
+        self._turns, self._tokens, self._lock = OrderedDict(), 0, threading.Lock()
+
+    def read(self, numbers, stream, start, stop, words, tokenizer):
+        """``_read_turn`` of ``stream[start:stop]``; ``numbers`` is the stream's ``token_array``."""
+        key = numbers[start:stop].tobytes()
+        with self._lock:
+            turn = self._turns.get(key)
+            if turn is not None:
+                self._turns.move_to_end(key)
+                return turn
+        turn = _read_turn(stream, start, stop, words, tokenizer)
+        if turn is not None:
+            with self._lock:
+                if self._turns.setdefault(key, turn) is turn:
+                    self._tokens += len(key) // 8
+                while self._tokens > self.MAX_TOKENS:
+                    self._tokens -= len(self._turns.popitem(last=False)[0]) // 8
+        return turn
+
+
 _TOOL_CALL_KEYS = frozenset(("name", "args"))
 _TOOL_HEADER_MAX_CHARS = 64
 _TOOL_HEADER_RE = re.compile(r"\A[ \t]*[A-Za-z0-9_.:/-]*[ \t]*\Z")
@@ -459,16 +499,21 @@ def _verdict(
     return None, put_back, None, reconciled_headers
 
 
-def _turn_start(stream, at, floor, words):
+def _headers(stream, words):
+    """Where `stream` holds a message header or an answer's closing marker, in order."""
+    numbers = token_numbers(stream)
+    return np.flatnonzero(np.isin(numbers, (words.model, words.turn_end, *words.others))).tolist()
+
+
+def _turn_start(stream, headers, at, floor, words):
     """The first `<|message_model|>` of the assistant turn that holds `stream[at - 1]`, looking
-    no further back than `floor`; None when that token is outside an assistant turn."""
+    no further back than `floor`; None when that token is outside an assistant turn. `headers`
+    are the stream's (`_headers`): the text between two of them is not looked at."""
     start = None
-    for index in range(at - 1, floor - 1, -1):
-        token = stream[index]
-        if token == words.model:
-            start = index
-        elif token == words.turn_end or token in words.others:
+    for index in range(bisect_left(headers, at) - 1, bisect_left(headers, floor) - 1, -1):
+        if stream[headers[index]] != words.model:
             break
+        start = headers[index]
     return start
 
 
@@ -558,7 +603,7 @@ def splice_committed(
     """
     from mtplx.token_prefix import common_prefix_len, common_run_len
 
-    prompt = [int(token) for token in prompt_ids]
+    prompt = as_token_list(prompt_ids)
     stream = committed if isinstance(committed, (list, tuple)) else tuple(committed)
     receipt = {"spans": 0, "tokens_in": 0, "tokens_out": 0}
     if not prompt or not stream:
@@ -567,16 +612,18 @@ def splice_committed(
     if common >= len(prompt) or common >= len(stream):
         return prompt, receipt
     words = dialect(tokenizer)
+    prompt_numbers, stream_numbers = token_array(prompt), token_array(stream)
+    headers = _headers(stream_numbers, words)
     p = c = common
     floor = put_back = reconciled_tool_headers = 0
     stopped = tool_call_mismatch = None
     while p < len(prompt) and c < len(stream):
         if prompt[p] == stream[c]:
-            run = common_run_len(prompt, p, stream, c)
+            run = common_run_len(prompt_numbers, p, stream_numbers, c)
             p += run
             c += run
             continue
-        start = _turn_start(stream, c, floor, words)
+        start = _turn_start(stream, headers, c, floor, words)
         if start is None:
             stopped = "outside_assistant_turn"
             break
@@ -588,11 +635,11 @@ def splice_committed(
             break
         sent_closed = prompt[sent_end - 1] == words.turn_end
         banked_closed = stream[banked_end - 1] == words.turn_end
-        sent = _read_turn(
-            prompt, sent_start, sent_end - 1 if sent_closed else sent_end, words, tokenizer
+        sent = words.turns.read(
+            prompt_numbers, prompt, sent_start, sent_end - 1 if sent_closed else sent_end, words, tokenizer
         )
-        banked = _read_turn(
-            stream, start, banked_end - 1 if banked_closed else banked_end, words, tokenizer
+        banked = words.turns.read(
+            stream_numbers, stream, start, banked_end - 1 if banked_closed else banked_end, words, tokenizer
         )
         if sent is None or banked is None:
             stopped = "turn_unreadable"
@@ -661,4 +708,5 @@ def splice_committed(
         receipt["stopped"] = stopped
     if tool_call_mismatch is not None:
         receipt["tool_call_mismatch"] = tool_call_mismatch
-    return list(stream[:c]) + prompt[p:], receipt
+    out = [*stream[:c], *prompt[p:]]
+    return TokenList(out) if type(stream) is TokenTuple else out, receipt

@@ -31,12 +31,14 @@ def _common_array_run_len(
     itemsize = left.itemsize
     if _np is not None:
         dt = _np.dtype(left.typecode)
-        a = _np.frombuffer(left, dtype=dt, count=limit, offset=left_start * itemsize)
-        b = _np.frombuffer(right, dtype=dt, count=limit, offset=right_start * itemsize)
-        diff = _np.not_equal(a, b)
-        if not diff.any():
-            return limit
-        return int(_np.argmax(diff))
+        # A walk through a chat asks for hundreds of short runs: a piece first, then all of the rest.
+        for count in (min(_SAME_SEQ_PIECE, limit), limit):
+            a = _np.frombuffer(left, dtype=dt, count=count, offset=left_start * itemsize)
+            b = _np.frombuffer(right, dtype=dt, count=count, offset=right_start * itemsize)
+            diff = _np.not_equal(a, b)
+            if diff.any():
+                return int(_np.argmax(diff))
+        return limit
     # Pure-stdlib fallback: C-level bytes memcmp + binary search (avoiding
     # CPython's element-wise memoryview.__eq__).
     lb = left.tobytes()

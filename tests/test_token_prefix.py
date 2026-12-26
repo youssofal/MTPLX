@@ -5,7 +5,7 @@ import random
 import numpy as np
 import pytest
 
-from mtplx.token_prefix import _PREFIX_COMPARE_CHUNK, common_prefix_len
+from mtplx.token_prefix import _PREFIX_COMPARE_CHUNK, _SAME_SEQ_PIECE, common_prefix_len, common_run_len
 
 
 def _reference_common_prefix_len(left, right) -> int:
@@ -71,6 +71,30 @@ def test_common_prefix_len_matches_reference_on_random_sequences():
         left = base + [rng.randrange(0, 50) for _ in range(rng.randrange(0, 200))]
         right = base + [rng.randrange(0, 50) for _ in range(rng.randrange(0, 200))]
         assert common_prefix_len(tuple(left), right) == _reference_common_prefix_len(left, right)
+
+
+@pytest.mark.parametrize("kind", ["array", "tuple"])
+def test_a_run_ends_where_the_ids_part_whatever_piece_that_is_in(kind):
+    from array import array
+
+    from mtplx.token_ids import TokenTuple, token_array
+
+    def held(ids):
+        if kind == "array":
+            return array("q", ids)
+        ids = TokenTuple(ids)
+        token_array(ids)
+        return ids
+
+    piece = _SAME_SEQ_PIECE
+    ids = [(7 * k) % 1009 for k in range(3 * piece + 50)]
+    for start in (0, 1, 70):
+        for run in (0, 1, 63, piece - 1, piece, piece + 1, 2 * piece + 3, len(ids) - start - 1):
+            other = [5, 6, *ids[start:]]
+            other[2 + run] = -1
+            assert common_run_len(held(ids), start, held(other), 2) == run
+        assert common_run_len(held(ids), start, held([5, 6, *ids[start:]]), 2) == len(ids) - start
+        assert common_run_len(held(ids), start, held([5, 6, *ids[start : start + 9]]), 2) == 9
 
 
 def test_every_module_shares_the_implementation():
