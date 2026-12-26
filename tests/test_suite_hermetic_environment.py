@@ -24,6 +24,14 @@ def test_a_default_server_opens_a_scratch_session_bank():
     assert "hermetic-mtplx" in str(bank)
 
 
+def test_kernel_checks_are_not_kept_in_the_developers_own_list():
+    from mtplx.engine.selfcheck_cache import default_cache_path
+    from mtplx.kernel_selfcheck import _resolve_verdict_table_path
+
+    for path in (default_cache_path(), _resolve_verdict_table_path()):
+        assert "hermetic-mtplx" in str(path)
+
+
 def test_operator_lane_switches_do_not_reach_the_tests():
     # Run with MTPLX_SEGMENTED_KV=1 in the shell to see this matter. The
     # value is read into a name first: a failed assert on os.environ.get()

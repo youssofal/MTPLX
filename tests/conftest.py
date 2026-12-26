@@ -232,6 +232,12 @@ def _hermetic_mtplx_state(_process_state_does_not_outlive_its_test, monkeypatch,
     monkeypatch.delenv("HF_HUB_CACHE", raising=False)
     monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
     monkeypatch.setenv("MTPLX_KERNEL_PROOF_DIR", str(isolated / "kernel-proofs"))
+    # The list of kernels checked on this Mac holds 512 entries: a run of the
+    # suite pushed the installed app's own out of ~/.mtplx/cache, and its next
+    # start checked every kernel again.
+    monkeypatch.setenv(
+        "MTPLX_KERNEL_SELFCHECK_CACHE_PATH", str(isolated / "kernel_selfchecks.json")
+    )
     # `mtplx start` saves its setup to ~/.mtplx/quickstart.json and offers it
     # again on the next start; a test that reaches save_state without its own
     # path must not rewrite the developer's.
