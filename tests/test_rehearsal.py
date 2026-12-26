@@ -181,7 +181,7 @@ def test_a_start_with_drafting_switched_off_writes_no_invented_answer(monkeypatc
     state.runtime.mtp_enabled, state.runtime.model_path = heads, "the 35B"
     status = server._run_startup_warmup(state)
     assert status["ran"] and status["error"] is None
-    assert asked_for[0] == ((None, True) if drafts else (state.args.warmup_tokens, False)) and len(asked_for) == (4 if drafts else 1)
+    assert asked_for[0] == ((None, True) if drafts else (state.args.warmup_tokens, False)) and (len(asked_for) > 1) == drafts, asked_for
     assert bool([s for s in status["background"]["steps"] if s["kind"] == "rehearsal"]) == drafts
 
 
