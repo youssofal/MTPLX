@@ -63,13 +63,22 @@ public struct HuggingFaceProbe: Sendable {
             )
         }
 
-        // One of our models on a Mac that is too small for it: said at once,
-        // before anything is asked of Hugging Face or downloaded.
-        let memory = MTPLXModelOption.option(matching: repo).flatMap {
-            ModelMemoryNote(model: $0, ramGiB: macGiB)
-        }
+        // One of our models: what there is to say about it on this Mac is said
+        // at once, before anything is asked of Hugging Face or downloaded.
+        let ours = MTPLXModelOption.option(matching: repo)
+        let memory = ours.flatMap { ModelMemoryNote(model: $0, ramGiB: macGiB) }
         if let memory, !memory.runs {
             return OtherModelProbe(verdict: .tooLarge, hfRepo: repo, message: memory.text)
+        }
+        let ready = OtherModelProbe(
+            verdict: .ready,
+            hfRepo: repo,
+            message: [tr("MTP heads detected. Ready to download."), memory?.text].compactMap { $0 }.joined(separator: " ")
+        )
+        if let ours, !ours.arOnly, ours.hfModelID.lowercased() == repo.lowercased() {
+            // Its config is not asked for its draft heads: Mistral 5 Nano's
+            // names them differently and read as a model without any.
+            return ready
         }
 
         let configOutcome = await fetchConfig(repo: repo)
@@ -91,11 +100,7 @@ public struct HuggingFaceProbe: Sendable {
 
         switch await publishedMTPWeights(repo: repo, config: config) {
         case .published:
-            return OtherModelProbe(
-                verdict: .ready,
-                hfRepo: repo,
-                message: [tr("MTP heads detected. Ready to download."), memory?.text].compactMap { $0 }.joined(separator: " ")
-            )
+            return ready
         case .absent:
             return OtherModelProbe(
                 verdict: .missingSidecar,
