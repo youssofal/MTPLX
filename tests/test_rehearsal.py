@@ -453,8 +453,8 @@ def test_a_server_started_with_a_sliders_number_prepares_what_agents_ask_for(mon
 
 @pytest.mark.parametrize("model", ["the 35B", "Nano", "a smaller pack"])
 def test_temperature_0_finds_its_sizes_ready(model, monkeypatch):
-    """Its check has kernels of its own. The 35B and Nano prove them after every start, behind the first agents. The packs of
-    small Macs do once a chat has asked for it: a second plan of nine sizes is half a minute of full load on an M1."""
+    """Its check has kernels of its own. The 35B and Nano prove them after every start, before the groups of many agents. The
+    packs of small Macs do once a chat has asked for it: a second plan of nine sizes is half a minute of full load on an M1."""
 
     ran = []
     monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
@@ -477,7 +477,7 @@ def test_temperature_0_finds_its_sizes_ready(model, monkeypatch):
     warming.submit(0)
     scheduler.drain()
     usual, greedy = [(4096, 0.6), (8192, 0.6), (12288, 0.6)], [(4096, 0.0), (8192, 0.0), (12288, 0.0)]
-    assert ran == [*usual, "agents", *(greedy if ahead else ())]
+    assert ran == [*usual, *(greedy if ahead else ()), "agents"]
     ran.clear()
     for _ in range(2):
         warming.follow(5000, sampler=(0, 1.0, 0))  # the size it is in and the next one, then the others
