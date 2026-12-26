@@ -313,6 +313,18 @@ def test_three_agents_with_longer_rests_do_not_all_wait_for_the_last_one(machine
     assert m.forwards[1:] == [2 * 500, 500]
 
 
+@pytest.mark.parametrize("common", [1_000, 7_000])
+def test_a_short_question_does_not_wait_for_a_long_shared_start(machine, common):
+    """The reader of a shared start went before everybody, however far that start reached."""
+    m = machine(restore_s=0.005)
+    rules = prompt(2, 300)
+    lead, _ = [m.ask(f"a{i}", rules + prompt(3, common) + prompt(10 + i, 300), shared=300, keep=True) for i in range(2)]
+    m.run(lambda: lead.prompt_tokens_done >= 300)
+    asked = m.now
+    m.finish(m.ask("short", prompt(7, 5)))
+    assert m.sent["short"][0] - asked <= 3 * (0.045 + 512 / 3700)
+
+
 @pytest.mark.parametrize("late", [False, True])
 def test_agents_that_start_together_read_what_they_have_in_common_once(machine, alone, late):
     """They meet at the end of the system prompt, here 300 tokens. His five had 3,000 more in common."""

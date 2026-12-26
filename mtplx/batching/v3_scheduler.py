@@ -4449,6 +4449,8 @@ class V3ContinuousScheduler:
                 else 0
             )
             eff_rem = self._eff_rem_locked(slot)
+            if waiters:  # What it reads for others counts for each of them.
+                eff_rem = min(eff_rem, max(0, slot.shared_prefix_tokens - slot.prompt_tokens_done) // (1 + waiters))
             if self.qwen4_capacity is not None:
                 # Prompts that differ by a few tokens cost the same. They keep their arrival order.
                 rem_key = (
@@ -4458,7 +4460,7 @@ class V3ContinuousScheduler:
                 )
             else:
                 rem_key = (eff_rem, 0)
-            return (ssd_pending, prio, 0 if waiters > 0 else 1, rem_key, slot.submitted_s, slot.slot_id)
+            return (ssd_pending, prio, rem_key, 0 if waiters > 0 else 1, slot.submitted_s, slot.slot_id)
 
         return min(candidates, key=_score)
 
