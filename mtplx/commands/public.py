@@ -2021,6 +2021,23 @@ def _apply_backend_serve_defaults(args: Any, inspection: dict[str, Any]) -> None
         args.adaptive_policy = "none"
 
 
+def _terminal_sampler(args: Any) -> Any:
+    """The sampler of an answer written in this terminal: every setting a server started with ``args`` would use."""
+    from mtplx.sampling import SamplerConfig
+
+    beside = {
+        "min_p": getattr(args, "min_p", None),
+        "presence_penalty": getattr(args, "default_presence_penalty", None),
+        "frequency_penalty": getattr(args, "default_frequency_penalty", None),
+    }
+    return SamplerConfig(
+        temperature=float(getattr(args, "temperature", 0.6)),
+        top_p=float(getattr(args, "top_p", 0.95)),
+        top_k=int(getattr(args, "top_k", 20)),
+        **{name: float(value) for name, value in beside.items() if value},
+    )
+
+
 def _draft_sampler_from_spec(spec: dict[str, Any] | None) -> Any | None:
     if spec is None:
         return None
@@ -15322,7 +15339,6 @@ def _generate_one_shot_public(
 
     from mtplx.benchmarks.schema import PromptCase, encode_prompt_case
     from mtplx.generation import generate_ar, generate_mtpk
-    from mtplx.sampling import SamplerConfig
 
     # Serve-path memory discipline (#261, F7): pin the exact Metal allocator
     # caps the serve path applies at startup before this in-process load.
@@ -15384,9 +15400,7 @@ def _generate_one_shot_public(
             explicit_max_tokens=requested_max_tokens,
         )
         max_tokens_value = int(budget["effective_max_tokens"])
-        sampler = SamplerConfig(
-            temperature=args.temperature, top_p=args.top_p, top_k=args.top_k
-        )
+        sampler = _terminal_sampler(args)
         smart_fans = None
         smart_request_id = None
         if fan_mode == FAN_MODE_SMART:
@@ -16405,7 +16419,6 @@ def _quickstart_generate(
 ) -> dict[str, Any]:
     from mtplx.benchmarks.schema import PromptCase, encode_prompt_case
     from mtplx.generation import generate_ar, generate_mtpk
-    from mtplx.sampling import SamplerConfig
 
     messages: list[dict[str, str]] = []
     system = getattr(args, "system", None)
@@ -16463,11 +16476,7 @@ def _quickstart_generate(
         if terminal_streamer is not None:
             terminal_streamer.feed(new_tokens)
 
-    sampler = SamplerConfig(
-        temperature=float(getattr(args, "temperature", 0.6)),
-        top_p=float(getattr(args, "top_p", 0.95)),
-        top_k=int(getattr(args, "top_k", 20)),
-    )
+    sampler = _terminal_sampler(args)
     draft_sampler = _greedy_coupled_draft_spec(
         draft_sampler, args, sampler.temperature
     )

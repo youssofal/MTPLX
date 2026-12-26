@@ -39,6 +39,7 @@ from mtplx.profiles import (
     QWEN38_OPTIMIZED_SPEED_FP16_HF_MODEL_ID,
 )
 from mtplx.reasoning_effort import REASONING_EFFORT_CHOICES
+from mtplx.sampling import SamplerConfig
 from mtplx.version import DISPLAY_VERSION, __version__
 
 
@@ -1095,6 +1096,36 @@ def test_one_shot_still_requires_a_prompt_when_the_pipe_is_empty(monkeypatch):
 
     with pytest.raises(SystemExit, match="requires a prompt"):
         public._generate_one_shot_public(_one_shot_args(), command="run")
+
+
+@pytest.mark.parametrize("command", ["run", "terminal chat"])
+def test_the_terminal_uses_every_sampler_setting_its_server_would(monkeypatch, tmp_path, command):
+    """Mistral 5 Nano's own min-p was read from its pack and then left out, so nothing cut the unlikely words."""
+    _stub_one_shot_generation(monkeypatch)
+    nano = {"recommended_backend": "nemochonk", "recommended_sampler": {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}}
+    monkeypatch.setattr(public, "_model_gate", lambda *a, **kw: (nano, None))
+    drawn = []
+
+    class Reached(Exception):
+        pass
+
+    def generate(*args, sampler, **kwargs):
+        drawn.append(sampler)
+        raise Reached
+
+    monkeypatch.setattr(sys.modules["mtplx.generation"], "generate_mtpk", generate)
+    monkeypatch.setattr(sys.modules["mtplx.generation"], "generate_ar", generate)
+    args = _one_shot_args(prompt="hi", temperature=None, top_p=None, top_k=None, default_presence_penalty=0.5)
+    with pytest.raises(Reached):
+        if command == "run":
+            public._generate_one_shot_public(args, command="run")
+        else:
+            public._apply_backend_serve_defaults(args, nano)
+            public._quickstart_generate(
+                rt=SimpleNamespace(tokenizer=SimpleNamespace(model_max_length=100), model_path=tmp_path),
+                inspection=nano, profile=None, args=args, prompt="hi", history=[], turn_index=0,
+            )
+    assert drawn == [SamplerConfig(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005, presence_penalty=0.5)]
 
 
 def test_one_shot_never_drains_an_interactive_stdin(monkeypatch):
