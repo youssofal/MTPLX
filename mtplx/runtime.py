@@ -2126,8 +2126,9 @@ def _resolve_qwen4_activation_dtype(inner: Any, text_cfg: dict[str, Any]) -> Any
 def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> dict[str, Any]:
     """Hoist cold Metal 4 prefill shader compiles and tiny canaries into model load.
 
-    No-op when ``MTPLX_SKIP_PREFILL_WARMUP=1``, on CPU or non-NAX Macs (M1-M4),
-    or on tiny synthetic test models (``hidden_size < 256`` or ``layers < 4``).
+    No-op when ``MTPLX_SKIP_PREFILL_WARMUP=1``, on CPU or on tiny synthetic test
+    models (``hidden_size < 256`` or ``layers < 4``).  A Mac without tensor units
+    (M1-M4) builds and proves its prompt attention here and nothing else.
     Allocates only tiny ``<= 2 MB`` synthetic buffers and never forces weight loads.
     """
     skip_raw = (os.environ.get("MTPLX_SKIP_PREFILL_WARMUP") or "").strip().lower()
@@ -2144,14 +2145,17 @@ def _warmup_qwen4_prefill_kernels(model: Any, config: dict[str, Any] | None) -> 
         return {"skipped": "no_gpu", "lut4_verified": 0, "gdn_wy_verified": 0}
     from . import nax_detect
 
-    if not nax_detect.nax_available():
-        return {"skipped": "no_nax", "lut4_verified": 0, "gdn_wy_verified": 0}
-
     cfg = config or {}
     tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
     text_model = getattr(model, "language_model", model)
     inner = getattr(text_model, "model", text_model)
     layers = getattr(inner, "layers", None) or ()
+    if not nax_detect.nax_available():
+        from .kernels import prompt_attention
+
+        prompt_attention.prove_at_load(layers, _resolve_qwen4_activation_dtype(inner, tc))
+        return {"skipped": "no_nax", "lut4_verified": 0, "gdn_wy_verified": 0}
+
     hidden_cfg = int(tc.get("hidden_size") or 0)
     num_layers_cfg = int(tc.get("num_hidden_layers") or len(layers))
     if len(layers) < 4 or num_layers_cfg < 4 or (hidden_cfg and hidden_cfg < 256):

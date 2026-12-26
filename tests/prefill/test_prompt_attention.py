@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
 
-from mtplx import nax_detect
+from mtplx import nax_detect, runtime
 from mtplx.attention_context import attention_phase
 from mtplx.kernels import launch_cuts, prefill_moe_tiles, prompt_attention, prompt_rows
 from mtplx.models import qwen4_exp
@@ -51,16 +52,19 @@ def _masks(rows: int, keys: int) -> dict[str, mx.array]:
 
 
 @older_mac
+@pytest.mark.parametrize("block", [4, 8])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("heads", [16, 24], ids=["35B", "flash_next"])
-@pytest.mark.parametrize("rows, keys", [(2048, 2048), (512, 5000), (300, 4100), (77, 4099), (64, 9216), (33, 65)])
-def test_every_bit_is_the_library_s(heads, rows, keys, dtype):
+@pytest.mark.parametrize(
+    "rows, keys", [(2048, 2048), (512, 5000), (300, 4096), (77, 4097), (64, 9216), (33, 65), (40, 131), (32, 32771)]
+)
+def test_every_bit_is_the_library_s(heads, rows, keys, dtype, block):
     q, k, v = _drawn(heads, rows, keys, dtype)
     for name, mask in _masks(rows, keys).items():
         mask = mask[None, None]
         assert prompt_attention.fits(q, k, v, mask)
         want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask=mask)
-        assert launch_cuts.bits_equal(prompt_attention.attend(q, k, v, scale=0.0625, mask=mask), want), name
+        assert launch_cuts.bits_equal(prompt_attention.attend(q, k, v, scale=0.0625, mask=mask, block=block), want), name
 
 
 @older_mac
@@ -84,11 +88,37 @@ def test_only_a_prompt_takes_it_and_only_when_proven(monkeypatch):
     read = lambda: qwen4_exp._prefill_dense_slice(q, k, v, scale=0.0625, mask=mask)  # noqa: E731
     assert launch_cuts.bits_equal(read(), want) and not calls
     with attention_phase("prefill"):
-        assert launch_cuts.bits_equal(read(), want) and len(calls) == 2  # the proof and the prompt
+        assert launch_cuts.bits_equal(read(), want) and len(calls) == 3  # the proof, short and long, and the prompt
         monkeypatch.setattr(prompt_attention, "_PROVEN", {})
         monkeypatch.setattr(prompt_attention, "attend", lambda *a, **kw: calls.append(1) or real(*a, **kw) * 2)
-        assert launch_cuts.bits_equal(read(), want) and len(calls) == 3  # the proof fails, the library reads the prompt
+        assert launch_cuts.bits_equal(read(), want) and len(calls) == 5  # no block passes, the library reads the prompt
     assert "other bits than the library" in launch_cuts.refused()[prompt_attention.CUT][0]
+
+
+@older_mac
+def test_a_gpu_that_adds_a_step_in_another_order_gets_the_library_s_own_steps(monkeypatch):
+    """Two blocks of 4 keys share the 8 terms of a step.  Where that changes a bit, blocks of 8 keys serve instead."""
+
+    q, k, v = _drawn(16, 256, 900, mx.float16)
+    mask = _masks(256, 900)["chosen blocks"][None, None]
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask=mask)
+    real = prompt_attention.attend
+    monkeypatch.setattr(prompt_attention, "attend", lambda *a, block, **kw: real(*a, block=block, **kw) * (2 if block == 4 else 1))
+    with attention_phase("prefill"):
+        assert launch_cuts.bits_equal(qwen4_exp._prefill_dense_slice(q, k, v, scale=0.0625, mask=mask), want)
+    assert prompt_attention._PROVEN == {(8, mx.float16): 8} and prompt_attention.CUT not in launch_cuts.refused()
+
+
+@older_mac
+def test_the_load_proves_it_so_no_first_prompt_waits(monkeypatch):
+    attention = SimpleNamespace(indexer=object(), head_dim=256, n_heads=16, n_kv_heads=2)
+    norm = SimpleNamespace(weight=mx.ones((4,), dtype=mx.float16))
+    layers = [SimpleNamespace(linear_attn=object()), SimpleNamespace(self_attn=attention, input_layernorm=norm)]
+    runtime._warmup_qwen4_prefill_kernels(SimpleNamespace(model=SimpleNamespace(layers=layers)), {})
+    assert prompt_attention._PROVEN == {(8, mx.float16): 4}
+    monkeypatch.setattr(prompt_attention, "_differs", None)
+    q, k, v = _drawn(16, 64, 128, mx.float16)
+    assert prompt_attention.prompt(q, k, v, scale=0.0625, mask=mx.ones((1, 1, 64, 128), dtype=mx.bool_)) is not None
 
 
 def test_what_it_leaves_to_the_library():
@@ -110,25 +140,33 @@ def test_a_mac_with_tensor_units_keeps_its_own_way():
 
 
 ARGUMENTS = {
-    "_LIT": "const device bool* mask, const constant int* mask_shape, device ushort* tiles, device int* count",
+    "_LIT": "const device bool* mask, const constant int* mask_shape, device ushort* blocks, device int* count, device ushort* place",
     "_SCORES": "const device T_* q, const constant int* q_shape, const device T_* k, const constant int* k_shape, "
-    "const device bool* mask, const device ushort* tiles, const device int* count, device T_* plane",
-    "_VALUES": "const device T_* p, const constant int* p_shape, const device T_* v, const device ushort* tiles, "
-    "const device int* count, device T_* y",
+    "const device bool* mask, const device ushort* blocks, const device int* count, device T_* plane",
+    "_CHANCES": "const device T_* plane, const constant int* plane_shape, const device ushort* place, "
+    "const constant int* place_shape, device T_* chances",
+    "_VALUES": "const device T_* p, const constant int* p_shape, const device T_* v, const constant int* v_shape, "
+    "const device ushort* blocks, const device int* count, device T_* y",
+}
+PLACES = {
+    "uint3": "threadgroup_position_in_grid thread_position_in_threadgroup threads_per_threadgroup",
+    "uint": "thread_index_in_simdgroup simdgroup_index_in_threadgroup simdgroups_per_threadgroup",
 }
 
 
 @pytest.mark.skipif(shutil.which("xcrun") is None, reason="needs Apple's Metal compiler")
 @pytest.mark.parametrize("name", ARGUMENTS)
 @pytest.mark.parametrize("real", ["half", "bfloat"])
-def test_macos_14_can_build_it(name, real):
+@pytest.mark.parametrize("block", [4, 8])
+def test_macos_14_can_build_it(name, real, block):
     arguments = ", ".join(f"{one} [[buffer({at})]]" for at, one in enumerate(ARGUMENTS[name].split(", ")))
+    places = ", ".join(f"{kind} {place} [[{place}]]" for kind, names in PLACES.items() for place in names.split())
     source = f"""{prefill_moe_tiles._mlx_preamble_text()}
 {prompt_rows.header()}
+{prompt_attention._HEADER}
 using T_ = {real};
-constant constexpr int DIM = 256, REPEAT = 8, F = 8;
-[[kernel]] void check({arguments},
-    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]], uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {{
+constant constexpr int DIM = 256, REPEAT = 8, F = 8, B = {block};
+[[kernel]] void check({arguments}, {places}) {{
 {getattr(prompt_attention, name)}
 }}
 """

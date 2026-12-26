@@ -775,7 +775,9 @@ def _prompt(mac: Any) -> Iterator[Case]:
         yield Case(
             "prompt_attention", f"{rows} of {keys} tokens, {_type(dtype)}",
             lambda q, k, v, mask: [mx.fast.scaled_dot_product_attention(q, k, v, scale=1 / 16, mask=mask)],
-            lambda q, k, v, mask: [prompt_attention.attend(q, k, v, scale=1 / 16, mask=mask)],
+            lambda q, k, v, mask: [prompt_attention.attend(
+                q, k, v, scale=1 / 16, mask=mask, block=prompt_attention.proven(8, q.dtype) or 8,
+            )],
             choices, prompt=True,
         )  # fmt: skip
     if mac.older:
