@@ -28,13 +28,20 @@ def _drawn(heads, rows, keys, dtype, shared=2, room=0):
 
 
 def _want(q, k, v, mask, scale=0.0625):
-    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    """MLX's answer. A row's is its own, so a tall piece is asked 256 rows at a time: its table of scores would take gigabytes.
+    (The last part takes the rest: up to 8 rows MLX has another kernel.)"""
+    outs, parts = [], max(1, q.shape[2] // 256)
+    for part in range(parts):
+        at, to = 256 * part, q.shape[2] if part == parts - 1 else 256 * (part + 1)
+        outs.append(mx.fast.scaled_dot_product_attention(q[:, :, at:to], k, v, scale=scale, mask=mask[:, :, at:to]))
+        mx.eval(outs)
+    return mx.concatenate(outs, axis=2)
 
 
 @m5
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("heads", [16, 24], ids=["35B", "flash_next"])
-@pytest.mark.parametrize("rows, keys", [(32, 4097), (113, 5003), (300, 8192), (512, 12290), (1025, 16385), (77, 32768)])
+@pytest.mark.parametrize("rows, keys", [(32, 4097), (113, 5003), (300, 8192), (512, 12290), (1025, 16385), (77, 32768), (2047, 34814)])
 def test_every_bit_is_mlx_s(rows, keys, heads, dtype):
     q, k, v = _drawn(heads, rows, keys, dtype, room=700)
     mask = prompt_seen.chosen(rows, keys, mx.random.key(keys))
@@ -89,7 +96,14 @@ def test_the_attention_layer_takes_it_for_a_short_piece(dtype, monkeypatch):
     layer.set_dtype(dtype)
     words = mx.random.normal((1, 5300, 256), key=mx.random.key(1)).astype(dtype)
     calls, real = [], prompt_seen.attend
-    monkeypatch.setattr(prompt_seen, "attend", lambda *a, **kw: calls.append(int(a[0].shape[2])) or real(*a, **kw))
+
+    def attend(q, k, v, *, mask, most_blocks, **more):
+        calls.append(int(q.shape[2]))
+        whole = mask[0, 0, :, : mask.shape[-1] // 4 * 4].reshape(mask.shape[2], -1, 4).any(axis=-1).sum(axis=-1) + mask[0, 0, :, mask.shape[-1] // 4 * 4 :].any(axis=-1)
+        assert int(whole.max().item()) <= most_blocks == 513  # what the selector shows has room in the list
+        return real(q, k, v, mask=mask, most_blocks=most_blocks, **more)
+
+    monkeypatch.setattr(prompt_seen, "attend", attend)
 
     def read(switch):
         monkeypatch.setenv(launch_cuts.ENV, switch)

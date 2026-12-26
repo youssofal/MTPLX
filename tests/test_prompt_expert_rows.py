@@ -20,10 +20,10 @@ def _bits(a):
     return a.view(mx.uint16)
 
 
-def _bank(rows_of_weights, k, bits, group, dtype, seed):
+def _bank(rows_of_weights, k, bits, group, dtype, seed, experts=EXPERTS):
     keys = mx.random.split(mx.random.key(seed), 3)
-    w = mx.random.randint(0, 1 << 31, (EXPERTS, rows_of_weights, k * bits // 32), key=keys[0]).astype(mx.uint32) * 2 + 1
-    scales = (0.001 + 0.02 * mx.random.uniform(shape=(EXPERTS, rows_of_weights, k // group), key=keys[1])).astype(dtype)
+    w = mx.random.randint(0, 1 << 31, (experts, rows_of_weights, k * bits // 32), key=keys[0]).astype(mx.uint32) * 2 + 1
+    scales = (0.001 + 0.02 * mx.random.uniform(shape=(experts, rows_of_weights, k // group), key=keys[1])).astype(dtype)
     return w, scales, (-0.05 * mx.random.uniform(shape=scales.shape, key=keys[2])).astype(dtype)
 
 
@@ -34,16 +34,17 @@ def _tokens(count, k, dtype, seed=1):
     return (mx.random.normal((count, k), key=keys[0]) * 2.0 ** size.astype(mx.float32)).astype(dtype)
 
 
-def _sorted_experts(rows, seed):
+def _sorted_experts(rows, seed, experts=EXPERTS):
     """A few experts with many rows, most with one or two, some with none."""
-    return mx.sort((mx.random.uniform(shape=(rows,), key=mx.random.key(seed)) ** 3 * EXPERTS).astype(mx.uint32))
+    return mx.sort((mx.random.uniform(shape=(rows,), key=mx.random.key(seed)) ** 3 * experts).astype(mx.uint32))
 
 
-@pytest.mark.parametrize("rows", [64, 65, 100, 255])
-def test_the_stretches_cover_every_row_once(rows):
-    experts = _sorted_experts(rows, seed=rows)
+#: A turn of 33 to 127 words routes 264 to 1,016 rows over the 35B's 256 experts: more than one row a thread of the list.
+@pytest.mark.parametrize("rows, count_of_experts", [(64, 64), (65, 64), (100, 64), (255, 64), (257, 256), (600, 256), (1016, 256), (1023, 256), (2047, 512)])
+def test_the_stretches_cover_every_row_once(rows, count_of_experts):
+    experts = _sorted_experts(rows, seed=rows, experts=count_of_experts)
     with attention_phase("prefill"):
-        got = few.stretches_of(experts, EXPERTS)
+        got = few.stretches_of(experts, count_of_experts)
     listed, ids, at = got.listed[: int(got.count.item())].tolist(), experts.tolist(), 0
     for first, what in listed:
         expert, count = what & 0xFFFF, what >> 16
@@ -57,12 +58,12 @@ def test_the_stretches_cover_every_row_once(rows):
 @pytest.mark.parametrize("bits, group", [(8, 64), (8, 32), (4, 64), (4, 32)])
 def test_both_products_keep_every_bit(bits, group, dtype):
     how = dict(group_size=group, bits=bits)
-    for rows, k in ((64, 512), (100, 1024), (255, 2048)):
-        x, idx = _tokens(rows // 8 + 1, k, dtype), _sorted_experts(rows, seed=rows + 1)
+    for rows, k, experts in ((64, 512, 64), (100, 1024, 64), (255, 2048, 64), (257, 2048, 256), (600, 512, 256), (1016, 1024, 256)):
+        x, idx = _tokens(rows // 8 + 1, k, dtype), _sorted_experts(rows, seed=rows + 1, experts=experts)
         row_map = mx.random.randint(0, x.shape[0], (rows,), key=mx.random.key(3)).astype(mx.uint32)
-        bank, factor = _bank(256, k, **{"bits": bits, "group": group}, dtype=dtype, seed=5), mx.random.uniform(shape=(rows,), key=mx.random.key(8)).astype(dtype)
+        bank, factor = _bank(256, k, bits, group, dtype, 5, experts), mx.random.uniform(shape=(rows,), key=mx.random.key(8)).astype(dtype)
         with attention_phase("prefill"):
-            cut = few.stretches_of(idx, EXPERTS)
+            cut = few.stretches_of(idx, experts)
         want = mx.gather_qmm(x[row_map][:, None], *bank, rhs_indices=idx, transpose=True, sorted_indices=True, **how)
         gate, up = mx.split(want, 2, axis=-1)
         glu = nn.silu(gate) * up
