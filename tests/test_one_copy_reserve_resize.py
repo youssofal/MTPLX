@@ -1001,8 +1001,10 @@ def test_index_keys_an_eager_turn_doubled_are_cut_for_a_bank_without_the_bucket(
     old_layer = 766 * 2 * (2 * 32 * 2) + 1024 * 32 * 2 + 256 * 32 * 2
     assert new_layer < old_layer
     assert back_new.admission["promotion_bytes"] == new_layer == 258_048
-    # The restore's one refused ask, then the verifier's two admitted ones.
-    assert asks == [1024 * 2 * (2 * 32 * 2), new_layer, new_layer] == [262_144, 258_048, 258_048]
+    # The restore's one refused ask, then the verifier's two admitted ones. Where the compiled engine runs, the first
+    # check of a program this turn records also asks, for private copies of the small states the program writes into.
+    assert asks[:3] == [1024 * 2 * (2 * 32 * 2), new_layer, new_layer] == [262_144, 258_048, 258_048]
+    assert sum(asks[3:]) <= 12_288
     _same_rounds(back_new.rounds, back_parent.rounds)
     _same_turn(back_new, back_parent)
 
