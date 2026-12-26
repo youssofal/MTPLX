@@ -12,6 +12,8 @@ from __future__ import annotations
 import pytest
 
 from mtplx.server.openai import (
+    _PACED_WRITE_S,
+    _paced_pieces,
     _stream_pacer_enabled,
     _stream_pacer_interval,
     _stream_pacer_min_tokens,
@@ -58,3 +60,27 @@ def test_pacer_drains_a_block_before_the_next_round():
     pieces = 25
     dt = _stream_pacer_interval(pieces, 0.113)
     assert (pieces - 1) * dt < 0.113
+
+
+@pytest.mark.parametrize("gap", [0.035, 0.055, 0.113, 0.150, 0.300])
+@pytest.mark.parametrize("words", [6, 24, 104])
+def test_a_batch_leaves_before_the_next_one_whatever_its_size(words, gap):
+    pieces = [("content", f"w{n} ") for n in range(words)]
+    writes = _paced_pieces(pieces, gap)
+    dt = _stream_pacer_interval(len(writes), gap)
+    assert "".join(text for _field, text in writes) == "".join(text for _field, text in pieces)
+    assert (len(writes) - 1) * (dt + 0.0003) < gap  # 0.3 ms: what the clock adds to a wait
+    assert len(writes) == len(pieces) or dt >= _PACED_WRITE_S * 0.9
+    assert len(writes) >= min(words, 5)  # a flow, not a paste
+
+
+def test_a_write_never_mixes_thinking_and_answer():
+    pieces = [("reasoning_content", "a"), ("reasoning_content", "b"), ("content", "c"), ("content", "d")] * 20
+    writes = _paced_pieces(pieces, 0.035)
+    flat = [(field, char) for field, text in writes for char in text]
+    assert flat == pieces
+
+
+def test_a_batch_that_fits_stays_word_by_word():
+    pieces = [("content", "x")] * 24
+    assert _paced_pieces(pieces, 0.113) is pieces

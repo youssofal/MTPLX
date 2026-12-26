@@ -24659,6 +24659,25 @@ def _stream_pacer_interval(pieces: int, gap_ema_s: float) -> float:
     return max(0.001, min(0.030, gap * 0.9 / pieces))
 
 
+#: Writes closer together than this look like one to a reader, and every one of them costs the client the same.
+_PACED_WRITE_S = 0.004
+
+
+def _paced_pieces(pieces: list[tuple[str, str]], gap_ema_s: float) -> list[tuple[str, str]]:
+    """A batch as the writes it leaves in, no more of them than fit before the next batch.
+
+    A copied passage brings up to 104 words in one round. Word by word, a millisecond each and what the clock adds to
+    every wait, they took longer than the round itself, and the text fell behind the engine.
+    """
+
+    gap = gap_ema_s if gap_ema_s > 0 else 0.1
+    writes = max(1, int(gap * 0.9 / _PACED_WRITE_S))
+    size = -(-len(pieces) // writes)
+    if size <= 1:
+        return pieces
+    return [write for at in range(0, len(pieces), size) for write in _coalesce_stream_fields(pieces[at : at + size])]
+
+
 def _coalesce_stream_fields(
     chunks: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
@@ -73803,6 +73822,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 pace_dt = 0.0
                                 if pacer_enabled:
                                     if len(pieces) >= pacer_min_tokens:
+                                        pieces = _paced_pieces(pieces, pacer_gap_ema_s)
                                         pace_dt = _stream_pacer_interval(
                                             len(pieces), pacer_gap_ema_s
                                         )
