@@ -408,7 +408,7 @@ def test_the_next_turn_goes_on_from_an_answer_full_of_copies(pack, commanded):
     kept, right = turns(commanded.plan)
     for seed in range(3):
         kept_after_copies, near = turns(_some(random.Random(seed)))
-        assert len(commanded.opened[-2].told) > 8, "the first answer hardly copied"
+        assert sum(kept for _, kept in commanded.opened[-2].told) > 60, "the first answer hardly copied"
         assert kept_after_copies == kept >= len(CHAT) + 200
         assert near.as_near_as(right), (near, right)
 
