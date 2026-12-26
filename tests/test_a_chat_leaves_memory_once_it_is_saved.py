@@ -36,7 +36,9 @@ class Desk:
         self.bank = SessionBank(max_entries=16, max_bytes=room, per_session_max_bytes=room, cold_tier=self.cold)
         self.bank.cold_enqueue_dispatch = lambda job: None
 
-    def commit(self, session: str, tokens: list[int], cache: list[Any] | None = None, *, lease: bool = True) -> Any:
+    def commit(
+        self, session: str, tokens: list[int], cache: list[Any] | None = None, *, lease: bool = True, **more: Any
+    ) -> Any:
         entry = self.bank.put(
             runtime=self.runtime,
             token_ids=tokens,
@@ -45,7 +47,7 @@ class Desk:
             hidden=mx.ones((1, 1, 8), dtype=mx.float16),
             keep_live_ref=lease,
             session_id=session,
-            **IDENTITY,
+            **{**IDENTITY, **more},
         )
         assert entry is not None and entry.live_ref_only is lease
         return entry
@@ -100,6 +102,25 @@ def test_a_chat_that_has_to_go_stays_until_the_ssd_has_it_and_then_nothing_of_it
     assert desk.bank.entry_is_durable(a) and not desk.bank.entry_is_durable(b) and desk.bank.leaving_nbytes == 0
     got = desk.resume("a", CHAT_A + [999])
     assert got.cache_source == "ssd" and got.entry.prefix_len == got.cache[0].offset == len(CHAT_A)
+
+
+def test_the_draft_history_goes_with_its_chat(desk) -> None:
+    desk = desk(room=5500)
+    kv, draft = _ToyKV(len(CHAT_A), seed=1, one_copy=True), _ToyKV(len(CHAT_A) - 1, seed=2, one_copy=True)
+    gone = weakref.ref(kv), weakref.ref(draft)
+    a = desk.commit("a", CHAT_A, [kv], mtp_history_policy="committed", mtp_history_cache_ref=[draft])
+    assert a.mtp_history_cache_ref == [draft]
+    del kv, draft
+    desk.commit("b", CHAT_B)
+    desk.commit("c", [300 + i for i in range(32)])
+    gc.collect()
+    gc.disable()
+    try:
+        desk.rounds(lambda: "a" not in desk.resident())
+        assert [ref() for ref in gone] == [None, None]
+    finally:
+        gc.enable()
+    assert desk.bank.entry_is_durable(a)
 
 
 @pytest.mark.parametrize("writer", ["has not started", "is at work"])
