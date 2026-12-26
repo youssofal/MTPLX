@@ -49502,8 +49502,11 @@ _AGENT_HEADERS = ("x-claude-code-agent-id", "x-parent-session-id", "x-openai-sub
 
 
 def _is_agent_request(headers: Mapping[str, Any]) -> bool:
-    """Whether one of a client's agents sent this. Somebody waits for its result, but nobody watches it write."""
-    return any(key.lower() in _AGENT_HEADERS and str(value or "").strip() for key, value in headers.items())
+    """Whether one of a client's agents sent this, or OpenCode for its next compaction. Somebody waits for its result,
+    but nobody watches it write."""
+    return headers.get(_OPENCODE_REQUEST_KIND_HEADER) == "compaction" or any(
+        key.lower() in _AGENT_HEADERS and str(value or "").strip() for key, value in headers.items()
+    )
 
 
 def _request_observability(

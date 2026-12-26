@@ -39,6 +39,8 @@ def sent(monkeypatch):
         ("/v1/messages", {"x-claude-code-session-id": "s1", "x-claude-code-agent-id": "a1"}),
         ("/v1/chat/completions", {"x-session-affinity": "s2", "x-parent-session-id": "s1"}),
         ("/v1/chat/completions", {"x-openai-subagent": "collab_spawn"}),
+        # The summary OpenCode writes beside its agent: the agent's next prompt is read first.
+        ("/v1/chat/completions", {"x-opencode-session-id": "s1", "x-mtplx-request-kind": "compaction"}),
     ],
 )
 def test_the_scheduler_knows_a_clients_agent(sent, path, headers):
@@ -51,6 +53,7 @@ def test_the_scheduler_knows_a_clients_agent(sent, path, headers):
         ("/v1/messages", {"x-claude-code-session-id": "s1"}),
         ("/v1/chat/completions", {"x-session-affinity": "s2", "x-parent-session-id": ""}),
         ("/v1/chat/completions", {}),
+        ("/v1/chat/completions", {"x-opencode-session-id": "s1", "x-mtplx-request-kind": "primary"}),
     ],
 )
 def test_a_chat_somebody_watches_is_no_agent(sent, path, headers):
