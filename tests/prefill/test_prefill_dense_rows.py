@@ -99,6 +99,58 @@ def test_unset_it_is_on_where_memory_is_short_and_zero_turns_it_off(monkeypatch)
     assert pdr.slice_rows() == 2048
 
 
+@pytest.mark.parametrize("tables", [1, 2], ids=["tensor units", "M1 to M4"])
+def test_over_a_long_history_no_slice_holds_more_than_half_a_gib(monkeypatch, tables):
+    """The 35B (16 heads) reads every length this way on an M1 to M4, a prompt
+    in full pieces and new text on a long chat in a piece of any size.  In
+    3.2.0 a piece under 2,048 rows was never cut: 2,000 rows at 65,536 keys
+    held 7.8 GiB."""
+
+    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setattr(pdr, "memory_left", lambda: 10 << 30)
+    monkeypatch.setattr(pdr, "tables", lambda: tables)
+    for heads in (16, 24):
+        for keys in (*range(8704, 262_145, 1536), 262_144):
+            one_row = tables * pdr.score_plane_bytes(heads, 1, keys)
+            for rows in (*range(40, 2048, 97), 300, 1000, 2000, 2048, 3072, 4096):
+                height = pdr.slice_rows(heads, rows, keys)
+                alive = max(b - a for a, b in pdr.slice_bounds(rows, height)) if rows >= 2 * height else rows
+                assert height % pdr.ROW_STEP == 0 and pdr.LEAST_ROWS <= height <= pdr.AUTO_SLICE_ROWS
+                most = pdr.AUTO_TABLE_BYTES * (2 if height == pdr.AUTO_SLICE_ROWS else 1)  # those are cut from 2,048 rows on
+                assert alive * one_row <= most or alive < 2 * pdr.LEAST_ROWS, (rows, keys)
+                assert pdr.billed_bytes(heads, rows, keys) >= alive * one_row
+    assert [pdr.slice_rows(16, rows, 65_536) for rows in (300, 1000, 2000, 2048)] == {1: [144, 248, 200, 256], 2: [96, 88, 104, 128]}[tables]
+
+
+def test_up_to_the_sparse_lanes_the_35b_keeps_the_slices_it_had(monkeypatch):
+    """8,192 keys are all an M5 ever reads this way."""
+
+    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setattr(pdr, "memory_left", lambda: 10 << 30)
+    for tables in (1, 2):
+        monkeypatch.setattr(pdr, "tables", lambda: tables)
+        assert {pdr.slice_rows(16, rows, keys) for rows in (300, 2048, 3000, 4096) for keys in range(256, 8193, 256)} == {1024}
+    monkeypatch.setattr(pdr, "tables", lambda: 1)  # Flash-Next on an M5
+    assert {pdr.slice_rows(24, rows, keys) for rows in (300, 2048, 3000, 4096) for keys in range(256, 8193, 256)} == {1024}
+
+
+def test_a_mac_with_memory_to_spare_cuts_only_what_passes_its_four_gib(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setattr(pdr, "memory_left", lambda: pdr.AUTO_MEMORY_LEFT_BYTES)
+    monkeypatch.setattr(pdr, "tables", lambda: 2)
+    assert pdr.slice_rows(24, 4096, 8192) == 0  # Flash-Next up to its sparse lane: the single call, as before
+    height = pdr.slice_rows(16, 4096, 200_000)  # the 35B on an M4 Max: 4,096 rows would hold 49 GiB
+    assert 2 * pdr.score_plane_bytes(16, height + 4096 % height, 200_000) <= pdr.AUTO_TABLE_BYTES_SPARE
+    assert height >= 256
+
+
+def test_a_mac_with_tensor_units_holds_one_table_a_slice(monkeypatch):
+    monkeypatch.setattr(pdr.nax_detect, "nax_available", lambda: True)
+    assert pdr.tables() == 1
+    monkeypatch.setattr(pdr.nax_detect, "nax_available", lambda: False)
+    assert pdr.tables() == 2
+
+
 def test_memory_left_is_ram_beside_what_mlx_holds():
     left = pdr.memory_left()
     assert 0 < left <= int(mx.device_info()["memory_size"])

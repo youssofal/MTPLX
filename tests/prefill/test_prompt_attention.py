@@ -17,7 +17,7 @@ import pytest
 
 from mtplx import nax_detect, runtime
 from mtplx.attention_context import attention_phase
-from mtplx.kernels import launch_cuts, prefill_moe_tiles, prompt_attention, prompt_rows
+from mtplx.kernels import launch_cuts, prefill_dense_rows, prefill_moe_tiles, prompt_attention, prompt_rows
 from mtplx.models import qwen4_exp
 
 older_mac = pytest.mark.skipif(
@@ -65,6 +65,46 @@ def test_every_bit_is_the_library_s(heads, rows, keys, dtype, block):
         assert prompt_attention.fits(q, k, v, mask)
         want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask=mask)
         assert launch_cuts.bits_equal(prompt_attention.attend(q, k, v, scale=0.0625, mask=mask, block=block), want), name
+
+
+@older_mac
+@pytest.mark.parametrize("heads", [16, 24], ids=["35B", "flash_next"])
+@pytest.mark.parametrize("rows, keys, height", [(2048, 9216, 136), (1000, 5000, 64), (300, 4097, 72)])
+def test_a_slice_of_its_rows_has_the_same_bits(monkeypatch, heads, rows, keys, height):
+    """Over a long history a prompt's rows go in thin slices, so that both tables stay small."""
+
+    monkeypatch.setenv(prefill_dense_rows._ENV, str(height))
+    monkeypatch.setenv(prefill_dense_rows._ENV_MIN_MB, "0")
+    q, k, v = _drawn(heads, rows, keys, mx.bfloat16)
+    for name, mask in _masks(rows, keys).items():
+        call = dict(scale=0.0625, mask=mask[None, None])
+        assert prefill_dense_rows.applies(q, k, call["mask"])
+        whole = prompt_attention.attend(q, k, v, **call)
+        assert launch_cuts.bits_equal(prefill_dense_rows.sdpa(q, k, v, **call, inner=prompt_attention.attend), whole), name
+
+
+@older_mac
+def test_a_long_history_does_not_make_its_tables_larger(monkeypatch):
+    """2,048 rows of the 35B over 24,576 keys: 3 GiB in one call, half a GiB in slices."""
+
+    monkeypatch.delenv(prefill_dense_rows._ENV, raising=False)
+    monkeypatch.setattr(prefill_dense_rows, "memory_left", lambda: 0)
+    q, k, v = _drawn(16, 2048, 24576, mx.bfloat16)
+    call = dict(scale=0.0625, mask=_masks(2048, 24576)["chosen blocks"][None, None])
+    mx.eval(q, k, v, call["mask"])
+
+    def peak(read) -> int:
+        mx.synchronize()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        mx.reset_peak_memory()
+        mx.eval(read())
+        mx.synchronize()
+        return mx.get_peak_memory() - before
+
+    whole = peak(lambda: prompt_attention.attend(q, k, v, **call))
+    cut = peak(lambda: prefill_dense_rows.sdpa(q, k, v, **call, inner=prompt_attention.attend))
+    assert whole > 3 << 30 and cut < prefill_dense_rows.billed_bytes(16, 2048, 24576) + (1 << 28), (whole, cut)
 
 
 @older_mac
