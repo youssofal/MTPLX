@@ -176,6 +176,7 @@ from mtplx.gemma4_pair import (
 from mtplx.model_scheduler import (
     PRIORITY_WARNING_HEADER,
     ModelWorkScheduler,
+    current_owner_scheduler,
     parse_request_priority_with_warning,
 )
 from mtplx.os_memory import phys_footprint_bytes
@@ -48377,6 +48378,11 @@ def _auto_clear_mlx_cache_after_completed_request(
             return None
         reason = "aime_configured"
     else:
+        return None
+    # Only a later request needs the room, and this one's client waited for it: 36 ms an answer
+    # beside a busy processor (17 answers of real clients, 26 December 2026).
+    owner = current_owner_scheduler()
+    if owner is not None and owner.after_result(lambda: _clear_mlx_cache_after_request(state, reason=reason)):
         return None
     return _clear_mlx_cache_after_request(state, reason=reason)
 

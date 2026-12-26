@@ -246,6 +246,9 @@ def _load() -> None:
             sys.modules["mtplx._engine"] = module
             _NATIVE = module
             _REASON = ""
+            # MLX's own keeps Python's lock until the pool is back with macOS (module.mm).
+            mlx = sys.modules["mlx.core"]
+            mlx.clear_cache = getattr(module, "clear_cache", mlx.clear_cache)
             return
         _REASON = "module_missing" if not tried else "module_unusable: " + " | ".join(tried)
 

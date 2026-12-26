@@ -1540,6 +1540,9 @@ NB_MODULE(_engine, m) {
     return batch_mtp::gather(*table.table, ids, prev, mult, sizes, offsets, eos);
   });
   m.def("write_history_rows", &write_history_rows, "history"_a, "rows"_a, "offset"_a);
+  // mx.clear_cache keeps Python's lock while gigabytes go back to macOS (26 ms for 1.6 GB), and
+  // no thread can send a client anything meanwhile. This one lets them.
+  m.def("clear_cache", &mx::clear_cache, nb::call_guard<nb::gil_scoped_release>());
   const auto arrays = [](nb::handle given) {
     std::vector<mx::array> out;
     for (nb::handle a : given) {

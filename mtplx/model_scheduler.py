@@ -295,6 +295,7 @@ class _WorkItem:
     pinned_bytes: int | Callable[[], int] = 0
     priority: int = PRIORITY_NORMAL
     bypass_quiet_grace: bool = False
+    after: list[Callable[[], Any]] = field(default_factory=list)
 
 
 class _KeepaliveTurn:
@@ -466,6 +467,7 @@ class ModelWorkScheduler:
         self._highest_pending_fg_priority: int = _NO_PENDING_PRIORITY
         self._preemption_guards: list[Callable[[], Callable[[], None] | None]] = []
         self._preemption_depth: int = 0
+        self._running: list[_WorkItem] = []  # the owner thread's own: the item it runs, last
         self._prefill_preemptions: int = 0
         self._prefill_preemption_wait_s: float = 0.0
         self.owner_priority: int | None = None
@@ -482,6 +484,16 @@ class ModelWorkScheduler:
 
     def is_owner_thread(self) -> bool:
         return self._owner_thread_id == get_ident()
+
+    def after_result(self, fn: Callable[[], Any]) -> bool:
+        """Have the owner thread run ``fn`` as soon as the running item's result is with whoever
+        waits for it, before the next item. For work only a later request needs: the client of
+        this one gets its last words first. False on any other thread: the caller runs ``fn``."""
+
+        if not self.is_owner_thread() or not self._running:
+            return False
+        self._running[-1].after.append(fn)
+        return True
 
     def foreground_pending(self, at_least: int = _MIN_INTERNAL_PRIORITY) -> int:
         """How many foreground items of priority ``at_least`` or higher wait."""
@@ -1286,6 +1298,7 @@ class ModelWorkScheduler:
                 _batch_key_class(item.batch_key) if item.batch_key else "none"
             ] += 1
         succeeded = False
+        self._running.append(item)
         try:
             if isolated_context:
                 result = contextvars.Context().run(item.fn, *item.args, **item.kwargs)
@@ -1296,6 +1309,12 @@ class ModelWorkScheduler:
         except BaseException as exc:
             item.future.set_exception(exc)
         finally:
+            self._running.pop()
+            for fn in item.after:
+                try:
+                    fn()
+                except Exception:
+                    LOGGER.exception("work after a request's result failed")
             # V3 scheduler pumps tick progress_heartbeat strictly after real
             # settled prefill chunks, decode rounds, and postcommit callbacks.
             # Never forge ticks on failed items or idle/parked V3 pump wakes.
