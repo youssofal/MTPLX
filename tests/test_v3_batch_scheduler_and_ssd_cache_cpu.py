@@ -154,9 +154,9 @@ def test_p0_1_decode_pressure_abort_and_kv_bank_growth_guard(tmp_path, monkeypat
     kv_full.keys = mx.zeros((2, 2, 12, 16), dtype=mx.float32)
     kv_full.values = mx.zeros((2, 2, 12, 16), dtype=mx.float32)
     kv_full._idx = 10
-    kv_full.step = 16
-    # need = 10 + 4 = 14 > 12 -> grows to new_cap = 16; 2 * B=2 * H=2 * 16 * D=16 * 4 bytes = 8192
-    assert estimate_batch_kv_growth_bytes([kv_full], 4) == 2 * 2 * 2 * 16 * 16 * 4
+    # need = 10 + 4 = 14 > 12 -> a whole step of the group's memory, 512 rows, as pregrow_fast_batch_kv
+    # takes it whatever the cache's own step is: keys and values * B=2 * H=2 * 512 * D=16 * 4 bytes
+    assert estimate_batch_kv_growth_bytes([kv_full], 4) == 2 * 2 * 2 * 512 * 16 * 4
 
     # End-to-end growth abort in InklingMTPBatchService when BatchKVCache is about to grow:
     growth_checks: list[int] = []
@@ -189,7 +189,8 @@ def test_p0_1_decode_pressure_abort_and_kv_bank_growth_guard(tmp_path, monkeypat
         )
     )
     assert svc_grow.pump_once(wait=False) is True
-    assert len(growth_checks) == 1 and growth_checks[0] > 0
+    # Refused a step of 4,096 rows, the group asks for less before it gives up.
+    assert growth_checks[0] > growth_checks[-1] > 0
     assert fg0.done() and fg1.done()
     for fut in (fg0, fg1):
         with pytest.raises(MemoryError, match="KV bank growth"):
