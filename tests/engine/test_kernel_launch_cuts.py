@@ -100,6 +100,14 @@ def _class_a() -> list[str]:
     return sorted(name for name, (klass, _what) in launch_cuts.CUTS.items() if klass == "A")
 
 
+def _prove_every_cut() -> dict:
+    """What a Qwen4 start proves, and the cuts a dense pack proves itself."""
+    launch_cuts.prove_all()
+    for name in sorted(launch_cuts.DENSE_TRUNK):
+        launch_cuts.serves(name)
+    return launch_cuts.report()
+
+
 def _every_class_a_cut() -> str:
     """The switch value that names every class A cut, the new ones too."""
 
@@ -250,7 +258,7 @@ def test_every_requested_cut_is_proven_on_this_gpu(monkeypatch):
         "verify_history_rows": "the loaded native module has no history-row writer",
     }
     native_ready = engine_runtime.available()
-    report = launch_cuts.prove_all()
+    report = _prove_every_cut()
     for name in _class_a():
         assert report[name]["requested"], name
         if name in {"draft_expert_block", "moe_prefill_combine"}:
@@ -1010,7 +1018,9 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
         "import mlx.core as mx\n"
         "import mtplx.models.qwen4_exp\n"
         "from mtplx.kernels import launch_cuts, one_read_group, packed_products\n"
-        "report = launch_cuts.prove_all()\n"
+        "launch_cuts.prove_all()\n"
+        "assert all([launch_cuts.serves(name) for name in sorted(launch_cuts.DENSE_TRUNK)])\n"
+        "report = launch_cuts.report()\n"
         "for kernel in (one_read_group, packed_products):\n"
         "    checks = [kernel.check(t) for t in (mx.bfloat16, mx.float16)] if kernel.available() else None\n"
         "    report[kernel.CUT]['at_load'] = checks\n"
