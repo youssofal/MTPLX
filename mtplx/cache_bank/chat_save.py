@@ -174,7 +174,7 @@ class ChatSave:
             hidden=rest.loan("hidden", entry.hidden),
             gdn_boundaries=boundaries,
             boundary_aux_state={position: rest.loan(("aux", position)) for position in aux},
-            nbytes=int(entry.held_nbytes or entry.oversized_nbytes or entry.nbytes),
+            nbytes=int(entry.whole_nbytes or entry.oversized_nbytes),
             live_ref_only=False,
             cache_ref=None,
             mtp_history_cache_ref=None,

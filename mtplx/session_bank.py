@@ -2827,6 +2827,16 @@ class SessionBankEntry:
         )
 
     @property
+    def whole_nbytes(self) -> int:
+        """Its size with nothing shared: what a copy of it takes, on the SSD too."""
+
+        if not self.live_ref_only:
+            return int(self.nbytes)
+        if self.cache_ref is None:
+            return int(self.lease_aux_nbytes)
+        return max(int(self.lease_pinned_nbytes) + int(self.lease_aux_nbytes), int(self.oversized_nbytes))
+
+    @property
     def held_nbytes(self) -> int:
         """Bytes of memory this entry keeps alive right now.
 
@@ -2840,15 +2850,7 @@ class SessionBankEntry:
         they stay when this entry goes.
         """
 
-        if not self.live_ref_only:
-            held = int(self.nbytes)
-        elif self.cache_ref is None:
-            held = int(self.lease_aux_nbytes)
-        else:
-            held = max(
-                int(self.lease_pinned_nbytes) + int(self.lease_aux_nbytes),
-                int(self.oversized_nbytes),
-            )
+        held = self.whole_nbytes
         if self.rows is not None and self.rows.payer == id(self) and self._chat_writes_on():
             held -= int(self.rows.in_pages)
         return max(0, held - int(self.shared_nbytes))
@@ -8915,7 +8917,7 @@ class SessionBank:
                 entry,
                 cache_snapshot=snapshot,
                 mtp_history_snapshot=mtp_snapshot,
-                nbytes=int(entry.held_nbytes or entry.oversized_nbytes or 0),
+                nbytes=int(entry.whole_nbytes or entry.oversized_nbytes),
                 live_ref_only=False,
                 cache_ref=None,
                 mtp_history_cache_ref=None,
@@ -11738,7 +11740,7 @@ class SessionBank:
                     entry,
                     cache_snapshot=snapshot,
                     mtp_history_snapshot=mtp_snapshot,
-                    nbytes=int(entry.held_nbytes or entry.oversized_nbytes or 0),
+                    nbytes=int(entry.whole_nbytes or entry.oversized_nbytes),
                     live_ref_only=False,
                     cache_ref=None,
                     mtp_history_cache_ref=None,
@@ -12859,22 +12861,25 @@ class SessionBank:
                 raise cancel_failures[0]
             return non_terminal, terminal
 
+        def _spared(entry) -> bool:
+            # Busy sessions, entries with an active SSD writer (release would
+            # defer until writer exit, matching reclaimable_nbytes), and rows a
+            # running answer holds anyway: nothing would come back, and if that
+            # answer is stopped its chat would have to be read again. For a
+            # caller that waits also what goes once the SSD has it.
+            return (
+                bool(entry.session_id and entry.session_id in busy_sessions)
+                or self._persistence_active_for(entry)
+                or entry._chat_writes_on()
+                or (patient and entry.leaves)
+            )
+
         def _evictable(entry) -> bool:
-            # Never evict busy sessions, entries with an active SSD writer
-            # (release would defer until writer exit, matching reclaimable_nbytes),
-            # or live-ref entries during Phase 1.
-            if entry.session_id and entry.session_id in busy_sessions:
-                return False
-            if self._persistence_active_for(entry) or (patient and entry.leaves):
-                return False
-            return entry.cache_ref is None and not entry.live_ref_only
+            # Never live-ref entries during Phase 1.
+            return not _spared(entry) and entry.cache_ref is None and not entry.live_ref_only
 
         def _evictable_under_deficit(entry) -> bool:
-            if entry.session_id and entry.session_id in busy_sessions:
-                return False
-            if self._persistence_active_for(entry) or (patient and entry.leaves):
-                return False
-            if spare_unsaved and self._awaits_queued_write(entry):
+            if _spared(entry) or (spare_unsaved and self._awaits_queued_write(entry)):
                 return False
             return _evictable(entry) or entry.live_ref_only
 

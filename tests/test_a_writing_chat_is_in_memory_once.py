@@ -123,6 +123,18 @@ def test_the_store_is_charged_again_when_the_answer_is_stopped(group):
     _every_state_restores(group.agents, group.states)
 
 
+def test_making_room_for_another_prompt_spares_what_would_give_nothing_back(group):
+    group.driver._keep_prompts_once()
+    entry, bank = group.entry, group.agents.bank
+    assert entry.held_nbytes < 0.1 * entry.whole_nbytes == 0.1 * entry.nbytes  # the SSD is told the whole size
+    bank.shrink_for_admission(0)
+    assert bank._entries.get(entry.token_ids) is entry
+    _every_state_restores(group.agents, {len(entry.token_ids): group.prompt} | group.states)
+    group.driver.release_slot(2)  # stopped: now the saved prompt is all there is, and it takes memory
+    bank.shrink_for_admission(0)
+    assert entry.token_ids not in bank._entries
+
+
 def test_a_long_answer_ends_and_the_chat_is_still_in_memory_once(group):
     group.driver._keep_prompts_once()
     words = [100 + i % 500 for i in range(500)]
