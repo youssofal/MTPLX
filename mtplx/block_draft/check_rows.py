@@ -1,0 +1,165 @@
+# Copyright 2026 MTPLX Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""How many of a round's drafted words are checked, chosen from how sure the drafter is of them.
+
+The drafter hands over a block of words, each with the row of chances it was drawn from. Easy text keeps the whole block,
+a hard passage hardly the first word, and both turn up in one answer. A check comes in a few sizes. This walks from the
+smallest one up: the next size is taken when the words it adds are expected to bring more than its extra time brings at
+the pace this answer runs at.
+
+**Every word keeps exactly the model's odds.** Whether word k is checked is decided before anybody looks at word k: from
+the row it was drawn from, from the words before it, and from rounds that are over. Then, given all that, word k still has
+its row's odds, which is what the rejection step needs. A rule that looked at the drawn word itself would bend the odds,
+although the drafter alone knows it: leaving out words with a small chance of their own leaves more of the likely ones to
+the check than their share. ``tests/test_check_rows.py`` adds up both, without a random number.
+
+What a certainty is worth differs by pack and by text, and a drafter can be too sure of itself. So it is learned while
+answers are written: how often a word of that certainty stood, and what a check of each size costs here. At temperature
+0, and with a seed the user chose, the clock and the other answers stay out of it: the same request writes the same
+words again.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+
+#: Bins of a chance from 0 to 1.
+BINS = 10
+#: Weight of the past against one new word in a bin, and how many words the first guess is worth.
+KEEP, GUESS = 0.995, 6.0
+#: Rounds an answer's own pace remembers, and how many rounds the pace of all answers is worth at its start.
+PACE_KEEP, PACE_GUESS = 0.98, 10.0
+#: Words a round of four rows brings, before anybody has written.
+FIRST_PACE = 2.3
+#: Rounds the measured price of a size remembers, and how many of them the first guess is worth.
+PRICE_KEEP, PRICE_GUESS = 0.99, 40.0
+#: A measured price stays this near to the first guess: a busy Mac makes single rounds slow for its own reasons.
+PRICE_BOUND = 1.25
+
+
+def _bin(chance: float) -> int:
+    return min(BINS - 1, max(0, int(chance * BINS)))
+
+
+class _Stood:
+    """How often words like these stood, as decaying counts around a first guess."""
+
+    def __init__(self) -> None:
+        self.counts: dict[object, list[float]] = {}
+
+    def chance(self, key: object, guess: float) -> float:
+        stood, seen = self.counts.get(key, (0.0, 0.0))
+        return (stood + GUESS * guess) / (seen + GUESS)
+
+    def add(self, key: object, stood: bool) -> None:
+        count = self.counts.setdefault(key, [0.0, 0.0])
+        count[0] = KEEP * count[0] + stood
+        count[1] = KEEP * count[1] + 1.0
+
+
+@dataclass
+class Learned:
+    """What the finished rounds of one pack say, shared by its answers."""
+
+    before: _Stood = field(default_factory=_Stood)  # by the best chance of its row, before the word is known
+    after: _Stood = field(default_factory=_Stood)  # by the drawn word's own chance as well
+    behind: _Stood = field(default_factory=_Stood)  # the word behind one that stood, by how sure the row before it was
+    words: float = FIRST_PACE  # of the rounds of all answers, and what they cost
+    cost: float = 1.0
+    level: float = 0.0  # milliseconds a check of four rows costs just now
+    prices: dict[int, list[float]] = field(default_factory=dict)  # by size: sum and number of what rounds cost against it
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class CheckRows:
+    """The sizes of one answer's checks.
+
+    ``prices``: each size (rows: the last word written and the drafted ones) and what a round with it costs against one
+    of four rows, before this Mac has said better. ``learned`` None: only this answer's own rounds count.
+    """
+
+    def __init__(self, prices: Mapping[int, float], learned: Learned | None = None) -> None:
+        self.prices = {int(rows): float(price) for rows, price in sorted(prices.items())}
+        self.sizes = tuple(self.prices)
+        self.steady = learned is None
+        self.learned = learned if learned is not None else Learned()
+        self._words = self._cost = 0.0  # this answer's
+        self._round: list[tuple[int, int, int]] = []
+
+    def choose(self, best: Sequence[float], own: Sequence[float], *, room: int) -> int:
+        """The size of this round's check.
+
+        ``best`` and ``own``: for each drafted word the largest chance of the row it was drawn from, and its own.
+        ``room``: words the answer may still write.
+        """
+
+        most = next((n for n in self.sizes if n >= min(room, len(best) + 1)), self.sizes[-1])
+        with self.learned.lock:
+            learned, price, pace = self.learned, self._price(), self._pace()
+            rows, reach = self.sizes[0], 1.0
+            self._round = []
+            while True:
+                # The words of this size are checked. From here on they may be looked at, for the ones behind them.
+                for k in range(len(self._round), min(rows - 1, len(best))):
+                    key = (min(k, 1), _bin(best[k]), _bin(own[k]))
+                    self._round.append(key)
+                    reach *= learned.after.chance(key, 0.15 + 0.75 * own[k])
+                if rows >= most or rows > len(best):
+                    return rows
+                top = best[rows - 1]
+                chance = reach * learned.before.chance((min(rows - 1, 1), _bin(top)), 0.15 + 0.75 * top)
+                then = learned.behind.chance(_bin(top), 0.2 + 0.7 * top)
+                words, worth = 0.0, -1.0
+                for n in range(rows + 1, most + 1):
+                    words, chance = words + chance, chance * then
+                    if n in price:
+                        worth = max(worth, words - pace * (price[n] - price[rows]))
+                if worth < 0.0:
+                    return rows
+                rows = next(n for n in self.sizes if n > rows)
+
+    def observe(self, rows: int, stood: int, *, words: int, ms: float | None = None) -> None:
+        """A round is over: ``stood`` of the ``rows - 1`` words it checked stood, ``words`` were written.
+
+        ``ms``: what it took, None when it says nothing about the next one.
+        """
+
+        with self.learned.lock:
+            learned, price = self.learned, self._price().get(rows)
+            for k, (place, top, own) in enumerate(self._round[: min(rows - 1, stood + 1)]):
+                learned.before.add((place, top), k < stood)
+                learned.after.add((place, top, own), k < stood)
+                if k:
+                    learned.behind.add(self._round[k - 1][1], k < stood)
+            if price is None:
+                return
+            self._words = PACE_KEEP * self._words + words
+            self._cost = PACE_KEEP * self._cost + price
+            if self.steady:
+                return
+            learned.words = KEEP * learned.words + words
+            learned.cost = KEEP * learned.cost + price
+            if ms is not None and ms > 0.0:
+                level = ms / price
+                learned.level = level if not learned.level else learned.level + 0.1 * (min(level, 2.0 * learned.level) - learned.level)
+                seen = learned.prices.setdefault(rows, [0.0, 0.0])
+                seen[0] = PRICE_KEEP * seen[0] + min(2.0, ms / learned.level)
+                seen[1] = PRICE_KEEP * seen[1] + 1.0
+
+    def _price(self) -> dict[int, float]:
+        if self.steady:
+            return self.prices
+        out = {}
+        for rows, guess in self.prices.items():
+            total, seen = self.learned.prices.get(rows, (0.0, 0.0))
+            out[rows] = min(PRICE_BOUND * guess, max(guess / PRICE_BOUND, (total + PRICE_GUESS * guess) / (seen + PRICE_GUESS)))
+        return out
+
+    def _pace(self) -> float:
+        everybody = self.learned.words / self.learned.cost
+        return (self._words + PACE_GUESS * everybody) / (self._cost + PACE_GUESS)
+
+
+__all__ = ["CheckRows", "Learned"]

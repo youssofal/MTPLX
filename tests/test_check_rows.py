@@ -1,0 +1,287 @@
+# Copyright 2026 MTPLX Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""The rule that sizes a round's check by how sure the drafter is: it keeps the model's odds, and it learns.
+
+The odds are added up over every possible draft, so there is no random number and no tolerance to hide in.
+"""
+
+from __future__ import annotations
+
+import itertools
+
+import numpy as np
+import pytest
+
+from mtplx.block_draft.check_rows import CheckRows, Learned
+
+WORDS, PLACES = 3, 3  # a vocabulary of three, three drafted words
+
+
+def _odds(rng, sharp: float) -> dict[tuple[int, ...], np.ndarray]:
+    """Chances of the next word after every beginning."""
+
+    out = {}
+    for n in range(PLACES + 1):
+        for start in itertools.product(range(WORDS), repeat=n):
+            z = np.exp(sharp * rng.normal(size=WORDS))
+            out[start] = z / z.sum()
+    return out
+
+
+def _law(model, drafter, rule) -> np.ndarray:
+    """The exact law of the first ``PLACES + 1`` written words when ``rule`` says how many rows count."""
+
+    out = np.zeros((WORDS,) * (PLACES + 1))
+
+    def by_the_model(start, weight):
+        if len(start) == PLACES + 1:
+            out[start] += weight
+            return
+        for word in range(WORDS):
+            by_the_model((*start, word), weight * model[start][word])
+
+    for draft in itertools.product(range(WORDS), repeat=PLACES):
+        rows = [drafter[draft[:k]] for k in range(PLACES)]
+        weight = float(np.prod([rows[k][draft[k]] for k in range(PLACES)]))
+        live = rule([float(r.max()) for r in rows], [float(r[w]) for r, w in zip(rows, draft)])
+        for k in range(live - 1):
+            p, q, word = model[draft[:k]], rows[k], draft[k]
+            stays = min(1.0, p[word] / q[word])
+            rest = np.maximum(p - q, 0.0)
+            if stays < 1.0:
+                for other in range(WORDS):
+                    by_the_model((*draft[:k], other), weight * (1.0 - stays) * rest[other] / rest.sum())
+            weight *= stays
+        by_the_model(draft[: live - 1], weight)
+    return out
+
+
+def _true(model) -> np.ndarray:
+    out = np.zeros((WORDS,) * (PLACES + 1))
+    for text in itertools.product(range(WORDS), repeat=PLACES + 1):
+        out[text] = np.prod([model[text[:k]][text[k]] for k in range(PLACES + 1)])
+    return out
+
+
+SETS = {"two sizes": {2: 0.9, 4: 1.0}, "every size": {2: 0.9, 3: 0.95, 4: 1.0}, "a dear last one": {2: 0.7, 3: 0.75, 4: 1.0}}
+LARGE = {2: 0.86, 4: 1.0, 8: 1.29}
+
+
+def _taught(rng, prices) -> Learned:
+    """A pack that has seen rounds: every bin says something else, and the sizes have prices of their own."""
+
+    learned = Learned()
+    chooser = CheckRows(prices, learned)
+    words = max(prices) - 1
+    for _ in range(400):
+        best = rng.uniform(1 / WORDS, 1, words)
+        rows = chooser.choose(best, best * rng.uniform(0.2, 1, words), room=99)
+        chooser.observe(rows, int(rng.integers(0, rows)), ms=10 + float(rng.uniform(0.5, 4)) * rows, words=2)
+    return learned
+
+
+@pytest.mark.parametrize("name", SETS)
+def test_every_word_keeps_the_models_odds(name):
+    chose = 0
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        model, drafter = _odds(rng, 1.2), _odds(rng, 1.5)
+        chooser = CheckRows(SETS[name], _taught(rng, SETS[name]))
+        taken = set()
+
+        def rule(best, own):
+            taken.add(rows := chooser.choose(best, own, room=99))
+            return rows
+
+        assert np.abs(_law(model, drafter, rule) - _true(model)).max() < 1e-15
+        assert taken <= set(SETS[name])
+        chose += len(taken) > 1
+    assert chose > 1, "the rule never chose, so it showed nothing"
+
+
+def test_the_sum_finds_a_rule_that_looks_at_the_word_it_decides_about():
+    rng = np.random.default_rng(3)
+    model, drafter = _odds(rng, 1.2), _odds(rng, 1.5)
+
+    def looks(best, own):
+        rows = 2
+        while rows <= PLACES and own[rows - 1] > 0.4:
+            rows += 1
+        return rows
+
+    assert np.abs(_law(model, drafter, looks) - _true(model)).sum() / 2 > 1e-3
+
+
+@pytest.mark.parametrize("prices", [LARGE, {n: 1 + 0.07 * (n - 4) for n in range(2, 9)}], ids=["three sizes", "every size"])
+def test_no_word_is_looked_at_before_it_is_checked(prices):
+    """Its own chance may change what comes behind it, never whether it is checked. Nor may a row behind it."""
+
+    rng = np.random.default_rng(8)
+    chooser = CheckRows(prices, _taught(rng, prices))
+    shorter = 0
+    for _ in range(300):
+        best = rng.uniform(0.1, 1, 7)
+        own = best * rng.uniform(0.05, 1, 7)
+        rows = chooser.choose(best, own, room=99)
+        if rows < 8:
+            shorter += 1
+            other, unseen = own.copy(), best.copy()
+            other[rows - 1 :] = best[rows - 1 :] * rng.uniform(0.05, 1, 8 - rows)
+            unseen[rows:] = rng.uniform(0.1, 1, 7 - rows)
+            assert chooser.choose(unseen, other, room=99) == rows
+    assert shorter > 50
+
+
+def test_sure_rounds_are_long_and_unsure_ones_short():
+    chooser = CheckRows(LARGE, Learned())
+    sure, unsure = [0.99] * 7, [0.12] * 7
+    assert chooser.choose(sure, sure, room=99) == 8
+    assert chooser.choose(unsure, unsure, room=99) == 2
+    # The answer may end sooner: no size above the one that holds what is left.
+    assert [chooser.choose(sure, sure, room=n) for n in (1, 2, 3, 4, 5, 8)] == [2, 2, 4, 4, 8, 8]
+
+
+def test_a_size_that_costs_several_rows_at_once_is_taken_for_what_lies_behind_its_first_word():
+    """One word more would never pay for four rows. The four words together do."""
+
+    prices = {4: 1.0, 8: 1.6}
+    chooser = CheckRows(prices, Learned())
+    assert chooser.choose([0.97] * 7, [0.97] * 7, room=99) == 8
+    assert 0.97 < 2.3 * (prices[8] - prices[4]), "the first word alone would have paid"
+
+
+def test_a_drafter_that_is_too_sure_is_found_out():
+    chooser = CheckRows(LARGE, Learned())
+    sure = [0.95] * 7
+    first = chooser.choose(sure, sure, room=99)
+    for _ in range(200):
+        chooser.observe(chooser.choose(sure, sure, room=99), 0, ms=20.0, words=1)
+    assert first == 8 and chooser.choose(sure, sure, room=99) == 2
+
+
+def _average_rows(chooser, true_ms, rounds=1200, seed=5):
+    rng, taken = np.random.default_rng(seed), []
+    for n in range(rounds):
+        best = rng.uniform(0.3, 1, 7)
+        rows = chooser.choose(best, best, room=99)
+        stood = 0
+        while stood < rows - 1 and rng.random() < best[stood]:
+            stood += 1
+        chooser.observe(rows, stood, ms=true_ms[rows] * rng.uniform(0.9, 1.1), words=stood + 1)
+        if n > rounds // 2:
+            taken.append(rows)
+    return float(np.mean(taken))
+
+
+def test_a_dear_size_is_taken_less():
+    cheap, dear = {2: 0.97, 4: 1.0, 8: 1.05}, {2: 0.7, 4: 1.0, 8: 1.7}
+    assert _average_rows(CheckRows(cheap, Learned()), {n: 20 * x for n, x in cheap.items()}) > 1.5 + _average_rows(
+        CheckRows(dear, Learned()), {n: 20 * x for n, x in dear.items()}
+    )
+
+
+def test_this_macs_own_times_correct_the_first_prices():
+    true_ms = {2: 17.2, 4: 20.0, 8: 31.0}  # eight rows are dearer here than the table says
+    learned = Learned()
+    corrected, table = _average_rows(CheckRows(LARGE, learned), true_ms), _average_rows(CheckRows(LARGE), true_ms)
+    assert corrected < table - 0.2
+    assert CheckRows(LARGE, learned)._price()[8] > LARGE[8] + 0.1
+
+
+def test_with_a_chosen_seed_the_clock_and_other_answers_stay_out():
+    rng = np.random.default_rng(2)
+    rounds = [(b := rng.uniform(0.2, 1, 7), b * rng.uniform(0.3, 1, 7), int(rng.integers(0, 8))) for _ in range(200)]
+
+    def answer(speed):
+        chooser, taken = CheckRows(LARGE), []
+        for best, own, stood in rounds:
+            rows = chooser.choose(best, own, room=99)
+            chooser.observe(rows, min(stood, rows - 1), ms=speed * (10 + rows), words=2)
+            taken.append(rows)
+        return taken
+
+    assert answer(1.0) == answer(7.3)
+    assert len(set(answer(1.0))) > 2
+
+
+def test_choosing_costs_next_to_nothing():
+    import time
+
+    chooser = CheckRows(LARGE, Learned())
+    best = [0.9] * 7
+    start = time.perf_counter()
+    for _ in range(2000):
+        chooser.observe(chooser.choose(best, best, room=99), 3, ms=20.0, words=4)
+    assert (time.perf_counter() - start) / 2000 < 400e-6  # a loaded Mac; about 20 millionths of a second on a free one
+
+
+# ---- which sizes a model gets on which Mac ----
+
+
+@pytest.fixture
+def sizes(monkeypatch):
+    """The sizes for a released 35B on a Mac with or without matrix units."""
+
+    from types import SimpleNamespace
+
+    from mtplx import generation, nax_detect
+    from mtplx.block_draft import serve_loop
+
+    for name in ("MTPLX_BLOCK_DRAFT_WIDTH", "MTPLX_BLOCK_DRAFT_ADAPTIVE_WIDTH", "MTPLX_BLOCK_DRAFTER_DEPTH_CANDIDATES"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(generation, "_drafter_family", lambda rt: "qwen4_moe")
+
+    def ask(*, greedy=False, m5=True, on_ssd=True, causal=True, streams=4):
+        monkeypatch.setattr(nax_detect, "nax_available", lambda: m5)
+        monkeypatch.setattr(serve_loop, "_needs_qwen4_sidecar_aux", lambda text: on_ssd)
+        args = SimpleNamespace(hc_count=streams, num_experts=256, num_experts_per_tok=8)
+        rt = SimpleNamespace(model=SimpleNamespace(args=args))
+        monkeypatch.setattr(serve_loop, "_text_model_of", lambda rt: rt.model)
+        spec = SimpleNamespace(block_size=8, layers=[SimpleNamespace(causal=causal)])
+        return serve_loop._check_sizes(rt, spec, greedy=greedy)
+
+    return ask
+
+
+def test_every_size_of_the_table_has_a_price(sizes):
+    from mtplx.drafter_choice import sized_rows
+
+    got = sizes()
+    assert tuple(got) == sized_rows("qwen4_moe", tensor_units=True) and len(got) > 1
+    assert got[4] == 1.0 and list(got.values()) == sorted(got.values())
+
+
+def test_a_greedy_answer_has_one_check_and_any_number_of_rows_may_count(sizes):
+    got = sizes(greedy=True)
+    assert tuple(got) == tuple(range(2, 9))
+    assert got[8] == sizes()[8] and got[2] > sizes()[2]  # a row that does not count is not free
+
+
+def test_where_the_rows_are_set_before_the_draft(sizes, monkeypatch):
+    assert sizes(on_ssd=False) is None  # the n-gram table in memory: draft and check are one step
+    assert sizes(causal=False) is None  # a drafter that reads its own later words
+    assert sizes(streams=1) is None  # not this family
+    monkeypatch.setenv("MTPLX_BLOCK_DRAFT_WIDTH", "8")
+    assert sizes() is None  # somebody chose a size
+
+
+@pytest.mark.parametrize("greedy", [False, True])
+def test_a_trial_run_walks_the_sizes_its_answers_take(sizes, monkeypatch, greedy):
+    """It ends: a size no answer of its sampler takes would be waited for without end."""
+
+    from types import SimpleNamespace
+
+    from mtplx.block_draft import serve_loop
+    from mtplx.rehearsal import rehearsing
+
+    taken = tuple(sizes(greedy=greedy))
+    drafter = SimpleNamespace(spec=SimpleNamespace(block_size=8, layers=[SimpleNamespace(causal=True)]))
+    rt = SimpleNamespace(model=SimpleNamespace(args=SimpleNamespace(hc_count=4, num_experts=256, num_experts_per_tok=8)))
+    with rehearsing() as rehearsal:
+        walk = serve_loop.start_walk(rt, drafter, rehearsal, greedy=greedy)
+    walked = []
+    while (rows := walk.next()) is not None:
+        walked.append(rows)
+        walk.saw(rows, True)
+        assert len(walked) < 200
+    assert walk.proved and set(walked) == ({8} if greedy else set(taken))

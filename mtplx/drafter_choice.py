@@ -37,6 +37,10 @@ class DrafterRule:
     #: with tensor units (M5), and without them (M1 to M4). Empty: the family sizes each round.
     block_rows: tuple[int, ...] = (4, 8)
     block_rows_portable: tuple[int, ...] = (4,)
+    #: Above temperature 0 in Default mode: the sizes a check may have when it is sized after the draft, by how sure the
+    #: drafter is (``block_draft/check_rows.py``). Empty: ``block_rows``, set before the draft.
+    sized_rows: tuple[int, ...] = ()
+    sized_rows_portable: tuple[int, ...] = ()
     #: Default mode uses the block drafter from this much memory.
     block_from_gib: int = 0
     why: str = ""
@@ -47,7 +51,7 @@ DRAFTER_RULES: dict[str, DrafterRule] = {
     # in all four pack and prompt pairs (10 December), 79.1 against 59.1 tok/s on a real M1 Ultra.
     # Eight rows lose to four without tensor units. 36 GB holds the pack with its table on SSD.
     "qwen4_moe": DrafterRule(
-        default=BLOCK, s_mode=BLOCK, head_drafts=2, block_from_gib=36,
+        default=BLOCK, s_mode=BLOCK, head_drafts=2, block_from_gib=36, sized_rows=(2, 4, 8),
         why="the block drafter is faster on this model",
     ),
     # Its tree of candidates is sized round by round (models/inkling/dflash2/tree.py).
@@ -118,6 +122,17 @@ def block_rows(family: str | None, *, tensor_units: bool | None = None) -> tuple
 
         tensor_units = nax_available()
     return rule.block_rows if tensor_units else rule.block_rows_portable
+
+
+def sized_rows(family: str | None, *, tensor_units: bool | None = None) -> tuple[int, ...]:
+    """The sizes a check may have on this Mac when the draft decides, or none."""
+
+    rule = drafter_rule(family) or DrafterRule(HEADS, HEADS, 0)
+    if tensor_units is None:
+        from mtplx.nax_detect import nax_available
+
+        tensor_units = nax_available()
+    return rule.sized_rows if tensor_units else rule.sized_rows_portable
 
 
 def choose_drafter(

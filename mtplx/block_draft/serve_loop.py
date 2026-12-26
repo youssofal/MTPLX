@@ -68,6 +68,7 @@ from ..sampling import (
     non_finite_logits_error,
 )
 from ..thinking_guard import ThinkingGuard, ThinkingGuardConfig
+from .check_rows import CheckRows, Learned
 from .chain import (
     ChainOutcome,
     Sampler,
@@ -2896,8 +2897,70 @@ def _hybrid_conv_tape_supported(inner: Any) -> bool:
 _DEFERRED_GDN_ENV = "MTPLX_BLOCK_DRAFTER_DEFERRED_GDN"
 _DYNAMIC_WIDTH_ENV = "MTPLX_BLOCK_DRAFTER_DYNAMIC_WIDTH"
 _WIDTH_EMA_ATTR = "_mtplx_block_draft_width_ema"
+_LEARNED_ROWS_ATTR = "_mtplx_block_draft_learned_rows"
+#: A round with a check of so many rows against one with four, until this Mac has said better (35B, GPU time).
+_ROUND_PRICE = {2: 0.86, 3: 0.93, 4: 1.0, 5: 1.07, 6: 1.15, 7: 1.22, 8: 1.29}
+#: The part of a row's price that is left when the row is in the check but does not count.
+_UNCOUNTED_ROW = 0.5
 _DEFERRED_ZERO_CACHE_ATTR = "_mtplx_block_draft_deferred_zeros"
 _DEFERRED_KEEP_CACHE_ATTR = "_mtplx_block_draft_deferred_keeps"
+
+
+def _check_sizes(rt: Any, spec: Any, *, greedy: bool) -> dict[int, float] | None:
+    """How many rows of a check may count on this Mac once the draft is known, and what a round costs with them.
+
+    Above temperature 0 every size has a compiled check of its own. At temperature 0 all checks have the most rows and
+    are told how many of them count: a check of another size rounds its sums differently, and a close call would then
+    depend on what else was checked. None where the rows are set before the draft: a drafter that reads its own later
+    words, a size somebody chose, one size only, and a Mac that holds the n-gram table in memory, where draft and check
+    are one step and nobody reads the draft between them.
+    """
+
+    from ..drafter_choice import block_rows, sized_rows
+    from ..generation import _drafter_family
+    from ..kernels import moe_grouped_verify
+
+    text = _text_model_of(rt)
+    args = getattr(text, "args", None)
+    family = _drafter_family(rt)
+    sizes = [n for n in sized_rows(family) if n <= int(spec.block_size)]
+    if (
+        len(sizes) < 2
+        or int(getattr(args, "hc_count", 1) or 1) <= 1
+        or not _needs_qwen4_sidecar_aux(text)
+        or not all(layer.causal for layer in spec.layers)
+        or resolve_explicit_draft_width(int(spec.block_size), warn=False) is not None
+        or _parse_depth_candidates_env(int(spec.block_size))[0] is not None
+        or adaptive_width_enabled()
+        or not _env_flag(_DYNAMIC_WIDTH_ENV, default=True)
+    ):
+        return None
+    if not greedy:
+        return {n: _ROUND_PRICE[n] for n in sizes}
+    most = min(max(block_rows(family)), int(spec.block_size))
+    experts, top_k = (int(getattr(args, name, 0) or 0) for name in ("num_experts", "num_experts_per_tok"))
+    if not moe_grouped_verify.serves_live_rows(most, experts, top_k):
+        return None
+    return {n: _ROUND_PRICE[most] - (1.0 - _UNCOUNTED_ROW) * (_ROUND_PRICE[most] - _ROUND_PRICE[n]) for n in range(2, most + 1)}
+
+
+def _check_rows_for(adapter: Any, drafter_rt: Any, *, greedy: bool, steady: bool) -> CheckRows | None:
+    """The rule that sizes this answer's checks after each draft, or None (``_check_sizes``)."""
+
+    if not (adapter.is_widened and adapter._can_compile_verify) or adapter.smode_session is not None:
+        return None
+    prices = _check_sizes(adapter.rt, drafter_rt.spec, greedy=greedy)
+    if prices is None:
+        return None
+    if steady or greedy:
+        # Such an answer can be asked for again. Where a round starts shows in the last bits of what the chat remembers,
+        # and a close call can turn on them: neither the clock nor another answer has a say in it.
+        return CheckRows(prices)
+    learned = getattr(adapter.rt, _LEARNED_ROWS_ATTR, None)
+    if learned is None:
+        learned = Learned()
+        object.__setattr__(adapter.rt, _LEARNED_ROWS_ATTR, learned)
+    return CheckRows(prices, learned)
 
 
 def _resolve_deferred_gdn_specs(
@@ -9058,6 +9121,7 @@ def generate_block_draft(
     )
     depth_ctrl: CausalDepthController | None = None
     ema_width_sel: AcceptanceEmaWidthSelector | None = None
+    row_rule: CheckRows | None = None
     # A chosen seed can be asked for again. How many rows its rounds have comes from its own words then, at the prices
     # every lane starts with: not from the clock, nor from other answers, nor from what the engine has recorded.
     learns = not seed_explicit
@@ -9754,6 +9818,12 @@ def generate_block_draft(
                     and not tree_active
                     and 1 <= int(drafter_rt._resolve_width(candidates_arg)) <= 64
                 )
+                if can_gpu_chain_propose and not (draws and draft_sampler.greedy):  # with penalties the step reads all rows
+                    row_rule = _check_rows_for(
+                        adapter, drafter_rt, greedy=draft_sampler.greedy, steady=not learns
+                    )
+                    if row_rule is not None:
+                        depth_ctrl = ema_width_sel = None
                 if (
                     can_gpu_chain_propose
                     and can_fused_obs_propose
@@ -9834,8 +9904,11 @@ def generate_block_draft(
                             else int(spec.block_size)
                         )
                         is_depth_probe = False
+                        live = planned = None
                         if explicit_draft_width is not None:
                             pass
+                        elif row_rule is not None:
+                            verify_width = row_rule.sizes[-1]  # drafted in full, sized when the draft is known
                         elif depth_ctrl is not None:
                             verify_width, is_depth_probe = depth_ctrl.choose_width(
                                 context_tokens=cur_ctx_len,
@@ -9878,6 +9951,8 @@ def generate_block_draft(
                                 p_taps, p_pos, p_keep = pending_obs
                                 pending_obs = None
                                 drafter_rt.observe(ring, p_taps[:p_keep], position=p_pos, sync=False)
+                            if row_rule is not None:
+                                planned, verify_width = verify_width, row_rule.sizes[-1]
                         prev_verify_width = verify_width
                         if explicit_draft_width is not None:
                             propose_width = verify_width if causal_drafter else int(spec.block_size)
@@ -9926,6 +10001,7 @@ def generate_block_draft(
                         _cur_anchor = anchor
                         _const_nf_w = bool(
                             explicit_draft_width is not None
+                            or row_rule is not None
                             or (depth_ctrl is not None and len(depth_ctrl.candidates) == 1)
                             or (ema_width_sel is not None and len(ema_width_sel.candidates) == 1)
                             or (
@@ -9973,6 +10049,7 @@ def generate_block_draft(
                         gpu_block_ids_mx: mx.array | None = None
                         gpu_cand_ids_mx: mx.array | None = None
                         gpu_q_probs_mx: mx.array | None = None
+                        sure_mx: mx.array | None = None
                         u_acc_round: mx.array | None = None
                         u_smp_round: mx.array | None = None
                         used_root_lookup = copied is not None
@@ -10093,7 +10170,7 @@ def generate_block_draft(
                                             chain_toks,
                                             gpu_cand_ids_mx,
                                             gpu_q_probs_mx,
-                                            _,
+                                            sure_mx,
                                         ) = drafter_rt.propose_with_observe_chain(
                                             ring,
                                             p_taps,
@@ -10152,7 +10229,7 @@ def generate_block_draft(
                                             chain_toks,
                                             gpu_cand_ids_mx,
                                             gpu_q_probs_mx,
-                                            _,
+                                            sure_mx,
                                         ) = drafter_rt.propose_chain(
                                             ring,
                                             anchor,
@@ -10201,7 +10278,7 @@ def generate_block_draft(
                                     chain_toks,
                                     gpu_cand_ids_mx,
                                     gpu_q_probs_mx,
-                                    _,
+                                    sure_mx,
                                 ) = drafter_rt.propose_chain(
                                     ring,
                                     anchor,
@@ -10306,12 +10383,24 @@ def generate_block_draft(
                                         if len(drafts) >= verify_width
                                         else None
                                     )
+                        block = [anchor, *active_drafts]
+                        if row_rule is not None and copied is None:
+                            rows = planned or row_rule.choose(*np.asarray(sure_mx).T.tolist(), room=max_tokens - len(tokens))
+                            active_drafts = active_drafts[: rows - 1]
+                            if draft_sampler.greedy:
+                                live = rows
+                            else:
+                                verify_width, block = rows, block[:rows]
+                                if u_acc_round is not None:
+                                    u_acc_round = u_acc_round[: rows - 1]
+                        elif row_rule is not None and draft_sampler.greedy and verify_width == row_rule.sizes[-1]:
+                            live = verify_width  # copied words, in the one check a greedy answer has
+                        checked = live or verify_width
                         dt_prop = time.perf_counter() - t0
                         propose_s += dt_prop
 
-                        width_counts[verify_width] = width_counts.get(verify_width, 0) + 1
+                        width_counts[checked] = width_counts.get(checked, 0) + 1
 
-                        block = [anchor, *active_drafts]
                         if adapter._has_ssd_ple and round_tree is None and adapter._can_compile_verify:
                             _start_ple = getattr(adapter, "start_ple_aux_async", None)
                             if callable(_start_ple):
@@ -10366,6 +10455,7 @@ def generate_block_draft(
                             committed_tokens=len(tokens),
                             on_submitted=_ver_on_submit,
                             should_stop=abort_check,
+                            **({} if live is None else {"live_rows": live}),
                             **verify_accept_kwargs,
                         )
                         if pending_post is not None:
@@ -10448,7 +10538,7 @@ def generate_block_draft(
                         rounds += 1
                         acc_int = int(outcome.accepted)
                         accepted_counts.append(acc_int)
-                        if acc_int >= (verify_width - 1):
+                        if acc_int >= (checked - 1):
                             bonus_tokens += 1
                         else:
                             correction_tokens += 1
@@ -10535,7 +10625,15 @@ def generate_block_draft(
                             else:
                                 token_callback(emitted_chunk)
                         # Do not train the neural depth or latency priors on prompt matches.
-                        if depth_ctrl is not None and not used_root_lookup:
+                        if row_rule is not None:
+                            if not used_root_lookup and walk is None:
+                                row_rule.observe(
+                                    checked,
+                                    acc_int,
+                                    words=added,
+                                    ms=(dt_prop + dt_ver + dt_com) * 1000.0 if step.route == "native" else None,
+                                )
+                        elif depth_ctrl is not None and not used_root_lookup:
                             depth_ctrl.observe(
                                 verify_width=verify_width,
                                 accepted=acc_int,
@@ -10729,6 +10827,8 @@ def generate_block_draft(
         accepted_by_depth = []
     if explicit_draft_width is not None:
         resolved_depth_candidates = [int(explicit_draft_width)]
+    elif row_rule is not None:
+        resolved_depth_candidates = list(row_rule.sizes)
     elif depth_ctrl is not None:
         resolved_depth_candidates = [int(c) for c in depth_ctrl.candidates]
     elif ema_width_sel is not None:
@@ -10907,7 +11007,9 @@ def bank_rows(
     )
 
 
-def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal) -> Walk:
+def start_walk(
+    rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsal, *, greedy: bool = False, smode: bool = False
+) -> Walk:
     """Give a rehearsal its walk: the widths ``generate_block_draft`` takes for this model
     on this Mac, the widest first, as a fresh answer does. The words the first answer copies are spelled from here on too."""
 
@@ -10918,6 +11020,8 @@ def start_walk(rt: Any, drafter_rt: FastBlockDrafterRuntime, rehearsal: Rehearsa
     chosen = resolve_explicit_draft_width(block_size, warn=False)
     if chosen is not None:
         widths: Sequence[int] = (chosen,)
+    elif not smode and (sizes := _check_sizes(rt, drafter_rt.spec, greedy=greedy)) is not None:
+        widths = (max(sizes),) if greedy else sorted(sizes, reverse=True)
     else:
         from ..drafter_choice import block_rows
         from ..generation import _drafter_family
