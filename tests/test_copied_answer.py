@@ -13,6 +13,7 @@ from mtplx import generation
 from mtplx.block_draft import FastBlockDrafterRuntime, TargetHead, generate_block_draft, serve_loop
 from mtplx.block_draft.chain import Sampler
 from mtplx.engine import runtime as engine
+from mtplx.sampling import SamplerConfig
 from test_block_draft_serve import VOCAB, _build_widened_qwen4_runtime, _make_drafter
 
 pytestmark = pytest.mark.skipif(not engine.available(), reason="needs the native engine and a GPU")
@@ -88,6 +89,19 @@ def test_at_temperature_zero_no_clock_decides(repeating, monkeypatch):
     for other in (after_a_slow_answer, on_a_busy_mac):
         assert (other.tokens, other.rounds) == (first.tokens, first.rounds)
         assert other.extra["prompt_copy"]["context_copy_rounds"] == first.extra["prompt_copy"]["context_copy_rounds"]
+
+
+@pytest.mark.parametrize("setting", [{"repetition_penalty": 1.1}, {"presence_penalty": 0.4}, {"logit_bias": {5: 9.0, 7: 9.0}}])
+def test_a_penalty_at_temperature_zero_changes_no_word_of_a_copied_answer(runtimes, monkeypatch, setting):
+    """A penalty moves with every word, copied ones too, so these rounds are drawn like those above temperature 0."""
+    rt, drafter_rt = runtimes
+    sampler = SamplerConfig(temperature=0.0, top_p=1.0, top_k=0, **setting)
+    monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
+    plain = _answer(rt, drafter_rt, sampler)
+    monkeypatch.delenv("MTPLX_CONTEXT_COPY")
+    copied = _answer(rt, drafter_rt, sampler)
+    assert copied.tokens == plain.tokens
+    assert copied.extra["prompt_copy"]["context_copy_rounds"] > 0
 
 
 def test_a_chosen_seed_gives_the_same_answer_again(repeating, monkeypatch):
