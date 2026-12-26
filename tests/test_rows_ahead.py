@@ -6,6 +6,7 @@ CPU only: the scheduler, the driver and the table on disk are the real ones, the
 from __future__ import annotations
 
 import json
+import threading
 
 import mlx.core as mx
 import numpy as np
@@ -95,12 +96,39 @@ def test_text_that_repeats_itself_is_fetched_ahead_too(read, model, monkeypatch)
     assert words == read(prompt(3, 40) * 125, ahead=False)[0]
 
 
+def fetch(start, end):
+    numbers = np.arange(start * HEADS, end * HEADS)
+    return numbers, {"weight": np.stack([numbers, -numbers], 1), "scales": numbers[:, None] * 3}
+
+
+def test_a_piece_does_not_wait_for_the_rows_of_other_prompts():
+    """Five agents are let in together and the shortest reads first: its rows are the last in the line."""
+    busy, go, waited, asked = threading.Event(), threading.Event(), [], []
+
+    def slow(start, end):
+        busy.set()
+        if not go.wait(3):
+            waited.append(start)
+        return fetch(start, end)
+
+    others, mine = RowsAhead(slow, 9_999), RowsAhead(lambda *a: (asked.append(a), fetch(*a))[1], 9_999)
+    others.want_from(0)
+    mine.want_from(700)
+    assert busy.wait(3)
+    with mine.reading(700, 4_000):
+        numbers, matrices = mine.take(0)
+    assert not waited and asked == [(700, 4_000)]
+    assert numbers.tolist() == matrices["weight"][:, 0].tolist() == list(range(700 * HEADS, 4_000 * HEADS))
+    others.close()  # Its client is gone. Nobody waits for the seven parts that were not begun.
+    mine.want_from(4_000)
+    go.set()
+    with mine.reading(4_000, 5_000):
+        assert mine.take(0)[0].tolist() == list(range(4_000 * HEADS, 5_000 * HEADS))
+    assert not waited
+
+
 @pytest.mark.parametrize("tokens", [513, 1024, 1300, 9_999])
 def test_pieces_of_any_width_get_exactly_their_rows(tokens):
-    def fetch(start, end):
-        numbers = np.arange(start * HEADS, end * HEADS)
-        return numbers, {"weight": np.stack([numbers, -numbers], 1), "scales": numbers[:, None] * 3}
-
     rows, start, widths = RowsAhead(fetch, tokens), 0, [512, 64, 2048, 700, 1, 4096]
     with rows.reading(0, 1):
         assert lookahead.active_lookahead() is None  # not asked for yet

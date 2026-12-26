@@ -46535,6 +46535,8 @@ class _ServerV3SchedulerHooks:
 
     def on_slot_released(self, slot: Any) -> bool:
         """Scheduler-facing slot release hook (wired for cancel/failure cleanup)."""
+        if getattr(slot, "table_rows", None):
+            slot.table_rows.close()
         slot_id = getattr(slot, "slot_id", None)
         if slot_id is None:
             return False

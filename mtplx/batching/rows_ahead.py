@@ -11,7 +11,7 @@ ones it works out itself, so a wrong part costs time and never a wrong word.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
 from typing import Any
@@ -52,10 +52,18 @@ class RowsAhead:
         """The prompt reads on from ``start``: fetch what the next piece may need, and forget what lies before."""
         end = min(start + AHEAD_TOKENS, self._tokens)
         parts = self._parts_of(start, end) if start < end else range(0)
-        self._parts = {part: rows for part, rows in self._parts.items() if part in parts}
+        self._forget(part for part in tuple(self._parts) if part not in parts)
         for part in parts:
             if part not in self._parts:
                 self._parts[part] = _FETCHER.submit(self._fetch, *self._bounds(part))
+
+    def _forget(self, parts: Iterable[int]) -> None:
+        for part in parts:
+            self._parts.pop(part).cancel()
+
+    def close(self) -> None:
+        """The prompt is read, or nobody wants it any more: the others' rows do not wait for its own."""
+        self._forget(tuple(self._parts))
 
     @contextlib.contextmanager
     def reading(self, start: int, end: int) -> Iterator[None]:
@@ -89,17 +97,25 @@ class RowsAhead:
     def take(self, index: int) -> Any:
         """The row numbers and rows of the tokens this forward reads, or None when a part was refused."""
         start, end = self._piece
-        numbers, matrices = [], []
-        for part in self._parts_of(start, end):
-            fetched = self._parts[part].result()
-            if fetched is None:
-                count("miss_ineligible")
-                return None
+        parts, fetched = self._parts_of(start, end), []
+        for part in parts:
             first, last = self._bounds(part)
-            per_token = len(fetched[0]) // (last - first)
+            if self._parts[part].cancel():
+                # Nobody has begun with it: rows of other prompts are before it. The rest of the piece at once, right here.
+                self._forget(range(part, parts.stop))
+                first, last = max(start, first), end
+                fetched.append((first, last, self._fetch(first, last)))
+                break
+            fetched.append((first, last, self._parts[part].result()))
+        if any(rows is None for *_, rows in fetched):
+            count("miss_ineligible")
+            return None
+        numbers, matrices = [], []
+        for first, last, rows in fetched:
+            per_token = len(rows[0]) // (last - first)
             mine = slice((max(start, first) - first) * per_token, (min(end, last) - first) * per_token)
-            numbers.append(fetched[0][mine])
-            matrices.append({name: rows[mine] for name, rows in fetched[1].items()})
+            numbers.append(rows[0][mine])
+            matrices.append({name: matrix[mine] for name, matrix in rows[1].items()})
         count("hit")
         return np.concatenate(numbers), {name: np.concatenate([m[name] for m in matrices]) for name in matrices[0]}
 
