@@ -535,6 +535,7 @@ final class ModelControlsLaunchTests: XCTestCase {
             XCTAssertNil(command.environment["MTPLX_CHAT_TEMPLATE_PROFILE"], target.rawValue)
             XCTAssertEqual(value("--scheduler-mode", in: args), target == .other ? "ar_batch" : "serial", target.rawValue)
             XCTAssertEqual(value("--ssd-session-cache", in: args), target == .benchmark ? "off" : "on", target.rawValue)
+            XCTAssertEqual(MTPLXCommandBuilder.defaultSSDSessionCache(for: target), value("--ssd-session-cache", in: args), "the settings page says another default for \(target.rawValue)")
             XCTAssertNil(value("--adaptive-policy", in: args), target.rawValue)
         }
 

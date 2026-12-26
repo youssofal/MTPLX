@@ -2038,11 +2038,10 @@ private struct SettingsTabContent: View {
 
     private var ssdPolicyCaption: String {
         let target = draftLaunchTarget?.title ?? tr("this target")
-        let targetDefault = defaultSSDSessionCache(for: LaunchTarget(rawValue: draftConfig.lastLaunchTarget))
-        let targetDefaultLabel = targetDefault == "off"
-            ? "off"
-            : (targetDefault == "write-only" ? "write-only" : "read + write")
-        return tr("The default is %@ for %@.", targetDefaultLabel, target)
+        let targetDefault = MTPLXCommandBuilder.defaultSSDSessionCache(for: draftLaunchTarget) == "off"
+            ? tr("Off")
+            : tr("Read + write")
+        return tr("The default is %@ for %@.", targetDefault, target)
     }
 
     private var daemonRunning: Bool {
@@ -2052,21 +2051,10 @@ private struct SettingsTabContent: View {
     private var effectiveSSDSessionCache: String {
         let normalized = draftConfig.ssdSessionCache.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch normalized {
-        case "target-default", "default", "":
-            return defaultSSDSessionCache(for: LaunchTarget(rawValue: draftConfig.lastLaunchTarget))
         case "off", "on", "write-only":
             return normalized
         default:
-            return defaultSSDSessionCache(for: LaunchTarget(rawValue: draftConfig.lastLaunchTarget))
-        }
-    }
-
-    private func defaultSSDSessionCache(for target: LaunchTarget?) -> String {
-        switch target {
-        case .openCode, .hermes, .claudeCode, .codex, .deepseekHarness, .other:
-            return "on"
-        default:
-            return "off"
+            return MTPLXCommandBuilder.defaultSSDSessionCache(for: draftLaunchTarget)
         }
     }
 

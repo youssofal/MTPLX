@@ -545,6 +545,12 @@ public struct MTPLXCommandBuilder: Sendable {
         )
     }
 
+    /// What "Target default" means for the SSD session cache of `target`: the
+    /// settings page names it and shows the folder, the size and the use with it.
+    public static func defaultSSDSessionCache(for target: LaunchTarget?) -> String {
+        TargetPreset.preset(for: target, processEnvironment: [:]).ssdSessionCache
+    }
+
     /// Value that follows `flag` in a built argv, or nil when the flag was
     /// not emitted. Reading the launch record back out of the arguments the
     /// daemon actually received is what makes the launch diagnostic honest:
