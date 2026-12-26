@@ -18,7 +18,9 @@ from typing import Any, Sequence
 import mlx.core as mx
 import numpy as np
 
-from mtplx.token_ids import TokenList, as_token_list, token_numbers
+from mtplx.token_ids import (
+    TokenList, TokenTuple, as_token_list, numbered_tuple, token_numbers,
+)
 
 
 @dataclass
@@ -54,8 +56,8 @@ class VisionSplice:
     # tokens stay on the text embedding table while only IMG positions splice).
     image_placeholder_tokens: tuple[tuple[int, ...], ...] | None = None
     image_end_token_id: int | None = None
-    # What ``vision_bank_key_ids`` last keyed, images and ids, and its view.
-    _keyed: tuple[Any, list[int], list[int]] | None = field(
+    # What ``vision_bank_key_tuple`` last keyed, images and ids, and its view.
+    _keyed: tuple[Any, list[int], TokenTuple] | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -172,6 +174,21 @@ def vision_bank_key_ids(
     callers must then keep the conservative bypass behavior.
     """
 
+    keyed = vision_bank_key_tuple(prompt_ids, splice)
+    return None if keyed is None else TokenList(keyed)
+
+
+def vision_bank_key_tuple(
+    prompt_ids: Sequence[int], splice: VisionSplice, numbers: np.ndarray | None = None
+) -> TokenTuple | None:
+    """``vision_bank_key_ids`` as the one tuple all steps of a request share,
+    its numbers made. Each step used to take a list of its own and turn it
+    into numbers again, eight times a turn, 2 ms and more each at 245K tokens.
+
+    ``numbers``: those of ``prompt_ids`` (``token_numbers``), if the caller
+    has them.
+    """
+
     digests = splice.image_digests
     pad_counts = splice.pad_counts
     if not digests or not pad_counts or len(digests) != len(pad_counts):
@@ -185,9 +202,10 @@ def vision_bank_key_ids(
     if kept is not None and kept[0] == images and kept[1] == (
         prompt_ids if isinstance(prompt_ids, list) else list(prompt_ids)
     ):
-        return TokenList(kept[2])
+        return kept[2]
     ids = as_token_list(prompt_ids)
-    pads = np.flatnonzero(token_numbers(ids) == pad_id).tolist()
+    keyed_numbers = np.array(token_numbers(ids) if numbers is None else numbers)
+    pads = np.flatnonzero(keyed_numbers == pad_id)
     if len(pads) != sum(counts):
         return None
     # Only the pad positions change, so only they are touched: each image's
@@ -199,15 +217,17 @@ def vision_bank_key_ids(
         if count <= 0:
             continue
         keys = _image_row_keys(int(digests[index]), salts[index], count)
-        places = pads[row : row + count]
+        keyed_numbers[pads[row : row + count]] = keys
+        places = pads[row : row + count].tolist()
         row += count
         if places[-1] - places[0] == count - 1:
             keyed[places[0] : places[0] + count] = keys
             continue
         for place, key in zip(places, keys):
             keyed[place] = key
-    splice._keyed = (images, ids, keyed)
-    return TokenList(keyed)
+    view = numbered_tuple(keyed, keyed_numbers)
+    splice._keyed = (images, ids, view)
+    return view
 
 
 # Row keys of recently keyed images, by (digest, salt, rows): a conversation
@@ -331,6 +351,13 @@ def unkeyed_ids(keyed_ids: Sequence[int], image_pad_token_id: int) -> list[int]:
     for start, end in image_key_runs(keyed_ids):
         ids[start:end] = [int(image_pad_token_id)] * (end - start)
     return ids
+
+
+def unkeyed_numbers(keyed_ids: Sequence[int], image_pad_token_id: int) -> np.ndarray:
+    """``token_numbers`` of ``unkeyed_ids``, without going through the ids."""
+
+    numbers = token_numbers(keyed_ids)
+    return np.where(numbers & _BANK_KEY_FLAG, int(image_pad_token_id), numbers)
 
 
 def inside_image(keyed_ids: Sequence[int], position: int) -> bool:

@@ -12125,7 +12125,7 @@ def restore_or_prefill_prompt_state(
     # The state's report names this call's read alone: a prompt served whole
     # from the cache reads nothing and must not show the read before it.
     _PREFILL_CHUNK_RECORDS.clear()
-    bank_key_ids: list[int] | None = None
+    bank_key_ids: TokenTuple | None = None
     vision_restore_spans: list[tuple[int, int]] | None = None
     if vision_splice is not None and session_bank is not None:
         # Image content is not represented in token ids, so raw prefix reuse
@@ -12134,9 +12134,9 @@ def restore_or_prefill_prompt_state(
         # derived from each image's byte digest, making the key sequence a
         # pure function of text + pixels. Without that identity the server
         # bypasses the bank; enforce the invariant here as well.
-        from mtplx.vision.splice import vision_bank_key_ids, vision_image_spans
+        from mtplx.vision.splice import vision_bank_key_tuple, vision_image_spans
 
-        bank_key_ids = vision_bank_key_ids(prompt_ids, vision_splice)
+        bank_key_ids = vision_bank_key_tuple(prompt_ids, vision_splice)
         if bank_key_ids is None:
             raise ValueError(
                 "vision requests must not use the session bank without "
@@ -17007,9 +17007,9 @@ def _commit_ar_prompt_state(
         put_timing: dict[str, object] = {}
         bank_ids = prompt_state.token_prefix
         if vision_splice is not None:
-            from .vision.splice import vision_bank_key_ids
+            from .vision.splice import vision_bank_key_tuple
 
-            bank_ids = vision_bank_key_ids(prompt_ids, vision_splice)
+            bank_ids = vision_bank_key_tuple(prompt_ids, vision_splice)
             if bank_ids is None:
                 raise ValueError("An image prompt requires content-keyed cache IDs")
         cache_to_bank = _demote_tiered_rot_kv_cache_for_bank(prompt_state.trunk_cache)
@@ -18578,10 +18578,9 @@ def _maybe_generate_block_draft(
     if vision_splice is not None and (
         session_bank is not None or live_handover is not None or capture_final_state
     ):
-        from .vision.splice import inside_image, vision_bank_key_ids
+        from .vision.splice import inside_image, vision_bank_key_tuple
 
-        _keyed_ids = vision_bank_key_ids(prompt_ids, vision_splice)
-        bank_key_ids = None if _keyed_ids is None else as_token_tuple(_keyed_ids)
+        bank_key_ids = vision_bank_key_tuple(prompt_ids, vision_splice)
     else:
         inside_image = None  # type: ignore[assignment]
         bank_key_ids = as_token_tuple(prompt_ids)
@@ -22469,9 +22468,9 @@ def generate_mtpk(
     if vision_splice is not None and session_bank is not None:
         # Same content-keyed view restore_or_prefill_prompt_state used; a
         # None here is impossible past its guard.
-        from mtplx.vision.splice import vision_bank_key_ids
+        from mtplx.vision.splice import vision_bank_key_tuple
 
-        bank_commit_ids = vision_bank_key_ids(prompt_ids, vision_splice) or prompt_ids
+        bank_commit_ids = vision_bank_key_tuple(prompt_ids, vision_splice) or prompt_ids
     _should_commit_prompt_prefix = bool(
         commit_prompt_state_to_bank
         and session_bank is not None

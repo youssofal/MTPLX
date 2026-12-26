@@ -94,6 +94,7 @@ from typing import Any
 import numpy as np
 
 from . import demotions
+from .token_ids import token_numbers
 
 # The tag that separates banked image prefixes roped this way from the ones
 # roped sequentially (see mtplx.vision.splice.vision_bank_key_ids).
@@ -630,7 +631,7 @@ def build_request_state(
         demotions.note(_FALLBACK_KIND, _TABLE_UNBUILDABLE_REASON)
         return None
     table, delta = built
-    ids = np.asarray(list(expanded_ids), dtype=np.int64)
+    ids = token_numbers(expanded_ids)
     return DenseMRopeState(
         table, delta, pad_positions=np.flatnonzero(ids == int(image_token_id))
     )

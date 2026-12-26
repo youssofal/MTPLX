@@ -13,11 +13,15 @@ placeholders, keyed and raw sequences, a video pad.
 from __future__ import annotations
 
 import random
+from array import array
+from dataclasses import replace
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from mtplx import token_ids
 from mtplx.server import openai as server
 from mtplx.vision import splice as vs
 from mtplx.vision.mrope import build_mrope_positions
@@ -267,9 +271,17 @@ def test_keys_spans_runs_and_unkeying_match_the_previous_scans(seed):
         assert new == ref_vision_bank_key_ids(ids, splice)
         assert vs.vision_bank_key_ids(tuple(ids), splice) == new
         assert vs.vision_image_spans(ids, splice) == ref_vision_image_spans(ids, splice)
-        for seq in (ids, new or []):
+        view = vs.vision_bank_key_tuple(ids, splice)
+        for seq in (ids, new or [], view or ()):
             assert vs.image_key_runs(seq) == ref_image_key_runs(seq)
             assert vs.unkeyed_ids(seq, PAD) == ref_unkeyed_ids(seq, PAD)
+            assert vs.unkeyed_numbers(seq, PAD).tolist() == ref_unkeyed_ids(seq, PAD)
+        numbers = token_ids.token_numbers(ids)
+        handed_on = vs.vision_bank_key_tuple(ids, replace(splice), numbers)
+        assert numbers.tolist() == ids  # the caller's own stay as they are
+        for made in (view, handed_on):
+            assert (None if made is None else list(made)) == new
+            assert new is None or token_ids.kept_token_array(made) == array("q", new)
         if new is not None:
             assert vs.vision_image_spans(new, splice) == ref_vision_image_spans(new, splice)
             assert all(type(token) is int for token in vs.unkeyed_ids(new, PAD))
@@ -328,12 +340,45 @@ def test_the_view_of_the_same_ids_is_made_once(monkeypatch):
     made = []
     monkeypatch.setattr(vs, "_image_row_keys", lambda *key: made.append(key))
     assert vs.vision_bank_key_ids(list(ids), splice) == vs.vision_bank_key_ids(tuple(ids), splice) == first
+    assert vs.vision_bank_key_tuple(ids, splice) is vs.vision_bank_key_tuple(tuple(ids), splice)
     # Nobody's changes to its own copy reach the next caller.
     vs.vision_bank_key_ids(ids, splice).append(5)
     ids.append(6)
     assert vs.vision_bank_key_ids(ids[:-1], splice) == first and made == []
     monkeypatch.undo()
     assert vs.vision_bank_key_ids(ids, splice) == [*first, 6]
+
+
+def test_a_turn_turns_its_ids_into_numbers_twice(monkeypatch, tmp_path):
+    """As the client sent them, and as the repair left them. It was eight times, half of the 70 ms
+    that the pictures of a 245K-token chat took before every answer."""
+
+    (tmp_path / "preprocessor_config.json").write_text("{}")
+    spec = SimpleNamespace(model_dir=str(tmp_path), model_type="qwen4_exp", mrope_section=(1, 1, 1),
+                           image_token_id=PAD, video_token_id=VIDEO, spatial_merge_size=2)
+    state = SimpleNamespace(_vision_spec_cache=spec, args=None, runtime=None, sessions=None)
+    monkeypatch.setattr(server, "_vision_rows_for_image", lambda *_a, **_k: (mx.zeros((16, 4)), 16, (1, 8, 8)))
+    made, make = [], token_ids.token_array
+
+    def counted(ids):
+        if token_ids.kept_token_array(ids) is None:
+            made.append(len(ids))
+        return make(ids)
+
+    monkeypatch.setattr(token_ids, "token_array", counted)
+    text = token_ids.TokenList([*range(100, 900), PAD, *range(900, 1500), PAD, 7, 8, 9])
+    ids, splice = server._materialize_vision_splice(state, [b"one", b"two"], text)
+    raw = vs.vision_bank_key_tuple(ids, splice)
+    repaired = token_ids.TokenList([*raw[:-1], 11, 12])  # the model wrote the last word in two tokens
+    saved = token_ids.as_token_tuple(repaired[:-1])
+    make(saved)
+    served = server._vision_gate_canonicalization(
+        state, raw_keyed=raw, canonicalized=([], repaired), splice=splice, canon_observability={},
+        template_observability={}, receipt={}, session_id=None, compared_stream=[saved])
+    assert served is not None and served[1] == [*ids[:-1], 11, 12]
+    # The restore, the save and the admission ask again.
+    assert vs.vision_bank_key_tuple(served[1], served[2]) == tuple(repaired)
+    assert made == [len(ids), len(ids) + 1]
 
 
 @pytest.mark.parametrize("name, other", [

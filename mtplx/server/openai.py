@@ -9620,8 +9620,8 @@ def _call_resolve_session_id(
 
 
 def _image_prompt_view(
-    splice: Any, prompt_ids: Sequence[int], prompt_keyed: list[int] | None
-) -> Callable[[Sequence[int]], list[int] | None] | None:
+    splice: Any, prompt_ids: Sequence[int], prompt_keyed: Sequence[int] | None
+) -> Callable[[Sequence[int]], Sequence[int] | None] | None:
     """The view the committed-token repair compares an image request in;
     ``prompt_keyed`` is that view of the request's own ``prompt_ids``.
 
@@ -9646,7 +9646,7 @@ def _image_prompt_view(
     placeholder_tokens = getattr(splice, "image_placeholder_tokens", None)
     image_end_id = getattr(splice, "image_end_token_id", None)
 
-    def keyed(text_ids: Sequence[int]) -> list[int] | None:
+    def keyed(text_ids: Sequence[int]) -> Sequence[int] | None:
         if text_ids is prompt_ids:
             return prompt_keyed
         try:
@@ -9841,7 +9841,7 @@ def _vision_gate_canonicalization(
     stream it compared with when that was not the registry's.
     """
 
-    from mtplx.vision.splice import unkeyed_ids, vision_bank_key_ids
+    from mtplx.vision.splice import unkeyed_ids, unkeyed_numbers, vision_bank_key_tuple
 
     committed: Sequence[int] = ()
     peek = getattr(getattr(state, "sessions", None), "peek", None)
@@ -9857,14 +9857,15 @@ def _vision_gate_canonicalization(
     served: tuple[list[Any], list[int], Any] | None = None
     refusal: str | None = None
     if canonicalized is not None:
-        messages, keyed = canonicalized
+        messages, keyed = canonicalized[0], as_token_tuple(canonicalized[1])
         refusal = _vision_canonicalization_refusal(raw_keyed, keyed, committed, pad_id)
         if refusal is None:
             served_ids = unkeyed_ids(keyed, int(pad_id))
-            served_splice = _vision_splice_for_ids(state, splice, served_ids)
+            numbers = unkeyed_numbers(keyed, int(pad_id))
+            served_splice = _vision_splice_for_ids(state, splice, numbers)
             # The ids the model reads, keyed with their own positions, must be
             # exactly the view the repair was judged in.
-            if vision_bank_key_ids(served_ids, served_splice) != list(keyed):
+            if vision_bank_key_tuple(served_ids, served_splice, numbers) != keyed:
                 refusal = "image_positions_changed"
             else:
                 served = (messages, served_ids, served_splice)
@@ -9880,7 +9881,7 @@ def _vision_gate_canonicalization(
         }
         receipt["refused"] = refusal
     receipt["canonicalized"] = served is not None
-    served_keyed = canonicalized[1] if served is not None else raw_keyed
+    served_keyed = keyed if served is not None else raw_keyed
     receipt["session_committed_tokens"] = len(committed)
     receipt["committed_prefix_tokens"] = int(common_prefix_len(served_keyed, committed))
     if not committed and receipt.get("refused") is None:
@@ -10032,7 +10033,7 @@ def _materialize_vision_splice(
     import json as _json
     from pathlib import Path as _Path
 
-    from mtplx.vision.splice import VisionSplice
+    from mtplx.vision.splice import VisionSplice, vision_bank_key_tuple
 
     spec = _server_vision_spec(state)
     if spec is None:
@@ -10125,10 +10126,11 @@ def _materialize_vision_splice(
     # different thread, and a pending lazy graph must not cross it.
     _mx.eval(embeddings)
 
+    numbers = token_numbers(expanded_ids)
     mrope_table, mrope_delta, dense_mrope = _vision_positions(
-        state, spec, expanded_ids, grids
+        state, spec, numbers, grids
     )
-    return expanded_ids, VisionSplice(
+    splice = VisionSplice(
         image_pad_token_id=int(spec.image_token_id),
         embeddings=embeddings,
         image_digests=tuple(digests),
@@ -10140,14 +10142,17 @@ def _materialize_vision_splice(
         image_placeholder_tokens=placeholder_sequences,
         image_end_token_id=image_end_token_id,
     )
+    # Every step after this one asks for that view; the splice keeps it.
+    vision_bank_key_tuple(expanded_ids, splice, numbers)
+    return expanded_ids, splice
 
 
 def _vision_positions(
-    state: Any, spec: Any, expanded_ids: list[int], grids: Sequence[tuple[int, int, int]]
+    state: Any, spec: Any, expanded_ids: Sequence[int], grids: Sequence[tuple[int, int, int]]
 ) -> tuple[Any, int, Any]:
-    """How a request's image tokens are positioned for these expanded ids:
-    ``(mrope_table, mrope_delta, dense_mrope)``, all empty for sequential
-    positions."""
+    """How a request's image tokens are positioned for these expanded ids (or
+    their ``token_numbers``): ``(mrope_table, mrope_delta, dense_mrope)``, all
+    empty for sequential positions."""
 
     import mlx.core as _mx
 
@@ -10194,7 +10199,7 @@ def _vision_positions(
     return mrope_table, mrope_delta, dense_mrope
 
 
-def _vision_splice_for_ids(state: Any, splice: Any, expanded_ids: list[int]) -> Any:
+def _vision_splice_for_ids(state: Any, splice: Any, expanded_ids: Sequence[int]) -> Any:
     """The request's splice for the ids it is served: the same rows, digests
     and grids, positioned for these ids. A repair that changes the text
     before an image moves the image, and the position table (Flash-Next) or
@@ -10209,7 +10214,7 @@ def _vision_splice_for_ids(state: Any, splice: Any, expanded_ids: list[int]) -> 
     mrope_table, mrope_delta, dense_mrope = _vision_positions(
         state,
         _server_vision_spec(state),
-        list(expanded_ids),
+        expanded_ids,
         list(splice.image_grids or ()),
     )
     return replace(
@@ -20951,7 +20956,7 @@ def _non_inkling_answer_floor(
     so first-turn prompts (no completed assistant turn yet) never match another
     conversation's banked stream.
     """
-    prompt = prompt_ids if isinstance(prompt_ids, list) else [int(x) for x in prompt_ids]
+    prompt = prompt_ids if isinstance(prompt_ids, list) else as_token_list(prompt_ids)
     if not prompt or tokenizer is None:
         return None
     for open_marker, close_marker in _NON_INKLING_ASSISTANT_MARKERS:
@@ -39009,12 +39014,12 @@ class _Qwen4BatchedExecutionDriver:
             return raw
         if "_bank_key_ids" not in meta:
             try:
-                from mtplx.vision.splice import vision_bank_key_ids
+                from mtplx.vision.splice import vision_bank_key_tuple
 
-                keyed = vision_bank_key_ids(raw, splice)
+                keyed = vision_bank_key_tuple(raw, splice)
             except Exception:
                 keyed = None
-            meta["_bank_key_ids"] = raw if keyed is None or len(keyed) != len(raw) else as_token_tuple(keyed)
+            meta["_bank_key_ids"] = raw if keyed is None or len(keyed) != len(raw) else keyed
         return meta["_bank_key_ids"]
 
     @staticmethod
@@ -69791,7 +69796,7 @@ def create_app(state: ServerState) -> FastAPI:
             raw_expanded_ids: list[int] = []
             inferred_vision = False
             if vision_session_restore is not None:
-                from mtplx.vision.splice import vision_bank_key_ids
+                from mtplx.vision.splice import vision_bank_key_tuple
                 # An image request's images are materialized here, before the
                 # repair instead of after it: its session commits the
                 # content-keyed view of what it was served, so the repair
@@ -69809,7 +69814,7 @@ def create_app(state: ServerState) -> FastAPI:
                 # The view of the ids the materializer built. None (a
                 # placeholder count the splice does not know) leaves the raw
                 # encode standing, unrepaired.
-                raw_keyed = vision_bank_key_ids(raw_expanded_ids, vision_splice)
+                raw_keyed = vision_bank_key_tuple(raw_expanded_ids, vision_splice)
                 prompt_view = _image_prompt_view(vision_splice, prompt_ids, raw_keyed)
                 if prompt_view is None:
                     pass
@@ -69900,7 +69905,7 @@ def create_app(state: ServerState) -> FastAPI:
                             or str(resolved_session_id or "").startswith("anon-")
                         )
                     ):
-                        canon_keyed = list(map(int, _canonicalized[1]))
+                        canon_keyed = vision_bank_key_tuple(prompt_ids, vision_splice)
                         _saved_side = _side_request_diag_snapshot()
                         _rebound_owner_id = (
                             _vision_bank_session_id(

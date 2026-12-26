@@ -110,6 +110,16 @@ def token_array(token_ids: Any) -> array:
     return numbers
 
 
+def numbered_tuple(token_ids: Iterable[int], numbers: Any) -> TokenTuple:
+    """``token_ids`` as a ``TokenTuple`` that has its ``token_array`` already:
+    ``numbers`` are the same ids as an int64 numpy array."""
+
+    ids, ids_array = TokenTuple(token_ids), array("q")
+    ids_array.frombytes(memoryview(numbers).cast("B"))
+    ids._array = ids_array
+    return ids
+
+
 def kept_token_array(token_ids: Any) -> array | None:
     """The ``token_array`` of a ``TokenTuple`` that has made it, else None."""
 

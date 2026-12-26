@@ -770,7 +770,7 @@ def test_text_entries_are_keyed_and_restored_exactly_as_before(model, monkeypatc
 
     # The salt lives in the vision key function, which a text request never
     # calls: its key cannot have moved.
-    monkeypatch.setattr(splice_module, "vision_bank_key_ids", never_for_text)
+    monkeypatch.setattr(splice_module, "vision_bank_key_tuple", never_for_text)
     bank = SessionBank()
     text = [token for token in PROMPT if token != PAD]
     assert _bank_turn(model, bank, text, image=False).stats.cached_tokens == 0
