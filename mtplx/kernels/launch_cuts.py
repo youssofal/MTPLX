@@ -113,6 +113,7 @@ DEFAULT_ON = frozenset(
         "one_read_group",
         "one_read_rows",
         "packed_products",
+        "prompt_attention",
         "prompt_rows",
         "recurrent_projections",
         "qsa_block_topk",

@@ -4857,13 +4857,19 @@ def _prefill_dense_float32(q, k, v, *, scale, mask):
 
 
 def _prefill_dense_slice(q, k, v, *, scale, mask):
-    """One slice of a row-sliced dense prefill attention: the call the dense
-    site makes for an unsliced forward, on that slice's rows."""
+    """A dense prefill attention over the rows of one slice, or of the whole
+    forward: MLX's fallback in the cheapest form with its bits."""
 
     if _qsa_dense_band_sdpa_applies(q, k, mask):
         from mtplx.kernels.qsa_dense_band_sdpa import dense_band_sdpa
 
         return dense_band_sdpa(q, k, v, scale=scale, mask=mask)
+    if current_attention_phase() == "prefill" and not in_compiled_step_body():
+        from mtplx.kernels import prompt_attention
+
+        out = prompt_attention.prompt(q, k, v, scale=scale, mask=mask)  # M1 to M4: only the tiles a row sees
+        if out is not None:
+            return out
     return _verify_sdpa(q, k, v, scale=scale, mask=mask)
 
 
@@ -13570,14 +13576,9 @@ class Attention(nn.Module):
                     q, k, v, scale=self.scale, mask=mask, inner=_prefill_dense_slice
                 )
             ]
-        elif _qsa_dense_band_sdpa_applies(q, k, mask):
-            # Wide prefill below the sparse crossover: MLX's own fallback
-            # with the boolean mask applied in the score GEMM instead of a
-            # separate where pass (bit-identical;
-            # mtplx.kernels.qsa_dense_band_sdpa).
-            from mtplx.kernels.qsa_dense_band_sdpa import dense_band_sdpa
-
-            parts = [dense_band_sdpa(q, k, v, scale=self.scale, mask=mask)]
+        elif int(S) >= _QSA_DENSE_BAND_SDPA_MIN_ROWS and current_attention_phase() == "prefill":
+            # Wide prefill below the sparse crossover, as one slice.
+            parts = [_prefill_dense_slice(q, k, v, scale=self.scale, mask=mask)]
         elif _attention_epilogue_takes_parts(gate_heads):
             token = _VERIFY_SDPA_AS_PARTS.set(True)
             try:
