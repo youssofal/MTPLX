@@ -19920,7 +19920,7 @@ def _splice_committed_token_ids(
         return text
 
     # Always the committed stream up to ``c``.
-    out = as_token_list(prompt[:common])
+    out = TokenList(prompt[:common])
     p = common
     c = common
     spans = 0
