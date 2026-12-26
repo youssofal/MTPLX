@@ -765,6 +765,29 @@ def test_unknown_prompt_width_cannot_claim_a_one_row_replay():
     assert steps == [(None, False), (1, True)]
 
 
+def test_a_prompt_step_counts_when_our_kernels_served_it_and_nothing_fell_back():
+    from mtplx.models.inkling.attention import _note_route
+    from mtplx.models.inkling.dflash2.history import measure_prefill
+    from mtplx.models.inkling.fast.prompt_experts import _count
+
+    by_rule = ("prompt_glue.gate.mlx.rows", "prompt_stage.window.stock.short_prompt", "prompt_projection.router.mlx.differs")
+    pieces = {  # what the kernels of one step said, and whether it counts
+        ("prompt_stage.window.selected", *by_rule): True,
+        ("prompt_stage.window.selected", "prompt.stock.threadgroup"): False,
+        ("prompt_stage.full.selected", "prompt_glue.heads.mlx.a_new_reason"): False,
+        by_rule: False,  # nothing of ours
+    }
+    with measure_prefill(None, None) as (progress, steps):
+        for said in pieces:
+            for name in said:
+                _note_route(name)
+            progress({"phase": "chunk", "chunk_size": 512})
+        _note_route(by_rule[1])  # a short prompt: the library's attention, our experts
+        _count("nvfp4.mapped.bfloat16")
+        progress({"phase": "chunk", "chunk_size": 40})
+    assert steps == [*((512, native) for native in pieces.values()), (40, True)]
+
+
 def test_cold_group_advances_between_long_prompt_reads():
     rt, bank = _tiny(), _bank()
     service = batch.InklingMTPBatchService(SimpleNamespace(runtime=rt), batch_wait_s=0, auto_schedule=False)

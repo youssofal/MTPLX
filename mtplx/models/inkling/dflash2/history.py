@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from contextlib import contextmanager
 from pathlib import Path
 import secrets
@@ -14,6 +15,8 @@ import mlx.core as mx
 from mtplx.checkpoint_anchors import record_nbytes
 from mtplx.engine.site import private_copy
 from mtplx.session_bank import SavedDraftRows, SessionBank, token_prefix_hash
+from ..attention import attention_route_counts
+from ..fast import prompt_experts
 from ..fast.routes import capture_counts
 
 
@@ -22,19 +25,49 @@ MIN_DFLASH2_RESTORED_CTX = 64
 _RING_KEY = "block_draft_ring"  # The bank's generation-final ring envelope.
 
 
+#: Why a prompt kernel leaves a piece to the library by its own rule: too few rows for it, a chip or a type it was not
+#: made for, a product whose last bits would differ, a form that is off. Any other reason is a fallback.
+_BY_RULE = frozenset((
+    "rows", "short_prompt", "single_matrix", "single_pass", "no_merge", "keep", "dtype", "stream_dtype",
+    "unavailable", "no_tensor_units", "differs", "disabled", "forced_stock",
+))
+_LEFT = re.compile(r"\.(?:mlx|stock|library)\.(.+)")
+
+
+def _prompt_kernels() -> tuple[int, int]:
+    """In this process so far: pieces of prompt steps our kernels served, and pieces that fell back to the library."""
+    ours = fallbacks = 0
+    for name, n in (*attention_route_counts().items(), *prompt_experts.counts().items()):
+        left = _LEFT.search(name)
+        if left is None:
+            ours += n
+        elif left[1] not in _BY_RULE:
+            fallbacks += n
+    return ours, fallbacks
+
+
 @contextmanager
 def measure_prefill(ctx, callback):
-    """Observe cold span boundaries and actual warm chunk callbacks, including the final row."""
+    """Observe cold span boundaries and actual warm chunk callbacks, including the final row.
+
+    A step counts as native as the other models' do: our kernels served it and no piece fell back. The final row is a
+    recorded program and counts when the engine replayed it."""
     from mtplx.generation import _PREFILL_BOUNDARY_HOOK, prefill_boundary_hook
 
     previous = _PREFILL_BOUNDARY_HOOK.get()
     steps = []
     seen = 0
+    before = _prompt_kernels()
 
     def record(width):
-        # Only FastDecoder.forward_one can currently replay a whole Inkling prompt forward.
+        ours, fallbacks = (now - then for now, then in zip(_prompt_kernels(), before))
         replay = calls.get("engine.native.w1") == calls.get("decode.w1") == 1
-        steps.append((width, replay and width == 1))
+        steps.append((width, (replay and width == 1) or (ours > 0 and not fallbacks)))
+
+    def start():  # Peer work during a yield belongs to the other stream.
+        nonlocal before
+        calls.clear()
+        before = _prompt_kernels()
 
     def cold_boundary():
         nonlocal seen
@@ -43,7 +76,7 @@ def measure_prefill(ctx, callback):
         seen = end
         if previous is not None:
             previous()
-        calls.clear()  # Peer work during a yield belongs to the other stream.
+        start()
 
     def progress(event):
         if event.get("phase") == "chunk" and event.get("chunk_size"):
@@ -54,14 +87,14 @@ def measure_prefill(ctx, callback):
             if callback is not None:
                 callback(event)
         finally:
-            calls.clear()
+            start()
 
     with capture_counts() as calls, prefill_boundary_hook(cold_boundary):
         yield progress, steps
 
 
 def record_prefill(stats, steps):
-    """Report actual prompt replay independently of verified decode and individual Metal operations."""
+    """Report the prompt's steps apart from the rounds that write the answer."""
     from mtplx.generation import _record_process_prefill_steps
 
     if not steps:
@@ -79,7 +112,7 @@ def record_prefill(stats, steps):
         declines = stats.decline_counters
         declines["inkling_prefill_non_native"] = total - hits
         stats.top_decline_reason = max(declines, key=declines.get)
-        _LOG.warning("Inkling prefill replay served %d of %d forwards", hits, total)
+        _LOG.warning("Inkling's prompt kernels served %d of %d steps", hits, total)
     stats.v3_runtime_receipt.update(
         prefill_total_steps=total, prefill_native_steps=hits, prefill_native_pct=stats.prefill_native_pct,
         decline_counters=dict(stats.decline_counters), top_decline_reason=stats.top_decline_reason,
