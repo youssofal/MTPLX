@@ -1327,7 +1327,7 @@ def test_fused_advance_and_draft_parity_greedy_and_sampled(adv_rows, compact_row
     reason="MTPLX native C++ engine module unavailable in this environment",
 )
 @pytest.mark.parametrize("mode", ["greedy", "sampled"])
-def test_fused_advance_and_draft_native_single_cb_sealing(mode):
+def test_fused_advance_and_draft_native_single_cb_sealing(mode, monkeypatch):
     """Simulate a full multi-round speculative decode loop cycling k in {0, 1, 2, 3}.
 
     Verifies that every fused (adv_rows = 0, 1, 2, 3) + (D = 3) program seals
@@ -1337,6 +1337,15 @@ def test_fused_advance_and_draft_native_single_cb_sealing(mode):
     """
 
     from mtplx import qwen4_mtp_advance as q4ma
+    from mtplx.graphbank import dense_attention_class
+
+    # The library adds up one row's attention in blocks, and the key length
+    # says how many. The eager draft hands it the keys there are, the program
+    # its whole bank. A shipped bank has 1,024 rows or more, which is another
+    # class: the same sum in another order, and another last bit as soon as
+    # two visible keys lie 64 apart. A bank of 256 rows is in the class of
+    # the eager draft, so here every bit has to agree.
+    monkeypatch.setenv("MTPLX_QWEN4_DRAFT_PROGRAM_HISTORY_STEP", "256")
 
     q4dp.reset_report()
     q4ma.reset_report()
@@ -1364,11 +1373,13 @@ def test_fused_advance_and_draft_native_single_cb_sealing(mode):
     rng = np.random.default_rng(8800)
     primary_tok = 19
     pending: q4ma.PendingMtpAdvance | None = None
-    # Cycle each k in {0, 1, 2, 3} 7 times = 28 rounds so EVERY adv_rows seals native!
-    k_schedule = [0, 1, 2, 3] * 7
     native_by_adv: dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0}
 
-    for rd, accepted_k in enumerate(k_schedule):
+    # k cycles through 0, 1, 2, 3 for 28 rounds, and on while one adv_rows has not run native.
+    for rd in range(2 * MOST_ROUNDS):
+        if rd >= 28 and min(native_by_adv.values()) >= 1:
+            break
+        accepted_k = rd % 4
         u = rng.uniform(0.05, 0.95, size=3).tolist() if mode == "sampled" else None
         adv_w = 0 if pending is None else pending.rows
         cycle_off_got = caches[0].kv.offset + adv_w
@@ -1440,6 +1451,10 @@ def test_fused_advance_and_draft_native_single_cb_sealing(mode):
         )
         primary_h = verify_hidden[:, eff_k : eff_k + 1, :]
         primary_tok = (rd * 31 + 13) % 500
+
+    # Bank and eager draft stayed in one class, past the 64 keys where two would part.
+    keys, rows = caches[0].kv.offset, int(caches[0].kv.keys.shape[2])
+    assert keys > 64 and dense_attention_class(keys) == dense_attention_class(rows)
 
     # Every adv_rows in {0, 1, 2, 3} sealed and executed natively!
     for w in (0, 1, 2, 3):
