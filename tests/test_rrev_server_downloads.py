@@ -1164,6 +1164,8 @@ def test_f9_request_receipt_reports_executed_drafter_and_decline_reason() -> Non
 def test_f10_atomic_drafter_and_trunk_updates_never_mix_revisions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Updates try a broken download again after 1, 2, 4 ... 30 s: 100 s of waiting, nothing of it looked at here.
+    monkeypatch.setattr(hf_loader, "_compute_retry_delay_s", lambda *_a, **_k: 0.0)
     monkeypatch.setattr(
         hf_loader.shutil, "disk_usage", lambda _r: SimpleNamespace(free=100 * 1024**3)
     )

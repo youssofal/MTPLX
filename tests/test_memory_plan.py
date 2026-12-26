@@ -18,8 +18,11 @@ and a drifted constant should fail loudly, not fuzzily.
 
 from __future__ import annotations
 
+import functools
+
 import pytest
 
+from mtplx import memory_plan
 from mtplx.memory_plan import (
     BANK_CAP_BYTES,
     BANK_FLOOR_BYTES,
@@ -196,8 +199,10 @@ def test_fit_is_monotonic_in_ram(weights: int) -> None:
     [(32_768, 0), (65_536, 0), (20_480, 0), (24_576, 7_872)],
 )
 def test_window_is_monotonic_in_pack_size_and_budget(
-    kv: int, aux: int, quant: str, measured: bool, model_max: int
+    monkeypatch: pytest.MonkeyPatch, kv: int, aux: int, quant: str, measured: bool, model_max: int
 ) -> None:
+    # A plan asks macOS twice how much memory this Mac has, four fifths of its time. Once is enough for a million plans.
+    monkeypatch.setattr(memory_plan, "detect_total_ram_bytes", functools.cache(detect_total_ram_bytes))
     # Under one budget a lighter pack never plans a smaller window than a
     # heavier pack of the same geometry, nor a refusal where the heavier
     # one is admitted; a larger budget never plans less for the same pack.
