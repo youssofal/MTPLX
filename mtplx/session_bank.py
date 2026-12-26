@@ -10503,16 +10503,16 @@ class SessionBank:
 
         wanted = {int(record[0]): at for at, record in enumerate(records) if int(record[0]) < len(tokens)}
         for entry in reversed(list(self._entries.values())):
+            common = None  # asked once a chat: agents of one kind have their points at the same numbers
             for theirs in entry.gdn_boundaries or ():
                 if (at := wanted.get(int(theirs[0]))) is None:
                     continue
                 (place, state, hidden), theirs = records[at], (*theirs, None)[:3]
-                if theirs[1] is not state and (
-                    entry.token_ids[:place] != tokens[:place]
-                    or (hidden is not None and theirs[2] is None)
-                    or not compatible(entry)
-                ):
-                    continue
+                if theirs[1] is not state:
+                    if common is None:
+                        common = shared_prefix_len(tokens, entry.token_ids)
+                    if common < place or (hidden is not None and theirs[2] is None) or not compatible(entry):
+                        continue
                 records[at] = theirs
                 del wanted[place]
             if not wanted:
