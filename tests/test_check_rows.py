@@ -241,6 +241,26 @@ def test_a_size_the_engine_never_takes_is_left_out():
     assert chooser.open == tuple(LARGE) and rows == 8
 
 
+def test_a_size_that_is_left_out_takes_its_draft_with_it():
+    """Where the engine never takes four rows, a draft of three words could only be checked by two. One drafted word would
+    stand at most, so the rule would believe the text is still hard, and stay with two rows for the rest of the answer."""
+
+    chooser, taken = CheckRows(LARGE, Learned()), []
+    for sure, stands in [(0.75, 2)] * 40 + [(0.35, 1)] * 25 + [(0.98, 7)] * 40:
+        chooser.only((2, 8))
+        words = [sure] * (chooser.draft(99) - 1)
+        taken.append(chooser.choose(words, words, room=99))
+        stood = min(stands, taken[-1] - 1)
+        chooser.observe(taken[-1], stood, words=stood + 1, ms=None if taken[-1] == 4 else 10.0 if taken[-1] == 2 else 16.0)
+    assert chooser.open == (2, 8) and taken[45:65] == [2] * 20 and taken[-20:] == [8] * 20, taken
+    # With all sizes there, hard text gets short drafts as before.
+    chooser = CheckRows(LARGE, Learned())
+    for _ in range(6):
+        chooser.only((2, 4, 8))
+        chooser.observe(chooser.choose([0.35] * 7, [0.35] * 7, room=99), 0, words=1, ms=10.0)
+    assert chooser.draft(99) == 4
+
+
 @pytest.mark.parametrize("easy, at_least", [(0.0, 0.97), (0.25, 1.05), (0.5, 1.05), (0.75, 0.98), (1.0, 0.94)])
 def test_two_sizes_pay_for_their_recording_within_an_answer(easy, at_least):
     """An agent's long chat right after a start makes no pause, so its memory keeps for thousands of words what its first

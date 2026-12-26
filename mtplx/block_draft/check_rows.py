@@ -121,10 +121,12 @@ class CheckRows:
         """Rows of the next draft, from the rounds that are over.
 
         Every further word drafted costs a little, and only a check of the largest size brings it back. Where the last
-        rounds kept hardly a word none will follow, so the draft ends where the size below ends.
+        rounds kept hardly a word none will follow, so the draft ends where the size below ends. A size that is left out
+        (``only``) takes its draft with it: checked by two rows, a short draft never shows that more of its words stand, and
+        behind a hard passage no long one would come again.
         """
 
-        drafts = sorted({self.draft_for(n) for n in self.open})
+        drafts = [n for n in self.drafts if n in self.open] or list(self.drafts)
         want = min(room, drafts[-1 if self._kept >= MANY else 0])
         return next((n for n in drafts if n >= want), drafts[-1])
 
