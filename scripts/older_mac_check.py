@@ -5,9 +5,10 @@
 
 It starts your installed ``mtplx`` on a free port with its normal defaults and asks for a short answer, one after 8,000
 tokens of Python code and one after 32,000: with the older-Mac kernels, without them, and with them checking eight
-drafted tokens at a time instead of four, twice each. Then it prints a table. About 20 minutes. Close other heavy apps
-and plug the Mac in. It needs MTPLX 3.2 or newer. On an M1 or M2 Ultra it also tries a kernel that is off there until
-somebody has measured it. It asks the same question four times to see that it answers the same way each time.
+drafted tokens at a time instead of four, twice each. Then it prints how fast each way writes and reads. About 20
+minutes. Close other heavy apps and plug the Mac in. It needs MTPLX 3.2 or newer. On an M1 or M2 Ultra it also tries a
+kernel that is off there until somebody has measured it. It asks the same question four times to see that it answers
+the same way each time.
 
 The result is one JSON file with numbers only: chip, memory, versions, speeds, round times, kernel names. Prompts are
 built from Python's own source files; no prompt, answer, path or user name is written. Nothing is sent anywhere.
@@ -34,13 +35,17 @@ import time
 from pathlib import Path
 
 SWITCH = "MTPLX_OLDER_GPU_KERNELS"
+#: What the arm without the older-Mac kernels turns off beside the switch: how a prompt's attention and experts are read.
+OLD_READING = {"MTPLX_QWEN4_LAUNCH_CUTS": "a,-prompt_attention", "MTPLX_QWEN4_PREFILL_MOE_GATEUP_TILES": "0",
+               "MTPLX_QWEN4_PREFILL_MOE_DOWN_TILES": "0"}
 ARMS = {"new": "as it ships", "old": "without the older-Mac kernels", "wide": "eight rows a check"}
 #: What the server says about its kernels while it loads, with the reason when one is refused.
 KERNEL_LINES = (r"hyper-connection verify read[^\n]{0,160}|expert rows rotated once[^\n]{0,90}|launch cut \w+ (?:on|off[^\n]{0,160})"
-                r"|\[one-read-rows\][^\n]{0,160}|Block drafter loaded|program \w+ live: \d+ launches|moe_grouped_verify[^\n]{0,200}"
+                r"|\[(?:one-read-rows|prompt-rows|prompt-attention|prefill-moe-tiles)\][^\n]{0,160}|Block drafter loaded"
+                r"|program \w+ live: \d+ launches|moe_grouped_verify[^\n]{0,200}"
                 r"|the fast expert step refused[^\n]{0,160}")
 KEEP = {"decline_counters", "round_phases_ms", "native_rounds", "accepted_by_depth", "drafted_by_depth", "executed_speculation_mode",
-        "block_draft_width_counts", "verify_width_counts", "thermal_pressure", "one_read_rows"}
+        "block_draft_width_counts", "verify_width_counts", "thermal_pressure", "one_read_rows", "prompt_rows"}
 
 
 def output(*command: str) -> str:
@@ -139,8 +144,7 @@ def visit(args, arm: str, scratch: Path, save) -> None:
     log, console = scratch / f"{time.time_ns()}.jsonl", scratch / f"{time.time_ns()}.log"
     env = {k: v for k, v in os.environ.items() if not k.startswith("MTPLX_")}
     env.update({"MTPLX_REQUEST_LOG_JSONL": str(log), "PYTHONUNBUFFERED": "1", SWITCH: "0" if arm == "old" else args.switch})
-    if arm == "wide":
-        env["MTPLX_BLOCK_DRAFT_WIDTH"] = "8"
+    env.update({"wide": {"MTPLX_BLOCK_DRAFT_WIDTH": "8"}, "old": OLD_READING}.get(arm, {}))
     command = [args.mtplx, "serve", "--host", "127.0.0.1", "--port", str(port), "--model", args.model, "--yes", "--ssd-session-cache", "off"]
     with console.open("w") as sink:
         server = subprocess.Popen(command, stdout=sink, stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -212,10 +216,11 @@ def main() -> None:
             if arm == "wide" and not any(row.get("executed_speculation_mode") == "block-drafter" for row in result["rows"]):
                 continue  # this model drafts with its own heads, which choose their depth themselves
             visit(args, arm, Path(scratch), save)
-    print("\ntok/s        " + "".join(f"{what:>32}" for what in ARMS.values()))
-    for name in prompts():
-        speeds = {arm: [r["decode_tok_s"] for r in result["rows"] if r["arm"] == arm and r["prompt"] == name and r.get("decode_tok_s")] for arm in ARMS}
-        print(f"{name:13}" + "".join(f"{statistics.fmean(speeds[arm]):32.1f}" if speeds[arm] else f"{'-':>32}" for arm in ARMS))
+    for title, field in (("writing", "decode_tok_s"), ("reading", "prefill_tok_s")):
+        print(f"\n{title + ', tok/s':16}" + "".join(f"{what:>32}" for what in ARMS.values()))
+        for name in prompts():
+            speeds = {arm: [r[field] for r in result["rows"] if r["arm"] == arm and r["prompt"] == name and r.get(field)] for arm in ARMS}
+            print(f"{name:16}" + "".join(f"{statistics.fmean(speeds[arm]):32.1f}" if speeds[arm] else f"{'-':>32}" for arm in ARMS))
     steady = {arm: all(row.get("repeats_agree", True) for row in result["rows"] if row["arm"] == arm) for arm in ("new", "old")}
     if steady["old"] and not steady["new"]:
         print("\nWith the new kernels the same question got different answers at temperature 0. Please say so in the issue.")

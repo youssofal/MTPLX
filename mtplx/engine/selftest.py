@@ -676,7 +676,10 @@ def _prompt(mac: Any) -> Iterator[Case]:
     import mlx.core as mx
     import mlx.nn as nn
     from mtplx import moe_sorted_gather
-    from mtplx.kernels import gdn_gated_norm, gdn_prefill_prework, hc_prefill, prefill_moe_tiles, qwen4_moe_prefill_combine
+    from mtplx.kernels import (
+        gdn_gated_norm, gdn_prefill_prework, hc_prefill, prefill_moe_tiles, prompt_attention, prompt_rows,
+        qwen4_moe_prefill_combine,
+    )  # fmt: skip
     from mtplx.models.prism_hadamard_qwen35 import mlx_chain_rotate
     from mtplx.kernels import hadamard_rotate, ternary_qmv
 
@@ -741,7 +744,7 @@ def _prompt(mac: Any) -> Iterator[Case]:
             lambda *parts: [combine._launch(*parts)], sorted_experts, prompt=True,
         )  # fmt: skip
 
-    if prefill_moe_tiles._path() == "simd":  # M1 to M4: off there until a real one has timed it
+    if not mac.tensor_units:  # M1 to M4
         dtype, experts = mac.dtypes[0], 64
         w, s, b = _packed(3, experts, 1024, 2048, bits=8, group=64, dtype=dtype)
 
@@ -754,10 +757,36 @@ def _prompt(mac: Any) -> Iterator[Case]:
             "prefill_moe_tiles", f"{rows} tokens, 8-bit {_type(dtype)}",
             lambda x, token, chosen: [moe_sorted_gather.swiglu_rows(x, token, w, s, b, chosen, group_size=64, bits=8)],
             lambda x, token, chosen: [prefill_moe_tiles._launch_simd(
-                x, token, w, s, b, chosen, group_size=64, bits=8, rg=prefill_moe_tiles._simd_row_groups(rows * 8, experts), paired=True,
+                x, token, w, s, b, chosen, group_size=64, bits=8, paired=True,
             )],
-            visits, [w, s, b], CLOSE, served=False, prompt=True,
+            visits, [w, s, b], prompt=True,
         )  # fmt: skip
+        keys = 4100
+
+        def choices(seed: int) -> list:
+            """Each 32 rows like the same 4-key blocks, one in eight, and see their own past of 64 tokens."""
+
+            liked = mx.random.uniform(shape=(rows // 32, keys // 4), key=mx.random.key(seed)) < 0.125
+            back = mx.arange(rows)[:, None] + keys - rows - mx.arange(keys)[None]
+            seen = mx.repeat(mx.repeat(liked, 4, axis=1), 32, axis=0) | (back < 64)
+            q, k, v = (_draw(seed + at, 1, heads, count, 256, dtype=dtype) for at, (heads, count) in enumerate([(16, rows), (2, keys), (2, keys)]))
+            return [q, k, v, (seen & (back >= 0))[None, None]]
+
+        yield Case(
+            "prompt_attention", f"{rows} of {keys} tokens, {_type(dtype)}",
+            lambda q, k, v, mask: [mx.fast.scaled_dot_product_attention(q, k, v, scale=1 / 16, mask=mask)],
+            lambda q, k, v, mask: [prompt_attention.attend(q, k, v, scale=1 / 16, mask=mask)],
+            choices, prompt=True,
+        )  # fmt: skip
+    if mac.older:
+        for bits in prompt_rows._BITS:
+            pack = _packed(7 + bits, 2048, 2048, bits=bits, group=64, dtype=mac.dtypes[0])
+            yield Case(
+                "prompt_rows", f"{rows} tokens, {bits}-bit",
+                lambda x, pack=pack, bits=bits: [prompt_rows._LIBRARY(x, *pack, transpose=True, group_size=64, bits=bits)],
+                lambda x, pack=pack, bits=bits: [prompt_rows.product(x, *pack, bits=bits, group=64)],
+                lambda seed: [_draw(seed, rows, 2048, dtype=mac.dtypes[0])], list(pack), served=None, prompt=True,
+            )  # fmt: skip
 
     half, wide = mx.float16, 5120  # Ternary Bonsai is stored in float16 for every Mac
     signs = mx.where(mx.random.uniform(shape=(wide,), key=mx.random.key(1)) < 0.5, -1.0, 1.0).astype(f32)
@@ -1147,6 +1176,7 @@ WORDS = {
     "nemochonk_gdp": "Nano's recurrent layer", "nemochonk_dsa": "Nano's attention", "nemochonk_moe": "Nano's experts",
     "hc_prefill": "a prompt's stream reads", "gdn_gated_norm": "a prompt's gates", "gdn_prefill_prework": "a prompt's convolutions",
     "moe_prefill_combine": "a prompt's expert sums", "prefill_moe_tiles": "a prompt's experts",
+    "prompt_attention": "a prompt's attention", "prompt_rows": "a prompt's products",
     "bonsai_rotation": "Bonsai's rotation", "bonsai_ternary_qmv": "Bonsai's products",
 }  # fmt: skip
 
