@@ -319,6 +319,37 @@ def test_run_startup_warmup_background_mode_returns_without_extended_block(
     json.dumps(status)
 
 
+def test_a_mac_short_of_memory_at_the_start_still_gets_its_idle_plan(monkeypatch):
+    """One 507 in the start's warm-up left the server without a plan for good: every size a
+    chat or a group grew into was then learned inside somebody's answer."""
+
+    scheduler = FakeScheduler()
+    state = make_state(scheduler)
+    monkeypatch.delenv("MTPLX_WARMUP_EXTENDED", raising=False)
+    monkeypatch.delenv("MTPLX_WARMUP_BACKGROUND", raising=False)
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: 2048, (2048,)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+    waits, calls = [], []
+
+    def short_of_memory_twice(_state, prompt_ids, **kwargs):
+        calls.append(server._rehearsal.active())
+        if len(calls) <= 2:
+            raise server.HTTPException(status_code=507, detail="insufficient memory")
+        calls[-1].walk = SimpleNamespace(proved=True)
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", short_of_memory_twice)
+    monkeypatch.setattr(server._BackgroundWarmup, "_defer_step", lambda self, index, wait_s: waits.append((index, wait_s)))
+    status = server._run_startup_warmup(state)
+    assert status["ran"] is False and "507" in status["error"]
+    state.background_warmup._ready_at = 0.0
+    scheduler.drain()  # and the first step of the plan meets the same
+    assert status["background"]["steps"][0]["state"] == "yielded" and len(waits) == 1 and waits[0][1] >= 60
+    state.background_warmup.submit(waits[0][0])
+    scheduler.drain()
+    assert status["background"]["steps"][0]["state"] == "ok" and status["background"]["state"] == "done"
+
+
 def test_run_startup_warmup_legacy_blocking_mode(monkeypatch):
     scheduler = FakeScheduler()
     state = make_state(scheduler)

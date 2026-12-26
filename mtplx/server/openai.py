@@ -60080,6 +60080,13 @@ class _BackgroundWarmup:
             except BaseException as exc:
                 step["state"] = "failed"
                 step["error"] = f"{type(exc).__name__}: {exc}"
+                waits = int(step.get("waits", 0))
+                if getattr(exc, "status_code", None) == 507 and waits < self.MAX_RESUBMITS:
+                    # Other programs hold the memory now. They seldom do for long.
+                    step["state"], step["waits"] = "yielded", waits + 1
+                    self._publish()
+                    self._defer_step(index, self.IDLE_GRACE_S)
+                    return
             step["elapsed_s"] = round(float(step["elapsed_s"]) + time.perf_counter() - started, 3)
             if yielded or (step["kind"] == "lane" and step["state"] == "incomplete" and self._foreground_busy()):
                 # A request came. What was proved stays proved; the rest waits for the next pause.
@@ -60386,6 +60393,21 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 START_REHEARSAL_S = 8.0
 
 
+def _begin_background_warmup(state: ServerState, status: dict[str, Any], prompt_ids: list[int]) -> None:
+    """Hand the extended pass to the idle model lane instead of blocking startup.
+
+    The status key is created here, before the server accepts requests, so /health
+    readers never race a dict insert; steps replace the value atomically as they run."""
+
+    try:
+        warming = state.background_warmup = _BackgroundWarmup(state, status, prompt_ids)
+        status["extended"] = {"mode": "background", "steps_planned": len(warming.steps)}
+        warming.submit(0)
+        _startup_line("[6/6] Extended warmup continues silently in the background")
+    except BaseException as exc:  # pragma: no cover - never blocks startup
+        status["extended"] = {"mode": "background", "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     warmup_tokens = int(getattr(state.args, "warmup_tokens", 0) or 0)
     status: dict[str, Any] = {
@@ -60401,6 +60423,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     started = time.perf_counter()
     _startup_line(f"[6/6] Warming model with {warmup_tokens} tokens")
     warmup_heartbeat = _startup_heartbeat("warmup still running", interval_s=5.0)
+    prompt_ids: list[int] = []
     try:
         prompt_ids = _encode_prompt(state.runtime.tokenizer, "MTPLX warmup.")
         rehearse = _rehearsal_sizes(state) is not None
@@ -60441,6 +60464,10 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         _startup_line(traceback.format_exc())
         if getattr(state.args, "strict_warmup", False):
             raise
+        if _extended_warmup_enabled() and _background_warmup_enabled():
+            # A Mac that is short of memory now has it back in a minute. Without the idle
+            # plan every size a chat grows into would be learned inside its answers.
+            _begin_background_warmup(state, status, prompt_ids)
         return status
     finally:
         warmup_heartbeat.set()
@@ -60478,25 +60505,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
                     receipt["error"] = f"{type(exc).__name__}: {exc}"
                 receipt["elapsed_s"] = round(time.perf_counter() - step_started, 3)
         if _background_warmup_enabled():
-            # Lane E2: run the extended pass on the idle model lane instead
-            # of blocking startup. The status key is created here — before
-            # the server accepts requests — so /health readers never race a
-            # dict insert; steps replace the value atomically as they run.
-            try:
-                warming = state.background_warmup = _BackgroundWarmup(state, status, prompt_ids)
-                status["extended"] = {
-                    "mode": "background",
-                    "steps_planned": len(warming.steps),
-                }
-                warming.submit(0)
-                _startup_line(
-                    "[6/6] Extended warmup continues silently in the background"
-                )
-            except BaseException as exc:  # pragma: no cover - never blocks startup
-                status["extended"] = {
-                    "mode": "background",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
+            _begin_background_warmup(state, status, prompt_ids)
         else:
             extended_started = time.perf_counter()
             extended: dict[str, Any] = {"ran": False}
