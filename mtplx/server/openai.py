@@ -62,7 +62,7 @@ from pathlib import Path
 from queue import Empty
 from threading import Condition, Event, Lock, Thread, Timer
 from types import SimpleNamespace
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Annotated, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -80,7 +80,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr
 
 from mtplx import progress_heartbeat
 from mtplx import rehearsal as _rehearsal
@@ -2543,6 +2543,10 @@ class ChatMessage(BaseModel):
     tool_calls: list[dict[str, Any]] | None = None
 
 
+#: A seed below 0 means any one, as many local clients send it: the request has not chosen one.
+_Seed = Annotated[int | None, AfterValidator(lambda seed: None if seed is not None and seed < 0 else seed)]
+
+
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -2603,7 +2607,7 @@ class ChatCompletionRequest(BaseModel):
     draft_block_size: int | None = None
     gemma_draft_block_size: int | None = None
     generation_mode: str | None = None
-    seed: int | None = None
+    seed: _Seed = None
     enable_thinking: bool | None = None
     reasoning_effort: str | None = None
     # The client's own cap on reasoning tokens, under the names clients send
@@ -2888,7 +2892,7 @@ class CompletionRequest(BaseModel):
     draft_block_size: int | None = None
     gemma_draft_block_size: int | None = None
     generation_mode: str | None = None
-    seed: int | None = None
+    seed: _Seed = None
     stop: Any = None
     stream: bool = False
     # Prompt scoring (echo + logprobs + max_tokens 0): one teacher-forced

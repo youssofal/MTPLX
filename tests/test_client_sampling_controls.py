@@ -114,6 +114,15 @@ def test_every_setting_reaches_the_answer_on_every_route(monkeypatch, path, body
     assert captured["client_controls"] == {"min_p": 0.1, "repetition_penalty": 1.3, "logit_bias": ((5, -7.0),)}
 
 
+@PATHS
+def test_a_seed_below_zero_is_no_chosen_one(monkeypatch, path, body):
+    """An empty or broken answer is asked for again, but never where the client has chosen the seed."""
+    for sent, kept in ((-1, None), (0, 0)):
+        response, captured = _post(monkeypatch, path, {**body, "seed": sent})
+        assert response.status_code == 200, response.text
+        assert captured["sent"]["seed"] == kept
+
+
 def test_a_seed_below_zero_means_any_and_no_seed_is_too_large():
     state = _fake_state()
     seed, chosen = openai._resolve_seed(state, -1)
