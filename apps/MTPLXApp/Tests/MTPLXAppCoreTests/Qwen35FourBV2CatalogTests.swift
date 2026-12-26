@@ -514,7 +514,7 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
         XCTAssertEqual(evaluator.evaluate(model: v2, chipTier: .intel, ramGiB: 64.0, diskFreeGiB: 100), .insufficientMemory(needsGiB: 8.19))
 
         let tightNote = try XCTUnwrap(ModelFeasibility.note(for: .tightFit, model: v2))
-        XCTAssertTrue(tightNote.contains("9 GB or more is comfortable."), tightNote)
+        XCTAssertTrue(tightNote.contains("16 GB or more is comfortable."), tightNote)
 
         let diskNeeded = ModelFeasibility.requiredFreeDiskGiB(sizeBytes: v2.sizeBytes)
         XCTAssertEqual(diskNeeded, Double(4_521_313_534) / 1_073_741_824.0 + 5.0, accuracy: 0.0001)

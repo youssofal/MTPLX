@@ -197,7 +197,7 @@ final class Release2114CatalogTests: XCTestCase {
         XCTAssertEqual(evaluator.evaluate(model: optQuality, chipTier: .modernApple, ramGiB: 96, diskFreeGiB: 1000), .recommended)
         XCTAssertEqual(evaluator.evaluate(model: optQualityFP16, chipTier: .legacyApple, ramGiB: 96, diskFreeGiB: 1000), .recommended)
         let tightNote = try XCTUnwrap(ModelFeasibility.note(for: .tightFit, model: optQuality))
-        XCTAssertTrue(tightNote.contains("65 GB or more is comfortable."), tightNote)
+        XCTAssertTrue(tightNote.contains("96 GB or more is comfortable."), tightNote)
     }
 
     func testBonsaiJoinsAtItsBoundBehindTheTierLead() {

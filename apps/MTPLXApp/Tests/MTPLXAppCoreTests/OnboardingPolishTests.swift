@@ -24,6 +24,21 @@ final class OnboardingPolishTests: XCTestCase {
         XCTAssertLessThan(memory.minimum, memory.comfortable)
     }
 
+    /// No card names a size Macs do not come in: 117 GB stood on
+    /// Flash-Next's card on a 96 GB Mac.
+    func testEveryCardNamesASizeMacsComeIn() throws {
+        let sizes: Set<Int> = [8, 16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512]
+        for model in MTPLXModelOption.officialCatalog {
+            for verdict in [ModelFeasibilityVerdict.tightFit, .insufficientMemory(needsGiB: 0)] {
+                let note = try XCTUnwrap(ModelFeasibility.note(for: verdict, model: model))
+                let size = try XCTUnwrap(note.split(separator: " ").compactMap { Int($0) }.first, note)
+                XCTAssertTrue(sizes.contains(size), "\(model.id): \(note)")
+            }
+        }
+        let flash = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "flash-next-bare-speed" })
+        XCTAssertEqual(ModelFeasibility.note(for: .tightFit, model: flash), "Runs on this Mac with little room for long chats. 128 GB or more is comfortable.")
+    }
+
     func testACardNamesTheSmallestMacThatRunsTheModel() throws {
         // The pack loads at its peak (17 GB here) and is comfortable at 1.5x.
         // The card used to say "Needs at least 26 GB of memory." about a
@@ -35,16 +50,16 @@ final class OnboardingPolishTests: XCTestCase {
             diskFreeGiB: 500
         )
         let note = try XCTUnwrap(ModelFeasibility.note(for: verdict, model: speed))
-        let comfortable = String(format: "%.0f", speed.peakMemoryGiB * 1.5)
 
         XCTAssertEqual(note, "Needs a Mac with 18 GB of memory or more.")
 
-        // The Mac in between gets the same comfortable figure, as headroom.
+        // The Mac in between is told the next size with room for long chats,
+        // one that can be bought: it used to read "26 GB or more".
         let tight = ModelFeasibility().evaluate(model: speed, chipTier: .modernApple, ramGiB: 24, diskFreeGiB: 500)
         XCTAssertEqual(tight, .tightFit)
         XCTAssertEqual(
             ModelFeasibility.note(for: tight, model: speed),
-            "Runs on this Mac with little room for long chats. \(comfortable) GB or more is comfortable."
+            "Runs on this Mac with little room for long chats. 32 GB or more is comfortable."
         )
     }
 

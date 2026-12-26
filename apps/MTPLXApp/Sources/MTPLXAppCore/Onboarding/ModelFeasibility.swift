@@ -128,9 +128,8 @@ public struct ModelFeasibility: Sendable {
         case .recommended:
             return nil
         case .tightFit:
-            // Rounded up, so that a fractional floor (43 * 1.5 = 64.5) never
-            // prints "64 GB or more is comfortable" on a 64 GB Mac.
-            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", ceil(memoryRequirementGiB(for: model).comfortable))
+            // The next Mac that has the room: no Mac comes with 65 or 117 GB.
+            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", Double(macGiB(holding: memoryRequirementGiB(for: model).comfortable)))
         case .streamsFromSSD(let percent):
             return tr("Runs partly from the SSD on this Mac, at about %lld%% of full speed.", percent)
         case .insufficientMemory:
@@ -140,10 +139,14 @@ public struct ModelFeasibility: Sendable {
         }
     }
 
-    /// The smallest Mac that runs the model, in GB: a size Macs come in.
+    /// The smallest Mac that runs the model, in GB.
     static func smallestMacGiB(for model: MTPLXModelOption) -> Int {
-        let least = memoryRequirementGiB(for: model).minimum
-        return [8, 16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512].first { Double($0) >= least } ?? Int(least.rounded(.up))
+        macGiB(holding: memoryRequirementGiB(for: model).minimum)
+    }
+
+    /// The smallest size Macs come in that has at least `gib` of memory.
+    static func macGiB(holding gib: Double) -> Int {
+        [8, 16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512].first { Double($0) >= gib } ?? Int(gib.rounded(.up))
     }
 
     /// What the engine takes of a Mac's memory by itself, in GiB
