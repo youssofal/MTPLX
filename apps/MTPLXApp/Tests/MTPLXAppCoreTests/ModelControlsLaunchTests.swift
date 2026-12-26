@@ -535,8 +535,7 @@ final class ModelControlsLaunchTests: XCTestCase {
             XCTAssertNil(command.environment["MTPLX_CHAT_TEMPLATE_PROFILE"], target.rawValue)
             XCTAssertEqual(value("--scheduler-mode", in: args), target == .other ? "ar_batch" : "serial", target.rawValue)
             XCTAssertEqual(value("--ssd-session-cache", in: args), target == .benchmark ? "off" : "on", target.rawValue)
-            let adaptive = target == .pi || target == .hermes
-            XCTAssertEqual(value("--adaptive-policy", in: args), adaptive ? "expected_value" : nil, target.rawValue)
+            XCTAssertNil(value("--adaptive-policy", in: args), target.rawValue)
         }
 
         config.setModelControlsMode(.advanced)

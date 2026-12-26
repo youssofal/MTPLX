@@ -1214,10 +1214,16 @@ struct ResolvedDaemonArgs {
         // families, so an untouched launch drafts on the native round lane
         // and never on the policy's eager path. Flash-Next measured the
         // policy 7 to 8 percent slower than a fixed depth 3 (2026-09-06,
-        // ABBA pairs at 2k and 19k tokens). The switch under Advanced
-        // Settings still names the policy explicitly.
+        // ABBA pairs at 2k and 19k tokens). Nano drafts, checks and accepts
+        // in one GPU submission, which a policy would have to split, and the
+        // Qwen 3.6 35B-A3B measured fastest at a fixed depth 3 (public.py,
+        // _apply_qwen36_35b_optimized_speed_defaults). The switch under
+        // Advanced Settings still names the policy explicitly.
         let familyKeepsPresetPolicy =
-            !Qwen4Family.isQwen4Generation(modelFamily) && modelFamily != "inkling2"
+            !Qwen4Family.isQwen4Generation(modelFamily)
+            && modelFamily != "inkling2"
+            && modelFamily != "nemochonk"
+            && !ModelLaunchFamily.runsQwen36MoELane(configuration.model)
         let adaptiveDepthSwitch = configuration.effectiveAdaptiveDepth
         adaptiveDepth = adaptiveDepthSwitch
         if isAROnly {
@@ -1618,6 +1624,16 @@ private enum ModelLaunchFamily {
         return .qwenDefault
     }
 
+    /// The Qwen 3.6 35B-A3B packs the engine serves on its MoE lane
+    /// (public.py QWEN36_35B_LANE_MODEL_IDS): Speed, Balance and their FP16
+    /// siblings.
+    static func runsQwen36MoELane(_ model: String) -> Bool {
+        let normalized = model.lowercased().replacingOccurrences(of: "_", with: "-")
+        return detect(model) == .qwen36_35BOptimizedSpeed
+            || normalized.contains("qwen3.6-35b-a3b-mtplx-optimized-balance")
+            || normalized.contains("qwen36-35b-a3b-optimized-balance")
+    }
+
     /// A "-FP16" precision sibling of a base artifact - the variant the
     /// legacy (M1/M2) tier routes to. Same INT4 packs; BF16 floats
     /// downcast to FP16.
@@ -1767,9 +1783,12 @@ private struct TargetPreset {
         case .bonsai:
             // A qwen3_8 family pack: its sampler is the family's 1.0 / 0.95 /
             // 20, resolved by the engine from the pack. The coding targets'
-            // 3.6-era sampler (0.6, and Hermes's top-p 1.0) must not ride
-            // along as explicit flags and replace it.
-            return applyingEngineOwnedSampler()
+            // 3.6-era temperature 0.6 must not ride along as an explicit
+            // flag and replace it. Nor must OpenCode's depth 3: the pack
+            // stamps its own measured depth, 1.
+            var preset = applyingEngineOwnedSampler()
+            preset.depth = nil
+            return preset
         case .flashNext:
             return applyingFlashNextDefaults()
         case .qwen4Released:
