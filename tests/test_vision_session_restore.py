@@ -743,6 +743,37 @@ def test_first_message_with_an_image_restores_nothing(harness):
     assert "committed_reasoning_canonicalization" not in call["observability"]
 
 
+def test_an_image_is_answered_with_drafting_switched_off(harness, monkeypatch):
+    """The app's slider at its left end, or ``--generation-mode ar``. The plain
+    loop reads an image's rows and keeps the positions behind them, but the
+    server refused every request with an image there with an error."""
+
+    harness.state.args.generation_mode = "ar"
+    modes: list[str] = []
+    monkeypatch.setattr(
+        openai,
+        "_run_generation",
+        lambda *args, **kwargs: modes.append(kwargs["generation_mode"]) or harness.engine(*args, **kwargs),
+    )
+    # Without drafts the turn is stored in line, not by the idle job the harness stands in for.
+    monkeypatch.setattr(
+        openai,
+        "_store_retokenized_history_snapshot",
+        lambda *_args, **_kwargs: {"stored": False, "mode": "unsafe", "reason": "test"},
+    )
+    headers = {"x-mtplx-session-id": "image-without-drafts"}
+    first = _image_message("what is this: ", IMAGE_A)
+
+    echoed, call = _chat(harness, [first], SECOND_ANSWER, headers=headers)
+    assert call["prompt_ids"].count(PAD) == call["splice"].pad_counts[0]
+
+    _echoed, call = _chat(
+        harness, [first, echoed, {"role": "user", "content": "and the window."}], SHORT_ANSWER, headers=headers
+    )
+    assert call["cached_tokens"] > _first_pad(call["prompt_ids"])
+    assert modes == ["ar", "ar"]
+
+
 def _record_sweep_order(harness, monkeypatch) -> list[str]:
     """Order of the cross-session postcommit sweep and the pad expansion."""
 

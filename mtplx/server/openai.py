@@ -69731,11 +69731,6 @@ def create_app(state: ServerState) -> FastAPI:
                         "not supported for it"
                     ),
                 )
-            if str(request_generation_mode or "") == "ar" and getattr(state.runtime, "backend_id", None) != "inkling2_loop":
-                raise HTTPException(
-                    status_code=400,
-                    detail="image content requires MTP generation mode",
-                )
         template_observability: dict[str, Any] = {}
         # What this request's images cost, kept apart until the images are
         # settled below: serving a repaired encode replaces
