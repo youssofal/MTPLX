@@ -439,6 +439,33 @@ final class StartupFailureRecoveryAndSSEReconnectTests: XCTestCase {
         )
     }
 
+    /// The engine's last line, the reason it gives up, can come out of the pipe
+    /// after the process is gone. Here a child of the engine writes it 0.4 s later.
+    func testTheReasonOfAFailedStartIsKeptWhenItArrivesAfterTheExit() async throws {
+        let fixture = try makeModelSwitchFixture()
+        let engine = fixture.root.appendingPathComponent("late-words")
+        try """
+        #!/bin/sh
+        sleep 0.3
+        (sleep 0.4; echo "ValueError: the reason comes last" >&2) &
+        exit 1
+        """.write(to: engine, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: engine.path)
+
+        do {
+            _ = try await DaemonSupervisor().start(
+                command: DaemonCommand(executableURL: engine, arguments: ["serve"]),
+                healthBaseURL: URL(string: "http://127.0.0.1:\(fixture.port)")!,
+                probeHealth: true,
+                timeoutSeconds: 5
+            )
+            XCTFail("an engine that exits cannot start")
+        } catch DaemonSupervisorError.launchFailed(let detail) {
+            XCTAssertTrue(detail.contains("the reason comes last"), detail)
+            XCTAssertTrue(detail.hasSuffix("daemon exited with status 1"), detail)
+        }
+    }
+
     @MainActor
     func testIncompatibleModelLoadStaysDegradedAndNextValidModelRecoversWithoutRestart() async throws {
         let fixture = try makeModelSwitchFixture()
