@@ -165,11 +165,12 @@ class Price {
   Timed ordinary_ms_, way_back_;
   double told_ms_ = 0;  // an ordinary round as the caller knows it: only the ratios to it count
   // A busy Mac can make a width look dear, and while it is not taken nothing says otherwise. It is timed again when the
-  // rounds it was passed over in would have gained `doubt_` times as much at its usual cost as one more try can lose.
-  static constexpr double kFirstDoubt = 8;
-  std::map<int, double> missed_;
-  double doubt_ = kFirstDoubt;  // twice that after every try that changed nothing
-  double seemed_ = 0;           // what the width that is timed again seemed to cost
+  // rounds it was passed over in would have gained many times as much at its usual cost as one more try can lose.
+  struct Doubt {
+    double missed = 0, times = 1;  // doubled by every try that changed nothing
+  };
+  std::map<int, Doubt> doubts_;
+  double seemed_ = 0;  // what the width that is timed again seemed to cost
   // The words of ordinary rounds as a line over how many of the passage beside them were expected to stand: the
   // drafter, too, does better where the text repeats.
   double rounds_ = 0, words_ = 0, beside_ = 0, beside_squared_ = 0, beside_words_ = 0;

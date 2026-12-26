@@ -424,6 +424,7 @@ constexpr double kStayBar = 0.95;      // and this much to go on
 constexpr double kWayBack = 0.10;      // what the first ordinary round after a copy costs more, until one was timed
 constexpr double kUsualSlope = 0.40;   // how much of what a passage promises an ordinary round brings as well
 constexpr size_t kOrdinaryWords = 7;   // as many words of the passage are looked at for that
+constexpr double kPatience = 16;       // how many times the loss a dear width must have missed before it is timed again
 
 double Price::Timed::get(double otherwise) const {
   if (!count) return otherwise;
@@ -497,8 +498,9 @@ int Price::choose(std::span<const double> stands, int most_rows) {
   for (const Look& look : looks_) {
     if (steady_ || look.rows == choice || look.hoped <= best || look.rate * 4 <= best) continue;
     const double lost = look.kept / look.rate - look.kept / best;
-    if ((missed_[look.rows] += look.hoped / best - 1) < doubt_ * lost) continue;
-    missed_.clear();
+    Doubt& doubt = doubts_[look.rows];
+    if ((doubt.missed += look.hoped / best - 1) < kPatience * doubt.times * lost) continue;
+    doubt = {0, 2 * doubt.times};
     seemed_ = ratio(look.rows);
     return look.rows;
   }
@@ -514,9 +516,7 @@ void Price::copied(int rows, int kept, std::optional<double> ms) {
     const double cost = *ms / plain;
     if (cost < 0.7 * seemed_) {  // the prices are those of a busy time
       costs_.clear();
-      doubt_ = kFirstDoubt;
-    } else if (seemed_ > 0) {
-      doubt_ *= 2;
+      doubts_.clear();
     }
     costs_[rows].add(cost);
   }

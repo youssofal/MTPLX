@@ -469,7 +469,7 @@ def test_a_width_that_looked_dear_on_a_busy_mac_is_tried_again():
     settle(lane)
     write(lane, chat[:40])
     at, copied = 40, []
-    for _ in range(80):
+    for _ in range(120):
         draft = lane.propose(8)
         step = draft.rows if draft else 3
         copied.append(draft is not None)
@@ -477,7 +477,7 @@ def test_a_width_that_looked_dear_on_a_busy_mac_is_tried_again():
         at += step
         lane.result(8, 7, 50.0 if len(copied) < 20 else 9.0) if draft else lane.ordinary(3, 10.0)
     assert copied[0] and sum(copied[:20]) <= 3  # five times as slow as usual: not worth it
-    assert all(copied[50:])  # looked at again, quick again, and it stays
+    assert all(copied[80:])  # looked at again, quick again, and it stays
 
 
 def test_the_draft_as_the_check_reads_it():
