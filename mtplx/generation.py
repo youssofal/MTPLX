@@ -19238,11 +19238,7 @@ def _maybe_generate_block_draft(
     want_prompt_prefill_hook = bool(
         want_prompt_storage or (has_unrestored_prompt and capture_final_state)
     )
-    _bd_system_end = (
-        _system_prompt_end(rt, bank_key_ids)
-        if want_prompt_prefill_hook and vision_splice is None
-        else None
-    )
+    _bd_system_end = _system_prompt_end(rt, bank_key_ids) if want_prompt_prefill_hook else None
     _bd_boundary_edges: tuple[int, ...] = ()
     _bd_capture = want_prompt_prefill_hook and _gdn_boundary_capture_enabled() and prompt_suffix_tokens > 1
     _bd_image_spans = ()

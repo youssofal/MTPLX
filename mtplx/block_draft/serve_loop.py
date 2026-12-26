@@ -4008,13 +4008,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 ):
                     _gen_mod = None
                     _inforward_hooks = None
-                    first_safe_end = 0
                     if gdn_boundary_sink is not None:
-                        if self.vision_splice is not None:
-                            # Only natural chunk ends after the last complete image.
-                            plan = getattr(gdn_boundary_sink, "plan", None)
-                            image_spans = getattr(plan, "image_spans", ())
-                            first_safe_end = image_spans[-1][1] if image_spans else total
                         try:
                             from .. import generation as _gen_mod
 
@@ -4153,11 +4147,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                     position_base=0,
                                     hidden_chunk=None,
                                 )
-                            if (
-                                not last
-                                and end >= first_safe_end
-                                and int(end) in _boundary_capture_ends
-                            ):
+                            if not last and int(end) in _boundary_capture_ends:
                                 _gen_mod._capture_gdn_boundary(gdn_boundary_sink, end, self.cache)
                         del _captured, _cap_leaves
                         self.prefill_chunks_total += 1
