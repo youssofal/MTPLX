@@ -27,10 +27,11 @@ def _ends_beside(other, tokens):
     return pool.drop_slots([1]), row
 
 
-@pytest.fixture
-def at_rest():
+@pytest.fixture(params=[0, 300], ids=["drafts from the start", "drafts from the middle"])
+def at_rest(monkeypatch, request):
     """A chat after three turns beside another agent: the bank, its states, the pools of trunk and draft head."""
 
+    monkeypatch.setattr(Agents, "drafts_from", request.param)
     agents = Agents()
     return _third_turn(agents, agents.turns(2))
 
@@ -39,7 +40,7 @@ def _third_turn(agents, states):
     states = [*states, states[-1] + [7] * 300]
     agents.put(states[-1], lease=False)
     states.append(states[-1] + [8] * 200)
-    (trunk, row), (head, history) = _ends_beside(OTHER, states[-1]), _ends_beside(OTHER, states[-1][:-1])
+    (trunk, row), (head, history) = _ends_beside(OTHER, states[-1]), _ends_beside(OTHER, states[-1][agents.drafts_from : -1])
     agents.put(states[-1], lease=True, prompt_len=len(states[-2]), rows=(row, history))
     return agents, {len(tokens): tokens for tokens in states}, trunk, head
 
@@ -59,7 +60,8 @@ def _every_state_restores(agents, states):
     for entry in agents.held():
         tokens = states[entry.prefix_len]
         got = agents.restore(tokens + [5, 6])
-        assert got.entry.prefix_len == len(tokens) and _spells(got.cache, got.mtp_history_cache, tokens)
+        assert got.entry.prefix_len == len(tokens)
+        assert _spells(got.cache, got.mtp_history_cache, tokens, agents.drafts_from)
         assert float(got.logits[0, 0]) == float(len(tokens))
 
 
@@ -69,7 +71,7 @@ def test_the_older_states_hold_the_pages_of_the_answer_and_no_rows_of_their_own(
     assert len(held) > 4 and {entry.live_ref_only for entry in held} == {False, True}
     assert all(isinstance(layer, q4.HeldQSACache) for entry in held for layer in _layers(entry))
     longest = max(states)
-    for pool, rows in ((trunk, longest), (head, longest - 1)):
+    for pool, rows in ((trunk, longest), (head, longest - 1 - agents.drafts_from)):
         assert pool.total_live_pages == -(-rows // 256) + -(-len(OTHER) // 256)  # not one page more
     newest = held[-1]
     assert agents.bank.total_nbytes < 1.25 * (newest.rows_nbytes + newest.lease_aux_nbytes)
@@ -93,6 +95,7 @@ def test_a_group_that_needs_the_pages_gets_them_for_one_copy_of_the_chat(at_rest
     needed = trunk.free_pages + 1
     assert trunk.room_price(len(trunk._slot_pages[0]) + needed, ()) == (pages, False)
     for pool in (trunk, head):
+        needed = pool.free_pages + 1
         pool._make_room(needed)
         assert pool.free_pages >= needed and not pool._held
     for at in (0, 1):  # trunk and draft head: every state reads the one copy
@@ -117,12 +120,12 @@ def test_a_lone_next_turn_copies_the_answer_out_and_leaves_the_older_states_alon
     agents, states, trunk, _ = at_rest
     older = agents.held()[:-1]
     got = agents.restore(states[max(states)] + [9], mode="reference")
-    assert got.restore_mode == "reference_lease" and _spells(got.cache, got.mtp_history_cache, states[max(states)])
+    assert got.restore_mode == "reference_lease" and _spells(got.cache, got.mtp_history_cache, states[max(states)], agents.drafts_from)
     assert [entry for entry in agents.held() if entry is not got.entry] == older
     for entry in older:
         tokens = states[entry.prefix_len]
         again = agents.restore(tokens + [5, 6])
-        assert again.entry is entry and _spells(again.cache, again.mtp_history_cache, tokens)
+        assert again.entry is entry and _spells(again.cache, again.mtp_history_cache, tokens, agents.drafts_from)
 
 
 def test_the_next_prompt_gives_all_the_pages_back(at_rest):

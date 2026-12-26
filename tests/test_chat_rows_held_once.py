@@ -52,8 +52,8 @@ def _recurrent(tokens) -> ArraysCache:
     return layer
 
 
-def _spells(cache, draft, tokens) -> bool:
-    """Whether a restored state is the state after exactly ``tokens``."""
+def _spells(cache, draft, tokens, drafts_from=0) -> bool:
+    """Whether a restored state is the state after exactly ``tokens``, its draft history from ``drafts_from`` on."""
 
     def first(leaf, axis):
         return np.asarray(mx.moveaxis(leaf, axis, 0).reshape(leaf.shape[axis], -1)[:, 0].astype(mx.float32)).tolist()
@@ -71,12 +71,14 @@ def _spells(cache, draft, tokens) -> bool:
     return (
         layer_spells(cache[0], tokens)
         and float(cache[1][0][0, 0, 0]) == float(sum(tokens) % 1021)
-        and (draft is None or layer_spells(draft[0], tokens[:-1]))
+        and (draft is None or layer_spells(draft[0], tokens[drafts_from:-1]))
     )
 
 
 class Agents:
     """One bank, one chat, the way a group of agents and a lone agent use it."""
+
+    drafts_from = 0  # the draft head's history begins here: later than 0 when a lane without one read what comes before
 
     def __init__(self, **kw):
         self.rt = SimpleNamespace(
@@ -90,7 +92,7 @@ class Agents:
         self.checkpoints: list = []
 
     def put(self, tokens, *, lease: bool, prompt_len=None, session="chat", rows=None, **kw):
-        trunk, history = rows or (_attention(tokens), _attention(tokens[:-1]))
+        trunk, history = rows or (_attention(tokens), _attention(tokens[self.drafts_from : -1]))
         cache, draft = [trunk, _recurrent(tokens)], [history]
         history = {"mtp_history_cache_ref": draft} if lease else {"mtp_history_snapshot": snapshot_cache(draft)}
         if prompt_len is None:
@@ -126,8 +128,11 @@ class Agents:
         )
 
 
-def _address(entry):
-    states = entry.cache_snapshot.states if not entry.live_ref_only else [entry.cache_ref[0].state]
+def _address(entry, *, drafts=False):
+    saved, live = (
+        (entry.mtp_history_snapshot, entry.mtp_history_cache_ref) if drafts else (entry.cache_snapshot, entry.cache_ref)
+    )
+    states = saved.states if not entry.live_ref_only else [live[0].state]
     keys = states[0][0]
     mx.eval(keys)
     return np.array(keys, copy=False).__array_interface__["data"][0]
@@ -141,12 +146,14 @@ def _on_the_processor():
     mx.set_default_device(before)
 
 
-def test_the_turns_that_held_one_chat_six_times_hold_it_once():
+@pytest.mark.parametrize("drafts_from", [0, 300])
+def test_the_turns_that_held_one_chat_six_times_hold_it_once(monkeypatch, drafts_from):
+    monkeypatch.setattr(Agents, "drafts_from", drafts_from)
     agents = Agents()
     states = {len(tokens): tokens for tokens in agents.turns(5)}
     held = agents.held()
     assert sorted(entry.live_ref_only for entry in held) == [False] * 3 + [True] * 3
-    assert len({_address(entry) for entry in held}) == 1
+    assert len({_address(entry) for entry in held}) == len({_address(entry, drafts=True) for entry in held}) == 1
     newest = held[-1]
     alone = newest.rows_nbytes + newest.lease_aux_nbytes
     assert agents.bank.total_nbytes < 1.25 * alone
@@ -156,7 +163,7 @@ def test_the_turns_that_held_one_chat_six_times_hold_it_once():
         tokens = states[entry.prefix_len]
         got = agents.restore(tokens + [5, 6])
         assert got.entry.prefix_len == len(tokens)
-        assert _spells(got.cache, got.mtp_history_cache, tokens)
+        assert _spells(got.cache, got.mtp_history_cache, tokens, drafts_from)
         assert float(got.logits[0, 0]) == float(len(tokens))
 
 

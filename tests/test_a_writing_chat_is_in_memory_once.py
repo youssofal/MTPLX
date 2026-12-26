@@ -27,7 +27,8 @@ PAGE = 256
 class Group:
     """The driver with one agent that writes ``OTHER`` and a chat that joins it after its prompt was saved."""
 
-    def __init__(self, monkeypatch, prompt_tokens=1200, older_turns=2):
+    def __init__(self, monkeypatch, prompt_tokens=1200, older_turns=2, drafts_from=0):
+        monkeypatch.setattr(Agents, "drafts_from", drafts_from)
         self.agents = Agents()
         states = self.agents.turns(older_turns)
         self.prompt = (states[-1] if states else [9]) + [5 + i % 200 for i in range(prompt_tokens - len((states or [[9]])[-1]))]
@@ -40,9 +41,12 @@ class Group:
         monkeypatch.setattr(d, "_pool_pages_ahead", lambda: (ahead, ahead))
         self._arrive(1, OTHER, [_attention(OTHER), _recurrent(OTHER)], [_attention(OTHER[:-1])])
         d._sync_active_cohort((1,))
-        trunk, draft = _attention(self.prompt), _attention(self.prompt[:-1])
+        self.drafted = self.prompt[drafts_from:-1]
+        trunk, draft = _attention(self.prompt), _attention(self.drafted)
         self.entry = self.agents.put(self.prompt, lease=False, rows=(trunk, draft))
         self._arrive(2, self.prompt, [trunk, _recurrent(self.prompt)], [draft])
+        if drafts_from:
+            d._set_slot_mtp_position_base(2, [draft], drafts_from)
         d._saved_prompts[2] = self.agents.bank, weakref.ref(self.entry), False
         d._sync_active_cohort((1, 2))
 
@@ -81,9 +85,9 @@ class Group:
         return self.agents.held()
 
 
-@pytest.fixture
-def group(monkeypatch):
-    return Group(monkeypatch)
+@pytest.fixture(params=[0, 300], ids=["drafts from the start", "drafts from the middle"])
+def group(monkeypatch, request):
+    return Group(monkeypatch, drafts_from=request.param)
 
 
 def _pages(tokens):
@@ -102,9 +106,9 @@ def test_the_saved_prompt_and_its_older_states_read_the_pages_the_answer_is_writ
     assert not any(ref() is not None for ref in buffers), "the buffers the prompt was read into are still there"
     # One page more than the two chats take: the last of the prompt's, which the answer goes on in.
     assert group.pool.total_live_pages == _pages(group.prompt) + _pages(OTHER) + 1
-    assert group.draft_pool.total_live_pages == _pages(group.prompt[:-1]) + _pages(OTHER[:-1]) + 1
+    assert group.draft_pool.total_live_pages == _pages(group.drafted) + _pages(OTHER[:-1]) + 1
     # What the answer has anyway is not the store's to give back.
-    rows = 2 * sum(leaf.nbytes for leaf in _attention(group.prompt).state)
+    rows = sum(leaf.nbytes for tokens in (group.prompt, group.drafted) for leaf in _attention(tokens).state)
     assert before - group.agents.bank.total_nbytes >= 0.95 * rows
 
     _every_state_restores(group.agents, group.states)
@@ -118,7 +122,7 @@ def test_the_store_is_charged_again_when_the_answer_is_stopped(group):
     group.write([700])
     while_writing = group.agents.bank.total_nbytes
     group.driver.release_slot(2)
-    rows = 2 * sum(leaf.nbytes for leaf in _attention(group.prompt).state)
+    rows = sum(leaf.nbytes for tokens in (group.prompt, group.drafted) for leaf in _attention(tokens).state)
     assert group.agents.bank.total_nbytes - while_writing >= 0.95 * rows
     _every_state_restores(group.agents, group.states)
 
@@ -145,9 +149,19 @@ def test_a_long_answer_ends_and_the_chat_is_still_in_memory_once(group):
     row, draft = d._slot_single_caches.pop(2), d._slot_single_mtp_caches.pop(2)
     group.states[len(whole)] = whole
     # The draft head's history is not written here: a fresh one stands in for it.
-    group.agents.put(whole, lease=True, prompt_len=len(group.prompt), rows=(row[0], _attention(whole[:-1])))
+    group.agents.put(whole, lease=True, prompt_len=len(group.prompt), rows=(row[0], _attention(whole[group.agents.drafts_from : -1])))
     del row, draft
     assert group.pool.total_live_pages == _pages(whole) + group.pool.slot_num_pages[0]
+    _every_state_restores(group.agents, group.states)
+
+
+def test_a_draft_history_that_began_again_is_not_taken_for_the_saved_one(group):
+    """The stream stopped drafting for a while. What its history holds now belongs to other words of the chat."""
+
+    group.driver._set_slot_mtp_position_base(2, None, 301)
+    group.driver._keep_prompts_once()
+    trunk, draft = _layers(group.entry)
+    assert isinstance(trunk, q4.HeldQSACache) and not isinstance(draft, q4.HeldQSACache)
     _every_state_restores(group.agents, group.states)
 
 
@@ -231,7 +245,7 @@ def test_a_group_that_stops_drafting_keeps_no_more_of_its_draft_pool_than_is_sav
     group._arrive(3, third, [_attention(third), _recurrent(third)], [_attention(third[:-1])])
     d._sync_active_cohort((1, 2, 3))
     assert d._active_mtp_cache is None and any(ref() is pool() for ref in d._homes)
-    assert pool().total_live_pages == _pages(group.prompt[:-1])
+    assert pool().total_live_pages == _pages(group.drafted)
     _every_state_restores(group.agents, group.states)
     group.agents.bank.clear()
     del group.entry

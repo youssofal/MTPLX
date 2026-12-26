@@ -3158,6 +3158,19 @@ def _first_rows(longer: Any, shorter: Any, long_rows: int, short_rows: int) -> A
     return type(shorter)(views)
 
 
+def _first_draft_rows(longer: Any, shorter: Any, long_tokens: int, short_tokens: int) -> Any | None:
+    """:func:`_first_rows` for the draft histories of two states of a chat, of ``long_tokens`` and ``short_tokens``.
+
+    A history begins in the middle of the chat when its start was read, or its last turns were written, by a lane that
+    keeps none. Both must begin at the same token.
+    """
+
+    rows, fewer = _saved_rows(longer), _saved_rows(shorter)
+    if not rows or not fewer or long_tokens - rows != short_tokens - fewer:
+        return None
+    return _first_rows(longer, shorter, rows, fewer)
+
+
 def _point_layers_at(
     layers: list[Any], indexes: Iterable[int], states: Sequence[Any]
 ) -> None:
@@ -3167,6 +3180,7 @@ def _point_layers_at(
         layer = layers[index]
         positions = getattr(layer, "position_ids", None)
         table_end = getattr(layer, "_vision_table_end", 0)
+        begins = getattr(layer, "_mtplx_mtp_position_base", None)
         if _in_a_groups_pages(state):
             layer = layers[index] = state
         else:
@@ -3179,6 +3193,8 @@ def _point_layers_at(
         if positions is not None:
             # A picture's positions are not part of the state.
             layer.position_ids, layer._vision_table_end = positions, table_end
+        if begins is not None:  # nor is the token a draft history begins after
+            layer._mtplx_mtp_position_base = begins
 
 
 def _empty_cache_snapshot(cache: list[Any] | None) -> CacheSnapshot:
@@ -10543,11 +10559,11 @@ class SessionBank:
             if any(state is None for state in rows):
                 continue
             draft = [
-                _first_rows(longer, shorter, head.prefix_len - 1, size - 1)
+                _first_draft_rows(longer, shorter, head.prefix_len, size)
                 for longer, shorter in zip(head_draft, own_draft)
             ]
             if len(draft) != len(own_draft) or any(state is None for state in draft):
-                draft = []  # a draft history that restarted keeps its own rows
+                draft = []  # a draft history that began again elsewhere keeps its own rows
             self._read_rows_from(entry, head.rows, rows, draft)
 
     def rows_are_in_pages(
@@ -10576,14 +10592,14 @@ class SessionBank:
 
         def hold(layer: int, state: Any, rows: int) -> Any | None:
             plain = isinstance(state, (tuple, list)) and len(state) == 4 and state[2] is not None
-            return keep(layer, state, rows) if plain and _saved_rows(state) == rows else None
+            return keep(layer, state, rows) if plain and rows and _saved_rows(state) == rows else None
 
         trunk, draft = _attention_states(entry)
         holds = [hold(index, state, entry.prefix_len) for index, state in zip(entry.attention_layers, trunk)]
         if any(kept is None for kept in holds):
             return False
         return self._read_the_running_chat(
-            entry, holds, [hold(~index, state, entry.prefix_len - 1) for index, state in enumerate(draft)]
+            entry, holds, [hold(~index, state, _saved_rows(state)) for index, state in enumerate(draft)]
         )
 
     def rows_wait_with_their_chat(
@@ -10607,7 +10623,10 @@ class SessionBank:
         self._read_the_running_chat(
             entry,
             [_first_rows(own, state, int(own.offset), entry.prefix_len) for own, state in zip(layers, saved)],
-            [_first_rows(own, state, int(own.offset), entry.prefix_len - 1) for own, state in zip(drafts, history)],
+            [
+                _first_draft_rows(own, state, int(own.offset) + 1 + getattr(drafts[0], "_mtplx_mtp_position_base", 0), entry.prefix_len)
+                for own, state in zip(drafts, history)
+            ],
         )
 
     def _read_the_running_chat(
@@ -10623,8 +10642,8 @@ class SessionBank:
         old, pages = entry.rows, _tree_nbytes(holds) + _tree_nbytes(history)
         rows = HistoryRows(pages, payer=id(entry), in_pages=pages)
 
-        def first_of(kept: list[Any], own: list[Any], whole: int, part: int) -> list[Any]:
-            views = [_first_rows(hold, state, whole, part) for hold, state in zip(kept, own)]
+        def first_of(first: Callable[..., Any | None], kept: list[Any], own: list[Any], tokens: int) -> list[Any]:
+            views = [first(hold, state, entry.prefix_len, tokens) for hold, state in zip(kept, own)]
             return views if len(views) == len(own) and all(view is not None for view in views) else []
 
         for state in [other for other in list(self._entries.values()) if other.rows is old]:
@@ -10632,8 +10651,8 @@ class SessionBank:
             if state is entry:
                 trunk, draft = holds, history
             else:
-                trunk = first_of(holds, own, entry.prefix_len, state.prefix_len)
-                draft = first_of(history, own_history, entry.prefix_len - 1, state.prefix_len - 1)
+                trunk = first_of(_first_rows, holds, own, state.prefix_len)
+                draft = first_of(_first_draft_rows, history, own_history, state.prefix_len)
             if not trunk:
                 continue
             # A draft history that cannot come along stays in the buffer these states share already.

@@ -42084,6 +42084,8 @@ class _Qwen4BatchedExecutionDriver:
 
                 def keep(layer: int, saved: Any, rows: int) -> Any | None:
                     pool = group[layer] if layer >= 0 else drafts[~layer] if drafts else None
+                    if layer < 0 and rows + 1 + self._slot_mtp_position_bases.get(sid, 0) != prompt.prefix_len:
+                        return None  # the stream's draft history has begun again since
                     return pool.keep_prompt(at, saved, rows) if getattr(pool, "is_paged", False) else None
 
                 prompt = entry()
