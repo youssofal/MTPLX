@@ -497,8 +497,9 @@ def test_batch_mtp_step_ar_ssd_fail_closed_guards_and_normalize_refcnt(tmp_path:
         layers = [SimpleNamespace(is_linear=True), SimpleNamespace(is_linear=False)]
         _normalize_target_contiguous(layers, target_cache, is_paged=True)
         # Immediately after _normalize_target_contiguous, refcount on every linear leaf is 1 (2 w/ getrefcount arg)!
-        for i in range(4):
-            assert sys.getrefcount(target_cache[0].cache[i]) == 2
+        # Counted outside the assert: pytest holds what an assert works with, and Python 3.13 counts that as a reference too.
+        held = [sys.getrefcount(target_cache[0].cache[i]) for i in range(4)]
+        assert held == [2] * 4
         # And batch_mtp_copy_step succeeds right after normalization!
         mx.eval(*target_cache[0].cache)
         ok_after_norm = _call(ok_prog)
