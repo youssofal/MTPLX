@@ -1332,10 +1332,9 @@ def _serves(owner, hyper_input, pending) -> bool:
 
 
 def _prefill_forward() -> bool:
-    from mtplx.attention_context import current_attention_phase
-    from mtplx.compile_state import in_compiled_step_body
+    from mtplx.compile_state import reads_like_a_prompt
 
-    return current_attention_phase() == "prefill" and not in_compiled_step_body()
+    return reads_like_a_prompt()
 
 
 def switch_read(owner, hyper_input, pending=None):

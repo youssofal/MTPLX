@@ -1200,7 +1200,14 @@ def _maybe_nax_tile(
     many-row product serves otherwise, except in a greedy check, where every product has one row's bits.
     """
     from mtplx.attention_context import current_attention_phase, row_stable_verify_required
+    from mtplx.compile_state import in_wide_round
 
+    if in_wide_round():
+        from mtplx.kernels import wide_products
+
+        y = wide_products.serve(mx.contiguous(x).reshape(rows, k), weight, scales, biases, bits=bits, group_size=group_size, mode=mode)
+        if y is not None:
+            return y.reshape(*x.shape[:-1], n)
     greedy = row_stable_verify_required() and current_attention_phase() != "prefill"
     exact = exact_product(x, weight, scales, biases, bits=bits, group_size=group_size, mode=mode, one_row=one_row or greedy)
     if exact is not None:

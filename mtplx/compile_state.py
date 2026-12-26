@@ -68,6 +68,35 @@ def compiled_step_body() -> Iterator[None]:
         _IN_COMPILED_STEP_BODY.reset(token)
 
 
+_WIDE_ROUND: ContextVar[bool] = ContextVar("mtplx_wide_round", default=False)
+
+
+@contextlib.contextmanager
+def wide_round_body(compiled: bool = True) -> Iterator[None]:
+    """The body of a round of many copied rows. The prompt's kernels serve it. Compiled it cannot run their
+    first-use checks, so ``serve_loop.prove_wide_kernels`` runs it once as it is."""
+
+    token = _WIDE_ROUND.set(True)
+    try:
+        with compiled_step_body() if compiled else contextlib.nullcontext():
+            yield
+    finally:
+        _WIDE_ROUND.reset(token)
+
+
+def in_wide_round() -> bool:
+    return _WIDE_ROUND.get()
+
+
+def reads_like_a_prompt() -> bool:
+    """A forward the prompt's kernels may serve: a prompt chunk, or a wide copied round. Never the
+    trace of another step, which cannot run their first-use checks."""
+
+    from .attention_context import current_attention_phase
+
+    return current_attention_phase() == "prefill" and (_WIDE_ROUND.get() or not in_compiled_step_body())
+
+
 def compile_step(body: Callable[..., Sequence[mx.array]]) -> Callable[..., Sequence[mx.array]]:
     """``mx.compile`` for a step that comes in many sizes: dropped, it gives its whole graph back.
 

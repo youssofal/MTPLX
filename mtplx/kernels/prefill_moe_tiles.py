@@ -498,8 +498,9 @@ def _verify_wide_lut4_applies(
     if not _verify_wide_direct_ready():
         return False
     from mtplx.attention_context import current_attention_phase
+    from mtplx.compile_state import in_wide_round
 
-    return current_attention_phase() == "decode_verify"
+    return current_attention_phase() == "decode_verify" or in_wide_round()
 
 
 def min_rows(*, mode: str = "affine") -> int:
@@ -2818,10 +2819,9 @@ def _prefill_forward() -> bool:
     """A prefill chunk's eager forward: never a decode or verify round, never
     the body of a compiled step (whose trace cannot run the first-use check)."""
 
-    from mtplx.attention_context import current_attention_phase
-    from mtplx.compile_state import in_compiled_step_body
+    from mtplx.compile_state import reads_like_a_prompt
 
-    return current_attention_phase() == "prefill" and not in_compiled_step_body()
+    return reads_like_a_prompt()
 
 
 def reads_library_experts() -> bool:

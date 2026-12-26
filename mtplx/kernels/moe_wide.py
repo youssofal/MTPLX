@@ -25,6 +25,7 @@ from mtplx import nax_detect
 from mtplx.kernels import launch_cuts
 from mtplx.kernels import moe_grouped_verify as mg
 from mtplx.kernels import moe_staged_nax as staged
+from mtplx.kernels import prefill_moe_tiles as tiles
 from mtplx.kernels import qwen4_qproduct as qproduct
 from mtplx.kernels.first_use import Mismatch
 
@@ -44,10 +45,22 @@ _ROUTE = """
     threadgroup ushort picked[32 * kMwRowWords * TOP_K];
     threadgroup uint2 running[SIMDS];
     threadgroup uint place[EXPERTS];
-    mw_route<EXPERTS, TOP_K, NORMALIZE>(
-        logits, shared_logits, sigmoid, logits_shape[0], rows_of, picked, running, place, thread_position_in_threadgroup.x,
-        simdgroup_index_in_threadgroup, thread_index_in_simdgroup, SIMDS, HIDDEN_TILES, DOWN_TILES,
-        scores, factor, unique_experts, pair_offsets, pair_indices, live_grid);
+    const uint rows = logits_shape[0], tid = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    mw_rank<EXPERTS, TOP_K, NORMALIZE>(logits, shared_logits, sigmoid, rows, rows_of, picked, tid, sg, lane, SIMDS, scores, factor);
+"""
+_GROUPS = _ROUTE + """
+    mw_group<EXPERTS, TOP_K>(rows_of, picked, running, place, rows, tid, sg, lane, SIMDS, HIDDEN_TILES, DOWN_TILES,
+        unique_experts, pair_offsets, pair_indices, live_grid);
+"""
+_TILES = _ROUTE + """
+    mw_tiles<EXPERTS, TOP_K, 32>(rows_of, picked, running, place, rows, tid, sg, lane, SIMDS, HIDDEN_TILES, DOWN_TILES,
+        expert_of, row_of, place_of, reinterpret_cast<device uint4*>(tiles), tile_count, live_grid);
+"""
+
+#: In the order of the experts, four numbers a thread.
+_WEIGH = """
+    const uint pick = thread_position_in_grid.y, at = place_of[pick] * threads_per_grid.x + thread_position_in_grid.x;
+    reinterpret_cast<device vec<T, 4>*>(out)[at] = reinterpret_cast<const device vec<T, 4>*>(h)[at] * scores[pick];
 """
 
 _COMBINE = """
@@ -71,18 +84,40 @@ def _kernel(kind: str, source: str, inputs: tuple, outputs: tuple, defines: tupl
                                 input_names=list(inputs), output_names=list(outputs))
 
 
-def route(logits, shared_logits, sigmoid, *, top_k, normalize, hidden_tiles, down_tiles):
-    """``(scores [M, K], shared factor [M], Groups)`` of M <= 128 rows, in one launch."""
-    (m, experts), dtype = logits.shape, logits.dtype
-    pairs, simds = m * top_k, 32
+def _ranked(kind, source, logits, shared_logits, sigmoid, outputs: dict, *, top_k, normalize, hidden_tiles, down_tiles):
+    """``(scores [M, K], shared factor [M], *outputs)`` of M <= 128 rows, in one launch."""
+    (m, experts), dtype, simds = logits.shape, logits.dtype, 32
     defines = (("EXPERTS", experts), ("TOP_K", top_k), ("NORMALIZE", int(normalize)), ("SIMDS", simds),
                ("HIDDEN_TILES", hidden_tiles), ("DOWN_TILES", down_tiles), ("T", _NAMES[dtype]))
-    outputs = ("scores", "factor", "unique_experts", "pair_offsets", "pair_indices", "live_grid")
-    scores, factor, *groups = _kernel("route", _ROUTE, ("logits", "shared_logits", "sigmoid"), outputs, defines)(
+    return _kernel(kind, source, ("logits", "shared_logits", "sigmoid"), ("scores", "factor", *outputs), defines)(
         inputs=[logits, shared_logits, sigmoid], grid=(32 * simds, 1, 1), threadgroup=(32 * simds, 1, 1),
-        output_shapes=[(m, top_k), (m,), (pairs,), (pairs + 1,), (pairs,), (6,)],
-        output_dtypes=[dtype, dtype] + [mx.uint32] * 4)
+        output_shapes=[(m, top_k), (m,), *outputs.values()], output_dtypes=[dtype, dtype] + [mx.uint32] * len(outputs))
+
+
+def route(logits, shared_logits, sigmoid, *, top_k, **how):
+    """``(scores [M, K], shared factor [M], Groups)`` of M <= 128 rows, in one launch."""
+    pairs = logits.shape[0] * top_k
+    outputs = dict(unique_experts=(pairs,), pair_offsets=(pairs + 1,), pair_indices=(pairs,), live_grid=(6,))
+    scores, factor, *groups = _ranked("route", _GROUPS, logits, shared_logits, sigmoid, outputs, top_k=top_k, **how)
     return scores, factor, Groups(*groups)
+
+
+def route_tiles(logits, shared_logits, sigmoid, *, top_k, **how):
+    """The same with the tiles of ``prefill_moe_tiles``: ``(scores, shared factor, row of every place, place of every pick, tiles)``."""
+    m, experts = logits.shape
+    pairs, most = m * top_k, tiles.direct_max_tiles(m * top_k, experts, 32)
+    outputs = dict(expert_of=(pairs,), row_of=(pairs,), place_of=(pairs,), tiles=(most, 4), tile_count=(1,), live_grid=(6,))
+    scores, factor, expert, row, place, tile, count, grid = _ranked("tiles", _TILES, logits, shared_logits, sigmoid, outputs, top_k=top_k, **how)
+    return scores, factor, row, place, tiles.DirectTileSchedule(
+        tile, count, grid, 32, experts, pairs, most, how["hidden_tiles"], how["down_tiles"], expert)
+
+
+def weigh(h, scores, place_of):
+    """Every pick's row of ``h`` times its score, where ``place_of`` says the row lies."""
+    pairs, inter = scores.size, int(h.shape[-1])
+    return _kernel("weigh", _WEIGH, ("h", "scores", "place_of"), ("out",), (("T", _NAMES[h.dtype]),))(
+        inputs=[h, scores, place_of], grid=(inter // 4, pairs, 1), threadgroup=(min(256, inter // 4), 1, 1),
+        output_shapes=[h.shape], output_dtypes=[h.dtype])[0]
 
 
 def combine(picks, scores, shared, factor, hyper=None, inject=None):

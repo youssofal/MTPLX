@@ -79,12 +79,16 @@ DEFAULT_SET = {
     "qsa_rows_attend",
     "qsa_select_widths",
     "recurrent_projections",
+    "wide_experts",
+    "wide_products",
 }
 
 #: Class A cuts that are built and proven here but have no real-pack row yet: named only.
 NAMED_ONLY = ("topk_select", "qsa_draft_rows")
 
 
+#: The layers of a loaded model supply the proof: at install, or in the idle minutes after the start.
+PROVEN_ON_A_MODEL = {"draft_expert_block", "moe_prefill_combine", "wide_experts", "wide_products"}
 #: Checked when a model loads, in the model's own number type, not on import.
 CHECKED_AT_LOAD = {kernel.CUT: kernel for kernel in (one_read_group, packed_products)}
 
@@ -261,8 +265,8 @@ def test_every_requested_cut_is_proven_on_this_gpu(monkeypatch):
     report = _prove_every_cut()
     for name in _class_a():
         assert report[name]["requested"], name
-        if name in {"draft_expert_block", "moe_prefill_combine"}:
-            assert report[name]["proven"] is None  # the draft layer supplies its operands at install
+        if name in PROVEN_ON_A_MODEL:
+            assert report[name]["proven"] is None
         elif name in CHECKED_AT_LOAD:
             kernel = CHECKED_AT_LOAD[name]
             for dtype in (mx.bfloat16, mx.float16):
@@ -1036,7 +1040,7 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     assert report["one_read_group"]["at_load"] == [[0, None], [0, None]]
     assert report["packed_products"]["at_load"] is None
     for name, entry in report.items():
-        if name in APPROVED_ATTENTION | APPROVED_DRAFT | {"draft_expert_block", "moe_prefill_combine"} | set(CHECKED_AT_LOAD):
+        if name in APPROVED_ATTENTION | APPROVED_DRAFT | PROVEN_ON_A_MODEL | set(CHECKED_AT_LOAD):
             assert entry["proven"] is None  # no model or request in this process
             continue
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":

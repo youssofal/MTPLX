@@ -73,7 +73,7 @@ from mtplx import moe_sorted_gather, nax_detect
 from mtplx.backends import fences as _fences
 from mtplx.attention_context import current_attention_phase
 from mtplx.batching.layer_slices import LayerSlices, current_slices, run_to_end
-from mtplx.compile_state import compiled_step_body, in_compiled_step_body
+from mtplx.compile_state import compiled_step_body, in_compiled_step_body, in_wide_round, reads_like_a_prompt
 from mtplx.kernels import hc_verify_read
 from mtplx.kernels.launch_cuts import traced_body as _launch_cuts_traced_body
 from mtplx.attention_math import attention_gate
@@ -2561,13 +2561,12 @@ class GatedResidual(nn.Module):
             mixed = hc_verify_read.mixer_row(self, hyper_input)
             if mixed is not None:
                 return mixed
-        if hyper_input.ndim == 3 and hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS:
+        if hyper_input.ndim == 3 and (hyper_input.shape[-2] >= _HC_COMPILE_MIN_ROWS or in_wide_round()):
             # 3-launch M5 NAX HC prefill when explicitly armed (stamped ON by
             # fast_lane_env_stamp for Qwen4 serving; unset keeps bare unit tests
             # on the Class-A shipped/prefill_hc_read path).
             if (
-                current_attention_phase() == "prefill"
-                and not in_compiled_step_body()
+                reads_like_a_prompt()
                 and os.environ.get("MTPLX_HC_PREFILL_NAX", "").strip().lower()
                 in {"1", "on", "true", "yes"}
             ):
@@ -16757,6 +16756,13 @@ class DecoderLayer(nn.Module):
         from mtplx.kernels import moe_grouped_verify, moe_wide
 
         rows = int(mixed.size // mixed.shape[-1])
+        if in_wide_round():
+            from mtplx.kernels import wide_experts
+
+            if not wide_experts.serves(self.mlp, rows):
+                return None
+            block_out = wide_experts.forward(self.mlp, mixed)
+            return (hyper, (block_out, inject)) if defer_combine else _hyper_residual_write(hyper, block_out, inject)
         how = {}
         if streams > 1 and moe_wide.serves(self.mlp, rows, mixed.dtype):
             step = moe_wide.forward

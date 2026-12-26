@@ -104,6 +104,8 @@ CUT = "qsa_rows_attend"
 RATIO = 4  # tokens per block; equal to the library kernel's rows per thread
 MIN_ROWS = 2
 MAX_ROWS = 32  # the widest rows-gather window the server stamps (copy windows)
+#: One chat's round of copied words. Every row runs the arithmetic of a narrow round, so its bits are the same.
+MAX_COPIED_ROWS = 128
 MAX_BATCH = 64
 DEFAULT_PAGE_SIZE = 256
 MAX_METAL_GRID_TGS = 65535
@@ -1091,7 +1093,7 @@ def geometry_served(q: mx.array, keys: mx.array, token_idx: mx.array, ratio: int
         q.dtype in _SUPPORTED
         and keys.dtype == q.dtype
         and int(ratio) == RATIO
-        and MIN_ROWS <= rows <= MAX_ROWS
+        and MIN_ROWS <= rows <= MAX_COPIED_ROWS
         and int(token_idx.shape[0]) == rows
         and rep % hpt == 0
         and selected % RATIO == 0  # whole blocks, then one tail of four tokens

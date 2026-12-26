@@ -124,6 +124,8 @@ DEFAULT_ON = frozenset(
         "qsa_q_heads",
         "qsa_rows_attend",
         "qsa_select_widths",
+        "wide_experts",
+        "wide_products",
     }
 )
 
@@ -502,6 +504,8 @@ HOMES = (
     "mtplx.kernels.gdn_deferred_verify",
     "mtplx.kernels.moe_grouped_verify",
     "mtplx.kernels.moe_wide",
+    "mtplx.kernels.wide_experts",
+    "mtplx.kernels.wide_products",
     "mtplx.kernels.nemochonk_trunk",
     "mtplx.kernels.one_read_group",
     "mtplx.kernels.packed_products",
