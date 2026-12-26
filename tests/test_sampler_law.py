@@ -221,6 +221,20 @@ def test_temperature_0_is_the_first_of_the_best_words():
 
 
 @gpu
+def test_a_row_of_one_score_over_the_largest_vocabulary():
+    """262,144 words in one bin: their parts still fit the counters."""
+    vocab = 262_144
+    for sampler, kept in ((SamplerConfig(temperature=1.0, top_p=0.5, top_k=0), vocab // 2),
+                          (SamplerConfig(temperature=1.0, top_p=1.0, top_k=7), 7)):
+        law = mx.repeat(sampler_law.laws([sampler]), 8, axis=0)
+        coins = (np.arange(8) + 0.5) / 8
+        decision, sound = sampler_law.accept(mx.full((8, vocab), 1.5, mx.bfloat16), mx.zeros((8, 1), mx.int32), None, None,
+                                             law, None, None, mx.array(coins[:, None].astype(np.float32)))
+        words = np.asarray(decision)[1]
+        assert np.asarray(sound).all() and (words < kept).all() and len(set(words.tolist())) >= 7
+
+
+@gpu
 def test_a_row_that_holds_no_number_says_so():
     good = np.zeros((1, 300), np.float32)
     for broken in (np.full((1, 300), -np.inf, np.float32), np.where(np.arange(300) == 9, np.nan, 0.0)[None],

@@ -177,7 +177,7 @@ _LAW = """
                         const uint code = law_code(nats);
                         if (code < begin || code >= end || nats > floor_nats) continue;
                         const uint b = (code - begin) >> shift;
-                        const uint w = uint(metal::precise::exp(from - nats) * 0x1p28f + 0.5f);
+                        const uint w = uint(metal::precise::exp(from - nats) * 0x1p27f + 0.5f);
                         atomic_fetch_add_explicit(&count[b], 1u, memory_order_relaxed);
                         atomic_fetch_add_explicit(&low[b], w & 0x3FFFu, memory_order_relaxed);
                         atomic_fetch_add_explicit(&high[b], w >> 14, memory_order_relaxed);
@@ -186,7 +186,7 @@ _LAW = """
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
-                const float unit = metal::precise::exp(-from) * 0x1p-28f;
+                const float unit = metal::precise::exp(-from) * 0x1p-27f;
                 uint b = 0u, c = 0u;
                 float w = 0.0f;
                 for (; b < BINS; ++b) {
