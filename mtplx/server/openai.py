@@ -140,6 +140,7 @@ from mtplx.chat_encoding import (
     tekken_v15_tokenizer,
 )
 from mtplx.token_prefix import common_prefix_len
+from mtplx.server.call_ids import arguments_as_written, id_with_argument_order
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
     _append_metrics_row,
@@ -10344,18 +10345,21 @@ def _anthropic_system_to_text(system: Any) -> str:
     return _anthropic_filter_system_text(_anthropic_content_to_text(system))
 
 
-def _anthropic_tool_use_to_openai(block: dict[str, Any]) -> dict[str, Any]:
+def _anthropic_tool_use_to_openai(
+    block: dict[str, Any], schemas: Mapping[str, Any]
+) -> dict[str, Any]:
     name = str(block.get("name") or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="tool_use block is missing a name")
     call_id = str(block.get("id") or f"call_{uuid.uuid4().hex[:24]}")
+    arguments = _json_object_value(block.get("input", {}), context=f"tool_use '{name}'")
     return {
         "id": call_id,
         "type": "function",
         "function": {
             "name": name,
             "arguments": _json_object_string(
-                block.get("input", {}),
+                arguments_as_written(call_id, arguments, schemas.get(name)),
                 context=f"tool_use '{name}'",
             ),
         },
@@ -10438,6 +10442,7 @@ def _anthropic_message_to_chat_messages(
     message: AnthropicMessage,
     *,
     fold_client_metadata: bool = False,
+    schemas: Mapping[str, Any] | None = None,
 ) -> list[ChatMessage]:
     """``fold_client_metadata``: fold a client's one-tag bookkeeping blocks
     after tool results into the tool response. The server sets it only when
@@ -10453,7 +10458,7 @@ def _anthropic_message_to_chat_messages(
             if isinstance(block, dict):
                 block_type = str(block.get("type") or "")
                 if block_type == "tool_use":
-                    tool_calls.append(_anthropic_tool_use_to_openai(block))
+                    tool_calls.append(_anthropic_tool_use_to_openai(block, schemas or {}))
                 elif block_type == "thinking":
                     thinking_parts.append(str(block.get("thinking") or ""))
                 else:
@@ -10834,6 +10839,7 @@ def _anthropic_to_chat_request(
     if system_text:
         messages.append(ChatMessage(role="system", content=system_text))
     tools = _anthropic_tools(request.tools, defer=defer_tools)
+    schemas = {str(tool.get("name") or "").strip(): tool.get("input_schema") for tool in request.tools or ()}
     loaded: list[str] = []
     for message in request.messages:
         content = _anthropic_expand_tool_references(
@@ -10843,7 +10849,7 @@ def _anthropic_to_chat_request(
             message = message.model_copy(update={"content": content})
         messages.extend(
             _anthropic_message_to_chat_messages(
-                message, fold_client_metadata=fold_client_metadata
+                message, fold_client_metadata=fold_client_metadata, schemas=schemas
             )
         )
     enable_thinking = _anthropic_thinking_to_enable_thinking(request.thinking)
@@ -15192,7 +15198,7 @@ def _normalize_mistral_parsed_tool_calls(
         call_id = str(raw_call.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:24]}"
         calls.append(
             {
-                "id": call_id,
+                "id": id_with_argument_order(call_id, arguments_value),
                 "type": "function",
                 "function": {
                     "name": canonical_name,
@@ -15394,7 +15400,7 @@ def _parse_generated_tool_calls(
             )
         calls.append(
             {
-                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "id": id_with_argument_order(f"call_{uuid.uuid4().hex[:24]}", arguments_value),
                 "type": "function",
                 "function": {
                     "name": canonical_name,
@@ -16072,6 +16078,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
             self._fallback_reason = _tool_protocol_reason(exc)
             return []
         if not self._name_delta_emitted:
+            self._call_id = id_with_argument_order(self._call_id, self._params)
             deltas.append(
                 _tool_delta(
                     self._call_index,

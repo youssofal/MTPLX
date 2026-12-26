@@ -31,7 +31,12 @@ from fastapi.testclient import TestClient
 from mtplx.server import openai as oa
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_w3a_server_e2e import _build_synthetic_state, _make_stub_generation  # noqa: E402
+from test_w3a_server_e2e import (  # noqa: E402
+    SyntheticQwen4Tokenizer,
+    _build_synthetic_state,
+    _encode_with_think_tags,
+    _make_stub_generation,
+)
 
 SESSION = "3f0c1c52-6f0e-4b7e-9f43-0c6f5a2f7d11"
 HELPER = "a7d930a8afd680d80"
@@ -55,7 +60,20 @@ TOOLS = [
     _tool("Bash", "command", "description"),
     _tool("Edit", "file_path", "old_string", "new_string"),
     _tool("Read", "file_path"),
+    _tool("Write", "file_path", "content"),
 ]
+TOOLS[2]["input_schema"]["properties"]["replace_all"] = {"type": "boolean", "default": False}
+
+
+def _sent_back(block: dict) -> dict:
+    """A call as Claude Code 2.1.358 keeps it: Bash, Write and Edit in an order of its own, and every Edit with
+    ``replace_all``. Read off the program itself with a stand-in server."""
+    own = {"Bash": ("command", "description"), "Write": ("file_path", "content"), "Edit": ("replace_all", "file_path", "old_string", "new_string")}
+    if block["type"] != "tool_use" or block["name"] not in own:
+        return block
+    given = ({"replace_all": False} if block["name"] == "Edit" else {}) | block["input"]
+    order = [name for name in own[block["name"]] if name in given]
+    return block | {"input": {name: given[name] for name in dict.fromkeys([*order, *given])}}
 
 
 class ClaudeCode:
@@ -161,7 +179,7 @@ class ClaudeCode:
                 assert event["usage"]["output_tokens"] > 0
         assert stop == ("tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn")
         if messages is None:
-            self.messages.append({"role": "assistant", "content": blocks})
+            self.messages.append({"role": "assistant", "content": [_sent_back(block) for block in blocks]})
         return blocks
 
     def result(self, text: str, **extra) -> None:
@@ -178,7 +196,8 @@ def _call(name: str, **arguments: str) -> str:
 
 READ = "Look first.</think>I will read it." + _call("Read", file_path="/p/ledger.py")
 EDIT = "One sign is wrong.</think>" + _call("Edit", file_path="/p/ledger.py", old_string="a + b", new_string="a - b")
-TEST = "Check it.</think>" + _call("Bash", command="python3 -m unittest -q", description="Run the tests")
+TEST = "Check it.</think>" + _call("Bash", description="Run the tests", command="python3 -m unittest -q")
+NOTE = "Keep a note.</think>" + _call("Write", content="One sign was wrong.\n", file_path="/p/notes.md")
 DONE = "All green.</think>The tests pass."
 
 
@@ -198,6 +217,10 @@ def served(monkeypatch):
     return TestClient(oa.create_app(state)), prompts, sessions, replies
 
 
+def _wrote(reply: str) -> list[int]:
+    return _encode_with_think_tags(SyntheticQwen4Tokenizer(), reply)
+
+
 def _new_tokens(before: list[int], after: list[int]) -> int:
     """Tokens of ``after`` past ``before``, which it must start with."""
     assert after[: len(before)] == before, "the turn would read its history again"
@@ -208,7 +231,8 @@ def _new_tokens(before: list[int], after: list[int]) -> int:
 def test_every_turn_only_adds_to_the_prompt_before_it(served, labels):
     client, prompts, sessions, replies = served
     window = ClaudeCode(client, labels=labels)
-    replies += [READ, EDIT, TEST, DONE, DONE, DONE]
+    said = [READ, EDIT, TEST, NOTE, DONE, DONE, DONE]
+    replies += said
 
     window.say("Fix the failing tests.")
     assert [b["type"] for b in window.turn()] == ["thinking", "text", "tool_use"]
@@ -218,14 +242,17 @@ def test_every_turn_only_adds_to_the_prompt_before_it(served, labels):
     window.turn()
     window.result("Exit code 1\nFAILED (failures=1)", is_error=True)
     window.turn()
+    window.result("File created successfully at: /p/notes.md")
+    window.turn()
     window.say("Thanks. Anything else?")
     window.turn()
     window.messages.append({"role": "system", "content": "# claudeMd\nA note that arrived in the middle."})
     window.say("Go on.")
     window.turn()
 
-    for before, after in zip(prompts, prompts[1:]):
-        assert 0 < _new_tokens(before, after) < 1_500
+    # What the model wrote stands in the next prompt as it wrote it, however the client kept the call.
+    for before, reply, after in zip(prompts, said, prompts[1:]):
+        assert 0 < _new_tokens(before + _wrote(reply), after) < 1_500
     assert set(sessions) == {SESSION}
 
 

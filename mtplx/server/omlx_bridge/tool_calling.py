@@ -17,6 +17,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from mtplx.server.call_ids import id_with_argument_order
+
 
 def tool_arguments_exact() -> bool:
     """Tool-call arguments reach the client as the model wrote them (#691).
@@ -139,7 +141,9 @@ def _tool_call(name: str, arguments: Any) -> dict[str, Any]:
     if isinstance(arguments, dict) and not tool_arguments_exact():
         arguments = order_tool_arguments_for_client_display(str(name), arguments)
     return {
-        "id": f"call_{uuid.uuid4().hex[:8]}",
+        "id": id_with_argument_order(
+            f"call_{uuid.uuid4().hex[:8]}", arguments if isinstance(arguments, dict) else {}
+        ),
         "type": "function",
         "function": {
             "name": str(name),
