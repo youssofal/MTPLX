@@ -184,7 +184,7 @@ final class SettingsCatalogTests: XCTestCase {
         }
         XCTAssertEqual(lastLine(128, nil), "All of this model fits in memory.")
         XCTAssertEqual(lastLine(128, 36), "Runs partly from the SSD on this Mac, at about 65% of full speed.")
-        XCTAssertEqual(lastLine(64, nil), "Runs partly from the SSD on this Mac, at about 80% of full speed.")
+        XCTAssertEqual(lastLine(64, nil), "Runs partly from the SSD on this Mac, at about 75% of full speed.")
         // Any other model keeps the setting's own help.
         let dense = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "optimized-speed" })
         XCTAssertNil(ModelControlWording.memoryLimitCaption(dense, macGiB: 32, limit: nil))

@@ -98,7 +98,7 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
                     .filter { $0.id.hasPrefix("mistral5-nano-") }
             }
             XCTAssertTrue(cards(36).isEmpty, generation)
-            for (gib, percent) in [(Int64(48), 65), (64, 80)] {
+            for (gib, percent) in [(Int64(48), 65), (64, 75)] {
                 XCTAssertEqual(cards(gib).map(\.id), ["mistral5-nano-bare-speed" + suffix], "\(generation) \(gib)")
                 XCTAssertEqual(cards(gib).map(\.verdict), [.streamsFromSSD(speedPercent: percent)], "\(generation) \(gib)")
             }

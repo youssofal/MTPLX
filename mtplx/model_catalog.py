@@ -961,7 +961,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed",
         size_bytes=56_544_465_010,
         peak_memory_gib=56.0,
-        streamed_speed=((36, 45), (48, 65), (64, 80), (96, 100)),
+        streamed_speed=((36, 45), (48, 65), (64, 75), (96, 100)),
         recommended_tiers=frozenset({MODERN_TIER}),
         aliases=(
             "mtplx-mistral5-nano-bare-speed",
@@ -1019,7 +1019,7 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         hf_model_id="Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed-FP16",
         size_bytes=56_544_464_071,
         peak_memory_gib=56.0,
-        streamed_speed=((36, 45), (48, 65), (64, 80), (96, 100)),
+        streamed_speed=((36, 45), (48, 65), (64, 75), (96, 100)),
         recommended_tiers=frozenset({LEGACY_TIER}),
         aliases=(
             "mtplx-mistral5-nano-bare-speed-fp16",
