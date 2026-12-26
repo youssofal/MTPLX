@@ -178,6 +178,88 @@ def test_the_pool_moves_once_for_all_the_agents_that_were_let_in(driver, cost) -
         assert driver._active_cache[0].pool_cap == qwen4_paged_pool_cap(pages)
 
 
+@pytest.fixture
+def writing(driver, monkeypatch):
+    """Two agents write, and every layer of their pool is a part of its own. A round returns the size of each."""
+
+    def pages(slots):
+        return sum(-(-s.reserved_tokens // 256) for s in slots)
+
+    free = SimpleNamespace(pages=None)
+    price = SimpleNamespace(pool_page_bytes=1, pool_pages=lambda slots: (pages(slots), 0, pages(slots)),
+                            pool_needs=lambda slots: (q4._bucket_pool_cap(pages(slots)), 0, q4._bucket_pool_cap(pages(slots))))
+    driver.state = SimpleNamespace(v3_scheduler=SimpleNamespace(scheduler=SimpleNamespace(
+        qwen4_capacity=price, remaining_budget_bytes=lambda: free.pages)))
+    monkeypatch.setattr(q4, "_REGROUP_IN_FLIGHT_BYTES", 1_000)  # a layer between two rounds
+    driver._decode_cohort_locked = lambda states, batch, **_: (
+        driver._sync_active_cohort(tuple(s.slot_id for s in states)), list(states))[-1]
+
+    def a_round(*ids):
+        slots = tuple(driver._live_slots[sid] for sid in ids)
+        driver.batched_decode_fn(slots, SimpleNamespace(slots=slots), ())
+        return [pool.pool_cap for pool in (driver._active_cache[0], driver._active_cache[2], driver._active_mtp_cache[0])]
+
+    for sid in (1, 2):
+        driver.arrive(sid, 7_000)
+    assert a_round(1, 2) == [64] * 3
+    return SimpleNamespace(round=a_round, free=free)
+
+
+def test_an_agent_finds_its_pages_ready_when_its_prompt_is_read(driver, writing, cost) -> None:
+    """Every layer moved at its join, 370 to 730 ms on a 35B, and everybody who wrote waited for all of them."""
+
+    driver.arrive(3, 14_000)  # its prompt is being read
+    cost.waits = 0
+    sizes = [(writing.round(1, 2), cost.waits) for _ in range(5)]
+    assert sizes == [([128, 64, 64], 1), ([128, 128, 64], 2), ([128] * 3, 3), ([128] * 3, 3), ([128] * 3, 3)]
+    driver.ask_pages_back()  # memory is short: what is spare goes, but not what is taken in a moment
+    for _ in range(4):
+        left = writing.round(1, 2)
+    assert left == [56 + 57 + 2 * 2] * 3
+    cost.waits = 0
+    assert writing.round(1, 2, 3) == left and cost.waits == 0
+    for at, (sid, rows) in enumerate(((1, 7_000), (2, 7_000), (3, 14_000))):
+        assert _same(driver._active_cache[0].extract_slot(at), _bank(rows, 10 * sid))
+    driver.release_slot(3)
+    driver.ask_pages_back()
+    for _ in range(4):
+        left = writing.round(1, 2)
+    assert left == [56 + 2 * 2] * 3  # it is gone, and so are its pages
+
+
+def test_pages_are_not_ready_early_where_their_memory_is_not_free_twice(driver, writing) -> None:
+    writing.free.pages = 56  # it needs 57, and has rows of its own until it joins
+    driver.arrive(3, 14_000)
+    assert writing.round(1, 2) == [64] * 3
+    assert writing.round(1, 2, 3) == [128] * 3
+
+
+def test_nobody_who_writes_ends_when_there_is_no_memory_for_pages_early(driver, writing, monkeypatch) -> None:
+    def full(*_a, **_kw):
+        raise RuntimeError("no memory")
+
+    driver.arrive(3, 14_000)
+    with monkeypatch.context() as patch:
+        patch.setattr(q4.PagedBatchedQSACache, "_grow_pool", full)
+        assert writing.round(1, 2) == [64] * 3
+    assert _same(driver._active_cache[0].extract_slot(0), _bank(7_000, 10))
+
+
+def test_a_larger_pool_has_room_for_the_chats_that_left_too(driver, writing) -> None:
+    for sid in (3, 4):
+        driver.arrive(sid, 14_000)
+    writing.round(1, 2, 3)
+    driver._retain_cohort((1, 2), park=True)
+    saved = driver._slot_single_caches.pop(3), driver._slot_single_mtp_caches.pop(3)
+    del driver._live_slots[3]
+    driver.arrive(5, 9_000)
+    for _ in range(4):
+        size = writing.round(1, 2)
+    assert size == [256] * 3  # 56 write, 55 are saved, and 57 and 38 come
+    assert writing.round(1, 2, 4) == writing.round(1, 2, 4, 5) == size
+    assert _same(saved[0][0], _bank(14_000, 30))
+
+
 def test_a_newcomer_takes_the_place_of_a_chat_that_left_instead_of_moving_the_pool(driver, cost) -> None:
     for sid in (1, 2, 3, 4):
         driver.arrive(sid, 4000)

@@ -39341,6 +39341,10 @@ class _Qwen4BatchedExecutionDriver:
             return  # the next round does it
         try:
             asked, writing = self._pages_asked, len(self._active_slot_ids) + len(self._beside[2])
+            for bank, pages in zip((self._active_cache, self._active_mtp_cache), self._awaited_pages()):
+                for pool in bank or ():
+                    if getattr(pool, "is_paged", False):
+                        pool._awaited = pages
             spare = [pool for pool in self._pools() if pool.spare_pages(tight=asked)]
             if not asked:
                 # Somebody whose prompt is not read yet will want pages, and a pool that is half in use is no waste.
@@ -39361,6 +39365,27 @@ class _Qwen4BatchedExecutionDriver:
             self._pages_asked = False
         finally:
             self._lock.release()
+
+    def _widen_pools(self) -> None:
+        """Make room for the prompts that are being read, in parts, between the rounds of those who write. Else every
+        layer moves at the join, and everybody waits until macOS has cleared that much memory."""
+        from mtplx.models.qwen4_exp import _REGROUP_IN_FLIGHT_BYTES
+
+        small = [
+            (at, pool) for at, bank in enumerate((self._active_cache, self._active_mtp_cache)) for pool in bank or ()
+            if getattr(pool, "is_paged", False) and pool.free_pages < pool._awaited
+        ]
+        room, moved = self._pool_pages_ahead() if small else (), 0
+        for at, pool in small:
+            if moved >= _REGROUP_IN_FLIGHT_BYTES:
+                return
+            try:
+                grown = pool.widen(pool._awaited, **room[at])
+            except Exception as exc:
+                # No memory. Nobody who writes ends for that: the join says who goes without.
+                LOGGER.warning("Qwen4 group: no pages ready early for the next agent: %s", exc)
+                return
+            moved += int(pool.nbytes) if grown else 0
 
     def _newcomer_private_prefill_floor_bytes(self, slot: Any) -> int:
         """Private KV/index allocation a newcomer must fund before merging into a paged pool."""
@@ -42111,17 +42136,37 @@ class _Qwen4BatchedExecutionDriver:
         waiting = getattr(self._scheduler_obj(), "let_in", list)()
         return list({id(slot): slot for slot in (*self._live_slots.values(), *waiting)}.values())
 
+    def _pages_early(self) -> int:
+        """How many pages a pool may take before they are needed: only what nobody has set aside for something else."""
+        from mtplx.models.qwen4_exp import _POOL_AHEAD_PAGES
+
+        sched = self._scheduler_obj()
+        free = sched.remaining_budget_bytes()
+        return _POOL_AHEAD_PAGES if free is None else min(_POOL_AHEAD_PAGES, free // sched.qwen4_capacity.pool_page_bytes)
+
+    def _awaited_pages(self) -> tuple[int, int]:
+        """Pages that the prompts being read now take at their join, in the group's pool and in its draft head's. None
+        where memory for them is not free twice: until then they have rows of their own."""
+        here = {*self._active_slot_ids, *self._beside[2]}
+        reading = [
+            slot for sid, slot in list(getattr(self, "_live_slots", {}).items())
+            if sid not in here and int(getattr(slot, "tokens_generated", 0) or 0) < 2
+        ]
+        if not reading:
+            return 0, 0
+        capacity = getattr(self._scheduler_obj(), "qwen4_capacity", None)
+        if not hasattr(capacity, "pool_pages") or self._memory_is_short():
+            return 0, 0
+        group, beside, drafts = capacity.pool_pages(reading)
+        return (group + beside, drafts) if group + beside <= self._pages_early() else (0, 0)
+
     def _pool_pages_ahead(self) -> tuple[dict[str, int], dict[str, int]]:
         """How many pages this group's pool and its draft head's take when they have to grow: what everybody let in
         will need, so that they are moved once and not for each of them, as far as the memory for it is free."""
-        from mtplx.models.qwen4_exp import _POOL_AHEAD_PAGES
-
-        sched, slots = self._scheduler_obj(), self._let_in()
-        capacity = getattr(sched, "qwen4_capacity", None)
+        slots, capacity = self._let_in(), getattr(self._scheduler_obj(), "qwen4_capacity", None)
         if len(slots) < 2 or not hasattr(capacity, "pool_needs"):
             return {}, {}
-        free = sched.remaining_budget_bytes()
-        early = _POOL_AHEAD_PAGES if free is None else min(_POOL_AHEAD_PAGES, free // capacity.pool_page_bytes)
+        early = self._pages_early()
         group, beside, drafts = capacity.pool_needs(slots)
         here, theirs = (beside, 0) if self._on_beside else (group, drafts)
         return {"pages_ahead": here, "pages_early": early}, {"pages_ahead": theirs, "pages_early": early}
@@ -45997,6 +46042,7 @@ class _Qwen4BatchedExecutionDriver:
         with self._lock:
             self._trim_pools()
             self._keep_prompts_once()
+            self._widen_pools()
             # Whoever writes keeps its place in the group and new ones follow, in whatever order
             # the scheduler names them: then a join moves nobody else's rows.
             place = {sid: at for at, sid in enumerate(self._active_slot_ids)}

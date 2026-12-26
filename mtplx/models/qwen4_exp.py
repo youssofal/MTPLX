@@ -8188,6 +8188,7 @@ class PagedBatchedQSACache(BatchedQSACache):
         self._page_table_bucket_cache: dict[tuple[int, int, tuple[int, ...]], mx.array] = {}
         self._scratch_pids: list[int] = []
         self._native_bucketed: bool = False
+        self._awaited: int = 0  # free pages that prompts now being read take when they join
         self._held: weakref.WeakSet[HeldQSACache] = weakref.WeakSet()  # chats that left and still have rows here
         self._given_back: deque[tuple[int, ...]] = deque()  # their pages, once they are done with them
 
@@ -8280,13 +8281,35 @@ class PagedBatchedQSACache(BatchedQSACache):
             bring_chats_home(moving, room=False)
             self._take_back_pages()
 
+    def _saved_pages(self, live: Sequence[Any]) -> int:
+        """Pages that only chats that left still have here. ``live`` are paused streams."""
+
+        refs = Counter(pid for c in list(self._held) if not any(c is s for s in live) for pid in c._pids)
+        return sum(self._page_refcounts[pid] == n for pid, n in refs.items())
+
+    def _larger_cap(self, needed: int, pages_ahead: int, pages_early: int, live: Sequence[Any] = ()) -> int:
+        """Pages of a pool that has to grow to ``needed``: at once what everybody let in will take next to the chats
+        that left, but at most ``pages_early`` more than it needs now."""
+
+        return max(needed, min(int(pages_ahead) + self._saved_pages(live), needed + int(pages_early)))
+
+    def widen(self, pages: int, *, pages_ahead: int = 0, pages_early: int = 0) -> bool:
+        """Grow now if ``pages`` more would not fit. Whether this pool had to."""
+
+        self._take_back_pages()
+        needed = self._pool_used - len(self._free_pages) + pages
+        if needed <= self._pool_cap:
+            return False
+        self._native_bucketed = True
+        self._grow_pool(_bucket_pool_cap(self._larger_cap(needed, pages_ahead, pages_early)), exact=True)
+        return True
+
     def room_price(self, pages: int, live: Sequence[Any]) -> tuple[int, bool]:
         """What it takes for the streams here to have ``pages`` while chats that left live here too: how many pages,
         and whether the pool grows, which has its old ones a second time meanwhile. ``live`` are paused streams."""
 
         self._take_back_pages()
-        refs = Counter(pid for c in list(self._held) if not any(c is s for s in live) for pid in c._pids)
-        saved = sum(self._page_refcounts[pid] == n for pid, n in refs.items())
+        saved = self._saved_pages(live)
         more = pages + saved - (self._pool_used - len(self._free_pages))
         if more <= self.free_pages:
             return 0, False
@@ -8962,8 +8985,9 @@ class PagedBatchedQSACache(BatchedQSACache):
                 out._native_bucketed
                 or (existing is not None and isinstance(existing, PagedBatchedQSACache))
             )
-            ahead = min(int(pages_ahead), needed_pages + int(pages_early))
-            target_cap = _stable_pool_cap(max(needed_pages, ahead), native_bucketed=use_native_bucket)
+            target_cap = _stable_pool_cap(
+                out._larger_cap(needed_pages, pages_ahead, pages_early, caches), native_bucketed=use_native_bucket
+            )
             if target_cap >= 64:
                 out._native_bucketed = True
             out._grow_pool(target_cap, exact=True)
@@ -9108,6 +9132,7 @@ class PagedBatchedQSACache(BatchedQSACache):
             out._pool_cap = target_cap
             out._pool_used = n_kept
             out._native_bucketed = bool(use_bucket)
+            out._awaited = self._awaited
             out._page_refcounts = [0] * n_kept
             out._page_immutable = [False] * n_kept
             for new_pid, old_pid in enumerate(ordered_old):
@@ -9257,11 +9282,13 @@ class PagedBatchedQSACache(BatchedQSACache):
 
     def _cap_for(self, live: int, tight: bool = False) -> int:
         """Pages of a pool with ``live`` in use: the next of the usual sizes. ``tight``, when memory is short,
-        leaves only two for each writer to go on in, so that one chat less is always memory back."""
+        leaves only two for each writer to go on in, so that one chat less is always memory back. Pages that a
+        prompt takes in a few seconds stay as well: taken away now, everybody would wait for them at its join."""
         if live <= 0:
             return 0
         if not (self._native_bucketed and self.batch_size):
             return live
+        live = max(live, min(live + self._awaited, int(self._pool_cap)))
         usual = _bucket_pool_cap(live)
         return min(usual, live + 2 * self.batch_size) if tight else usual
 
