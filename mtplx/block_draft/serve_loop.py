@@ -2699,7 +2699,6 @@ def _make_shadow_cache(cache: list[Any], plan: list[tuple[int, str, int]]) -> li
                 indexer_budget=entry.indexer_budget,
                 kv_i8=twin_kv_i8,
                 kv_dtype=getattr(entry, "_kv_dtype", None),
-                dense_window_widths=getattr(entry, "dense_window_widths", (4,)),
             )
         elif kind == "full_attn":
             twin = TensorOffsetKVCache(
@@ -4392,14 +4391,6 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     runtime=rt,
                 )
                 if qsa_plan is not None:
-                    # MLX small-query attention classes in _dense_lane_rows are
-                    # bit-identical across 1..8 query rows, so block-draft
-                    # verify widths (e.g. 4, 6, 8) share the dense-lane bucket.
-                    if 1 <= block_size <= 8:
-                        widths = {4, block_size}
-                        if block_size >= 6:
-                            widths.add(6)
-                        qsa_plan.dense_window_widths = tuple(sorted(widths))
                     # Above 32K (rows-gather lane), coarsen default 8K buckets to
                     # 16K (matching _next_power_of_two_bucket) so multi-turn 66K+
                     # agent traffic hits half as many bucket geometries.

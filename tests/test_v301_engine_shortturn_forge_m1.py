@@ -59,10 +59,8 @@ def test_qsa_adoptable_capacity_rejects_unbucketed_256_row_buffer() -> None:
     )
 
 
-def test_qsa_dense_window_widths_stabilize_m8_capacity_and_preserve_legacy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Block-draft dense widths (4, 6, 8) share bucketed capacity on <16K prompts."""
+def test_every_check_reads_the_whole_dense_bank(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under the rows-gather context chats of other lengths in a bank of one size share its recordings."""
     import mtplx.models.qwen4_exp as qwen4_exp
 
     monkeypatch.setattr(qwen4_exp, "_qsa_gather_enabled", lambda: True)
@@ -79,42 +77,18 @@ def test_qsa_dense_window_widths_stabilize_m8_capacity_and_preserve_legacy(
         c.pooled_len = offset // 4
         return c
 
-    plan_bd = FixedM4CapacityPlan(
-        reserve_tokens=256,
-        bucket=8192,
-        indexer_budget=2048,
-        dense_bucket=1024,
-        dense_window_widths=(4, 6, 8),
-    )
-    bank_a = TensorOffsetQSACache.from_qsa_cache(_make_qsa(2200), reserve_tokens=256, capacity_plan=plan_bd)
-    bank_b = TensorOffsetQSACache.from_qsa_cache(_make_qsa(2400), reserve_tokens=256, capacity_plan=plan_bd)
+    plan = FixedM4CapacityPlan(reserve_tokens=256, bucket=8192, indexer_budget=2048, dense_bucket=1024)
+    bank_a = TensorOffsetQSACache.from_qsa_cache(_make_qsa(2200), reserve_tokens=256, capacity_plan=plan)
+    bank_b = TensorOffsetQSACache.from_qsa_cache(_make_qsa(2400), reserve_tokens=256, capacity_plan=plan)
+    # The block drafter records its checks on a shadow twin of the bank.
+    (twin,) = serve_loop_mod._make_shadow_cache([bank_a], [(0, "qsa", 5)])
     assert not bank_a.fixed_rows_gather
     assert bank_a.capacity == bank_b.capacity == 3072
-    assert bank_a.attention_capacity(4) == bank_a.capacity
-    assert bank_a.attention_capacity(6) == bank_a.capacity
-    assert bank_a.attention_capacity(8) == bank_a.capacity
-    assert bank_b.attention_capacity(8) == bank_a.attention_capacity(8)
-    # Non-window forwards (S=1 and wide copy blocks) stay on exact dense_capacity.
-    assert bank_a.attention_capacity(1) == bank_a.dense_capacity
-    assert bank_a.attention_capacity(12) == bank_a.dense_capacity
-
-    # Shadow twin preserves dense_window_widths.
-    shadow = serve_loop_mod._make_shadow_cache([bank_a], [(0, "qsa", 5)])
-    assert shadow[0].dense_window_widths == (4, 6, 8)
-    assert shadow[0].attention_capacity(8) == bank_a.capacity
-
-    # Legacy plan defaults to (4,) only so existing fixed-M4 semantics hold.
-    plan_legacy = FixedM4CapacityPlan(
-        reserve_tokens=256,
-        bucket=8192,
-        indexer_budget=2048,
-        dense_bucket=1024,
-    )
-    bank_legacy = TensorOffsetQSACache.from_qsa_cache(
-        _make_qsa(2200), reserve_tokens=256, capacity_plan=plan_legacy
-    )
-    assert bank_legacy.attention_capacity(4) == bank_legacy.capacity
-    assert bank_legacy.attention_capacity(8) == bank_legacy.dense_capacity
+    assert bank_a.dense_capacity < bank_b.dense_capacity < 3072
+    for bank in (bank_a, bank_b, twin):
+        assert {bank.attention_capacity(rows) for rows in (2, 3, 4, 6, 8, 9, 12)} == {3072}
+        # A single row stays on the rows in use.
+        assert bank.attention_capacity(1) == bank.dense_capacity
 
 
 def test_block_draft_qsa_and_dense_bucketing_coarsen_above_32k(
@@ -130,12 +104,10 @@ def test_block_draft_qsa_and_dense_bucketing_coarsen_above_32k(
     _, plan_66k = serve_loop_mod.BlockDraftTargetAdapter._build_qsa_capacity_plan(adapter, 66000, 2048)
     assert plan_66k is not None
     assert plan_66k.bucket == 16384
-    assert plan_66k.dense_window_widths == (4, 6, 8)
 
     _, plan_20k = serve_loop_mod.BlockDraftTargetAdapter._build_qsa_capacity_plan(adapter, 20000, 2048)
     assert plan_20k is not None
     assert plan_20k.bucket == 8192
-    assert plan_20k.dense_window_widths == (4, 6, 8)
 
     # Explicit env override still wins even above 32K.
     monkeypatch.setenv("MTPLX_QWEN4_FIXED_M4_CAPACITY_BUCKET", "4096")

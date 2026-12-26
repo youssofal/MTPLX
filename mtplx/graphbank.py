@@ -1234,7 +1234,6 @@ class TensorOffsetQSACache:
         indexer_budget: int = 0,
         kv_i8: Any = None,
         kv_dtype: Any = None,
-        dense_window_widths: tuple[int, ...] | None = None,
     ) -> None:
         self.kv = kv
         self.kv_i8 = kv_i8
@@ -1261,15 +1260,6 @@ class TensorOffsetQSACache:
             self.capacity if dense_capacity is None else int(dense_capacity)
         )
         self.indexer_budget = int(indexer_budget)
-        # Verify widths that may read the bucketed dense capacity instead of the
-        # unbucketed parent width (all 1..8 query rows share the same small-query
-        # attention reduction classes in _dense_lane_rows).
-        widths = (
-            tuple(sorted({int(w) for w in dense_window_widths if int(w) > 0}))
-            if dense_window_widths is not None
-            else ()
-        )
-        self.dense_window_widths = widths or (_FIXED_M4_WINDOW_ROWS,)
         # "adopted" when from_qsa_cache took the stock buffers as they were,
         # "copied" when it padded or cut them into new arrays; None for a bank
         # built directly (a shadow twin, a test).
@@ -1588,11 +1578,6 @@ class TensorOffsetQSACache:
             indexer_budget=int(indexer_budget or 0),
             kv_i8=kv_i8_bank,
             kv_dtype=kv_dtype,
-            dense_window_widths=(
-                capacity_plan.dense_window_widths
-                if capacity_plan is not None
-                else (_FIXED_M4_WINDOW_ROWS,)
-            ),
         )
         bank.promotion = (
             "adopted_int8"
@@ -1706,26 +1691,20 @@ class TensorOffsetQSACache:
         return int(self.raw_keys.shape[1])
 
     def attention_capacity(self, rows: int) -> int:
-        """Read the parent's width on every dense consumer, including S=1."""
+        """Rows of the bank that a forward of ``rows`` query rows attends over.
+
+        A check of several rows is recorded, and the recording is filed under the bank's rows. So it
+        reads the whole bank: one that ended at the rows in use when it was recorded would replay for
+        a longer chat in a bank of the same size and miss that chat's newest words. The rows past the
+        chat are masked, and the bank's size never leaves the attention class of the rows in use
+        (``_dense_lane_rows``). One row, and a prompt in tiles, run outside a recording and stop at the
+        rows in use, as the parent does.
+        """
 
         from .models.qwen4_exp import _qsa_score_tile_rows
 
-        tile = _qsa_score_tile_rows()
-        if rows == 1 or 0 < tile < rows:
+        if rows == 1 or 0 < _qsa_score_tile_rows() < rows:
             return self.dense_capacity
-        if not self.fixed_rows_gather:
-            # The dense lane. The four-row verify window is served by MLX's
-            # small-query attention, whose arithmetic is the same for every
-            # key length of one class: it reads the whole bank, whose rows
-            # are the parent's rounded up inside the parent's class
-            # (_dense_lane_rows), so the compiled step's shapes recur across
-            # requests. Every other forward on this bank is eager and has no
-            # shape to share, so it reads the parent's own width like the
-            # single row above: a wide one (a context-copy block) goes
-            # through the matrix path, whose rounding follows the key length
-            # row by row, and a narrow one (a block cut short, a last round)
-            # simply keeps the parent's arithmetic.
-            return self.capacity if rows in self.dense_window_widths else self.dense_capacity
         return self.capacity
 
     def selector_pooled(self, pooled: mx.array, rows: int) -> mx.array:
@@ -3095,11 +3074,6 @@ def _fixed_m4_capacity_bucket() -> int:
 #: context) is rounded up to; see _fixed_m4_dense_bucket.
 _FIXED_M4_DENSE_BUCKET = 1024
 
-#: The verify window the fixed-M4 lane compiles: the one forward whose shapes
-#: must recur. MLX 0.32.2 serves a query of at most 8 rows with its
-#: small-query attention; the classes below are that kernel family's.
-_FIXED_M4_WINDOW_ROWS = 4
-
 # Key lengths at which MLX 0.32.2's attention for a query of at most 8 rows
 # changes its arithmetic, over every GPU class it knows: it reduces the keys
 # in parallel blocks (key i in block i modulo their count) and takes its
@@ -3142,12 +3116,13 @@ def _fixed_m4_dense_bucket(args: Any = None) -> int:
     was never adopted, and a program of the native executor
     (mtplx/engine/site.py), which is recorded for one key length, never
     served a second request. Rounded up inside its attention class
-    (``_dense_lane_rows``) the capacity recurs across requests and turns and
-    every output keeps its bits: the four-row verify window reads the whole
-    bank, every other forward keeps reading the exact width
-    (``TensorOffsetQSACache.attention_capacity``), and the exact width still
-    follows the parent's grants (``reserve_fixed_m4_window``), so the bank
-    grows when the parent's would. At most 1,020 rows over the exact width:
+    (``_dense_lane_rows``) the capacity recurs across requests and turns.
+    Every check reads the whole bank, because its recording serves each chat
+    whose bank has these rows (``TensorOffsetQSACache.attention_capacity``):
+    up to eight rows it keeps the bits of the exact width, a longer copied one
+    rounds over the bank's rows. A single row keeps reading the exact width,
+    which still follows the parent's grants (``reserve_fixed_m4_window``), so
+    the bank grows when the parent's would. At most 1,020 rows over it:
     27.6 MiB a conversation at the Flash-Next geometry's 28,416 bytes a row,
     priced by the lane's memory gate through ``FixedM4CapacityPlan.rows``.
 
@@ -3231,8 +3206,6 @@ class FixedM4CapacityPlan:
     # (_fixed_m4_dense_bucket); it goes with ``bucket``: an admission that
     # removes the bucket gets the exact bank on both lanes.
     dense_bucket: int = 0
-    # Verify widths admitted to read the dense-lane bucketed capacity.
-    dense_window_widths: tuple[int, ...] = (_FIXED_M4_WINDOW_ROWS,)
     # Requested coarse bucket saved when short-prompt early-gather sizing
     # (offset < indexer_budget) temporarily suppresses active bucketing.
     _early_gather_bucket: int = field(default=0, init=False, repr=False, compare=False)

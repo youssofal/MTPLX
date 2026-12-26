@@ -22,10 +22,11 @@ This file proves the three things that rests on:
   capacities of one bucket give the same bits, on this Mac's GPU class and
   under the dispatch class of every other chip (``MLX_METAL_GPU_ARCH``), and
   the survey does tell two classes apart;
-- every forward but the four-row verify window (a context-copy block of 9
-  to 25 rows, a block cut short, a single row) keeps reading the parent's
-  exact width, as a slice of the larger bank, with the bits of a bank of
-  exactly that width;
+- every forward of several rows reads the whole bank, for its recording
+  serves every chat in a bank of that size: up to 8 rows it has the bits of
+  a bank of exactly the rows in use, and at any width (a context-copy block
+  has 9 to 25 rows) no bit depends on how many of the rows are in use. A
+  single row keeps reading the parent's exact width, as a slice;
 
 and, on the compiled verifier itself with the tiny pack, that the same
 sampled request at the exact and at the rounded capacity gives the same
@@ -171,7 +172,7 @@ def test_only_a_bank_that_may_be_bucketed_rounds_up():
 # -- the bank ------------------------------------------------------------------
 
 
-def test_a_dense_bank_is_built_on_its_bucket_and_keeps_the_parents_width(cpu_layer, monkeypatch):
+def test_a_dense_bank_is_built_on_its_bucket_and_a_check_reads_all_of_it(cpu_layer, monkeypatch):
     monkeypatch.delenv("MTPLX_QSA_GATHER", raising=False)
     Bank = graphbank.TensorOffsetQSACache
     bank = Bank.from_qsa_cache(
@@ -182,13 +183,13 @@ def test_a_dense_bank_is_built_on_its_bucket_and_keeps_the_parents_width(cpu_lay
     assert bank.dense_capacity == 46  # 13 tokens + 32, on the ratio of 2
     assert bank.capacity == 1022 and int(bank.kv.keys.shape[2]) == 1022
     assert int(bank.raw_keys.shape[1]) == 1022 and int(bank.pooled.shape[1]) == 511
-    # The four-row verify window reads the whole bank; every other forward the parent's width.
-    assert bank.attention_capacity(4) == 1022
-    assert [bank.attention_capacity(rows) for rows in (1, 2, 3, 5, 8, 9, 13, 25)] == [46] * 8
-    keys, values = bank.attention_kv(bank.kv.keys, bank.kv.values, 13)
-    assert int(keys.shape[2]) == int(values.shape[2]) == 46
-    assert int(bank.selector_pooled(bank.pooled, 13).shape[1]) == 23
-    assert int(bank.selector_pooled(bank.pooled, 4).shape[1]) == 511
+    # A forward of several rows reads the whole bank; a single row the parent's width.
+    assert [bank.attention_capacity(rows) for rows in (2, 3, 4, 5, 8, 9, 13, 25)] == [1022] * 8
+    assert bank.attention_capacity(1) == 46
+    for rows, reads in ((1, 46), (3, 1022), (13, 1022)):
+        keys, values = bank.attention_kv(bank.kv.keys, bank.kv.values, rows)
+        assert int(keys.shape[2]) == int(values.shape[2]) == reads
+        assert int(bank.selector_pooled(bank.pooled, rows).shape[1]) == reads // 2
     # The parent's grant grows when the parent's would; the bank only when it must.
     assert bank.ensure_capacity(100) is False
     assert bank.dense_capacity == 100 and bank.capacity == 1022
@@ -279,12 +280,13 @@ def test_verify_widths_keep_their_bits_inside_a_bucket_under_every_gpu_class(arc
 # -- the compiled verifier, whole ---------------------------------------------------
 
 
-def _copy_round_forward(pack, monkeypatch, width: int) -> dict:
+def _copy_round_forward(pack, monkeypatch, width: int, *, full: int | None = None) -> dict:
     """The forward a context-copy round makes, in place of a request's fourth verify round.
 
     The primary and a block of tokens, ``width`` rows, eager, on the request's
     bank, under the scopes ``generate_mtpk`` runs it in. The rounds before it
     are the same in every arm, so what comes back compares this forward alone.
+    ``full``: a bank of so many rows, all of them in use.
     """
 
     import contextlib
@@ -325,6 +327,8 @@ def _copy_round_forward(pack, monkeypatch, width: int) -> dict:
 
     with monkeypatch.context() as patch:
         patch.setattr(graphbank.CompiledVerifyBank, "_forward_installed_fixed_m4", probe)
+        if full is not None:
+            patch.setattr(graphbank.TensorOffsetQSACache, "_bank_capacity", staticmethod(lambda *_, **__: full))
         patch.setenv("MTPLX_COMPILED_VERIFY", "1")
         rt = smoke._tiny_runtime(model)
         install_qwen4_fixed_verify_route(rt)
@@ -346,19 +350,25 @@ def _copy_round_forward(pack, monkeypatch, width: int) -> dict:
 
 
 @pytest.mark.parametrize("width", [2, 5, 8, 9, 13, 25])
-def test_a_copy_rounds_forward_keeps_its_bits_on_a_bucketed_dense_bank(pack, lane, width):
-    """A cut-short block (2 to 8 rows) and a full one (9 to 25), eager, as 2.12.3 runs them."""
+def test_a_copy_rounds_forward_on_a_bucketed_dense_bank(pack, lane, width):
+    """A cut-short block (2 to 8 rows) and a full one (9 to 25), eager.
+
+    At any width no bit tells how many of the bank's rows are in use. Up to 8 rows the bits are
+    2.12.3's, which has a bank of exactly those rows.
+    """
 
     import numpy as np
 
     lane.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "0")
     exact = _copy_round_forward(pack, lane, width)
+    full = _copy_round_forward(pack, lane, width, full=1020)
     lane.setenv("MTPLX_QWEN4_FIXED_M4_DENSE_BUCKET", "1024")
     rounded = _copy_round_forward(pack, lane, width)
     assert exact["capacity"] == exact["parent_rows"] == rounded["parent_rows"]
-    assert rounded["capacity"] == 1020 > exact["capacity"]
-    assert np.array_equal(rounded["logits"], exact["logits"])
-    assert np.array_equal(rounded["hidden"], exact["hidden"])
+    assert rounded["capacity"] == full["capacity"] == full["parent_rows"] == 1020 > exact["capacity"]
+    for same in (full, exact) if width <= 8 else (full,):
+        assert np.array_equal(rounded["logits"], same["logits"])
+        assert np.array_equal(rounded["hidden"], same["hidden"])
 
 
 def test_a_bucketed_dense_bank_changes_no_bit_of_a_request(pack, lane):

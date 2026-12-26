@@ -25,6 +25,7 @@ from mtplx.attention_context import attention_phase
 from mtplx.block_draft import depth as bd_depth
 from mtplx.block_draft import serve_loop as sl
 from mtplx.compile_state import compiled_step_body
+from mtplx.graphbank import TensorOffsetQSACache
 from mtplx.kernels import nax_q8_matmul as nq8
 from mtplx.kernels import qsa_pooled_row as qpr
 from mtplx.kernels.nax_verify_qmm import smode_nax_verify_scope
@@ -754,13 +755,7 @@ def test_cache_capacity_signature_stable_across_warm_turn_dense_steps(monkeypatc
             self.fixed_rows_gather = rows_gather
             self.kv_i8 = object() if i8 else None
 
-        def attention_capacity(self, rows: int) -> int:
-            tile = qwen4_exp._qsa_score_tile_rows()
-            if rows == 1 or 0 < tile < rows:
-                return self.dense_capacity
-            if not self.fixed_rows_gather:
-                return self.capacity if rows == 4 else self.dense_capacity
-            return self.capacity
+        attention_capacity = TensorOffsetQSACache.attention_capacity
 
     adapter = sl.BlockDraftTargetAdapter.__new__(sl.BlockDraftTargetAdapter)
     adapter._state_plan = [(3, "qsa", 6)]
@@ -780,13 +775,11 @@ def test_cache_capacity_signature_stable_across_warm_turn_dense_steps(monkeypatc
     adapter.cache = {3: _FakeQsa(40960, 34816, rows_gather=True)}
     assert adapter._cache_capacity_signature(width=8) not in sigs_w8
 
-    # Dense lane (rows_gather=False): w=8 distinguishes dense_capacity; w=4 stays bucketed.
+    # Dense lane (rows_gather=False): the same for every check, a single row tells dense_capacity.
     adapter.cache = {3: _FakeQsa(2048, 1280, rows_gather=False)}
-    s_d1_w8 = adapter._cache_capacity_signature(width=8)
-    s_d1_w4 = adapter._cache_capacity_signature(width=4)
+    first = {width: adapter._cache_capacity_signature(width=width) for width in (1, 2, 4, 8)}
     adapter.cache = {3: _FakeQsa(2048, 1536, rows_gather=False)}
-    assert adapter._cache_capacity_signature(width=8) != s_d1_w8
-    assert adapter._cache_capacity_signature(width=4) == s_d1_w4
+    assert [w for w in first if adapter._cache_capacity_signature(width=w) != first[w]] == [1]
 
     # Tiled scoring (0 < tile < width) still tracks dense_capacity safely.
     monkeypatch.setenv("MTPLX_QSA_SCORE_TILE_ROWS", "4")
