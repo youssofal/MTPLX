@@ -29193,8 +29193,10 @@ def generate_mtpk(
         elif adaptive_policy is not None:
             _policy_now = time.perf_counter()
             _policy_kwargs: dict[str, float | int] = {}
+            # An answer with a chosen seed can be asked for again: the time a round took decides nothing in it.
             if (
-                getattr(adaptive_policy, "accepts_verify_cost", False)
+                not seed_explicit
+                and getattr(adaptive_policy, "accepts_verify_cost", False)
                 and (
                     compiled_verify_bank is None
                     or compiled_verify_bank.stats["traces"] == _policy_traces_before
@@ -29206,7 +29208,7 @@ def generate_mtpk(
                     verify_time_s=verify_time - _policy_verify_before,
                     draft_time_s=draft_time - _policy_draft_before,
                 )
-            if getattr(adaptive_policy, "accepts_cycle_ms", False):
+            if not seed_explicit and getattr(adaptive_policy, "accepts_cycle_ms", False):
                 _policy_kwargs["cycle_ms"] = (
                     _policy_now - _policy_cycle_started
                 ) * 1000.0

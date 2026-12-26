@@ -173,6 +173,7 @@ def run_mtp_adaptive(
             sampler=sampler,
             speculative_depth=max_depth,
             seed=seed + index,
+            seed_explicit=False,  # the policy sees the time of its rounds, as in the server
             mtp_hidden_variant=mtp_hidden_variant,
             mtp_cache_policy=mtp_cache_policy,
             mtp_history_policy=mtp_history_policy,
