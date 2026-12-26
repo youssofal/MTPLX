@@ -60441,7 +60441,11 @@ def _rehearsal_sizes(state: Any) -> tuple[Callable[[int], int], tuple[int, ...]]
 
             sizes = (4096, 16384, 20480, 24576, 28672, 32768, 8192, 12288)
             return lambda tokens: round_up(int(tokens) + 1, BANK_STEP), sizes
-        if _block_drafter_drafts(state, runtime):
+        if (
+            _block_drafter_drafts(state, runtime)  # (says which drafter it would be, not whether drafting is on)
+            and getattr(runtime, "mtp_enabled", False)
+            and _effective_generation_mode(state, None) != "ar"
+        ):
             from mtplx.block_draft.serve_loop import bank_rows
 
             return bank_rows, (2048, 16384, 32768, 8192, 4096)

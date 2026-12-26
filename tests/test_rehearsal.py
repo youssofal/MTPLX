@@ -165,6 +165,26 @@ def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, mo
         assert "507" in status["before_ready"][f"an answer up to {16384 if model == 'Nano' else 4096} tokens"]["error"]
 
 
+@pytest.mark.parametrize("asked, heads, drafts", [
+    ({}, True, True), ({"generation_mode": "ar"}, True, False), ({"speculation": "off"}, True, False), ({}, False, False)],
+    ids=["as shipped", "drafting switched off", "speculation off", "started without its drafting part"])
+def test_a_start_with_drafting_switched_off_writes_no_invented_answer(monkeypatch, asked, heads, drafts):
+    """A trial ends once its drafted rounds are proved. Without any it wrote on and on, and the server never said "ready"."""
+
+    asked_for = []
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda *_: True)
+    monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda _state: [])
+    monkeypatch.setattr(server, "_run_generation", lambda _state, _prompt, **how: asked_for.append(
+        (how["max_tokens"], rehearsal.active() is not None)) or {"stats": {}})
+    state = make_state(FakeScheduler(), **asked)
+    state.runtime.mtp_enabled, state.runtime.model_path = heads, "the 35B"
+    status = server._run_startup_warmup(state)
+    assert status["ran"] and status["error"] is None
+    assert asked_for[0] == ((None, True) if drafts else (state.args.warmup_tokens, False)) and len(asked_for) == (4 if drafts else 1)
+    assert bool([s for s in status["background"]["steps"] if s["kind"] == "rehearsal"]) == drafts
+
+
 @pytest.mark.parametrize("edge", [2048, 4096])  # tokens from which attention reads chosen rows: on an M5, on M1 to M4
 def test_a_trial_stands_on_every_memory_a_chat_meets(monkeypatch, edge):
     """On an M5 no chat opens on 4,096 rows: a short one grows into them. No trial did, however long the server was idle,
