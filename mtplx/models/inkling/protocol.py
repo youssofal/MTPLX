@@ -6,6 +6,7 @@ import re
 CONTROL = re.compile(
     r"<\|(?:message_\w+|content_\w+|end_message|unused_200054|begin_of_text)\|>"
 )
+ANSWER_OPENING = "<|message_model|><|content_text|>"
 
 
 def literal(text):
@@ -54,7 +55,14 @@ def encode(
     thinking,
     strip_reasoning,
     add_generation_prompt,
+    grammar=False,
 ):
+    """The ids of the pack's chat template for `messages`.
+
+    The template leaves the opening of the reply to the model, which may open a thought even at
+    level 0. Nobody sees that thought, and a short limit left nothing to show. A prompt that asks
+    for neither thought nor tools therefore ends with the opening of the visible answer, written
+    as the next turn's render writes it. A `grammar` writes that opening itself."""
     normalized = []
     for message in messages:
         item = (
@@ -85,6 +93,8 @@ def encode(
         add_generation_prompt=add_generation_prompt,
         reasoning_effort=(effort or "high") if thinking else "none",
     )
+    if add_generation_prompt and not (thinking or tools or grammar):
+        rendered += ANSWER_OPENING
     return tokenizer.encode(rendered, add_special_tokens=False)
 
 
@@ -463,10 +473,9 @@ def _turn_end(stream, start, words, *, open_ok):
 
 def answer_floor(prompt_ids, tokenizer):
     """One past the first `<|message_model|>` of a prompt whose history holds a finished
-    assistant turn (the first token the model wrote), or None when it holds none: a
-    conversation's first request ends with the user's message, and the model writes its answer's
-    header itself. A stored stream can stand for one of the prompt's answers only if it shares
-    at least this many tokens with it."""
+    assistant turn, or None when it holds none: a conversation's first request ends with the
+    user's message, or with the opening of an answer yet to be written. A stored stream can stand
+    for one of the prompt's answers only if it shares at least this many tokens with it."""
     words = dialect(tokenizer)
     prompt = prompt_ids if isinstance(prompt_ids, (list, tuple)) else list(prompt_ids)
     try:

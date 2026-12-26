@@ -21980,6 +21980,7 @@ def _encode_messages(
     qwen4_model_type: str | None = None,
     stored_reasoning: Mapping[int, str] | Sequence[str | None] | None = None,
     explicit_enable_thinking: bool | None = None,
+    grammar: bool = False,
 ) -> list[int]:
     """Memoizing front for :func:`_encode_messages_uncached`.
 
@@ -22022,6 +22023,7 @@ def _encode_messages(
                 qwen4_model_type=resolved_qwen4_mt,
                 stored_reasoning=stored_reasoning,
                 explicit_enable_thinking=explicit_enable_thinking,
+                grammar=grammar,
             )
         try:
             tokenizer_key = _chat_encode_tokenizer_key(
@@ -22058,6 +22060,7 @@ def _encode_messages(
                     "scoped": bool(scoped_reasoning_history),
                     "preserve_echo": bool(preserve_reasoning_history),
                     "gen_prompt": bool(add_generation_prompt),
+                    "grammar": bool(grammar),
                     "tools": tools,
                     "tool_choice": tool_choice,
                     "tool_prompt_mode": tool_prompt_mode,
@@ -22109,6 +22112,7 @@ def _encode_messages(
             qwen4_model_type=resolved_qwen4_mt,
             stored_reasoning=stored_reasoning,
             explicit_enable_thinking=explicit_enable_thinking,
+            grammar=grammar,
         )
         if key is not None and snapshot.confirm(force=True):
             GLOBAL_CHAT_ENCODE_CACHE.put(key, ids, fresh_observability)
@@ -22136,12 +22140,14 @@ def _encode_messages_uncached(
     qwen4_model_type: str | None = None,
     stored_reasoning: Mapping[int, str] | Sequence[str | None] | None = None,
     explicit_enable_thinking: bool | None = None,
+    grammar: bool = False,
 ) -> list[int]:
     if getattr(tokenizer, "inkling_protocol", False) is True:
         from mtplx.models.inkling.protocol import encode
 
         return encode(tokenizer, messages, tools=tools, effort=reasoning_effort, thinking=enable_thinking,
-                      strip_reasoning=strip_assistant_reasoning_history, add_generation_prompt=add_generation_prompt)
+                      strip_reasoning=strip_assistant_reasoning_history, add_generation_prompt=add_generation_prompt,
+                      grammar=grammar)
 
     resolved_qwen4_mt = (
         _extract_qwen4_model_type_from_obj(qwen4_model_type)
@@ -69524,6 +69530,7 @@ def create_app(state: ServerState) -> FastAPI:
             qwen4_model_type=qwen4_mt,
             stored_reasoning=qwen4_stored_reasoning,
             explicit_enable_thinking=qwen4_explicit_enable_thinking,
+            grammar=constraint_spec is not None,
         )
         if qwen4_effort_resolution is not None:
             from mtplx.reasoning_effort import effort_aware_prefix_anchor_key
