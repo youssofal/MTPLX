@@ -10,12 +10,12 @@ All notable user-facing changes to MTPLX. The format is based on
 - **The first answer is as fast as the next.** The server tries its compiled rounds out while the model loads and whenever it is idle. A message always goes first. The first start after an update builds its Metal kernels on all cores.
 - **Several agents share one Mac better.** Agents join and leave a group without copying anybody's text, draft together also with a repetition penalty, keep writing while another one reads, and fail alone. The saved states of one chat share their rows, so more chats stay in memory.
 - **The Mac app opens its menus on the click,** starts a model without freezing the window, says when the fans are not on Max, offers one button that puts the fan helper back, and sends an attached document with every question of its chat, not only the first. iPhone photos and any text file can be attached, a stopped answer stays on screen, a deleted chat leaves the engine and the SSD too (#802), and the dials count every agent.
-- **Claude Code** hears from MTPLX every five seconds while a long file is written, a chat that outgrows the Mac's memory compacts by itself, and an answer cut short by memory goes on from its last word.
+- **Claude Code** hears from MTPLX every five seconds while a long file is written, a chat that outgrows the Mac's memory compacts by itself, an answer cut short by memory goes on from its last word, and with Qwen4-35B a side question in a long chat reads only what is new in it (#808).
 - **M1 and M2** read each weight once per check of two and more words.
 - **API:** `logit_bias`, repetition penalties and `min_p` are honored with drafting on (#785), a stop for lack of memory is reported as one (#784), thinking comes with tool calls also without streaming (#809) and is counted when hidden (#782), and `parallel_tool_calls: false` holds at the end of a stream (#810).
-- **Fixed:** the GPU sampler could pick a rare wrong word on a busy Mac (3.0.0 to 3.1.0), chats saved to the SSD now come back at the first try after a restart, downloads use sixteen connections for large files (#801) and trust the Mac's keychain (#495), long prompts on M1 to M3 stay inside macOS's time limit (#422), and the web dashboard no longer fetches the same rows all day (#792).
+- **Fixed:** the GPU sampler could pick a rare wrong word on a busy Mac (3.0.0 to 3.1.0), chats saved to the SSD now come back at the first try after a restart, downloads use sixteen connections for large files (#801) and trust the Mac's keychain (#495), long prompts on M1 to M3 stay inside macOS's time limit (#422), long answers of Bonsai 2 stay compiled to the end, Homebrew says when its Python needs a newer macOS (#794), and the web dashboard no longer fetches the same rows all day (#792).
 
-Thanks to @gastonmorixe, @vjanelle, @shotsan, @WeDigJames, @jessesanford, @ducnt3, @offzirka and @KimGLee for their pull requests.
+Thanks to @gastonmorixe, @vjanelle, @shotsan, @WeDigJames, @jessesanford, @ducnt3, @offzirka, @KimGLee and @zhaiziqi for their pull requests.
 
 Read the full notes in [docs/releases/v3.2.0.md](docs/releases/v3.2.0.md).
 
