@@ -17,9 +17,10 @@ MTPLX is the project that brought native multi-token prediction (MTP) to the Mac
 ## New in 3.2.0
 
 - **Mistral 5 Nano**, with pictures and speculative decoding, in Bare Speed, Optimized Speed and Optimized Quality. Macs that cannot hold it read part of it from the SSD as they go. See [Mistral 5 Nano on a Mac](#mistral-5-nano-on-a-mac).
-- **The first answer is as fast as the next** with Qwen4-35B, the 4B to 35B packs of Qwen 3.5, 3.6 and 3.8, Inkling 2 Mini and Mistral 5 Nano. Their compiled rounds are tried out while the model loads, and the first start after an update builds its Metal kernels on all cores.
-- **New text is written faster** with Qwen4-35B on M5: about 10% on an M5 Max, because each round checks as many words as the drafter is sure of. Every model copies the text it repeats, a file written back for example.
+- **The first answer is as fast as the next** with Qwen4-35B, Flash-Next, the 4B to 35B packs of Qwen 3.5, 3.6 and 3.8, Inkling 2 Mini and Mistral 5 Nano. Their compiled rounds are tried out while the model loads, and the first start after an update builds its Metal kernels on all cores.
+- **New text is written faster** with Qwen4-35B on M5: about 10% on an M5 Max, because each round checks as many words as the drafter is sure of. A file is written back more than twice as fast, and every model copies the text it repeats.
 - **Builds beside the model slow it down less.** A task of Claude Code that took 30 seconds on a busy M5 Max takes 24.
+- **Coding agents read a tenth as much twice,** in recorded sessions of Claude Code, OpenCode, Codex, Hermes and Pi.
 - **Several agents on Qwen4-35B share one Mac better.** They join and leave without copying anybody's text, keep writing while another one reads, and more of their chats stay in memory.
 - **One Qwen3.8 Flash-Next chat fills the whole 256K window** on a 128 GB Mac. 3.1.0 refused the same chat at 102,280 tokens.
 - **The Mac app opens its menus on the click** and starts a model without freezing the window. The chat remembers all of itself, attached documents included.
