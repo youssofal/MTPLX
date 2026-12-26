@@ -2568,8 +2568,8 @@ class VllmMetalPagedKVCache:
             mx.eval(
                 out,
                 q_3d,
-                self.key_cache,
-                self.value_cache,
+                kernel_key_cache,
+                kernel_value_cache,
                 block_tables,
                 seq_lens,
                 cu_seqlens_q,
@@ -2595,7 +2595,7 @@ class VllmMetalPagedKVCache:
                 max_logits,
                 tmp_out,
             )
-            mx.synchronize()
+            mx.synchronize(mx.gpu)  # the stream the op writes on
             self.paged_attention_calls += 1
             self.partitioned_attention_calls += 1
             self.partitioned_paged_calls += 1

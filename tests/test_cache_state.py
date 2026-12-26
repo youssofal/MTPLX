@@ -1729,7 +1729,17 @@ def test_vllm_metal_native_cache_key_tracks_mlx_library_bytes(
     assert first != second
 
 
-def test_vllm_metal_partitioned_paged_attention_matches_stock_attention(monkeypatch):
+@pytest.mark.parametrize(
+    "impl, device",
+    [("", None), ("fp32_paged", None), ("", mx.cpu)],
+    ids=["as_served", "fp32", "cpu_default"],
+)
+def test_vllm_metal_partitioned_paged_attention_matches_stock_attention(
+    monkeypatch, impl, device
+):
+    """The op reads raw buffers and writes on the GPU stream: every input it is
+    given must be evaluated first, and the wait must name that stream, whatever
+    the default device is."""
     if not mx.metal.is_available():
         pytest.skip("Metal is unavailable")
 
@@ -1737,32 +1747,36 @@ def test_vllm_metal_partitioned_paged_attention_matches_stock_attention(monkeypa
 
     monkeypatch.setenv("MTPLX_VLLM_METAL_PAGED_PARTITIONED_ATTN", "1")
     monkeypatch.setenv("MTPLX_VLLM_METAL_PAGED_PARTITION_THRESHOLD", "0")
+    monkeypatch.setenv("MTPLX_VLLM_METAL_PAGED_ATTN_IMPL", impl)
 
-    mx.random.seed(4321)
-    q_len = 4
-    kv_len = 640
-    dim = 128
-    queries = mx.random.normal((1, 8, q_len, dim), dtype=mx.float16)
-    keys = mx.random.normal((1, 2, kv_len, dim), dtype=mx.float16)
-    values = mx.random.normal((1, 2, kv_len, dim), dtype=mx.float16)
-    scale = dim**-0.5
-    cache = VllmMetalPagedKVCache(block_size=16, num_blocks=64)
-    cache.update_without_fetch(keys, values)
+    with mx.stream(device or mx.default_device()):
+        mx.random.seed(4321)
+        q_len = 4
+        kv_len = 640
+        dim = 128
+        queries = mx.random.normal((1, 8, q_len, dim), dtype=mx.float16)
+        keys = mx.random.normal((1, 2, kv_len, dim), dtype=mx.float16)
+        values = mx.random.normal((1, 2, kv_len, dim), dtype=mx.float16)
+        scale = dim**-0.5
+        cache = VllmMetalPagedKVCache(block_size=16, num_blocks=64)
+        cache.update_without_fetch(keys, values)
 
-    expected = scaled_dot_product_attention(
-        queries,
-        keys,
-        values,
-        cache=None,
-        scale=scale,
-        mask="causal",
-    )
-    actual = cache.paged_attention(queries, scale=scale)
-    assert actual is not None
-    mx.eval(expected, actual)
+        expected = scaled_dot_product_attention(
+            queries,
+            keys,
+            values,
+            cache=None,
+            scale=scale,
+            mask="causal",
+        )
+        actual = cache.paged_attention(queries, scale=scale)
+        assert actual is not None
+        mx.eval(expected, actual)
 
-    diff = mx.max(mx.abs(expected.astype(mx.float32) - actual.astype(mx.float32)))
-    mx.eval(diff)
+        diff = mx.max(
+            mx.abs(expected.astype(mx.float32) - actual.astype(mx.float32))
+        )
+        mx.eval(diff)
     assert float(diff.item()) <= 2e-2
     assert cache.paged_stats()["partitioned_attention_calls"] == 1
 
