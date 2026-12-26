@@ -157,7 +157,11 @@ def row_stable_verify_enabled() -> bool:
 
 
 def row_stable_verify_required() -> bool:
-    """True while the current greedy verify forward must match M=1 AR bit-for-bit."""
+    """True while a greedy check runs its quantized products and attention gates row by row, as plain decoding does.
+
+    Made for the dense Qwen models (#700). Not enough on Qwen4: its one-row mixer and its grouped experts still
+    add in another order than a check of several rows does, so near ties can fall the other way (#764).
+    """
     return bool(_ROW_STABLE_VERIFY_REQUIRED.get())
 
 
