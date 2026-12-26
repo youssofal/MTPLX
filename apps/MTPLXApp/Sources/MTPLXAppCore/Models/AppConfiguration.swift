@@ -1056,15 +1056,15 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         ssdSessionCacheMinPrefixTokens = field(Int.self, .ssdSessionCacheMinPrefixTokens) ?? defaults.ssdSessionCacheMinPrefixTokens
         contextWindow = field(Int.self, .contextWindow)
         contextWindowModelFamily = field(String.self, .contextWindowModelFamily)
-        temperature = field(Double.self, .temperature)
-        topP = field(Double.self, .topP)
+        temperature = field(Double.self, .temperature).map(Self.samplerValue)
+        topP = field(Double.self, .topP).map(Self.samplerValue)
         topK = field(Int.self, .topK)
         samplerLegacyTripleMigrated = field(Bool.self, .samplerLegacyTripleMigrated) ?? false
         profileLegacyDefaultMigrated = field(Bool.self, .profileLegacyDefaultMigrated) ?? false
         streamCadenceMigrated = field(Bool.self, .streamCadenceMigrated) ?? false
         prefillChunkFallbackMigrated = field(Bool.self, .prefillChunkFallbackMigrated) ?? false
         ngramTableDefaultMigrated = field(Bool.self, .ngramTableDefaultMigrated) ?? false
-        presencePenalty = field(Double.self, .presencePenalty)
+        presencePenalty = field(Double.self, .presencePenalty).map(Self.samplerValue)
         reasoning = field(String.self, .reasoning)
         reasoningEffort = field(String.self, .reasoningEffort)
         reasoningEffortByFamily = container.lenientDecodeDictionaryIfPresent(
@@ -1430,6 +1430,13 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// M3 Ultra so no real Mac is clamped, small enough that a typo cannot
     /// overflow the byte conversion.
     public static let maximumMemoryLimitGB = 2048
+
+    /// A sampler setting as a slider shows it. Steps of 0.05 added up in
+    /// binary arrive as 0.9500000000000001, which the engine takes for a
+    /// setting of its own beside the model's 0.95.
+    public static func samplerValue(_ raw: Double) -> Double {
+        (raw * 10_000).rounded() / 10_000
+    }
 
     /// Clamp a user-entered memory cap. Zero, negatives, and nonsense fall
     /// back to `nil` (engine default) rather than launching a daemon with a

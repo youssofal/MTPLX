@@ -20,6 +20,21 @@ final class SettingsPersistenceRegressionTests: XCTestCase {
         return url
     }
 
+    /// Top P moved and set back on the slider was saved as
+    /// 0.9500000000000001, a setting of its own for the engine.
+    func testASliderSetBackIsTheSameSettingAgain() throws {
+        for step in 0...40 {
+            let shown = String(format: "%.2f", Double(step) * 0.05)
+            XCTAssertEqual(MTPLXAppConfiguration.samplerValue(Double(step) * 0.05), Double(shown))
+        }
+        XCTAssertEqual(MTPLXAppConfiguration.samplerValue(0.975), 0.975)
+        let saved = #"{"temperature":0.6000000000000001,"top_p":0.9500000000000001,"presence_penalty":0.15000000000000002}"#
+        let read = try JSONDecoder().decode(MTPLXAppConfiguration.self, from: Data(saved.utf8))
+        XCTAssertEqual(read.temperature, 0.6)
+        XCTAssertEqual(read.topP, 0.95)
+        XCTAssertEqual(read.presencePenalty, 0.15)
+    }
+
     func testInklingServeCommandPreservesSavedMaxFanModeAndReasoningSettings() throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

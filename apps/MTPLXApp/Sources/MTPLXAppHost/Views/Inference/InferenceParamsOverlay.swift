@@ -2295,7 +2295,8 @@ private struct DraftSlider: View {
             Slider(
                 value: Binding(
                     get: { dragValue ?? value },
-                    set: { newValue in
+                    set: { stepped in
+                        let newValue = MTPLXAppConfiguration.samplerValue(stepped)
                         // The Slider snaps to its step grid, so a change
                         // after the snap is exactly one step crossing.
                         if let hapticPattern, newValue != (dragValue ?? value) {
