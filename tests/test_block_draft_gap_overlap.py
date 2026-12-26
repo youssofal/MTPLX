@@ -1142,7 +1142,7 @@ def test_propose_with_observe_chain_greedy_bit_exact_and_sampled_valid(
         )
         ref_drafts, _ = draft_chain(ref_prop, Sampler(0.0, 1.0, 0), np.random.default_rng(0))
         hk_calls = [0]
-        b_mx, b_toks, c_mx, q_mx = rt.propose_with_observe_chain(
+        b_mx, b_toks, c_mx, q_mx, sure_mx = rt.propose_with_observe_chain(
             ring_b,
             taps_r,
             prev_pos,
@@ -1153,7 +1153,7 @@ def test_propose_with_observe_chain_greedy_bit_exact_and_sampled_valid(
             on_submitted=lambda: hk_calls.__setitem__(0, hk_calls[0] + 1),
         )
         assert hk_calls[0] == 1
-        assert c_mx is None and q_mx is None
+        assert c_mx is None and q_mx is None and sure_mx is None
         assert tuple(b_mx.shape) == (1, spec.block_size)
         assert b_toks == [anchor, *ref_drafts], (
             f"mismatch block_size={block_size} head={head_kind} keep={keep}: "
@@ -1168,11 +1168,11 @@ def test_propose_with_observe_chain_greedy_bit_exact_and_sampled_valid(
     rng = np.random.default_rng(42)
     u = mx.array(rng.random(spec.block_size - 1).astype(np.float32), dtype=mx.float32)
     nuc_flag = 1.0 if head_kind is not ProposalHead.PAIRWISE else 0.0
-    sp = mx.array([1.0, 0.95, nuc_flag], dtype=mx.float32)
+    sp = mx.array([1.0, 0.95, nuc_flag, 0.0, 0.0], dtype=mx.float32)
     mx.eval(taps_s, u, sp)
     ring_b.end = prev_pos + 2
     hk_s = [0]
-    bs_mx, bs_toks, cs_mx, qs_mx = rt.propose_with_observe_chain(
+    bs_mx, bs_toks, cs_mx, qs_mx, sure_mx = rt.propose_with_observe_chain(
         ring_b,
         taps_s,
         prev_pos,
@@ -1186,7 +1186,7 @@ def test_propose_with_observe_chain_greedy_bit_exact_and_sampled_valid(
     )
     assert hk_s[0] == 1
     assert bs_toks[0] == 11 and len(bs_toks) == spec.block_size
-    assert cs_mx is not None and qs_mx is not None
+    assert cs_mx is not None and qs_mx is not None and tuple(sure_mx.shape) == (spec.block_size - 1, 2)
     assert tuple(cs_mx.shape) == (spec.block_size - 1, spec.candidates)
     assert tuple(qs_mx.shape) == (spec.block_size - 1, spec.candidates)
     q_np = np.asarray(qs_mx, dtype=np.float32)
@@ -1295,11 +1295,12 @@ def test_reordered_propose_submit_ordering_and_lease_demotion(
         b_mx = mx.array([toks], dtype=mx.int32)
         if greedy:
             mx.eval(b_mx)
-            return b_mx, toks, None, None
+            return b_mx, toks, None, None, None
         c_mx = mx.array(np.tile(np.array([[4, 5, 6, 7]], dtype=np.int32), (w - 1, 1)))
         q_mx = mx.full((w - 1, 4), 0.25, dtype=mx.float32)
-        mx.eval(b_mx, c_mx, q_mx)
-        return b_mx, toks, c_mx, q_mx
+        sure_mx = mx.full((w - 1, 2), 0.25, dtype=mx.float32)
+        mx.eval(b_mx, c_mx, q_mx, sure_mx)
+        return b_mx, toks, c_mx, q_mx, sure_mx
 
     monkeypatch.setattr(real_drafter, "propose", _fake_propose)
     monkeypatch.setattr(real_drafter, "propose_with_observe_chain", _fake_propose_chain)

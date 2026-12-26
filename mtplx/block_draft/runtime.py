@@ -2025,7 +2025,7 @@ class FastBlockDrafterRuntime:
         """Pure-MLX fused ``observe(observe_rows) + propose + sampled chain walk``.
 
         Returns ``(block_ids [1, p_block_size] int32, candidate_ids [D, W] int32,
-        q_probs [D, W] float32, *updated_kv)`` for composition with target verify
+        q_probs [D, W] float32, sure [D, 2] float32, *updated_kv)`` for composition with target verify
         inside ONE single-CB ``ReplaySite("block_draft.round")`` program for
         sampled (temperature > 0) requests (Class B distribution-exact).
         """
@@ -2119,7 +2119,7 @@ class FastBlockDrafterRuntime:
                 ring_end_arr,
                 *updated_kv,
             )
-            block_ids, q_probs = sampled_chain_walk(
+            block_ids, q_probs, sure = sampled_chain_walk(
                 anchor_id_arr,
                 candidate_ids,
                 table,
@@ -2131,6 +2131,7 @@ class FastBlockDrafterRuntime:
                 block_ids.astype(mx.int32),
                 candidate_ids.astype(mx.int32),
                 q_probs.astype(mx.float32),
+                sure,
                 *updated_kv,
             )
 
@@ -2381,7 +2382,7 @@ class FastBlockDrafterRuntime:
             uniforms_arr: mx.array,
             sampler_params_arr: mx.array,
             *flat_kv: mx.array,
-        ) -> tuple[mx.array, mx.array, mx.array]:
+        ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
             candidate_ids, table = propose_step(
                 anchor_id_arr,
                 pos_arr,
@@ -2389,7 +2390,7 @@ class FastBlockDrafterRuntime:
                 ring_end_arr,
                 *flat_kv,
             )
-            block_ids, q_probs = sampled_chain_walk(
+            block_ids, q_probs, sure = sampled_chain_walk(
                 anchor_id_arr,
                 candidate_ids,
                 table,
@@ -2401,6 +2402,7 @@ class FastBlockDrafterRuntime:
                 block_ids.astype(mx.int32),
                 candidate_ids.astype(mx.int32),
                 q_probs.astype(mx.float32),
+                sure,
             )
 
         return propose_chain_sampled
@@ -2450,8 +2452,11 @@ class FastBlockDrafterRuntime:
         output_drafts: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
-    ) -> tuple[mx.array, list[int], mx.array | None, mx.array | None]:
-        """Run ``propose + on-device chain walk`` without ring mutation (0 host ``draft_chain``)."""
+    ) -> tuple[mx.array, list[int], mx.array | None, mx.array | None, mx.array | None]:
+        """Run ``propose + on-device chain walk`` without ring mutation (0 host ``draft_chain``).
+
+        Returns what ``propose_with_observe_chain`` does.
+        """
 
         started = time.perf_counter()
         width = self._resolve_width(candidates)
@@ -2582,27 +2587,17 @@ class FastBlockDrafterRuntime:
             outputs = fn(*inputs)
             self.propose_eager += 1
 
-        if greedy:
-            block_ids = outputs[0]
-            cand_ids: mx.array | None = None
-            q_probs: mx.array | None = None
-        else:
-            block_ids = outputs[0]
-            cand_ids = outputs[1]
-            q_probs = outputs[2]
+        support = () if greedy else tuple(outputs[1:4])
+        block_ids, (cand_ids, q_probs, sure) = outputs[0], support or (None, None, None)
 
         if ticket is None or ticket.kind == "fallback":
-            if greedy:
-                mx.eval(block_ids)
-            else:
-                assert cand_ids is not None and q_probs is not None
-                mx.eval(block_ids, cand_ids, q_probs)
+            mx.eval(block_ids, *support)
         if sub_cb is not None and not submitted_ran:
             sub_cb()
 
         self.propose_ms_total += 1000.0 * (time.perf_counter() - started)
         block_tokens = [int(t) for t in np.asarray(block_ids).reshape(-1).tolist()]
-        return block_ids, block_tokens, cand_ids, q_probs
+        return block_ids, block_tokens, cand_ids, q_probs, sure
 
     def propose_with_observe_chain(
         self,
@@ -2620,12 +2615,13 @@ class FastBlockDrafterRuntime:
         output_drafts: int | None = None,
         on_submitted: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
-    ) -> tuple[mx.array, list[int], mx.array | None, mx.array | None]:
+    ) -> tuple[mx.array, list[int], mx.array | None, mx.array | None, mx.array | None]:
         """Fuse ``observe + propose + on-GPU chain walk`` in one CB.
 
         Eliminates host ``np.array(table)`` copy, Python ``draft_chain`` softmax/RNG,
         and ``q_ids``/``q_probs`` re-upload between propose and verify on split SSD runs.
-        Returns ``(block_ids_mx [1, out_drafts + 1], block_tokens, cand_ids_mx, q_probs_mx)``.
+        Returns ``(block_ids_mx [1, out_drafts + 1], block_tokens, cand_ids_mx, q_probs_mx, sure_mx [out_drafts, 2])``,
+        the last as ``kernels.sampled_chain_walk`` says; ``greedy=True`` has only the first two.
         """
 
         started = time.perf_counter()
@@ -2803,16 +2799,9 @@ class FastBlockDrafterRuntime:
                 ring.values = [tail_kv[2 * i + 1] for i in range(n_layers)]
             raise
 
-        if greedy:
-            block_ids = outputs[0]
-            cand_ids: mx.array | None = None
-            q_probs: mx.array | None = None
-            kv_out = outputs[1 : 1 + 2 * n_layers]
-        else:
-            block_ids = outputs[0]
-            cand_ids = outputs[1]
-            q_probs = outputs[2]
-            kv_out = outputs[3 : 3 + 2 * n_layers]
+        support = () if greedy else tuple(outputs[1:4])
+        block_ids, (cand_ids, q_probs, sure) = outputs[0], support or (None, None, None)
+        kv_out = outputs[1 + len(support) : 1 + len(support) + 2 * n_layers]
         ring.keys = [kv_out[2 * i] for i in range(n_layers)]
         ring.values = [kv_out[2 * i + 1] for i in range(n_layers)]
         del inputs
@@ -2821,18 +2810,14 @@ class FastBlockDrafterRuntime:
             ticket.finish(outputs)
         if ticket is None or ticket.kind == "fallback":
             mx.async_eval(*outputs)
-            if greedy:
-                mx.eval(block_ids)
-            else:
-                assert cand_ids is not None and q_probs is not None
-                mx.eval(block_ids, cand_ids, q_probs)
+            mx.eval(block_ids, *support)
         if sub_cb is not None and not submitted_ran:
             sub_cb()
 
         self.observe_compiled += 1
         self.propose_ms_total += 1000.0 * (time.perf_counter() - started)
         block_tokens = [int(t) for t in np.asarray(block_ids).reshape(-1).tolist()]
-        return block_ids, block_tokens, cand_ids, q_probs
+        return block_ids, block_tokens, cand_ids, q_probs, sure
 
     def propose_with_observe(
         self,

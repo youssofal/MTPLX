@@ -302,7 +302,7 @@ def test_sampled_chain_walk_matches_python_draft_chain(
     us = rng.random(drafts).astype(np.float32)
     temp = 0.6
 
-    b_ids, q_p = sampled_chain_walk(
+    b_ids, q_p, sure = sampled_chain_walk(
         mx.array([[anchor]], dtype=mx.int32),
         mx.array(cands, dtype=mx.int32),
         mx.array(table, dtype=mx.float32),
@@ -310,7 +310,7 @@ def test_sampled_chain_walk_matches_python_draft_chain(
         mx.array([1.0 / temp, top_p, float(top_p < 1.0), min_p, top_k], dtype=mx.float32),
         independent=independent,
     )
-    mx.eval(b_ids, q_p)
+    mx.eval(b_ids, q_p, sure)
     got_ids = np.array(b_ids)[0].tolist()
     got_q = np.array(q_p, dtype=np.float64)
 
@@ -319,13 +319,15 @@ def test_sampled_chain_walk_matches_python_draft_chain(
     sender = 0
     for r in range(drafts):
         lg = table[r, 0 if independent else sender]
-        pr = softmax(lg, temperature=temp)
+        pr = whole = softmax(lg, temperature=temp)
         pr = min_p_filter(apply_top_p_top_k(pr, top_p=top_p, top_k=top_k), min_p)
         cdf = np.cumsum(pr, dtype=np.float64)
         hits = np.flatnonzero((pr > 0.0) & (cdf > float(us[r])))
         pick = int(hits[0]) if hits.size else int(np.flatnonzero(pr > 0.0)[-1])
         ref_ids.append(int(cands[r, pick]))
         ref_qs.append(pr)
+        # How sure the drafter is, whatever the request cuts: of the row's best word and of the drawn one.
+        np.testing.assert_allclose(np.asarray(sure)[r], [whole.max(), whole[pick]], rtol=1e-4)
         sender = pick
     ref_q = np.stack(ref_qs, axis=0)
     assert float(np.max(np.abs(got_q - ref_q))) < 1e-5

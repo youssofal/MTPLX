@@ -872,8 +872,8 @@ def test_nemochonk_fused_observe_boundary_preserves_full_layer_prefix() -> None:
         sampler_params=mx.array([1.0, 1.0, 0.0, 0.005]),
         candidates=64,
     )
-    _, _, _, q = drafter_rt.propose_with_observe_chain(ring_chain, prev, 4090, 65, **kw)
-    _, _, _, q0 = drafter_rt.propose_chain(clean, 65, **kw)
+    _, _, _, q, _ = drafter_rt.propose_with_observe_chain(ring_chain, prev, 4090, 65, **kw)
+    _, _, _, q0, _ = drafter_rt.propose_chain(clean, 65, **kw)
     for lhs, rhs in ((ring_chain.keys, clean.keys), (ring_chain.values, clean.values)):
         changed = [
             int(mx.sum(mx.any(x[:, :, :4090] != y[:, :, :4090], axis=-1)).item())
@@ -901,8 +901,8 @@ def test_nemochonk_fused_observe_boundary_preserves_full_layer_prefix() -> None:
     clean_grow = ring.clone()
     drafter_rt.observe(clean_grow, prev[:10], 4090, sync=True)
     ring_grow.end = 4100
-    _, _, _, qg = drafter_rt.propose_with_observe_chain(ring_grow, prev, 4090, 65, **kw)
-    _, _, _, qg0 = drafter_rt.propose_chain(clean_grow, 65, **kw)
+    _, _, _, qg, _ = drafter_rt.propose_with_observe_chain(ring_grow, prev, 4090, 65, **kw)
+    _, _, _, qg0, _ = drafter_rt.propose_chain(clean_grow, 65, **kw)
     assert ring_grow.layer_capacities == (4112, 4112, 4112, 4112, 8192)
     assert ring_grow.capacity == 8192
     assert ring_grow.fits_fused_observe(4100, 16) is True

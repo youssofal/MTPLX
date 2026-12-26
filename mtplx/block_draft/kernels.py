@@ -503,7 +503,8 @@ _SAMPLED_CHAIN_WALK_SRC = r"""
     // Single-simdgroup sampled chain walk over [DRAFTS, WIDTH, WIDTH] float32 logits.
     // Matches Python draft_chain (temperature softmax, optional top-p nucleus,
     // exact CDF draw from uniforms[r]), returning block_ids [1, DRAFTS+1] and
-    // q_probs [DRAFTS, WIDTH] so target verify runs in the exact same single CB.
+    // q_probs [DRAFTS, WIDTH] so target verify runs in the exact same single CB,
+    // and sure [DRAFTS, 2] for the host that says how many words are checked.
     const uint lane = thread_index_in_simdgroup;
     threadgroup float s_p[64];
     threadgroup int s_ord[64];
@@ -622,6 +623,11 @@ _SAMPLED_CHAIN_WALK_SRC = r"""
             }
             pick = (chosen >= 0) ? chosen : last_nz;
             block_ids[r + 1] = candidate_ids[r * WIDTH + pick];
+            // The chances before the request's cuts: of the row's best word, and of the one that was drawn.
+            const float drawn = table[row_base + pick];
+            sure[2 * r] = inv_sum;
+            sure[2 * r + 1] = bad_sum ? inv_sum
+                : (metal::isfinite(drawn) ? metal::exp((drawn - max_l) * inv_temp) * inv_sum : 0.0f);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (w0 < WIDTH) q_probs[r * WIDTH + w0] = s_p[w0];
@@ -710,7 +716,7 @@ def _sampled_chain_walk_kernel():
     return mx.fast.metal_kernel(
         name="mtplx_block_draft_sampled_chain_walk",
         input_names=["anchor_id", "candidate_ids", "table", "uniforms", "sampler_params"],
-        output_names=["block_ids", "q_probs"],
+        output_names=["block_ids", "q_probs", "sure"],
         header=_METAL_HEADER,
         source=_SAMPLED_CHAIN_WALK_SRC,
         ensure_row_contiguous=True,
@@ -2555,7 +2561,7 @@ def _sampled_chain_walk_mlx(
     sampler_params: mx.array,
     *,
     independent: bool = False,
-) -> tuple[mx.array, mx.array]:
+) -> tuple[mx.array, mx.array, mx.array]:
     """Pure-MLX sampled transition chain walk matching Metal & Python ``draft_chain``."""
 
     drafts = int(candidate_ids.shape[0])
@@ -2578,6 +2584,7 @@ def _sampled_chain_walk_mlx(
     sender = zero_i32
     picked: list[mx.array] = []
     q_rows: list[mx.array] = []
+    sure: list[mx.array] = []
     for r in range(drafts):
         row_logits = table[r, 0] if (independent or r == 0) else table[r][sender]
         finite_mask = mx.isfinite(row_logits)
@@ -2591,7 +2598,7 @@ def _sampled_chain_walk_mlx(
         exps = mx.where(mx.isfinite(exps), exps, zero_f32)
         sum_e = mx.sum(exps)
         bad_sum = (~(sum_e > 0.0)) | (~mx.isfinite(sum_e))
-        probs = mx.where(bad_sum, uniform_fallback, exps / mx.maximum(sum_e, eps_f32))
+        probs = uncut = mx.where(bad_sum, uniform_fallback, exps / mx.maximum(sum_e, eps_f32))
 
         order = mx.argsort(-probs)
         sorted_p = probs[order]
@@ -2628,6 +2635,7 @@ def _sampled_chain_walk_mlx(
 
         picked.append(candidate_ids[r][pick])
         q_rows.append(probs)
+        sure.append(mx.stack([mx.max(uncut), uncut[pick]]))
         sender = pick
 
     drafts_arr = mx.stack(picked, axis=0)
@@ -2635,7 +2643,7 @@ def _sampled_chain_walk_mlx(
         [anchor_id.reshape(1, 1), drafts_arr[None, :]], axis=1
     ).astype(mx.int32)
     q_probs = mx.stack(q_rows, axis=0).astype(mx.float32)
-    return block_ids, q_probs
+    return block_ids, q_probs, mx.stack(sure).astype(mx.float32)
 
 
 def greedy_chain_walk(
@@ -2670,11 +2678,13 @@ def sampled_chain_walk(
     sampler_params: mx.array,
     *,
     independent: bool = False,
-) -> tuple[mx.array, mx.array]:
+) -> tuple[mx.array, mx.array, mx.array]:
     """Single-launch 32-thread sampled transition chain walk for on-device rounds.
 
-    Returns ``(block_ids [1, D+1] int32, q_probs [D, W] float32)`` matching Python
-    ``draft_chain`` semantics for ``WIDTH <= 64``. ``sampler_params`` are the five numbers of
+    Returns ``(block_ids [1, D+1] int32, q_probs [D, W] float32, sure [D, 2] float32)``, the first
+    two matching Python ``draft_chain`` semantics for ``WIDTH <= 64``. ``sure`` is how sure the
+    drafter is, before the request's own cuts: the chance of the row's best word and of the drawn
+    one (at temperature 0 the same). ``sampler_params`` are the five numbers of
     ``chain.draft_params``; no setting needs another program. Falls back to trace-safe pure
     MLX on CPU.
     """
@@ -2692,7 +2702,7 @@ def sampled_chain_walk(
         return _sampled_chain_walk_mlx(
             a_in, c_in, t_in, u_in, p_in, independent=independent
         )
-    block_ids, q_probs = _sampled_chain_walk_kernel()(
+    return _sampled_chain_walk_kernel()(
         inputs=[a_in, c_in, t_in, u_in, p_in],
         template=[
             ("DRAFTS", drafts),
@@ -2701,10 +2711,9 @@ def sampled_chain_walk(
         ],
         grid=(32, 1, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[(1, drafts + 1), (drafts, width)],
-        output_dtypes=[mx.int32, mx.float32],
+        output_shapes=[(1, drafts + 1), (drafts, width), (drafts, 2)],
+        output_dtypes=[mx.int32, mx.float32, mx.float32],
     )
-    return block_ids, q_probs
 
 
 def metal_propose_kernels_available(

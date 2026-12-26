@@ -5729,7 +5729,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
             deferred_ple_prev_flat = tail_args[n_state + n_deferred : n_state + n_deferred + n_deferred_ple]
             flat_ring_kv = tail_args[n_state + n_deferred + n_deferred_ple :]
 
-            block_ids, cand_ids, q_probs, *updated_ring_kv = observe_propose_sampled(
+            block_ids, cand_ids, q_probs, _, *updated_ring_kv = observe_propose_sampled(
                 prev_taps_3d,
                 prev_pos_arr,
                 anchor_id_arr,
@@ -10093,6 +10093,7 @@ def generate_block_draft(
                                             chain_toks,
                                             gpu_cand_ids_mx,
                                             gpu_q_probs_mx,
+                                            _,
                                         ) = drafter_rt.propose_with_observe_chain(
                                             ring,
                                             p_taps,
@@ -10151,6 +10152,7 @@ def generate_block_draft(
                                             chain_toks,
                                             gpu_cand_ids_mx,
                                             gpu_q_probs_mx,
+                                            _,
                                         ) = drafter_rt.propose_chain(
                                             ring,
                                             anchor,
@@ -10199,6 +10201,7 @@ def generate_block_draft(
                                     chain_toks,
                                     gpu_cand_ids_mx,
                                     gpu_q_probs_mx,
+                                    _,
                                 ) = drafter_rt.propose_chain(
                                     ring,
                                     anchor,
