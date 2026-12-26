@@ -41,10 +41,10 @@ def test_a_fresh_groups_first_choice_comes_before_the_depths_it_may_move_to() ->
     # Past 65,536 tokens every size of group finds its pick ready: with its whole draft history, and past
     # 131,072 also with the recent part a prompt of that length keeps.
     long = [s for s in plan if s.chat > 65_536]
-    assert sorted(long) == sorted((chat, n, first[n], False, recent) for n in gr.AGENTS for chat, recent in (
-        (131_072, False), (262_144, False), (262_144, True)))
+    assert sorted(long) == sorted((chat, n, d, False, recent) for n in gr.AGENTS for d in ((first[n], 0) if n == 1 else (first[n],))
+                                  for chat, recent in ((131_072, False), (262_144, False), (262_144, True)))
     picks = [s for s in plan if s.drafts == first[s.agents]]
-    assert plan[:len(picks)] == picks and picks[-len(long):] == long  # nobody gets that far in the first minutes
+    assert plan[:len(picks)] == picks and picks[-24:] == [s for s in long if s in picks]  # nobody gets that far in the first minutes
 
 
 @pytest.fixture
@@ -138,6 +138,23 @@ def test_the_idle_server_proves_every_step_and_goes_on_where_a_request_stopped_i
     assert {(pages, rows) for pages, rows, *_ in fake_engine} == {
         (64, 16_172), (64, 300), (128, 32_556), (256, 65_324), (512, 130_860), (1_024, 261_932)}
     assert driver._active_cache is None and not driver._live_slots
+
+
+def test_no_step_finds_the_memory_the_one_before_it_used(fake_engine, monkeypatch) -> None:
+    found, given_back, prove = [], [], gr._prove
+
+    def proving(*args):
+        found.append(mx.get_cache_memory() >> 20)
+        mx.eval(mx.zeros((len(found), 1 << 18)))  # as many MB as steps so far: no two steps are of one size
+        return prove(*args)
+
+    monkeypatch.setattr(gr, "_prove", proving)
+    monkeypatch.setattr(gr.engine_runtime, "release_idle_temporaries", lambda: given_back.append(len(found)))
+    state, _ = _server(_build_mini_qwen4_lm(), lanes=2)
+    assert gr.run(state, lambda: False) is True
+    # At most the last step's, which the GPU may give back a moment after the pool was emptied. Of all steps: over 400 MB.
+    assert len(found) > 10 and max(found) <= len(found), found
+    assert given_back == [len(found)] and mx.get_cache_memory() >> 20 <= len(found)  # the engine's room too, once, at the end
 
 
 def test_only_groups_that_fit_this_server_are_rehearsed(fake_engine) -> None:

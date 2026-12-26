@@ -30,6 +30,7 @@ import mlx.core as mx
 from .. import rehearsal
 from ..attention_context import attention_phase
 from ..backends.family_settings import QSA_MTP_HISTORY_AUTO_WINDOW_TOKENS
+from ..engine import runtime as engine_runtime
 from ..sampling import SamplerConfig
 from . import qwen4_mtp
 from .mtp_group_planner import PLAIN_FROM_STREAMS, most_drafts
@@ -160,9 +161,8 @@ def steps(planner: Any, drafts: int) -> list[Step]:
     most = {n: min(drafts, most_drafts(n)) for n in AGENTS}
     first = {n: planner.choose_depth(n, most[n], min_depth=1, mode_key="sampled") for n in AGENTS}
     # Alone, an agent also writes without a draft: the last word its limit allows.
-    plan = [Step(chat, n, d) for chat in CHATS for n in AGENTS for d in range(min(1, n - 1), most[n] + 1)
-            if chat <= LONG or d == first[n]]
-    plan += [Step(chat, n, first[n], recent=True) for chat in CHATS if chat > 2 * LONG for n in AGENTS]
+    plan = [Step(chat, n, d, recent=recent) for chat in CHATS for recent in (False, True)[: 1 + (chat > 2 * LONG)]
+            for n in AGENTS for d in range(min(1, n - 1), most[n] + 1) if chat <= LONG or d in (0, first[n])]
     plan.sort(key=lambda s: (s.drafts != first[s.agents], s.chat > LONG, s.agents > 4))
     return plan + [Step(CHATS[0], n, 0) for n in PLAIN] + [Step(CHATS[0], n, first[n], all_words=True) for n in AGENTS]
 
@@ -252,12 +252,14 @@ def run(state: Any, should_stop: Callable[[], bool]) -> bool:
             return False
         runner.unproved.pop(0)
         runner.programs.clear()  # the engine has the step: the graph it was recorded from is only weight
+        mx.clear_cache()  # no two steps have arrays of the same size, so none would be used again
         if not proved:
             _LOG.warning("Rounds of %d agents with %d drafts each, chats up to %d tokens: not proved ahead",
                          step.agents, step.drafts, step.chat)
     if agent is not None:
         del agent
-        mx.clear_cache()  # the invented groups' memory: up to 32 agents, more than anybody here needs
+        engine_runtime.release_idle_temporaries()  # room for 32 agents, more than anybody here needs
+        mx.clear_cache()
     # A group too large to rehearse at least finds its size checked.
     larger = [n for n in qwen4_mtp.AR_BATCH_BUCKETS if PLAIN[-1] < n <= qwen4_mtp.ar_batch_bucket(lanes)]
     return all(_check_experts(state, n, should_stop) for n in larger)
