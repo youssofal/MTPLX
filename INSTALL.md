@@ -5,7 +5,7 @@ MTPLX is production software for Apple Silicon Macs, distributed via pip, Homebr
 ## Requirements
 
 - Apple Silicon Mac
-- Python 3.11+
+- Python 3.11 to 3.14 for an install with pip; the Mac app and Homebrew bring their own
 - macOS with MLX support
 - Enough disk for the selected model
 

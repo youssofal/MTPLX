@@ -12,7 +12,7 @@ Expected production failures should be actionable, not tracebacks:
 
 | Symptom | Repair |
 |---|---|
-| MLX missing | `python3 -m pip install mlx` from native arm64 Python |
+| MLX missing | `python3 -m pip install -U mtplx` from native arm64 Python 3.11 to 3.14 |
 | Rosetta Python | switch to native arm64 Python and rerun `mtplx doctor` |
 | default model missing | `mtplx pull Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed` |
 | Open WebUI cannot connect | use `http://127.0.0.1:8000/v1` on the host, or `http://host.docker.internal:8000/v1` inside Docker |

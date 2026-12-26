@@ -5,8 +5,8 @@ See [INSTALL.md](../INSTALL.md) for the short path.
 MTPLX is Apple-Silicon-first:
 
 - macOS 14.0 or newer
-- native arm64 Python 3.11 or newer
-- `python3 -m pip install mlx` in that same environment
+- for an install with pip: native arm64 Python 3.11 to 3.14. pip brings the MLX
+  version MTPLX is built on; do not upgrade MLX by itself
 - enough unified memory and disk for the selected model/profile, checked by `mtplx doctor`
 
 The app and CLI use your Mac's chip and memory to suggest a model.

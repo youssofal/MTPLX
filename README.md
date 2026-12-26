@@ -6,7 +6,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/mtplx?label=PyPI)](https://pypi.org/project/mtplx/)
 [![CI](https://github.com/youssofal/MTPLX/actions/workflows/ci.yml/badge.svg)](https://github.com/youssofal/MTPLX/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.11--3.14-blue)](https://www.python.org/)
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-black?logo=apple)](https://developer.apple.com/metal/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
@@ -83,7 +83,7 @@ brew install youssofal/mtplx/mtplx
 mtplx start
 ```
 
-or `python3 -m pip install mtplx` if you prefer pip. All releases are listed at [mtplx.com/releases](https://mtplx.com/releases/).
+or `python3 -m pip install mtplx` if you prefer pip (Python 3.11 to 3.14). All releases are listed at [mtplx.com/releases](https://mtplx.com/releases/).
 
 MTPLX requires Apple silicon and macOS 14 or later. On a 12 GB Mac, the app
 and CLI recommend Qwen 3.5 4B Optimized Speed V2 with full vision. M1 and M2

@@ -59,7 +59,7 @@ class MissingMLXError(MTPLXError):
                 "Install MLX from a native arm64 Python on Apple Silicon. "
                 "If platform.processor() reports i386, switch out of Rosetta."
             ),
-            command="python3 -m pip install mlx",
+            command="python3 -m pip install -U mtplx",
         )
 
 
