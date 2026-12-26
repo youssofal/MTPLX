@@ -126,6 +126,10 @@ _AGENTS_GAP_S: float = 0.180
 #: With many writers one round alone nears that pause. Reading still gets this much GPU time per
 #: second of writing, so a newcomer never waits for the others to finish.
 _READ_PER_ROUND: float = 0.6
+#: The same while a chat that writes has agents of its own that still have to read: as much as beside a chat with rounds
+#: of 30 ms, but no longer pause than agents have among themselves. With slow rounds a third of the GPU was left for
+#: them. They came back after 27 to 80 s, and the chat needs what they find.
+_READ_FOR_OWN_AGENTS: float = 1.5
 #: A wide chunk. From this width on an M5 has the faster attention, at any depth.
 _WIDE_READ_TOKENS: int = 2048
 #: Beside writers, prompts share one chunk up to here. Past it they lose more by waiting for each
@@ -807,8 +811,9 @@ class V3RequestSpec:
     logprobs_enabled: bool = False
     steering_enabled: bool = False
     lookup_copy_active: bool = False
-    #: One of a client's agents sent it: somebody waits for the result, nobody watches it write.
-    agent: bool = False
+    #: One of a client's agents sent it: the session of the chat that started it, "?" where the client does not say.
+    #: Somebody waits for the result, nobody watches it write.
+    agent: str = ""
     media_fingerprints: tuple[str, ...] = ()
     shared_prefix_tokens: int | None = None
     cohort_key: V3CohortKey | None = None
@@ -855,7 +860,7 @@ class V3Slot:
     logprobs_enabled: bool = False
     steering_enabled: bool = False
     lookup_copy_active: bool = False
-    agent: bool = False
+    agent: str = ""
 
     # Dynamic runtime state
     slot_id: int = 0
@@ -1011,7 +1016,7 @@ class V3Slot:
             "generation": self.generation,
             "phase": self.phase.value,
             "priority": int(self.priority),
-            "agent": self.agent,
+            "agent": bool(self.agent),
             "prompt_len": self.prompt_len,
             "prompt_tokens_done": self.prompt_tokens_done,
             "tokens_generated": self.tokens_generated,
@@ -2441,7 +2446,7 @@ class V3ContinuousScheduler:
             logprobs_enabled=bool(spec.logprobs_enabled),
             steering_enabled=bool(spec.steering_enabled),
             lookup_copy_active=bool(spec.lookup_copy_active),
-            agent=bool(spec.agent),
+            agent=str(spec.agent or ""),
             prefix_key=prefix_key,
             future=future,
         )
@@ -4123,17 +4128,25 @@ class V3ContinuousScheduler:
         if not writers:
             return 0.0, 0.0
         round_s = sum(self._group_round_s if who == "group" else self._solo_round_s for who in writers)
-        gap, share = _WRITER_GAP_S if self._is_watched_locked() else _AGENTS_GAP_S, _READ_PER_ROUND * round_s
+        chats = self._chats_that_write_locked()
+        gap, share = _WRITER_GAP_S if chats else _AGENTS_GAP_S, _READ_PER_ROUND * round_s
         if any(len(self._recent_rounds_s if who == "group" else self._recent_solo_rounds_s) < 3 for who in writers):
             share = min(gap, share)  # The first rounds record their steps, and there is no median yet.
-        return max(gap - round_s, share), round_s
+        pause = max(gap - round_s, share)
+        if chats and chats <= {s.agent for s in self._prefill}:
+            pause = max(pause, min(_AGENTS_GAP_S - round_s, _READ_FOR_OWN_AGENTS * round_s))
+        return pause, round_s
 
-    def _is_watched_locked(self) -> bool:
-        """Whether somebody watches one of the writers: a chat, not an agent of one."""
+    def _chats_that_write_locked(self) -> set[str]:
+        """The sessions of the writers that somebody watches: chats, not agents of one."""
         now = self.clock()
-        return any(not s.agent and self._is_decode_slot_runnable_locked(s, now) for s in self._decode_ready) or (
-            self._has_external_decode_locked() and not getattr(self.hooks, "suspended_solo_agent", False)
-        )
+        chats = {
+            str(s.metadata.get("session_id")) for s in self._decode_ready
+            if not s.agent and self._is_decode_slot_runnable_locked(s, now)
+        }
+        if self._has_external_decode_locked() and not getattr(self.hooks, "suspended_solo_agent", False):
+            chats.add(str(getattr(self.hooks, "suspended_solo_session_id", None)))
+        return chats
 
     def read_budget_s(self, unread: int = 0) -> float:
         """Seconds of reading left before somebody else has a turn. 0: nobody waits for one.

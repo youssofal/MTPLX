@@ -49667,12 +49667,15 @@ def _record_stream_error_metric(
 _AGENT_HEADERS = ("x-claude-code-agent-id", "x-parent-session-id", "x-openai-subagent")
 
 
-def _is_agent_request(headers: Mapping[str, Any]) -> bool:
-    """Whether one of a client's agents sent this, or OpenCode for its next compaction. Somebody waits for its result,
-    but nobody watches it write."""
-    return headers.get(_OPENCODE_REQUEST_KIND_HEADER) == "compaction" or any(
-        key.lower() in _AGENT_HEADERS and str(value or "").strip() for key, value in headers.items()
-    )
+def _agent_of(headers: Mapping[str, Any]) -> str:
+    """The session of the chat whose agent sent this, "?" where the client does not say or OpenCode writes the summary for
+    its next compaction, nothing for a chat itself. Somebody waits for an agent's result, but nobody watches it write."""
+    sent = {key.lower(): str(value or "").strip() for key, value in headers.items()}
+    if sent.get(_OPENCODE_REQUEST_KIND_HEADER) == "compaction":
+        return "?"
+    if not any(sent.get(name) for name in _AGENT_HEADERS):
+        return ""
+    return sent.get("x-parent-session-id") or sent.get("x-claude-code-session-id") or "?"
 
 
 def _request_observability(
@@ -49745,7 +49748,7 @@ def _request_observability(
         ),
         "request_session_source": session_source,
         "request_session_candidate_headers": candidate_headers,
-        "request_agent": _is_agent_request(headers),
+        "request_agent": _agent_of(headers),
         "request_generation_mode": request_generation_mode,
         "request_depth": int(request_depth),
         "request_depth_explicit": _request_depth_value(request) is not None,
@@ -57386,7 +57389,7 @@ def _run_v3_scheduler_generation_dispatched(
             kwargs, request_observability, text_only_prefix=text_only_prefix
         ),
         shared_prefix_tokens=shared_prefix,
-        agent=bool(request_observability.get("request_agent")),
+        agent=str(request_observability.get("request_agent") or ""),
         cancel_event=cancel_event,
         metadata={
             "tool_append": bool(

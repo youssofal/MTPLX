@@ -145,8 +145,10 @@ def _scheduler(clock: Clock, gpu: Gpu, *, chip: str = "Apple M5 Max", cores: int
     return V3ContinuousScheduler(config=config, hooks=gpu, clock=clock)
 
 
-def _submit(sched, name: str, tokens: int, out: int = 100_000, agent: bool = False):
-    return sched.submit(V3RequestSpec(request_id=name, prompt_ids=[7] * tokens, max_tokens=out, agent=agent))
+def _submit(sched, name: str, tokens: int, out: int = 100_000, agent: str = "", chat: str | None = None):
+    """``agent`` names the chat that started it, ``chat`` its own session."""
+    metadata = {} if chat is None else {"session_id": chat}
+    return sched.submit(V3RequestSpec(request_id=name, prompt_ids=[7] * tokens, max_tokens=out, agent=agent, metadata=metadata))
 
 
 def _alone_s(tokens: int, **gpu_kw) -> float:
@@ -202,7 +204,7 @@ def _wait_beside(clock: Clock, gpu: Gpu, writers: int, tokens: int, agents: int 
     The last ``agents`` of the writers are a client's agents."""
     layer_slices.time.perf_counter = clock
     sched = _scheduler(clock, gpu)
-    group = [_submit(sched, f"w{i}", 512, agent=i >= writers - agents) for i in range(writers)]
+    group = [_submit(sched, f"w{i}", 512, agent="?" if i >= writers - agents else "") for i in range(writers)]
     while any(s.tokens_generated < 40 for s in group):
         assert sched.step()
     newcomer = _submit(sched, "new", tokens)
@@ -278,7 +280,7 @@ def test_no_prompt_ends_in_a_narrow_piece(_virtual_time, tokens, pieces, beside)
     gpu = Gpu(_virtual_time)
     sched = _scheduler(_virtual_time, gpu)
     if beside:
-        writer = _submit(sched, "w", 256, agent=True)
+        writer = _submit(sched, "w", 256, agent="?")
         while writer.tokens_generated < 10:
             assert sched.step()
     slot = _submit(sched, "new", tokens)
@@ -302,10 +304,10 @@ def test_nobody_reads_between_the_end_of_a_prompt_and_its_first_round(_virtual_t
         return result
 
     gpu.prefill_chunk, gpu.decode_microbatch = reading, lambda *a, **kw: (events.append("round"), write(*a, **kw))[1]
-    writer = _submit(sched, "w", 256, agent=True) if beside else None
+    writer = _submit(sched, "w", 256, agent="?") if beside else None
     while beside and writer.tokens_generated < 10:
         assert sched.step()
-    short, long = _submit(sched, "short", tokens, agent=True), _submit(sched, "long", 30_000, agent=True)
+    short, long = _submit(sched, "short", tokens, agent="?"), _submit(sched, "long", 30_000, agent="?")
     while long.first_token_s is None:
         assert sched.step()
     assert events[events.index("short ended") + 1] == "round"
@@ -400,6 +402,52 @@ def test_a_prompt_beside_agents_gets_most_of_the_gpu(_virtual_time, writers, rou
     watched, gaps = beside(agents=writers - 1)
     assert wait <= 0.75 * watched
     assert gaps[-1] <= 1.6 * round_s + 0.060  # one chat somebody watches, and everybody keeps its pauses
+
+
+@pytest.mark.parametrize("alone", [False, True], ids=["in the group", "beside it"])
+def test_a_chat_leaves_its_own_agents_most_of_the_gpu(_virtual_time, alone):
+    """Claude Code itself, 26 December: the chat wrote almost all the time while its agents worked. Their prompts got a
+    third of the GPU, and agents that came back with 4,000 to 7,700 new tokens waited 27 to 80 seconds."""
+    hot = {"tokens_per_s": 2000.0}
+    undisturbed = _alone_s(7_000, **hot)
+    layer_slices.time.perf_counter = _virtual_time
+
+    def wait(chat, started_by):
+        gpu = Gpu(_virtual_time, **hot)
+        gpu.round_s = lambda _writers: 0.060
+        sched = _scheduler(_virtual_time, gpu)
+        for _ in range(5):
+            sched.record_external_decode(0.060)
+        gpu.suspended_solo_session_id, gpu.solo_writing = chat, alone
+        writer = None if alone else _submit(sched, "chat", 512, chat=chat)
+        while writer is not None and writer.tokens_generated < 20:
+            assert sched.step()
+        slot, arrived = _submit(sched, "new", 7_000, agent=started_by), _virtual_time()
+        while slot.first_token_s is None:
+            if alone:
+                _virtual_time.advance(0.060)  # the chat's own round
+                sched.record_external_decode(0.060)
+            sched.step()
+        return slot.first_token_s - arrived, max(seconds for name, seconds in gpu.runs if name == "new")
+
+    own, longest = wait("chat", "chat")
+    assert own <= 2 * undisturbed and longest <= 0.100
+    others, _ = wait("chat", "another")
+    unknown, _ = wait("chat", "?")
+    assert others == pytest.approx(unknown) and others >= 1.4 * own  # somebody watches this chat, and it waits for nobody
+
+
+def test_a_chat_whose_rounds_are_short_keeps_its_pace_beside_its_own_agents(_virtual_time):
+    gpu = Gpu(_virtual_time)
+    gpu.round_s = lambda _writers: 0.024
+    sched = _scheduler(_virtual_time, gpu)
+    writer = _submit(sched, "chat", 512, chat="chat")
+    while writer.tokens_generated < 40:
+        assert sched.step()
+    slot, arrived = _submit(sched, "new", 12_000, agent="chat"), _virtual_time()
+    while slot.first_token_s is None:
+        assert sched.step()
+    _assert_smooth(_gaps(gpu.round_ends["chat"], arrived, slot.first_token_s))
 
 
 def test_an_agent_that_writes_alone_leaves_a_prompt_most_of_the_gpu(_virtual_time):
