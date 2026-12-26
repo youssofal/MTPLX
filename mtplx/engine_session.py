@@ -583,9 +583,9 @@ SESSION_HEADERS = (
     "x-openwebui-chat-id",
     "x-openwebui-user-id",
 )
-# How a request was found that reads a conversation and does not continue it: it waits for the
-# conversation's last commit, restores its thinking and its saved state, and then runs on a session of its
-# own, so the conversation keeps its session whichever of the two comes first.
+# How a request was found that reads a conversation and does not continue it: it waits for the turn that is
+# running and for the conversation's last commit, restores its thinking and its saved state, and then runs on a
+# session of its own, so the conversation keeps its session whichever of the two comes first.
 READS_ALONG_SOURCE = "opencode_side_request"
 
 
@@ -1259,6 +1259,9 @@ class EngineSession:
         # lock always reads the signal of a holder that exists. See
         # ``wait_for_cancelled_holder``.
         self._holder_cancel_event: Any | None = None
+        # Set while no turn runs here (``wait_for_running_turn``).
+        self._no_turn_runs = Event()
+        self._no_turn_runs.set()
         # Last handoff from a cancelled generation, for the admin view.
         self.last_cancel_handoff: dict[str, Any] | None = None
         # Reference to the most recent postcommit work scheduled for this
@@ -1883,6 +1886,7 @@ class EngineSession:
         return True
 
     def _hold_for_generation(self, cancel_event: Any | None) -> None:
+        self._no_turn_runs.clear()
         self._holder_cancel_event = cancel_event
         self.in_flight = True
         self.in_flight_started_s = time.time()
@@ -1988,7 +1992,16 @@ class EngineSession:
         self.in_flight = False
         self.in_flight_started_s = None
         self.touch()
+        # Before the slot is free: the next turn's own mark comes after this one.
+        self._no_turn_runs.set()
         self._lock.release()
+
+    def wait_for_running_turn(self, cancel_event: Any | None = None) -> None:
+        """Wait until the turn that runs here, if one does, has ended and left the chat in the bank again."""
+
+        while not self._no_turn_runs.wait(0.25):
+            if cancel_event is not None and cancel_event.is_set():
+                return
 
     def commit(
         self,
@@ -3088,6 +3101,9 @@ class EngineSessionManager:
         target = session
         acquired: EngineSession | None = None
         if source == READS_ALONG_SOURCE:
+            # The turn that is running has taken the chat's saved state, the only copy there is, and leaves it in
+            # the bank again when it ends. Started beside it, a summary would read the whole chat a second time.
+            session.wait_for_running_turn(cancel_event)
             acquired = self._begin_on_fresh_anon_session(cancel_event)
         while acquired is None:
             target, got_slot, releasing = self._try_acquire_registered(

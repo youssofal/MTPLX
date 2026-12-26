@@ -7,8 +7,10 @@ had one refusal in every compaction cycle. Its subagents had the same fault with
 since 2.1 they carry their parent's id in x-session-affinity.
 
 The conversation keeps its session whichever of the two comes first, because its next turn is found
-there. Everything runs on the fake streaming state: no model, CPU only. The headers and the summary's
-first words are the ones OpenCode 2.4.0 sends.
+there. A summary that comes second waits for the turn that is running: a chat that writes alone has its
+saved state with it, the only copy there is, and a summary beside it read all of the chat again. Everything
+runs on the fake streaming state: no model, CPU only. The headers and the summary's first words are the
+ones OpenCode 2.4.0 sends.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
+from mtplx.engine_session import READS_ALONG_SOURCE, EngineSessionManager
 from mtplx.server import openai
 
 from test_server_openai import _fake_final_state, _fake_streaming_session_state, _stream_payloads
@@ -77,9 +80,10 @@ class _Engine:
 
 @pytest.fixture
 def serve(monkeypatch):
-    """Send ``first``, and ``second`` while the first is still being written. Returns both answers."""
+    """Send ``first``, and ``second`` while the first is still being written. Returns both answers. The second
+    is answered beside the first, or, if it ``waits``, not before the first has ended."""
 
-    def start(first: dict, second: dict, *, path: str = "/v1/chat/completions"):
+    def start(first: dict, second: dict, *, path: str = "/v1/chat/completions", waits: bool = False):
         engine, state = _Engine(hold=first["json"]["seed"]), _fake_streaming_session_state()
         monkeypatch.setattr(openai, "_run_generation_dispatched", engine)
         monkeypatch.setattr(
@@ -91,14 +95,18 @@ def serve(monkeypatch):
         with TestClient(openai.create_app(state)) as client:
             ask = lambda name, request: answers.__setitem__(name, client.post(path, **request))  # noqa: E731
             running = threading.Thread(target=ask, args=("first", first))
+            other = threading.Thread(target=ask, args=("second", second))
             running.start()
             try:
                 assert engine.writing.wait(10.0)
-                ask("second", second)
-                assert running.is_alive(), "the second request waited for the first"
+                other.start()
+                other.join(0.5 if waits else 10.0)
+                assert running.is_alive()
+                assert ("second" in answers) is not waits
             finally:
                 engine.gate.set()
                 running.join(10.0)
+                other.join(10.0)
             for session in state.sessions._sessions_snapshot():
                 session.wait_for_response_tail(5.0)
         return engine, state, answers["first"], answers["second"]
@@ -130,7 +138,7 @@ def _turn_and_summary(headers: dict, opening: str = FIRST_SUMMARY) -> tuple[dict
 @pytest.mark.parametrize("agent_first", [True, False], ids=["agent first", "summary first"])
 def test_opencodes_background_summary_and_the_agent_are_both_served(serve, headers, opening, agent_first):
     turn, summary = _turn_and_summary(headers, opening)
-    engine, state, *answers = serve(*((turn, summary) if agent_first else (summary, turn)))
+    engine, state, *answers = serve(*((turn, summary) if agent_first else (summary, turn)), waits=agent_first)
 
     assert all(_served(answer) for answer in answers)
     assert engine.calls[AGENT]["session_id"] == CHAT
@@ -142,12 +150,31 @@ def test_opencodes_background_summary_and_the_agent_are_both_served(serve, heade
 
 def test_a_summary_leaves_nothing_in_the_saved_chats(serve):
     turn, summary = _turn_and_summary(PLUGIN)
-    engine, _state, *_answers = serve(turn, summary)
+    engine, _state, *_answers = serve(turn, summary, waits=True)
 
     asked = engine.calls[SUMMARY]
     assert not asked["session_keep_live_ref"] and not asked["commit_prompt_prefix_to_bank"]
     assert asked["store_prefix_snapshot"] is False and asked["capture_final_state"] is False
     assert engine.calls[AGENT]["capture_final_state"] is not False
+
+
+def test_a_summary_that_is_stopped_while_it_waits_goes_at_once():
+    sessions, stop, began = EngineSessionManager(), Event(), Event()
+    chat = sessions.get_or_create(CHAT)
+
+    def summary():
+        with sessions.generation_slot(chat, source=READS_ALONG_SOURCE, cancel_event=stop) as own:
+            assert own is not chat
+            began.set()
+
+    with sessions.generation_slot(chat, source="header.x-mtplx-session-id"):
+        waiting = threading.Thread(target=summary)
+        waiting.start()
+        assert not began.wait(0.4), "it started beside the turn"
+        stop.set()
+        assert began.wait(5.0)
+    waiting.join(5.0)
+    assert not chat.in_flight
 
 
 @pytest.mark.parametrize("kind", ["primary", "generate"])
