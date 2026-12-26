@@ -141,15 +141,16 @@ def simd_text():
 #: first use on the real M4 (X1, macOS 15.7.3, both streams), level with plain mlx-lm on that path (P1's
 #: ``lanes/p1/m4-table.md``). ``MTPLX_INKLING_PROMPT_FLASH_SIMD=0`` keeps those Macs on the stock attention.
 SIMD_ENV = "MTPLX_INKLING_PROMPT_FLASH_SIMD"
-#: Cooperative threadgroup KV staging for M1-M4 SIMD prompt attention (pure public MSL
-#: ``<metal_simdgroup_matrix>``, zero private MLX headers, inline output gate supported).
-#: Default ON for group == 3; ``MTPLX_INKLING_PROMPT_FLASH_TG_KV=0`` restores legacy per-simdgroup loads.
+#: The plain form with one staging of keys and values that all simdgroups of a threadgroup fill and read together
+#: (M1 to M4, heads in threes, none of the library's headers). Only for a measurement, ``=1``: the default from 3.0.0 to
+#: 3.1.0, it gave an M2 Pro's GPU other numbers on every run, 9 to 79 of 4,800 rows wrong and some not a number, where
+#: the plain form gave the same right ones 480 times out of 480 (#763 fits it).
 SIMD_TG_KV_ENV = "MTPLX_INKLING_PROMPT_FLASH_TG_KV"
 
 
 def simd_tg_kv_enabled() -> bool:
-    """Whether portable cooperative threadgroup KV staging is enabled for SIMD prompt attention."""
-    return os.environ.get(SIMD_TG_KV_ENV, "1").strip().lower() not in ("0", "off", "false", "no")
+    """Whether the plain form shares one staging of keys and values per threadgroup: only when asked."""
+    return os.environ.get(SIMD_TG_KV_ENV, "").strip().lower() in ("1", "on", "true", "yes")
 
 
 def _plain_form_off():
@@ -1307,11 +1308,8 @@ def merge_online_softmax(acc_a, max_a, sum_a, acc_b, max_b, sum_b):
 
 
 def _use_tg_kv(launch_form, group, tgbar, gate, tg_m_arg):
-    """Whether SIMD prompt attention uses cooperative threadgroup KV staging (PR #732).
-
-    Enabled by default for ``group == 3`` on non-tensor GPUs for both gated and ungated
-    prefill calls (fixing the original PR #732 inline-gate rejection on W8).
-    """
+    """Whether this call shares one staging of keys and values per threadgroup (PR #732): only with
+    ``MTPLX_INKLING_PROMPT_FLASH_TG_KV=1``, for ``group == 3`` on GPUs without tensor units, gated or not."""
     _ = gate  # inline sigmoid gate is natively supported across single-pass, split, and pass modes
     if not simd_tg_kv_enabled() or launch_form != "simd" or not tgbar or group != 3:
         return False

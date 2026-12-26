@@ -94,9 +94,37 @@ def test_the_plain_form_for_m1_to_m4_matches_the_definition(rows, keys, window, 
     assert _rel_rms(got, ref) <= BOUND[dtype]
 
 
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("rows,keys,window,splits", [
+    (200, 2248, 1024, None), (200, 2248, 0, None), (64, 88, 0, [(0, 1), (1, 2), (2, 3)]), (74, 9000, 0, None)],
+    ids=["window", "whole", "key slices", "outer passes"])
+def test_m1_to_m4_share_no_staging_unless_asked(rows, keys, window, splits, gated, monkeypatch):
+    """Simdgroups that filled one threadgroup memory together gave an M2 Pro other numbers on every run, the default from
+    3.0.0 to 3.1.0. Every way a prompt call can take uses the plain form now, and says so: right, and the same twice."""
+    monkeypatch.setenv("MTPLX_FORCE_GPU_FAMILY_FALLBACK", "1")
+    monkeypatch.delenv(F.SIMD_TG_KV_ENV, raising=False)
+    monkeypatch.setenv(F.KEY_SPLIT_ENV, "0")
+
+    def shared(*_):
+        raise AssertionError("the shared staging was asked for by nobody")
+
+    for name in ("_kernel_simd_tg", "_kernel_simd_tg_partial", "_kernel_simd_tg_pass"):
+        monkeypatch.setattr(F, name, shared)
+    assert F.form() == "simd" and not F._use_tg_kv("simd", 3, True, None, None)
+    ops = _call(rows, keys, rows + keys + window, mx.float16)
+    gate = (mx.random.normal((1, rows, 24 * 128), key=mx.random.key(5)) * 1.5).astype(mx.float16) if gated else None
+    one, two = (F.flash_attention(*ops, window, gate=gate, key_splits=splits) for _ in range(2))
+    ref = F.reference(*ops, window)
+    if gated:
+        ref = ref.transpose(0, 2, 1, 3).reshape(1, rows, 24 * 128) * mx.sigmoid(gate.astype(mx.float32))
+    assert bool(mx.array_equal(one.view(mx.uint16), two.view(mx.uint16)).item())
+    assert _rel_rms(one, ref) <= 2 * BOUND[mx.float16]
+
+
+@pytest.mark.parametrize("shared", ["0", "1"])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("rows,keys,gated", [(74, 9000, False), (74, 11114, True)])
-def test_the_plain_form_for_m1_to_m4_outer_passes_past_8192_keys(rows, keys, gated, dtype, monkeypatch):
+def test_the_plain_form_for_m1_to_m4_outer_passes_past_8192_keys(rows, keys, gated, dtype, shared, monkeypatch):
     """Regression for #755: M1-M4 non-NAX simd_tg_pass must compile and match exact attention past 8,192 keys.
 
     Pass 0 of _flash_attention_passes previously passed 1-element dummy carry buffers, which MLX binds
@@ -106,8 +134,9 @@ def test_the_plain_form_for_m1_to_m4_outer_passes_past_8192_keys(rows, keys, gat
     monkeypatch.setenv(F.SIMD_ENV, "1")
     monkeypatch.delenv(F.PASS_KEYS_ENV, raising=False)
     monkeypatch.setenv(F.KEY_SPLIT_ENV, "0")  # M1 and M2 split a prompt this long by keys before it comes to passes
+    monkeypatch.setenv(F.SIMD_TG_KV_ENV, shared)
     assert F.form() == "simd"
-    assert F._use_tg_kv("simd", 3, True, None, None)
+    assert F._use_tg_kv("simd", 3, True, None, None) == (shared == "1")
     assert len(F.outer_pass_plan(keys, 0)) > 1
 
     ops = _call(rows, keys, rows * 13 + keys + int(gated), dtype)
@@ -238,9 +267,9 @@ def test_the_products_come_from_the_installed_library():
 
 
 def test_declines_without_the_library_headers(monkeypatch):
-    # Whichever form this Mac runs: the tensor one, or the plain one before the kernel that brings its own text.
+    # Whichever form this Mac runs: the tensor one or the plain one.
     q, k, v, prof, sink = _call(64, 600, 3)
-    monkeypatch.setenv(F.SIMD_TG_KV_ENV, "0")
+    monkeypatch.delenv(F.SIMD_TG_KV_ENV, raising=False)
     monkeypatch.setattr(F, "library_text", lambda: (None, "missing:steel/gemm/nax.h"))
     monkeypatch.setattr(F, "simd_text", lambda: (None, "missing:steel/attn/mma.h"))
     assert F.decline(q, k, v, prof, sink, 0) in ("library_headers", "no_tensor_units")

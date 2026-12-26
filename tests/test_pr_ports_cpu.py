@@ -637,6 +637,8 @@ def test_pr732_prompt_flash_tg_kv_supports_inline_gate_and_zero_private_headers(
     dummy_gate = mx.zeros((1, 64, 24 * 128), dtype=mx.float16)
     monkeypatch.delenv(PF.SIMD_TG_KV_ENV, raising=False)
     monkeypatch.delenv("MTPLX_INKLING_PROMPT_FLASH_TGM", raising=False)
+    assert PF._use_tg_kv("simd", 3, True, None, None) is False      # wrong on an M2 Pro: only when asked
+    monkeypatch.setenv(PF.SIMD_TG_KV_ENV, "1")
     assert PF._use_tg_kv("simd", 3, True, None, None) is True
     assert PF._use_tg_kv("simd", 3, True, dummy_gate, None) is True
     assert PF._use_tg_kv("simd", 3, True, dummy_gate, 6) is True
@@ -647,10 +649,9 @@ def test_pr732_prompt_flash_tg_kv_supports_inline_gate_and_zero_private_headers(
 
     monkeypatch.setenv(PF.SIMD_TG_KV_ENV, "0")
     assert PF._use_tg_kv("simd", 3, True, dummy_gate, None) is False
-    monkeypatch.delenv(PF.SIMD_TG_KV_ENV, raising=False)
+    monkeypatch.setenv(PF.SIMD_TG_KV_ENV, "1")
 
-    # Fresh pip/Homebrew install simulation: private MLX headers absent (simd_text -> None),
-    # non-NAX M1-M4 GPU -> form() STILL returns "simd" and Inkling (group=3) is NOT declined!
+    # Asked for, it serves on a non-NAX M1-M4 GPU without the library's headers (simd_text -> None).
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(PF, "tensor_units", lambda: False)
