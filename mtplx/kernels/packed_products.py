@@ -15,6 +15,11 @@ How far a sum can be off: a 32-bit addition is off by half of 2^-24 of what it a
 them add like a random walk. ``root`` is 2^-24 times the root of the squares of what was added, taken too
 large on purpose (the largest weight of a group stands for all 64). Over 110 million outputs of the 35B's
 own matrices the two sums were never more than 4 ``root`` apart; an output is in doubt within 8.
+
+Five agents with two drafts each check 15 rows. From 13 rows on the library multiplies a matrix with a side
+above ``SMALL`` on the matrix units itself, after rounding every unpacked weight to 16 bits, in tiles of 32
+rows by 64 columns. Its bits come from that rounding, so these widths unpack and round as it does
+(``_ROUNDED``) and compute only the 16 rows that a tile of theirs needs.
 """
 
 from __future__ import annotations
@@ -31,7 +36,7 @@ CUT = "packed_products"
 GROUP = 64
 MAX_K = 4096
 #: Row counts served. The library sums up to ANY rows of every matrix as its many-row product does. More
-#: rows of a matrix with a side above SMALL go to a matrix-unit product of its own, which rounds the weights.
+#: rows of a matrix with a side above SMALL go to a matrix-unit product of its own (``_ROUNDED``).
 ROWS = range(4, 17)
 ANY = 12
 SMALL = 4096
@@ -197,22 +202,79 @@ if (ONE_ROW) {
 }
 """.replace("NARROW", str(NARROW)).replace("MAX_K", str(MAX_K))
 
+# One SIMD group takes 32 output columns. Its lanes unpack one column each, 64 weights ahead of the matrix units.
+_ROUNDED = r"""
+typedef tensor<device T, dextents<int, 2>, tensor_inline> rows_t;
+typedef tensor<threadgroup T, extents<int, 64, 32>, tensor_inline> weights_t;
+const uint rows = x_shape[0], K = x_shape[1], N = w_shape[0], groups = K / 64;
+const uint simd = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+const uint col = 64 * threadgroup_position_in_grid.x + 32 * simd;
+threadgroup T weights[2][2][32 * 64];  // two SIMD groups, two turns
+if (col >= N) return;
+rows_t a(const_cast<device T*>(x), dextents<int, 2>(int(K), int(rows)));
+constexpr auto shape = mpp::tensor_ops::matmul2d_descriptor(
+    16, 32, 64, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<shape, execution_simdgroup> multiply;
+typedef decltype(a.slice(0, 0)) left_t;
+auto total = multiply.template get_destination_cooperative_tensor<left_t, weights_t, float>();
+#pragma clang loop unroll(full)
+for (ushort i = 0; i < total.get_capacity(); ++i) total[i] = 0;
+const device uint4* codes = (const device uint4*)w + ulong(col + lane) * (K / 16);
+const device T* scale = scales + (col + lane) * groups;
+const device T* bias = biases + (col + lane) * groups;
+uint4 next[4];
+#pragma clang loop unroll(full)
+for (uint j = 0; j < 4; ++j) next[j] = codes[j];
+#pragma clang loop unroll(disable)
+for (uint g = 0; g < groups; ++g) {
+    threadgroup vec<T, 4>* column = (threadgroup vec<T, 4>*)weights[simd][g & 1] + 16 * lane;
+    const float s = float(scale[g]), b = float(bias[g]);
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i) column[i] = vec<T, 4>(s * float4(as_type<uchar4>(next[i / 4][i % 4])) + b);
+    if (g + 1 < groups) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 4; ++j) next[j] = codes[4 * (g + 1) + j];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    left_t left = a.slice(int(64 * g), 0);
+    weights_t right(weights[simd][g & 1], extents<int, 64, 32>());
+    multiply.run(left, right, total);
+}
+#pragma clang loop unroll(full)
+for (ushort i = 0; i < total.get_capacity(); ++i) {
+    if (!total.is_valid_element(i)) continue;
+    const auto at = total.get_multidimensional_index(i);
+    if (uint(at[1]) < rows) out[N * at[1] + col + at[0]] = T(total[i]);
+}
+"""
+
 
 @cache
-def _kernel():
+def _kernel(rounded: bool = False):
     return mx.fast.metal_kernel(
-        name="mtplx_packed_products", input_names=["x", "w", "scales", "biases"], output_names=["out"],
-        header=_HEADER, source=_SOURCE,
+        name="mtplx_packed_products" + "_rounded" * rounded, input_names=["x", "w", "scales", "biases"], output_names=["out"],
+        header=_HEADER, source=_ROUNDED if rounded else _SOURCE,
     )
+
+
+def _rounded(rows: int, k: int, n: int) -> bool:
+    """Whether the library rounds the unpacked weights of this product."""
+
+    return rows > ANY and max(k, n) > SMALL
 
 
 def product(x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array, *, one_row: bool) -> mx.array:
     """``x @ W.T`` of ``[M, K]`` rows and an 8-bit affine ``[N, K]`` matrix, ``N`` a multiple of 32,
     with the bits of the library's one-row product or of its many-row product."""
 
-    (rows, _), n = x.shape, weight.shape[0]
-    columns = 32 if n <= NARROW else 64
+    (rows, k), n = x.shape, weight.shape[0]
     launch_cuts.engaged(CUT)
+    if _rounded(rows, k, n):
+        return _kernel(True)(
+            inputs=[x, weight, scales, biases], template=[("T", x.dtype)], grid=(64 * ((n + 63) // 64), 1, 1), threadgroup=(64, 1, 1),
+            output_shapes=[(rows, n)], output_dtypes=[x.dtype],
+        )[0]
+    columns = 32 if n <= NARROW else 64
     return _kernel()(
         inputs=[x, weight, scales, biases],
         # Shapes are read at run time: five pipelines serve every matrix and every round.
@@ -231,7 +293,7 @@ PROVEN: set = set()  # types whose products kept their bits on this Mac, see ``q
 
 def serves(rows: int, k: int, n: int, dtype, *, bits: int, group_size: int, mode: str = "affine", one_row: bool = False) -> bool:
     return (
-        dtype in PROVEN and rows in ROWS and (rows > 4 or n in FOUR) and (rows <= ANY or not one_row and max(k, n) <= SMALL)
+        dtype in PROVEN and rows in ROWS and (rows > 4 or n in FOUR) and not (one_row and rows > ANY)
         and bits == 8 and group_size == GROUP and mode == "affine" and k % (512 if one_row else 256) == 0 and k <= MAX_K and n % 32 == 0
     )
 
@@ -241,7 +303,7 @@ def check(dtype) -> tuple[int | None, Mismatch | None]:
 
     # Narrow and wide blocks of columns: 96 past NARROW leave the last thread group half empty.
     shapes = [(rows, 1024, n, one_row) for rows in ROWS if rows <= ANY for n in (96, NARROW + 96) for one_row in (False, True)]
-    shapes += [(rows, SMALL, 2048, False) for rows in ROWS if rows > ANY]
+    shapes += [(rows, k, n, False) for rows in ROWS if rows > ANY for k, n in ((SMALL, 2048), (1024, SMALL + 96))]
     wrong = [
         f"{rows} rows of {k} by {n}{', one-row sums' if one_row else ''}"
         for rows, k, n, one_row in shapes if differing(rows, k, n, dtype, one_row)
