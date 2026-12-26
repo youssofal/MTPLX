@@ -23370,7 +23370,8 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
     _add_turn_together(state, record)
     warming = getattr(state, "background_warmup", None)
     if warming is not None and not record.get("warmup"):
-        warming.follow(int(record.get("context_len") or 0))
+        # (Only a request with a picture in it has this time.)
+        warming.follow(int(record.get("context_len") or 0), record.get("vision_materialize_s") is not None)
     record["mtplx_version"] = _mtplx_version
     if _RUNTIME_WHEEL_ID:
         record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
@@ -60232,6 +60233,7 @@ def _qwen4_heads_draft(state: Any) -> bool:
         and bool(getattr(state.runtime, "qwen4_fixed_m4_compiled_verify", False))
         and bool(getattr(state.runtime, "mtp_enabled", False))
         and _effective_generation_mode(state, None) != "ar"
+        and not _block_drafter_drafts(state, state.runtime)
     )
 
 
@@ -60445,17 +60447,13 @@ class _BackgroundWarmup:
             opened_on = sizes[: sizes.index(max(sizes)) + 1]  # the rest is met on the way there
             sizes = dict.fromkeys((sizes[0], *map(self._rows_of, lengths), *sizes[1:]))
             self.steps += _rehearsal_steps(state, sizes)
-            if self.steps and not _block_drafter_drafts(state, state.runtime) and _qwen4_heads_draft(state):
+            if self.steps and _qwen4_heads_draft(state):
                 # Their drafts have a program for each number of words just accepted.
                 self.steps.insert(1, {**self.steps[0], "kind": "drafts"})
             opening = max((i + 1 for i, step in enumerate(self.steps) if step["rows"] in opened_on), default=0)
-            if self.steps and _server_vision_spec(state) is not None and not _proves_itself(state):
-                from mtplx.graphbank import _grows_in_steps
-
-                # What is new to it is the picture tower: its rounds run the same programs. Not on the older
-                # Qwen packs, where a round takes the picture's shift as an input: there it has its own at every size.
-                shifted = _grows_in_steps(state.runtime)
-                self.steps += [{**s, "kind": "picture"} for s in (self.steps if shifted else self.steps[:1])]
+            if self.steps and _server_vision_spec(state) is not None and not (_proves_itself(state) or self._shifted()):
+                # Its rounds run the same programs. What is new to it is the picture tower.
+                self.steps.append({**self.steps[0], "kind": "picture"})
         lanes = [
             {"kind": "lane", "name": s.name, "state": "pending", "elapsed_s": 0.0, "yields": 0}
             for s in _rehearsal.STEPS
@@ -60735,12 +60733,20 @@ class _BackgroundWarmup:
         return next((i for i, s in enumerate(self.steps) if s["state"] in ("pending", "waiting_idle", "yielded")
                      and kind in (None, s["kind"])), len(self.steps))
 
+    def _shifted(self) -> bool:
+        """Whether a round of a chat with a picture is a program of its own: its shift is an input there. Such sizes wait
+        for the first picture. The tower stays in memory once loaded, 0.6 to 0.9 GB, and these packs run on 8 to 32 GB Macs."""
+
+        from mtplx.graphbank import _grows_in_steps
+
+        return _grows_in_steps(self.state.runtime) or _qwen4_heads_draft(self.state)
+
     def _asked(self) -> tuple[Any, ...]:
         """What a round's program depends on beside its size. The app's sliders move it while the server runs."""
 
         return tuple(getattr(self.state.args, name, None) for name in ("temperature", "top_p", "top_k", "depth"))
 
-    def follow(self, tokens: int) -> None:
+    def follow(self, tokens: int, picture: bool = False) -> None:
         """A chat has reached ``tokens``: prove the sizes it is in and grows into next."""
 
         if self._rows_of is None:
@@ -60749,9 +60755,12 @@ class _BackgroundWarmup:
         sizes = [self._rows_of(int(tokens))]
         for _ in range(self.SIZES_AHEAD if tokens > 65536 else 1):
             sizes.append(self._rows_of(sizes[-1]))
-        known = {s["rows"] for s in self.steps if s["kind"] == "rehearsal" and s.get("error") != self.NO_ROOM
+        kind = "picture" if picture and self._shifted() else "rehearsal"
+        known = {s["rows"] for s in self.steps if s["kind"] == kind and s.get("error") != self.NO_ROOM
                  and s.get("asked", asked) == asked}
-        steps = _rehearsal_steps(self.state, [rows for rows in sizes if rows not in known])
+        if kind == "picture":  # after the first one, the sizes the next chat with a picture may open on
+            sizes += [s["rows"] for s in self.steps if s["kind"] == "rehearsal"]
+        steps = [{**s, "kind": kind} for s in _rehearsal_steps(self.state, [rows for rows in dict.fromkeys(sizes) if rows not in known])]
         if not steps:
             return
         near = sum(step["rows"] in sizes[:2] for step in steps)

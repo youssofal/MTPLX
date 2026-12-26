@@ -616,10 +616,18 @@ def test_the_older_qwen_packs_rehearse_where_their_banks_grow_in_steps(dense, si
     for rows in sizes:  # what the rehearsal lays out for a size is a chat of that size
         assert warming._rows_of(24 if rows <= 2048 else rows - max(rows // 8, 1400)) == rows
     # A picture shifts what follows it, and there a round takes the shift as an input: another program at every size.
+    # Nobody who sends none pays for that. Its tower would stay in memory: 0.85 GB on the 16 GB Macs these packs are for.
     monkeypatch.setattr(server, "_server_vision_spec", lambda state: object())
     warming = server._BackgroundWarmup(state, {}, [1])
-    assert [(s["kind"], s["rows"]) for s in warming.steps if "rows" in s] == [
-        (kind, rows) for kind in ("rehearsal", "picture") for rows in sizes]
+    met = lambda kind: [s["rows"] for s in warming.steps if s["kind"] == kind]
+    assert met("rehearsal") == sizes and not met("picture")
+    warming.follow(9000)
+    assert not met("picture")
+    warming.follow(9000, picture=True)  # the size it is in and the next one, then the others
+    here = warming._rows_of(9000), warming._rows_of(warming._rows_of(9000))
+    assert met("picture") == [*here, *(rows for rows in sizes if rows not in here)]
+    warming.follow(9000, picture=True)
+    assert len(met("picture")) == len(sizes)
 
 
 @pytest.mark.parametrize("dense", [True, False], ids=["dense", "experts"])
