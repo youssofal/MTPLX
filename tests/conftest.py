@@ -169,11 +169,16 @@ def _process_state_does_not_outlive_its_test():
     * the process-wide prefill and S-Mode counters: a generation in one test left
       them filled, and a later test's ``/health`` read them in place of its
       own session's steps;
-    * the settings a start named itself (``profiles.start_env``).
+    * the settings a start named itself (``profiles.start_env``);
+    * MLX's default device: a test that fakes ``mx.set_default_device`` also
+      fakes it for the fixture that had moved its file to the CPU, so the way
+      back never happened and every later file ran on the CPU: its GPU tests
+      failed there, or passed without a GPU.
 
-    Declared before ``_hermetic_mtplx_state``, so it is set up before
-    ``monkeypatch`` and torn down after it: by then the test's patches are
-    undone and what is put back here is what the test found.
+    ``_hermetic_mtplx_state`` asks for it before ``monkeypatch``, so it is set
+    up first and torn down last (pytest takes fixtures by name, not in the
+    order of this file): by then the test's patches are undone and what is put
+    back here is what the test found.
 
     MLX's global random generator is the one piece of state a fresh worker
     does not fix: MLX seeds it from the clock at import, and 131 test files
@@ -188,7 +193,10 @@ def _process_state_does_not_outlive_its_test():
     mlx_core = sys.modules.get("mlx.core")
     if mlx_core is not None:
         mlx_core.random.seed(0)
+        device = mlx_core.default_device()
     yield
+    if mlx_core is not None:
+        mlx_core.set_default_device(device)
     if os.environ != saved:
         for name in [name for name in os.environ if name not in saved]:
             del os.environ[name]
@@ -213,7 +221,7 @@ def _process_state_does_not_outlive_its_test():
 
 
 @pytest.fixture(autouse=True)
-def _hermetic_mtplx_state(monkeypatch, tmp_path_factory):
+def _hermetic_mtplx_state(_process_state_does_not_outlive_its_test, monkeypatch, tmp_path_factory):
     isolated = tmp_path_factory.mktemp("hermetic-mtplx")
     monkeypatch.setenv("MTPLX_START_ATTACH_PROBE", "off")
     monkeypatch.setenv(

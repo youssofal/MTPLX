@@ -11,6 +11,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import mlx.core as mx
+import pytest
+
 from mtplx.server.openai import parse_args
 
 
@@ -36,3 +39,24 @@ def test_the_m1_m4_rehearsal_switch_reaches_the_tests():
     if os.environ.get("MLX_METAL_GPU_ARCH") == "applegpu_g16s":
         fallback = os.environ.get("MTPLX_FORCE_GPU_FAMILY_FALLBACK")
         assert fallback == "1"
+
+
+@pytest.fixture
+def _moves_to_the_cpu():
+    previous = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    yield
+    mx.set_default_device(previous)
+
+
+_DEVICES = []
+
+
+@pytest.mark.parametrize("turn", ["fakes the way back", "comes after it"])
+def test_a_test_cannot_leave_the_next_one_on_another_device(turn, monkeypatch, request):
+    """The fixture's way back goes through the fake: only the suite's own clean-up is left to undo the move."""
+    _DEVICES.append(mx.default_device())
+    assert _DEVICES[0] == _DEVICES[-1]
+    if turn == "fakes the way back":
+        request.getfixturevalue("_moves_to_the_cpu")
+        monkeypatch.setattr(mx, "set_default_device", lambda device: None)
