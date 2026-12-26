@@ -2029,7 +2029,7 @@ def test_a_check_of_another_size_needs_no_step_in_between(tmp_path, monkeypatch)
     worked_out, flush = [], adapter.flush_deferred_gdn
     monkeypatch.setattr(adapter, "flush_deferred_gdn", lambda: worked_out.append(flush()) or worked_out[-1])
     at, routes, off = 1, [], []
-    for turn in range(7 * len(turns)):
+    for turn in range(9 * len(turns)):  # the engine takes a pair over at its fifth or sixth turn
         rows = turns[turn % len(turns)]
         right = turn % rows  # how many drafted words are those of plain writing
         drafted = [word if k < right else (word + 1) % VOCAB for k, word in enumerate(plain[at : at + rows - 1])]
