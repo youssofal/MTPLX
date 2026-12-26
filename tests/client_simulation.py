@@ -230,7 +230,7 @@ def _stand_in(swap, script):
         if on_submitted is not None:
             on_submitted()
         block = [int(anchor), *(script.word(script.own, script.at + i) for i in range(rows))]
-        return mx.array([block], dtype=mx.int32), block, None, None
+        return mx.array([block], dtype=mx.int32), block, None, None, None  # no odds, and nothing about how sure it is
 
     def with_its_words(steps):
         def run(state, prompt_ids, **kwargs):
