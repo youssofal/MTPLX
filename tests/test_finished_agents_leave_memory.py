@@ -166,4 +166,5 @@ def test_the_guard_lets_them_go(evening, monkeypatch, somebody_writes):
         await asyncio.wait([loop])
 
     asyncio.run(look())
+    evening.on_the_models_thread(lambda: None)  # the trim comes right after they went, in the same job
     assert in_memory(evening) == {"main"} and bool(cleared) is not somebody_writes
