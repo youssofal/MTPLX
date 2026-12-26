@@ -60474,6 +60474,23 @@ def _rehearsal_room(state: Any) -> int:
     return min(int(getattr(reading, "available_bytes", 0) or 0) // 4 if reading is not None else 1 << 40, left)
 
 
+def _rehearsal_chat(state: Any, rows: int) -> tuple[int, int, int]:
+    """The invented chat that proves memory of ``rows``: its tokens, the rows free behind them (0: as many as a new chat
+    gets) and from how many tokens on its rounds count."""
+
+    from mtplx.models.qwen4_exp import _qsa_gather_min_context
+
+    if rows <= 2048:
+        return 0, 0, 0
+    if rows == 4096 and _qsa_gather_min_context() <= 2048 and _block_drafter_drafts(state, state.runtime):
+        # On an M5 a chat over 2,048 tokens opens on 8,192 rows. These are for an answer that starts below and goes on
+        # past 2,048, and so does this one's.
+        return 2016, 32, 2045
+    # As long as a chat gets before it opens on the next size: the rehearsal's own
+    # prompt (280 tokens) and 1,024 of answer still have to fit. Long sizes lie close together.
+    return rows - (max(rows // 8, 1400) if rows <= 32768 else 1400), 0, 0
+
+
 def _rehearsal_steps(state: Any, sizes: Sequence[int]) -> list[dict[str, Any]]:
     """One rehearsal inside each of ``sizes`` that fits this server's window and memory."""
 
@@ -61036,10 +61053,7 @@ class _BackgroundWarmup:
             prompt, splice = _materialize_vision_splice(
                 self.state, [_rehearsal.small_picture()], [*prompt[:8], *picture, *prompt[8:16]], blank=self._shifted()
             )
-        # As long as a chat gets before it opens on the next size: the rehearsal's own
-        # prompt (280 tokens) and 1,024 of answer still have to fit. Long sizes lie close together.
-        spare = max(rows // 8, 1400) if rows <= 32768 else 1400
-        context, reserve, past = step.get("bank") or (0 if rows <= 2048 else rows - spare, 0, 0)
+        context, reserve, past = step.get("bank") or _rehearsal_chat(self.state, rows)
         with _rehearsal.rehearsing(context, reserve=reserve, past=past, wide=step.get("wide", False)) as rehearsal:
             generated = _idle_generation(
                 self.state, prompt, max_tokens=None, chunk=self._warmup_prefill_chunk_tokens(), vision_splice=splice,
@@ -61222,8 +61236,8 @@ def _prewarm_gqa_packed_pipelines() -> bool:
 #: message sent at that moment finds them: 1.0 s for the 35B, 1.6 s for Nano on an M5 Max. This
 #: is its limit on a Mac several times slower; what is left then is proved while idle.
 START_REHEARSAL_S = 8.0
-#: And for the sizes a first answer grows through.
-GROWTH_REHEARSAL_S = 1.5
+#: And for the sizes a first answer grows through, shared evenly.
+GROWTH_REHEARSAL_S = 2.0
 
 
 def _begin_background_warmup(state: ServerState, status: dict[str, Any], prompt_ids: list[int]) -> None:
@@ -61263,11 +61277,11 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         rehearse = not inkling and _rehearsal_sizes(state) is not None
         nano = getattr(state.runtime, "backend_id", None) == "nemochonk"
 
-        def warm(context: int = 0, seconds: float = START_REHEARSAL_S) -> dict[str, Any]:
+        def warm(seconds: float = START_REHEARSAL_S, context: int = 0, reserve: int = 0, past: int = 0) -> dict[str, Any]:
             # With the block drafter and on Nano the work goes into the programs a first
             # answer runs on; the idle server proves the rest.
             # Nano reads this prompt itself: more than 32 rows use other kernels than fewer.
-            with _rehearsal.rehearsing(context, seconds=seconds) if rehearse else nullcontext() as guard:
+            with _rehearsal.rehearsing(context, seconds, reserve, past) if rehearse else nullcontext() as guard:
                 return _run_generation(
                     state,
                     _rehearsal.invented_tokens(256 + 24 if nano else 24) if rehearse else prompt_ids,
@@ -61346,11 +61360,11 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
             # People ask the moment the server is ready, before it was ever idle. After a thousand words such a chat goes
             # over 2,048 tokens and later over 4,096. Its check has a step of its own for each: the bank doubles, Nano's
             # goes to 16,384 rows at once.
-            until = time.perf_counter() + GROWTH_REHEARSAL_S
-            contexts = {16384: 2696} if nano else {4096: 2696, 8192: 6792}
-            for rows in [step["rows"] for step in _rehearsal_steps(state, contexts)]:
-                if (left := until - time.perf_counter()) > 0:
-                    prove(f"an answer up to {rows} tokens", partial(warm, contexts[rows], left))
+            sizes, until = (16384,) if nano else (4096, 8192), time.perf_counter() + GROWTH_REHEARSAL_S
+            for rows in [step["rows"] for step in _rehearsal_steps(state, sizes)]:
+                if (left := min(until - time.perf_counter(), GROWTH_REHEARSAL_S / len(sizes))) > 0:
+                    chat = (2696,) if nano else _rehearsal_chat(state, rows)
+                    prove(f"an answer up to {rows} tokens", partial(warm, left, *chat))
         for step in _rehearsal.STEPS:
             if step.before_ready is not None:
                 prove(step.name, partial(step.before_ready, state))

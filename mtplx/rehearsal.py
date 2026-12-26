@@ -38,11 +38,13 @@ class Walk:
     text copied from the prompt, without a draft step: ``next`` gives them as negative
     numbers. One of up to ``block`` rows takes over what the round before it left open, and
     leaves its own open: it is another program after each other width, and so is the next one.
-    ``until`` (``time.perf_counter``) ends it early.
+    ``until`` (``time.perf_counter``) ends it early. Rounds that begin behind fewer than ``past`` tokens do not count.
     """
 
-    def __init__(self, drafted: Sequence[int], copied: Sequence[int] = (), until: float | None = None, block: int = 0) -> None:
-        self.until, self.copied = until, tuple(-int(w) for w in copied)
+    def __init__(
+        self, drafted: Sequence[int], copied: Sequence[int] = (), until: float | None = None, block: int = 0, past: int = 0
+    ) -> None:
+        self.until, self.past, self.copied = until, past, tuple(-int(w) for w in copied)
         drafted = tuple(dict.fromkeys(int(w) for w in drafted))
         first, *others = drafted
         pairs = [(None, first), (first, first), *((w, w) for w in self.copied)]
@@ -112,7 +114,7 @@ class Rehearsal:
 
     def start(self, drafted: Sequence[int], copied: Sequence[int] = (), block: int = 0) -> Walk:
         until = None if self.seconds is None else time.perf_counter() + self.seconds
-        self.walk = Walk(drafted, copied, until, block)
+        self.walk = Walk(drafted, copied, until, block, self.past)
         return self.walk
 
 

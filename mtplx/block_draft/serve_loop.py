@@ -10599,7 +10599,7 @@ def generate_block_draft(
                             )
                         dt_ver = time.perf_counter() - t1
                         verify_s += dt_ver
-                        if walk is not None:
+                        if walk is not None and cur_ctx_len >= walk.past:
                             walk.saw(
                                 -verify_width if rehearsed_copy else verify_width,
                                 step.route == "native" and (rehearsed_copy or drafter_rt.propose_native > proposes_native),
@@ -11183,7 +11183,12 @@ def start_walk(
         one = len(rows) == 1 and block_size >= rows[0] and not adaptive_width_enabled()
         widths = rows if one else sorted(default_depth_candidates(block_size), reverse=True)
     if not rehearsal.wide:
-        return rehearsal.start(widths)
+        # Before the ready line there is no time for all. A first answer that grows into this memory comes with four rows,
+        # nearly always, and may stay with the four that are proved (``CheckRows.only``).
+        walk = rehearsal.start(sorted(widths) if rehearsal.context and rehearsal.seconds is not None else widths)
+        if rehearsal.past:  # no answer opens here
+            walk.left = {pair: rounds for pair, rounds in walk.left.items() if pair[0] is not None}
+        return walk
     wide = tuple(wide_round_widths(rt))
     if max(wide) > WIDE_ROUND_FROM:
         prove_wide_kernels(rt, stop)
@@ -11197,15 +11202,18 @@ def lay_out_rehearsal(
     in place there): its tokens, its cache and how many tokens that holds."""
 
     # Two pieces while idle: the kernels for a long piece are not those for a short one. Not
-    # before the ready line: the first start after an update builds the kernels of each.
-    ending = 24 if opening or rehearsal.seconds is not None else 256 + 24
+    # before the ready line: the first start after an update builds the kernels of each. Nor
+    # where only the answer goes on into larger memory.
+    ending = 24 if opening or rehearsal.reserve or rehearsal.seconds is not None else 256 + 24
     prompt = [*opening, *invented_tokens(ending)]
     if rehearsal.context <= len(prompt):
         return prompt, None, 0
     model = _text_model_of(rt)
     cache = _make_prefill_cache(rt, model, rehearsal.context)
     mx.eval(model(mx.array([invented_tokens(24)]), cache=cache))
-    held = rehearsal.held = stretch(cache, rehearsal.context, bank_rows(rehearsal.context), stop)
+    held = rehearsal.held = stretch(
+        cache, rehearsal.context, bank_rows(rehearsal.context, rehearsal.reserve or 1024), stop
+    )
     if not held:
         return prompt, None, 0
     return [*opening, *invented_tokens(held + ending - len(opening))], cache, held

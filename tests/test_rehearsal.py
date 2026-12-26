@@ -6,6 +6,7 @@ import json
 import random
 import threading
 import time
+from itertools import product
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -128,7 +129,8 @@ def test_a_first_start_that_reads_its_prompt_slowly_keeps_its_rehearsals(monkeyp
 
 
 @pytest.mark.parametrize("model, takes, tried", [
-    ("the 35B", 0.6, [0, 2696, 6792]), ("the 35B", 1.6, [0, 2696]), ("Nano", 0.6, [0, 2696]), ("a smaller pack", 0.6, [0])])
+    ("the 35B", 1.2, [0, 2696, 6792]), ("the 35B on an M5", 1.2, [0, 2016, 6792]), ("the 35B", 2.1, [0, 2696]),
+    ("Nano", 0.6, [0, 2696]), ("a smaller pack", 0.6, [0])])
 def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, model, takes, tried):
     # Somebody asks the moment the server is ready. The answer went over 2,048 tokens before the server was ever idle,
     # and stood still for half a second while the check learned its next size.
@@ -136,7 +138,8 @@ def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, mo
     monkeypatch.setattr(server, "time", SimpleNamespace(
         perf_counter=lambda: clock[0], time=time.time, monotonic=time.monotonic, sleep=time.sleep))
     monkeypatch.setattr(server, "_rehearsal_sizes", lambda _state: (lambda tokens: 4096, (2048, 4096)))
-    monkeypatch.setattr(server, "_block_drafter_drafts", lambda *_: model == "the 35B")
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda *_: "35B" in model)
+    monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", "2048" if "M5" in model else "4096")
     monkeypatch.setattr(server, "_prewarm_gqa_packed_pipelines", lambda: True)
     monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda _state: [])
 
@@ -144,7 +147,7 @@ def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, mo
         now = rehearsal.active()
         ran.append((now.context, round(now.seconds, 3)))
         clock[0] += takes
-        if now.context == 2696:
+        if now.context in (2016, 2696):
             raise server.HTTPException(status_code=507, detail="insufficient memory")  # may not cost the start anything
         return {"stats": {}}
 
@@ -155,10 +158,67 @@ def test_the_start_proves_the_sizes_a_first_answer_grows_through(monkeypatch, mo
     status = server._run_startup_warmup(state)
     assert [context for context, _ in ran] == tried
     assert ran[0][1] == server.START_REHEARSAL_S
-    assert [left for _, left in ran[1:]] == [1.5, 0.9][: len(tried) - 1]  # no slow Mac waits for all of them
+    first = 2.0 if model == "Nano" else 1.0
+    assert [left for _, left in ran[1:]] == [first, 0.8][: len(tried) - 1]  # no slow Mac waits for all of them
     assert status["error"] is None and status["ran"] and status["background"]["state"] == "pending"
     if len(tried) > 1:
         assert "507" in status["before_ready"][f"an answer up to {16384 if model == 'Nano' else 4096} tokens"]["error"]
+
+
+@pytest.mark.parametrize("edge", [2048, 4096])  # tokens from which attention reads chosen rows: on an M5, on M1 to M4
+def test_a_trial_stands_on_every_memory_a_chat_meets(monkeypatch, edge):
+    """On an M5 no chat opens on 4,096 rows: a short one grows into them. No trial did, however long the server was idle,
+    and the first answer over 2,048 tokens learned its checks while somebody read it."""
+
+    from mtplx.block_draft import serve_loop
+    from mtplx.graphbank import promote_kv_cache_offsets
+    from mtplx.models.qwen4_exp import QSACache
+
+    monkeypatch.setenv("MTPLX_QSA_GATHER", "1")
+    monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", str(edge))
+    monkeypatch.setattr(server, "_block_drafter_drafts", lambda *_: True)
+    args = SimpleNamespace(indexer_compress_ratio=4, indexer_budget=2048, max_position_embeddings=262144)
+    rt = SimpleNamespace(model=SimpleNamespace(args=args), config={"text_config": vars(args)})
+
+    class Chat(serve_loop.BlockDraftTargetAdapter):
+        """The memory of a chat that opens with ``length`` tokens, without a model."""
+
+        length, block_size, is_widened, smode_session, _context_window = 0, 8, True, None, 262144
+        _state_plan, _cached_min_cap, _cap_epoch = [(0, "qsa", 1)], 0, 0
+
+        def __init__(self, length):
+            entry, self.rt, self.length, self._cap_sig_cache = QSACache(4), rt, length, {}
+            entry.kv.keys = entry.kv.values = mx.zeros((1, 2, length, 8))
+            entry.kv.offset, entry.raw_keys = length, mx.zeros((1, length, 16))
+            entry.pooled, entry.pooled_len = mx.zeros((1, length // 4, 16)), length // 4
+            reserve, plan = self._build_qsa_capacity_plan(length, 1024)
+            self.cache = [entry]
+            promote_kv_cache_offsets(self.cache, reserve_tokens=reserve, preserve_paged=True,
+                                     qsa_capacity_bucket=serve_loop._QSA_CAPACITY_BUCKET, qsa_capacity_plan=plan)
+
+        def _invalidate_layout_caches(self):
+            self._cap_sig_cache, self._cached_min_cap = {}, 0
+
+        def stands_on(self, until, past=0):
+            met = set()
+            for self.length in range(self.length, until, 4):
+                self._ensure_verify_capacity(8)
+                self._cap_sig_cache.clear()
+                met |= {self._cache_capacity_signature(width=8)} if self.length >= past else set()
+            return met
+
+    monkeypatch.setattr(serve_loop, "_make_shadow_cache", lambda *_: None)
+    monkeypatch.setattr(serve_loop, "_clear_shadow_refs", lambda *_: None)
+    with mx.stream(mx.cpu):
+        proved = set()
+        for rows in (2048, 4096, 8192):
+            context, reserve, past = server._rehearsal_chat(SimpleNamespace(runtime=rt), rows)
+            assert not reserve or serve_loop.bank_rows(context, reserve) == 2048
+            one = Chat(context + 24).stands_on(max(context, past) + 40, past)
+            assert len(one) == 1 and not one & proved  # each trial one memory of its own
+            proved |= one
+        for opens_with in (40, 1244, 2696, 2944, 6792):
+            assert Chat(opens_with).stands_on(8180) <= proved, opens_with
 
 
 def test_only_the_thread_that_rehearses_sees_the_rehearsal():
@@ -1063,6 +1123,30 @@ def test_an_idle_rehearsal_reads_a_long_and_a_short_piece_of_prompt():
         assert len(lay_out_rehearsal(None, before_ready, ())[0]) == 24
     with rehearsal.rehearsing(0) as picture:
         assert lay_out_rehearsal(None, picture, (7, 8, 9))[0][:3] == [7, 8, 9]
+    with rehearsal.rehearsing(0, reserve=32) as outgrows_its_rows:
+        assert len(lay_out_rehearsal(None, outgrows_its_rows, ())[0]) == 24
+
+
+@pytest.mark.parametrize("chat, first_two, opens", [
+    ({"context": 0, "seconds": 8.0}, [(None, 8), (8, 8)], True),  # a fresh answer drafts eight rows
+    ({"context": 6792, "seconds": 1.0}, [(None, 4), (4, 4)], True),
+    ({"context": 2016, "seconds": 1.0, "reserve": 32, "past": 2045}, [(4, 4), (4, 8)], False),
+    ({"context": 2016, "reserve": 32, "past": 2045}, [(8, 8), (8, 4)], False),  # idle: time for all
+    ({"context": 14336}, [(None, 8), (8, 8)], True)])
+def test_what_a_first_answer_needs_is_proved_first(monkeypatch, chat, first_two, opens):
+    """There is a second for each size before the ready line, on a hot M5 Max enough for two or three of its checks. An
+    answer grows into it with four rows and stays with what is proved, so four after four comes first."""
+
+    from mtplx.block_draft import serve_loop
+    from mtplx.kernels import gdn_commit
+
+    monkeypatch.setattr(gdn_commit, "prove_any", lambda *_: None)
+    monkeypatch.setattr(serve_loop, "_check_sizes", lambda *_, **__: {4: 1.0, 8: 1.4})
+    drafter = SimpleNamespace(spec=SimpleNamespace(block_size=8))
+    with rehearsal.rehearsing(**chat) as trial:
+        walk = serve_loop.start_walk(SimpleNamespace(model=None, tokenizer=None), drafter, trial)
+    assert list(walk.left)[:2] == first_two and walk.past == trial.past
+    assert any(before is None for before, _ in walk.left) == opens and set(product((4, 8), repeat=2)) <= set(walk.left)
 
 
 def test_a_prompt_of_any_short_length_asks_for_the_same_kernels(monkeypatch):
