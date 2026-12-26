@@ -362,6 +362,21 @@ def test_a_few_new_tokens_do_not_wait_for_another_agents_long_read(machine):
     assert m.sent["short"][0] < m.sent["long"][0]
 
 
+def test_an_agent_with_the_same_prompt_starts_right_after_the_first(machine, alone):
+    """Agents that check one finding get the same words. The second one waited behind everybody with less to read."""
+    m = machine(width=2048, restore_s=0.005)
+    rules, task = prompt(2, 300), prompt(3, 1500)
+    m.writer()
+    m.save("rules", rules)
+    first, second = (m.ask(name, rules + task, shared=300, keep=True) for name in ("first", "second"))
+    m.run(lambda: m.sched._reads_in_flight)
+    other = m.ask("other", rules + prompt(5, 900), shared=300)
+    m.finish(first, second, other)
+    assert m.forwards[-2:] == [1500, 900]
+    assert m.sent["first"][0] < m.sent["second"][0] < m.sent["other"][0]
+    assert first.emitted_tokens == second.emitted_tokens == alone(rules + task)
+
+
 @pytest.mark.parametrize("writing", (True, False))
 def test_a_read_under_way_is_not_put_aside_for_one_of_the_same_length(machine, writing):
     m = machine(width=2048, restore_s=0.005)

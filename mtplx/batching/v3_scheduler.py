@@ -4387,7 +4387,7 @@ class V3ContinuousScheduler:
             leader.longer_prefix_key, leader.shared_prefix_tokens = key, same
 
     def _resolve_prefill_hints_locked(self, slot: V3Slot) -> None:
-        """Resolve once-at-admission uncached-tail and warm-followup hints from existing metadata."""
+        """What ``slot`` has yet to read, and whether it is a quick follow-up. At its admission, or once the same prompt is saved."""
         # Its own saved chat, or the shared start that another reader has just left for it.
         matched = max(
             int(slot.prompt_tokens_done),
@@ -4427,6 +4427,14 @@ class V3ContinuousScheduler:
                         and roles[-1] in ("tool", "user")
                     )
         slot.warm_followup_hint = warm
+
+    def _same_prompt_is_saved_locked(self, read: V3Slot) -> None:
+        """All of ``read``'s prompt is in memory now. Who waits with the same one has nothing left to read, and is next."""
+        ask = getattr(self.hooks, "saved_prefix_tokens", None)
+        for slot in self._prefill if callable(ask) else ():
+            if not slot.prefill_chunks_run and common_prefix_len(slot.prompt_ids, read.prompt_ids) == read.prompt_len:
+                slot.saved_prefix_tokens = int(ask(slot))
+                self._resolve_prefill_hints_locked(slot)
 
     def _eff_rem_locked(self, slot: V3Slot) -> int:
         """Tokens ``slot`` has yet to read. A chunk under way counts as half read, so only a much shorter prompt goes in between."""
@@ -4882,6 +4890,7 @@ class V3ContinuousScheduler:
                     slot.phase = RequestPhase.DECODE_READY
                     slot.last_decode_s = ended
                     self._decode_ready.append(slot)
+                    self._same_prompt_is_saved_locked(slot)
 
             if computed >= 2:
                 self.stats.packed_prefill_batches += 1
