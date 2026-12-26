@@ -38203,6 +38203,9 @@ class _Qwen4BatchedExecutionDriver:
     _resting_drafts: tuple[Callable[[], Any], ...] = ()
     # The pools made for the group that a prompt will start, until its agent joins or is gone: (its slot, the pools).
     _ready_pools: tuple[int | None, Sequence[Any]] = (None, ())
+    #: A group's steps are recorded in its first rounds, and again as long as a pool changes its size meanwhile.
+    ROUNDS_TO_SETTLE = 6
+    _rounds_of: tuple[tuple[int, ...], int] = ((), 0)  # who wrote in the last round, and for how many in a row
     # Every pool that nobody writes in but chats that left still live in, whoever has written since.
     _homes: tuple[Callable[[], Any], ...] = ()
     #: Pages nobody uses wait this long for the next agent before they go back to the Mac.
@@ -39373,6 +39376,10 @@ class _Qwen4BatchedExecutionDriver:
         layer moves at the join, and everybody waits until macOS has cleared that much memory."""
         from mtplx.models.qwen4_exp import _REGROUP_IN_FLIGHT_BYTES
 
+        writers, rounds = self._rounds_of
+        self._rounds_of = self._active_slot_ids, rounds + 1 if writers == self._active_slot_ids else 1
+        if self._rounds_of[1] < self.ROUNDS_TO_SETTLE:
+            return
         small = [
             (at, pool) for at, bank in enumerate((self._active_cache, self._active_mtp_cache)) for pool in bank or ()
             if getattr(pool, "is_paged", False) and pool.free_pages < pool._awaited

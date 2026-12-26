@@ -208,8 +208,20 @@ def writing(driver, free, monkeypatch):
 
     for sid in (1, 2):
         driver.arrive(sid, 7_000)
-    assert a_round(1, 2) == [64] * 3
+    for _ in range(driver.ROUNDS_TO_SETTLE):
+        assert a_round(1, 2) == [64] * 3
     return SimpleNamespace(round=a_round, free=free)
+
+
+def test_a_pool_keeps_its_size_while_a_new_groups_steps_are_recorded(driver, writing) -> None:
+    """It grew before each of the first rounds of three agents, and each was recorded again: 13 rounds of 140 to 390 ms
+    instead of 3 (26 December)."""
+
+    driver.arrive(3, 300)
+    writing.round(1, 2, 3)
+    driver.arrive(4, 14_000)  # is being read
+    sizes = [writing.round(1, 2, 3)[0] for _ in range(driver.ROUNDS_TO_SETTLE)]
+    assert sizes == [64] * (driver.ROUNDS_TO_SETTLE - 1) + [128]
 
 
 def test_an_agent_finds_its_pages_ready_when_its_prompt_is_read(driver, writing, cost) -> None:
