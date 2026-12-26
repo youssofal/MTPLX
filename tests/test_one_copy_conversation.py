@@ -456,6 +456,53 @@ def test_another_session_gets_a_copy_and_the_owner_keeps_its_lease(monkeypatch):
     assert anchored.cache_ref is trunk2
 
 
+def _rows(layer: QSACache) -> tuple[int, ...]:
+    """Rows each buffer of a QSA layer has room for, the pooled blocks counted in tokens."""
+
+    return (layer.kv.keys.shape[2], layer.kv.values.shape[2], layer.raw_keys.shape[1],
+            layer.pooled.shape[1] * layer.ratio, layer._reserved_raw_capacity)
+
+
+def _write_a_prompt(cache, tokens: int) -> None:
+    for layer in cache:
+        if isinstance(layer, QSACache):
+            layer.write_raw(mx.ones((1, tokens, 8), dtype=mx.bfloat16))
+            rows = mx.ones((1, 2, tokens, 16), dtype=mx.bfloat16)
+            layer.kv.update_and_fetch(rows, rows)
+            mx.eval(_leaves(layer))
+
+
+@pytest.mark.parametrize("path", ["beginning", "whole"])
+def test_a_helper_copies_only_the_rows_it_shares(monkeypatch, path):
+    """A helper starts from the first tokens of a long chat. Its first write copied the whole chat:
+    8 GB for 9,400 shared tokens beside a chat of 250,000 on Flash-Next."""
+
+    monkeypatch.delenv("MTPLX_ONE_COPY", raising=False)
+    bank = SessionBank(max_bytes=1 << 30, per_session_max_bytes=1 << 30)
+    trunk, mtp = _conversation(24, 32768)
+    early = (24, snapshot_untrimmable_cache(trunk), mx.ones((1, 1, 8)))
+    if path == "beginning":  # the chat went on for 30,000 tokens
+        _advance(trunk, mtp, 30000)
+        chat = list(range(30024))
+        entry = _prompt_lease(bank, trunk, mtp, chat, boundaries=[early])
+        served = bank.restore_entry_prefix_cache(RUNTIME, entry, 30, mode="reference", session_id="helper")
+        cache, draft, mode = served[0], served[1], served[2]
+    else:  # its first 24 tokens are what was saved, and an answer of 30,000 runs on from there
+        entry = _prompt_lease(bank, trunk, mtp, list(range(24)), boundaries=[early])
+        _advance(trunk, mtp, 30000)
+        served = bank.restore(RUNTIME, list(range(24)) + [5], mode="reference", session_id="helper")
+        cache, draft, mode = served.cache, served.mtp_history_cache, served.restore_mode
+    assert mode == "clone" and (cache[1].offset, draft[0].offset) == (24, 23)
+    shared = _bits(trunk[1].kv.keys[..., :24, :])
+    owned = _rows(trunk[1])
+    _write_a_prompt(cache + draft, 64)
+    for layer in (cache[1], draft[0]):
+        assert layer.offset <= max(_rows(layer)) <= 1024
+    assert np.array_equal(_bits(cache[1].kv.keys[..., :24, :]), shared)
+    # The chat it started from still has all of its rows.
+    assert entry.cache_ref is trunk and trunk[1].offset == 30024 and _rows(trunk[1]) == owned
+
+
 def test_taking_a_lease_voids_every_other_lease_on_the_same_cache(monkeypatch):
     monkeypatch.delenv("MTPLX_ONE_COPY", raising=False)
     bank = SessionBank(max_bytes=1 << 30, per_session_max_bytes=1 << 30)

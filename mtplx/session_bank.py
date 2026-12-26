@@ -2121,6 +2121,19 @@ def _lease_view_snapshot(
     return snapshot, mtp_snapshot
 
 
+def _keep_shared_rows(copy: list[Any]) -> None:
+    """Cut a trimmed copy of a lease to its own rows.
+
+    The copy reads the owner's buffers until its first write, which copies everything it can read, and a trim
+    moves only the counter. A helper that shares 9,400 tokens with a chat of 250,000 copied the whole chat.
+    A layer in a group's pages needs no cut: its trim gives the other pages back.
+    """
+
+    for layer in copy:
+        if _is_trimmable(layer) and not hasattr(type(layer), "lend_to"):
+            layer.state = layer.state
+
+
 def _held_for_writing(cache: list[Any]) -> CacheSnapshot:
     """``cache`` for the SSD writer. A chat that lives in a group's pages stays there, on a hold of its own, and
     the writer copies it out one layer at a time (``TreeCodec.encode``)."""
@@ -7566,6 +7579,7 @@ class SessionBank:
                 if not _trim_cache_ref_to_tokens(cache, entry.prefix_len):
                     _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
                     continue
+                _keep_shared_rows(cache)
                 if not _restored_cache_reaches_prefix(cache, entry.prefix_len):
                     _note_refusal(entry, CacheMissReason.SNAPSHOT_DESYNC.value)
                     continue
@@ -7624,6 +7638,7 @@ class SessionBank:
                     ):
                         _note_refusal(entry, CacheMissReason.NO_SNAPSHOT_COVERAGE.value)
                         continue
+                    _keep_shared_rows(mtp_history_cache)
                 elif entry.mtp_history_snapshot is not None:
                     mtp_history_cache = (
                         mtp_cache_factory()
@@ -7920,6 +7935,7 @@ class SessionBank:
             if not _trim_cache_ref_to_tokens(cache, restore_point, boundary_snapshot):
                 self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                 return None
+            _keep_shared_rows(cache)
             if _mnt is not None:
                 _mnt["factory_s"] = _install_started - _factory_started
                 _mnt["install_s"] = _trim_started - _install_started
@@ -7999,6 +8015,7 @@ class SessionBank:
                 ):
                     self.last_miss_reason = CacheMissReason.NO_SNAPSHOT_COVERAGE.value
                     return None
+                _keep_shared_rows(mtp_history_cache)
             elif entry.mtp_history_snapshot is not None:
                 _mtp_started = time.perf_counter()
                 mtp_history_cache = (
