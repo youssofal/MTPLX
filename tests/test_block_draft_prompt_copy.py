@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Copied rounds in the figures of a request: counted as the engine's, never as the draft head's."""
 
+import random
 from types import SimpleNamespace
 
 import pytest
@@ -124,3 +125,73 @@ def test_a_chat_with_a_picture_is_saved_while_another_chat_holds_an_index():
         assert len(copied_text.index_of(rt, ids)) == 2 * 2048
     assert copied_text.index_of(rt, [*chat[:40], *picture, *chat]) is None
     del lane
+
+
+def _write(monkeypatch, chat, answer, *, wide):
+    """What it costs to write ``answer``, in ordinary rounds of six words each, and the rows of the copied ones. The
+    prices are those of the 35B on an M5 Max."""
+
+    from mtplx.block_draft.serve_loop import WIDE_ROUNDS
+
+    monkeypatch.setattr(generation, "_default_lossless_block_drafter_family", lambda rt: True)
+    wide_rounds = WIDE_ROUNDS if wide else {}
+    lane, _ = _copy_lane(*_qwen4(), chat, (2, 4, 8), mode="lossless", steady=False, wide=wide_rounds)
+    carried, price = copied_text.Carried({8: 1.0, **wide_rounds}), {2: 0.8, 4: 0.9, 8: 1.0, 24: 2.1, 104: 3.9}
+    at, spent, rows = 0, 0.0, []
+    while at < len(answer):
+        draft = lane.propose(carried.most())
+        stood = 5
+        if draft is not None:
+            stood = next((k for k, pair in enumerate(zip(draft.tokens, answer[at:])) if pair[0] != pair[1]), len(draft))
+        new = answer[at : at + stood + 1]
+        lane.wrote(new)
+        if draft is None:
+            lane.ordinary(len(new), 30.0)
+        else:
+            lane.result(draft.rows, stood, 30.0 * price[draft.rows])
+            carried.saw(draft.rows, stood)
+            rows.append(draft.rows)
+        at += len(new)
+        spent += 1.0 if draft is None else price[draft.rows]
+    return spent, rows
+
+
+def _file(every):
+    """A chat of 4,000 words in which one name stands about every ``every`` words, and the same with another name."""
+
+    draw = random.Random(every)
+    words, name = [draw.randrange(1000, 9000) for _ in range(4000)], draw.randrange(every)
+    while name < len(words):
+        words[name] = 42
+        name += draw.randrange(every // 3, 5 * every // 3)
+    return words, [43 if word == 42 else word for word in words]
+
+
+@pytest.mark.parametrize("every", [12, 16, 20])
+def test_a_name_that_changes_everywhere_is_written_as_fast_as_with_rounds_of_eight(monkeypatch, every):
+    """The lane alone asked for 104 rows again and again and kept what stood before the next change: 11 to 20% dearer here."""
+
+    chat, answer = _file(every)
+    eight, _ = _write(monkeypatch, chat, answer, wide=False)
+    spent, rows = _write(monkeypatch, chat, answer, wide=True)
+    assert spent <= 1.05 * eight
+    assert rows.count(104) <= 4
+
+
+def test_a_file_with_few_changes_keeps_the_widest_rounds(monkeypatch):
+    chat, answer = _file(400)
+    eight, _ = _write(monkeypatch, chat, answer, wide=False)
+    spent, rows = _write(monkeypatch, chat, answer, wide=True)
+    assert spent < eight / 2 and rows.count(104) > 25
+    # And one that is clean from its middle on comes back to them.
+    chat, answer = _file(20)
+    _, rows = _write(monkeypatch, chat, answer[:2000] + chat[2000:], wide=True)
+    assert rows[-10:] == [104] * 10
+
+
+@pytest.mark.parametrize("widths, wide", [((2, 4, 8), {24: 1.9, 104: 4.0}), ((4,), {8: 1.4, 16: 2.0})])
+def test_the_usual_size_does_not_take_its_first_price_from_the_wide_ones(monkeypatch, widths, wide):
+    monkeypatch.setattr(generation, "_default_lossless_block_drafter_family", lambda rt: True)
+    lane, _ = _copy_lane(*_qwen4(), list(range(100, 400)), widths, mode="lossless", steady=False, wide=wide)
+    costs = lane.stats()["costs_ms"]
+    assert {rows: costs[rows] / costs[0] for rows in costs if rows} == pytest.approx({max(widths): 1.0, **wide})

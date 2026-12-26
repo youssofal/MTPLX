@@ -46,6 +46,7 @@ from ..attention_context import (
 )
 from ..cache_state import snapshot_untrimmable_cache_lazy
 from ..compile_state import compiled_step_body, wide_round_body
+from ..copied_text import Carried
 from ..decode_timing import decode_rate
 from ..engine import runtime as _engine_runtime
 from ..engine import sites as _engine_sites
@@ -8357,7 +8358,9 @@ def _copy_lane(
         return None, "token_range"
     if not _engine_runtime.enabled() or _engine_runtime.native_module() is None:
         return None, "native_engine_unavailable"  # the engine itself has said so and why
-    return copied_text.lane(rt, chat, sorted({*widths, *(wide or ())}), control=control, mode=mode, steady=steady, first=wide), None
+    # Without a first price of its own the usual size would take its price from the wide ones, a third too much.
+    first = {max(widths): 1.0, **wide} if wide else None
+    return copied_text.lane(rt, chat, sorted({*widths, *(first or ())}), control=control, mode=mode, steady=steady, first=first), None
 
 
 @dataclass
@@ -9927,6 +9930,7 @@ def generate_block_draft(
                         # the idle server has proven the wide rounds by now is a question of time as well.
                         wide=None if seed_explicit or draft_sampler.greedy else wide_rounds,
                     )
+                    carried = Carried({max(copied_rows): 1.0, **wide_rounds})
                 nf_prefetched_rng: tuple[int, int, mx.array, mx.array | None, mx.array | None] | None = None
 
                 def _round_rng(p_w: int, v_w: int) -> tuple[int, int, mx.array, mx.array | None, mx.array | None]:
@@ -10084,7 +10088,7 @@ def generate_block_draft(
                             copy_lane.wrote(tokens[words_before:])
                             if not is_depth_probe:
                                 most = adapter.most_copied_rows(cur_ctx_len, max(copied_rows))
-                                copied = copy_lane.propose(min(max_tokens - len(tokens), most))
+                                copied = copy_lane.propose(min(max_tokens - len(tokens), most, carried.most()))
                                 if copied is not None and learns and row_rule is not None and copied.rows < row_rule.sizes[-1]:
                                     # Like the drafter's words: no size of a check is recorded in the middle of a text.
                                     _flush_pending_commit()
@@ -10792,7 +10796,9 @@ def generate_block_draft(
                             counts = step.route == "native" or verify_width in wide_rounds
                             round_ms = (time.perf_counter() - t0) * 1e3 if counts else None
                             if copied is not None:
-                                copy_lane.result(verify_width, min(acc_int, len(emitted_chunk)), round_ms)
+                                stood = min(acc_int, len(emitted_chunk))
+                                copy_lane.result(verify_width, stood, round_ms)
+                                carried.saw(verify_width, stood)
                             else:
                                 copy_lane.ordinary(added, round_ms)
                         if _nf_delay_ms > 0.0 and _sleep_pacing_delay(_nf_delay_ms, abort_check):

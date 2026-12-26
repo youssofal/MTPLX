@@ -107,6 +107,34 @@ def lane(
     return made
 
 
+class Carried:
+    """How far the copied passages of an answer carry before they break, and with that the most rows a round should have.
+
+    The lane judges every word ahead by passages that held as long, and a file in which one name changes in every other
+    line has none: it went on asking for 104 rows there and kept fifteen words of them, 5 to 10% slower than with
+    rounds of 8. ``price``: what a round of so many rows costs, in rounds of the usual size."""
+
+    def __init__(self, price: Mapping[int, float]) -> None:
+        self._price, self._words, self._breaks, self._run, self._broke = dict(price), 50.0, 0.5, 0, False
+
+    def most(self) -> int:
+        """The rows that bring the most words for their price if the next words break as often as the last ones did.
+        Until a passage has broken nothing is known, and the lane alone decides."""
+
+        if not self._broke:
+            return max(self._price)
+        stands = 1 - self._breaks / (self._words + self._run + self._breaks)
+        return max(self._price, key=lambda rows: (1 - stands**rows) / self._price[rows])
+
+    def saw(self, rows: int, kept: int) -> None:
+        """A copied round of ``rows`` kept ``kept`` words. With every break the ones before it count a fifth less."""
+
+        self._run += kept
+        if kept < rows - 1:
+            self._words, self._breaks = 0.8 * self._words + self._run, 0.8 * self._breaks + 1
+            self._run, self._broke = 0, True
+
+
 def index_of(rt: Any, words: Sequence[int]) -> Any:
     """What already stands of the index of these words, for a saved chat to keep: its next turn, and every agent with the
     same beginning, files only what is new. It goes when nobody keeps it. Nothing is made here."""

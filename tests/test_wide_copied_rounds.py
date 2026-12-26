@@ -76,6 +76,8 @@ def tiny(tmp_path, monkeypatch):
     def answer(copies, count, prompt=prompt, most=None, stop=(), saved=None):
         monkeypatch.setattr(loop, "_copy_lane", lambda *_, **__: (copies, None))
         monkeypatch.setattr(loop, "wide_round_widths", lambda rt: {copies.rows: 2.0})
+        # These copies break as often as a test wants, and stay as wide.
+        monkeypatch.setattr(loop, "Carried", lambda price: SimpleNamespace(most=lambda: max(price), saw=lambda rows, kept: None))
         monkeypatch.setattr(loop.BlockDraftTargetAdapter, "most_copied_rows", most or (lambda self, length, usual: copies.rows))
         out = loop.generate_block_draft(rt, prompt, drafter_rt=drafter_rt, sampler=LIKELIEST, max_tokens=count, stop_token_ids=frozenset(stop), verify_quiet=False, seed_explicit=False,
                                         capture_final_state=saved is not None, final_state_out=saved)
