@@ -9,12 +9,14 @@ on disk, the real page pool, and rows that spell their tokens.
 from __future__ import annotations
 
 import errno
+import io
 import threading
 import time
 
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx_lm.models.cache import ArraysCache
 from test_a_chat_at_rest_in_its_groups_pages import OTHER, _third_turn
 from test_chat_rows_held_once import Agents, _attention, _on_the_processor, _spells  # noqa: F401
 
@@ -61,6 +63,12 @@ def _rounds(agents, between=lambda: None, *, until=None, busy=("agent",), limit_
         time.sleep(0.0005)
 
 
+def _recurrent_of(point):
+    layer = ArraysCache(size=2)
+    layer[0], layer[1] = point.states[1]
+    return layer
+
+
 def _comes_back_from_the_ssd(start, tokens):
     agents = start()
     got = agents.restore(tokens + [5, 6])
@@ -84,6 +92,33 @@ def test_a_chat_that_waits_for_its_agents_is_written_while_they_write(ssd, home)
     assert _spells((again := agents.restore(longest + [5])).cache, again.mtp_history_cache, longest)
     got = _comes_back_from_the_ssd(ssd, longest)
     assert [r[0] for r in got.entry.gdn_boundaries or got.entry.gdn_boundary_loader()] == [r[0] for r in agents.checkpoints]
+
+
+@pytest.mark.parametrize("writer", ["between the others' rounds", "while the engine is idle", "before memory lets go of it"])
+def test_a_chat_that_rests_has_its_state_in_memory_once_after_the_save_too(ssd, writer):
+    """A chat has a point at its end. Its copy of the state is only planned, for when the chat goes on. The save asked for
+    it, and from then on the state was there twice: 64 MB on the 35B for every chat that rests."""
+
+    def planned(point):
+        mx.export_to_dot(graph := io.StringIO(), [leaf for row in point.states if row for leaf in row])
+        return "rectangle" in graph.getvalue()  # something in it has still to be computed
+
+    agents, tokens, jobs = ssd(), [1 + at % 700 for at in range(700)], []
+    agents.bank.cold_enqueue_dispatch = jobs.append
+    entry = agents.put(tokens, lease=True)
+    place, point, _ = entry.gdn_boundaries[-1]
+    assert place == len(tokens) and planned(point)
+    if writer == "between the others' rounds":
+        _waited(agents)
+        _rounds(agents)
+    elif writer == "while the engine is idle":
+        jobs[-1]()
+    else:
+        assert agents.bank._write_out_before_release(entry, reason="test")
+    assert entry.cold_encode_completed_at is not None and planned(point)
+    again = _comes_back_from_the_ssd(ssd, tokens).entry
+    place, point, _ = (again.gdn_boundaries or again.gdn_boundary_loader())[-1]
+    assert place == len(tokens) and _spells([_attention(tokens), _recurrent_of(point)], None, tokens)
 
 
 @pytest.mark.parametrize("home", ["rows of its own", "its group's pages", "a lease that names no attention layers"])

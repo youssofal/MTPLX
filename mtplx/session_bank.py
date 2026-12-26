@@ -39,7 +39,7 @@ from .cache_state import (
     snapshot_cache_lazy_hybrid,
     snapshot_untrimmable_cache,
 )
-from .cache_bank.chat_save import REST_S, ChatSave
+from .cache_bank.chat_save import REST_S, ChatSave, point_for_writing
 from .cache_bank.codec import ColdEncodeInterrupted
 from .checkpoint_anchors import (
     PARTING_MIN_TOKENS,
@@ -9077,6 +9077,9 @@ class SessionBank:
                 cache_snapshot=snapshot,
                 mtp_history_snapshot=mtp_snapshot,
                 nbytes=int(entry.whole_nbytes or entry.oversized_nbytes),
+                gdn_boundaries=[
+                    (at, point_for_writing(entry, at, point, snapshot), hidden) for at, point, hidden in entry.gdn_boundaries
+                ],
                 live_ref_only=False,
                 cache_ref=None,
                 mtp_history_cache_ref=None,
@@ -11933,6 +11936,10 @@ class SessionBank:
                     cache_snapshot=snapshot,
                     mtp_history_snapshot=mtp_snapshot,
                     nbytes=int(entry.whole_nbytes or entry.oversized_nbytes),
+                    gdn_boundaries=[
+                        (at, point_for_writing(entry, at, point, snapshot), hidden)
+                        for at, point, hidden in entry.gdn_boundaries
+                    ],
                     live_ref_only=False,
                     cache_ref=None,
                     mtp_history_cache_ref=None,

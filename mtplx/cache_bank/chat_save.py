@@ -66,6 +66,15 @@ def in_host_memory(tree: Any) -> Any:
     return copied
 
 
+def point_for_writing(entry: Any, position: int, point: CacheSnapshot, trunk: CacheSnapshot) -> CacheSnapshot:
+    """``point`` as the SSD gets it. At the chat's end it is the state the chat has now (``trunk``), and its copy is only
+    planned, for when the chat goes on. Read there, the copy would be made: 64 MB on the 35B for every chat that rests."""
+
+    if position != len(entry.token_ids) or len(trunk.states) != len(point.states):
+        return point
+    return replace(point, states=tuple(None if state is None else own for own, state in zip(trunk.states, point.states)))
+
+
 class _Part:
     """A part of the chat that is copied in one go. The writer takes its pieces one after the other."""
 
@@ -158,7 +167,12 @@ class ChatSave:
         )
         boundaries = []
         for position, snapshot, hidden in entry.gdn_boundaries:
-            record = _Part(self, lambda *_, states=snapshot.states, hidden=hidden: {"states": states, "hidden": hidden})
+            record = _Part(
+                self,
+                lambda trunk, _draft, position=position, point=snapshot, hidden=hidden: {
+                    "states": point_for_writing(entry, position, point, trunk).states, "hidden": hidden
+                },
+            )
             boundaries.append(
                 (
                     position,
