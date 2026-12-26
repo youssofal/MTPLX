@@ -144,7 +144,7 @@ MTPLX_REQUIRE_NATIVE=1 uv pip install --quiet --python "$ROOT/.venv/bin/python" 
   --constraints "$OUT_ROOT/tested-versions.txt"
 TEST_ENGINE="$(ls "$ROOT"/mtplx/_engine"$("$ROOT/.venv/bin/python" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')")"
 echo "Release gate: pytest"
-(cd "$ROOT" && INKLING_TEST_ENGINE="$TEST_ENGINE" MTPLX_THERMALFORGE_FORBID_LIVE=1 "$ROOT/.venv/bin/python" -m pytest -q -rs)
+"$ROOT/scripts/run_release_suite.sh" "$TEST_ENGINE"
 echo "Release gate: swift test"
 # With a home folder of their own: these tests write settings and diagnostics.
 TEST_HOME="$OUT_ROOT/test-home"

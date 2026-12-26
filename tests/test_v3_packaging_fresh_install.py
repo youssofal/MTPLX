@@ -277,7 +277,7 @@ def test_a_release_can_stop_before_anything_goes_to_apple():
 def test_no_release_script_pipes_into_grep_q():
     """grep -q leaves at the first hit. The program before it is then cut off, and with pipefail a hit counts, now and then, as none:
     on 26 December a wheel that carries its engine was called one without, on a busy Mac."""
-    scripts = ("scripts/release_macos_v1.sh", "scripts/finish_macos_release.sh", "scripts/sign_update_feed.sh", "scripts/sparkle_rehearsal_kit.sh", "apps/MTPLXApp/script/build_and_run.sh")
+    scripts = ("scripts/release_macos_v1.sh", "scripts/finish_macos_release.sh", "scripts/sign_update_feed.sh", "scripts/run_release_suite.sh", "scripts/sparkle_rehearsal_kit.sh", "apps/MTPLXApp/script/build_and_run.sh")
     found = [
         (name, line.strip())
         for name in scripts
@@ -300,7 +300,7 @@ def test_release_script_keeps_bundled_python_clean_and_versions_aligned():
         assert release_script.index(early) < first_gate, early
     # The suite skips engine tests without an engine. The gate builds this tree's own and names it.
     engine = release_script.index('MTPLX_REQUIRE_NATIVE=1 uv pip install --quiet --python "$ROOT/.venv/bin/python" -e')
-    assert engine < first_gate < release_script.index('INKLING_TEST_ENGINE="$TEST_ENGINE"')
+    assert engine < first_gate < release_script.index('"$ROOT/scripts/run_release_suite.sh" "$TEST_ENGINE"')
     # The app's tests write settings and diagnostics; never into the user's own folder.
     assert 'CFFIXED_USER_HOME="$TEST_HOME"' in release_script
 
