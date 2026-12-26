@@ -61,6 +61,7 @@ def _over_a_route(monkeypatch, path: str, stream: bool, answer: str):
     """What a client of ``path`` gets for ``answer``: calls, words, ending."""
     monkeypatch.setattr(openai, "_encode_messages", lambda *_a, **_k: [1, 2, 3])
     monkeypatch.setattr(openai, "_run_generation", _fake_streaming_generation(answer))
+    monkeypatch.setenv("MTPLX_SSE_QUEUE_MAXSIZE", "0")  # the whole answer comes at once
     state = _fake_state()
     state.args.stats_footer, state.args.reasoning_parser = False, "gemma4"
     vars(state.runtime.tokenizer).update(_tokenizer("gemma4"))

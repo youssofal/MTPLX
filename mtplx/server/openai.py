@@ -12336,12 +12336,15 @@ def _visible_malformed_tool_content(text: str, tokenizer: Any | None) -> str:
 
     if not text:
         return ""
+    text, examples = _set_examples_aside(text, tokenizer, None)
+    if examples:
+        return _visible_malformed_tool_content(text, tokenizer).translate(examples)
     if words := _words_before_a_call(text, tokenizer):
         return text[:words] + _visible_malformed_tool_content(text[words:], tokenizer)
     tool_filter = OMLXToolCallStreamFilter(tokenizer)
     filtered = tool_filter.feed(text) + tool_filter.finish()
     visible = _strip_orphan_tool_control_markup(filtered).strip()
-    if visible and not re.search(r"[A-Za-z0-9]", visible):
+    if visible and not re.search(r"[A-Za-z0-9\U000f0000-\U0010ffff]", visible):
         return ""
     return visible
 
@@ -15340,7 +15343,7 @@ def _normalize_mistral_parsed_tool_calls(
 # parsers here take: a JSON object or a list of them, a <function=NAME> or
 # <invoke> element, a second opener, or a tool's name and its arguments.
 _TOOL_TAG_RE = re.compile(
-    r"<tool_calls?(?::[\w.-]+|\s+[\w-]+\s*=[^<>]*)?(?:>|(?=\s*<))|"
+    r"<tool_calls?(?::[\w.-]+|\s+[\w-]+\s*=[^<>]*)?(?:>|(?=\s*<))|<\|tool_call>|"
     + re.escape(MISTRAL_TOOL_CALLS),
     re.IGNORECASE,
 )
@@ -15363,6 +15366,11 @@ _CALL_BODY_SO_FAR_RE = re.compile(
 # The sentence goes on behind the tag: punctuation, or a space and more words.
 _SENTENCE_GOES_ON_RE = re.compile(r"[ \t]+[^\s{\[<]|[^\s\w{\[<]|[^\x00-\x7f]")
 _MORE_MARKUP_RE = re.compile(r"</?[A-Za-z]|\[(?:ARGS|CALL_ID)\]|\A\s*[{\[<]")
+# The line that closes a code block, or as much of it as has arrived.
+_BLOCK_END_RE = re.compile(r"\A(?:(?:`{3,}|~{3,})[ \t]*(?=\n|\Z)|(?:`{1,2}|~{1,2})\Z)")
+_MISTRAL_CALL_ID_RE = re.compile(re.escape(MISTRAL_CALL_ID) + r"\s*\w+\s*")
+# A call in XML; the parsers also take one with words ahead of its function.
+_XML_CALL_RE = re.compile(r"<tool_call>[^<`]*<function=", re.IGNORECASE)
 
 
 class _AnswerPosition:
@@ -15382,15 +15390,18 @@ class _AnswerPosition:
         return not self._tail or self._tail[-1].isspace()
 
     @property
-    def in_code(self) -> bool:
+    def in_code(self) -> str:
+        """A "block", "backticks" opened on this line, or neither."""
         lines = self._lines
-        if lines._think_fence_open and lines._think_line_prefix.startswith(("```", "~~~")):
-            return False  # this line closes the block; its newline waits ahead of the tag
-        return lines._in_thinking_code_span()
+        if lines._think_fence_open:
+            closes = lines._think_line_prefix.startswith(("```", "~~~"))
+            return "" if closes else "block"
+        in_span = lines._think_line_has_text and lines._in_thinking_code_span()
+        return "backticks" if in_span else ""
 
     @property
     def in_sentence(self) -> bool:
-        return self.in_code or bool(re.search(r"[\w,;][ \t\"'(]+\Z", self._tail))
+        return bool(self.in_code or re.search(r"[\w,;][ \t\"'(]+\Z", self._tail))
 
 
 def _tool_tag_verdict(text: str, position: _AnswerPosition, *, final: bool) -> str:
@@ -15404,8 +15415,6 @@ def _tool_tag_verdict(text: str, position: _AnswerPosition, *, final: bool) -> s
     undecided = "call" if final else "hold"
     tag = _TOOL_TAG_RE.match(text)
     if tag is None:
-        if text.startswith("<tool_call|"):
-            return "call"  # another dialect's closing tag
         return undecided if _TOOL_TAG_SO_FAR_RE.fullmatch(text) else "text"
     body = text[tag.end() :]
     if _CALL_BODY_RE.match(body):
@@ -15429,11 +15438,6 @@ def _tool_tag_verdict(text: str, position: _AnswerPosition, *, final: bool) -> s
 class _PositionWithoutTools(_AnswerPosition):
     """Without tools nothing can run: words ahead of a tag on its line are
     enough to make it part of what the answer says."""
-
-    @property
-    def in_code(self) -> bool:
-        # A backtick left open on an earlier line begins no code here.
-        return super().in_code and (self._lines._think_fence_open or self.in_sentence)
 
     @property
     def in_sentence(self) -> bool:
@@ -15469,6 +15473,59 @@ def _is_orphan_call(block: str, position: _AnswerPosition, *, closed: bool) -> b
         _CALL_BODY_RE.match(body)
         or (tag and body.strip() and _CALL_BODY_SO_FAR_RE.fullmatch(body))
     ) and not _sanitize_orphan_span_interior(block)
+
+
+def _set_examples_aside(
+    text: str,
+    tokenizer: Any | None,
+    tools: list[dict[str, Any]] | None,
+    *,
+    mistral: bool | None = None,
+) -> tuple[str, dict[int, str]]:
+    """A finished answer as the parsers may read it: each call that stands in
+    code as an example is one private sign there. Returns that text and what the
+    signs stand for, the table with which str.translate puts them back."""
+    examples: dict[int, str] = {}
+    if "`" not in text and "~~~" not in text:
+        return text, examples
+    first_sign = max(0xF0000, ord(max(text)) + 1)
+    scan = _ToolAwareContentStreamTranslator(
+        tools=tools or [],
+        argument_chunk_chars=1,
+        tokenizer=tokenizer,
+        mistral_tool_codec=mistral,
+    )
+    scan._ended = True
+    kept: list[str] = []
+    at = 0
+    while (found := scan._find_tool_start(text[at:])) >= 0:
+        scan._position.note(text[at : at + found])
+        kept.append(text[at : at + found])
+        at += found
+        here = text[at:]
+        tag = _TOOL_TAG_RE.match(here)
+        talk = (
+            tag is not None
+            and not _XML_CALL_RE.match(here)
+            and _tool_tag_verdict(here, scan._position, final=True) == "text"
+        )
+        call = 0 if talk else scan._call_end(here)
+        example = 0
+        if scan._position.in_code:
+            # Of what nobody can read only the tag, so that no parser looks
+            # behind it for the rest of a call.
+            example = (tag.end() if tag else 1) if call == 0 else scan._example_end(here)
+        elif not call and not talk:
+            break  # nobody knows where it ends: the parsers decide
+        if example:
+            sign = first_sign + len(examples)
+            examples[sign] = here[:example]
+            kept.append(chr(sign))
+        else:
+            kept.append(here[: call or 1])
+        scan._position.note("x")
+        at += example or call or 1
+    return "".join(kept) + text[at:], examples
 
 
 def _words_before_a_call(
@@ -15558,6 +15615,35 @@ def _extract_mistral_tool_calls_from_text(
 
 
 def _extract_tool_calls_with_thinking(
+    thinking_content: str,
+    regular_content: str,
+    tokenizer: Any | None,
+    tools: list[dict[str, Any]] | None = None,
+    *,
+    state: ServerState | None = None,
+) -> ToolCallExtraction:
+    """The calls of a finished answer, and what it says without them. An example
+    in code is what it says (_ToolAwareContentStreamTranslator._example_end)."""
+    mistral = _is_mistral_tool_codec(tokenizer, state=state)
+    content, examples = _set_examples_aside(
+        str(regular_content or ""), tokenizer, tools, mistral=mistral
+    )
+    thinking, thought = _set_examples_aside(
+        str(thinking_content or ""), tokenizer, tools, mistral=mistral
+    )
+    found = _extract_tool_calls_beside_examples(
+        thinking, content, tokenizer, tools, state=state
+    )
+    if not examples and not thought:
+        return found
+    return replace(
+        found,
+        cleaned_text=found.cleaned_text.translate(examples),
+        cleaned_thinking=found.cleaned_thinking.translate(thought),
+    )
+
+
+def _extract_tool_calls_beside_examples(
     thinking_content: str,
     regular_content: str,
     tokenizer: Any | None,
@@ -16143,42 +16229,40 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
         # Emit an earlier call mid-stream only once a subsequent [TOOL_CALLS]
         # begins strictly AFTER a valid JSON payload closes (so literal
         # [TOOL_CALLS] inside JSON arguments or trailing [CALL_ID] never split).
-        n = len(stripped)
-        pos = len(MISTRAL_TOOL_CALLS)
-        while pos < n and stripped[pos] in " \t\r\n":
-            pos += 1
-        if pos >= n:
+        end = self.payload_end(stripped)
+        if end is None:
             return None
-        if stripped[pos] == "[":
-            try:
-                _arr, end = self._JSON_DECODER.raw_decode(stripped, pos)
-            except ValueError:
+        if stripped.startswith(MISTRAL_CALL_ID, end):
+            next_tc = stripped.find(MISTRAL_TOOL_CALLS, end + len(MISTRAL_CALL_ID))
+            if next_tc < 0:
                 return None
-        else:
-            args_idx = stripped.find(MISTRAL_ARGS, pos)
-            if args_idx < 0:
-                return None
-            jpos = args_idx + len(MISTRAL_ARGS)
-            while jpos < n and stripped[jpos] in " \t\r\n":
-                jpos += 1
-            if jpos >= n:
-                return None
-            try:
-                _obj, end = self._JSON_DECODER.raw_decode(stripped, jpos)
-            except ValueError:
-                return None
-            while end < n and stripped[end] in " \t\r\n":
-                end += 1
-            if stripped.startswith(MISTRAL_CALL_ID, end):
-                next_tc = stripped.find(MISTRAL_TOOL_CALLS, end + len(MISTRAL_CALL_ID))
-                if next_tc < 0:
-                    return None
-                return stripped[:next_tc], stripped[next_tc:]
-        while end < n and stripped[end] in " \t\r\n":
-            end += 1
+            return stripped[:next_tc], stripped[next_tc:]
         if stripped.startswith(MISTRAL_TOOL_CALLS, end):
             return stripped[:end], stripped[end:]
         return None
+
+    @classmethod
+    def payload_end(cls, text: str) -> int | None:
+        """Behind the JSON payload of the call that begins ``text``, and the
+        space that follows it. None while it is open."""
+        n = len(text)
+
+        def skip_space(pos: int) -> int:
+            while pos < n and text[pos] in " \t\r\n":
+                pos += 1
+            return pos
+
+        pos = skip_space(len(MISTRAL_TOOL_CALLS))
+        if not text.startswith("[", pos):
+            pos = text.find(MISTRAL_ARGS, pos)
+            if pos < 0:
+                return None
+            pos = skip_space(pos + len(MISTRAL_ARGS))
+        try:
+            _payload, end = cls._JSON_DECODER.raw_decode(text, pos)
+        except ValueError:
+            return None
+        return skip_space(end)
 
     def _finish_complete(self, complete: str, remaining: str) -> list[dict[str, Any]]:
         parsed = parse_mistral_tool_calls(complete)
@@ -16727,8 +16811,12 @@ class _ToolAwareContentStreamTranslator:
         self._deferred_content = ""
         self._position = _AnswerPosition()
         self._judges_tags = True
-        # The answer from the first tag on that it only talks about.
+        # The answer from the first tag on that it only talks about, behind the
+        # sign of the code that tag stands in.
         self._since_said_tag: list[str] = []
+        # The whitespace the splitter dropped ahead of the tag now being read.
+        self._space_ahead = ""
+        self._ended = False
 
     @property
     def has_tool_calls(self) -> bool:
@@ -16813,7 +16901,9 @@ class _ToolAwareContentStreamTranslator:
         return (
             self._judges_tags
             and not self.tool_calls
-            and text[:12].lower().startswith(("<tool_call", "[tool_calls]"))
+            and text[:12].lower().startswith(
+                ("<tool_call", "<|tool_call>", "[tool_calls]")
+            )
         )
 
     def _only_said(self, text: str) -> bool:
@@ -16827,39 +16917,45 @@ class _ToolAwareContentStreamTranslator:
         tag = _TOOL_TAG_RE.match(text)
         if tag is None or not self._position.in_sentence:
             return False
-        if not self._position.in_code and re.match(r"\s*[{\[<]", text[tag.end() :]):
+        if not self._position.in_code and re.match(
+            r"\s*(?:[{\[<]|call:)", text[tag.end() :]
+        ):
             return False
         if text.startswith(MISTRAL_TOOL_CALLS):
             return not parse_mistral_tool_calls(text).tool_calls
-        close = self._CLOSE_MARKER_SEARCH_RE.search(text)
-        block = text[: close.end()] if close else text
-        calls = (
-            _parse_stream_tool_calls(block, self._tokenizer, self._tools).tool_calls
-            or _parse_generated_tool_calls_or_content(
-                block, tools=self._tools, tokenizer=self._tokenizer
-            )[0]
-            or ()
-        )
-        return not any(
-            re.fullmatch(_CALLED_NAME, call["function"]["name"]) for call in calls
-        )
+        end = self._call_end(text)
+        return not end and (end == 0 or not self._reads_as_call(text))
 
-    def _say_tag(self, text: str) -> list[dict[str, Any]]:
-        """Send the tag that begins ``text`` as the answer's own words; what
-        follows it is content again, still to be read."""
+    def _say_tag(self, text: str, example: int = 0) -> list[dict[str, Any]]:
+        """Send the tag that begins ``text`` as the answer's own words, or its
+        first ``example`` characters; what follows is content again, still to be
+        read."""
         tag = _TOOL_TAG_RE.match(text)
-        end = tag.end() if tag else len(self._START_MARKER)
-        self._since_said_tag = self._since_said_tag or [text]
+        end = example or (tag.end() if tag else len(self._START_MARKER))
+        if not self._since_said_tag:
+            opened = {"block": "```\n", "backticks": "`", "": ""}
+            self._since_said_tag = [opened[self._position.in_code], text]
         self._pending = text[end:]
         self._mode = "content"
         self.fallback_reason = None
-        # The splitter drops whitespace ahead of what may be a call.
-        ahead = self._untrimmed_answer().rpartition(text)[0]
-        space = "" if self._position.after_space else ahead[len(ahead.rstrip()) :]
-        return self._content_delta(space + text[:end])
+        # A code block in the example does not open or close one of the answer.
+        noted = "x" if example else text[:end]
+        return self._content_delta(self._space_ahead + text[:end], noted)
 
-    def _content_delta(self, text: str) -> list[dict[str, Any]]:
-        self._position.note(text)
+    def _begin_tag(self, text: str) -> None:
+        """Read on from the tag that begins ``text``. The splitter drops the
+        whitespace ahead of what may be a call; here it still tells whether the
+        tag begins a line."""
+        self._pending = text
+        self._mode = "tool"
+        self._space_ahead = ""
+        if not self._position.after_space:
+            ahead = self._untrimmed_answer().rpartition(text)[0]
+            self._space_ahead = ahead[len(ahead.rstrip()) :]
+            self._position.note(self._space_ahead)
+
+    def _content_delta(self, text: str, noted: str | None = None) -> list[dict[str, Any]]:
+        self._position.note(text if noted is None else noted)
         # An answer that talks about tool calling keeps its tags.
         visible_text = _strip_orphan_tool_control_markup(
             text, keep_tool_tags=bool(self._since_said_tag)
@@ -16870,6 +16966,81 @@ class _ToolAwareContentStreamTranslator:
             self._deferred_content += visible_text
             return []
         return [{"content": visible_text}] if visible_text else []
+
+    # --- a call that stands in code ---
+
+    def _example_end(self, text: str) -> int | None:
+        """A call in code is an example, and nobody may carry it out, unless
+        nothing but the end of its block comes behind it. In backticks it is
+        never a call, and neither is one that the answer breaks off in.
+
+        Returns where the example that begins ``text`` ends; 0 if it is none, or
+        nobody can read it and the parsers decide; None until more text tells.
+        """
+        place = self._position.in_code
+        if not place:
+            return 0
+        undecided = 0 if self._ended else None
+        end = self._call_end(text)
+        if end is None:
+            return len(text) if self._ended else None
+        if not end:
+            return 0
+        behind = text[end:]
+        if place == "backticks":
+            line, newline, _ = behind.partition("\n")
+            return end if "`" in line else 0 if newline else undecided
+        rest = behind.lstrip()
+        while rest and self._find_tool_start(rest) == 0:  # more calls in the block
+            more = self._call_end(rest)
+            if not more:
+                return None if more is None and not self._ended else end
+            rest = rest[more:].lstrip()
+        if rest and self._could_grow_into_marker(rest) and not self._ended:
+            return None
+        rest = _BLOCK_END_RE.sub("", rest, count=1).strip()
+        return end if rest else undecided
+
+    def _call_end(self, text: str) -> int | None:
+        """Where the call that begins ``text`` ends; None while it is open, 0
+        when it has ended and no parser reads it."""
+        if self._mistral_tool_codec and text.startswith(MISTRAL_TOOL_CALLS):
+            end = _MistralToolCallStreamParser.payload_end(text)
+            call_id = end and _MISTRAL_CALL_ID_RE.match(text, end)
+            return call_id.end() if call_id else end
+        opener = re.match(r"<([\w.:-]+)", text)
+        closer = f"</{opener[1]}>" if opener else ""
+        for start, end_marker in self._marker_pairs:
+            if text[: len(start)].lower() == start.lower():
+                closer = end_marker
+        if not closer:
+            bracket = _scan_bracket_tool_call(text, 0)
+            return bracket[0] if bracket else None
+        if closer not in text:
+            return None
+        if _XML_CALL_RE.match(text):
+            # The value of a parameter may hold the closing tag.
+            xml = _QwenXMLToolCallStreamParser(tools=self._tools)
+            xml.feed(text)
+            if xml.tool_calls:
+                return len(text) - len(xml.remaining_text)
+            if not xml.fallback_reason:
+                return None
+        end = text.index(closer) + len(closer)
+        return end if self._reads_as_call(text[:end]) else 0
+
+    def _reads_as_call(self, block: str) -> bool:
+        """Whether a parser makes a call of ``block``, under a name a tool can have."""
+        calls = (
+            _parse_stream_tool_calls(block, self._tokenizer, self._tools).tool_calls
+            or _parse_generated_tool_calls_or_content(
+                block, tools=self._tools, tokenizer=self._tokenizer
+            )[0]
+            or ()
+        )
+        return any(
+            re.fullmatch(_CALLED_NAME, call["function"]["name"]) for call in calls
+        )
 
     def _flush_deferred_content(self) -> list[dict[str, Any]]:
         content = self._deferred_content
@@ -16905,9 +17076,8 @@ class _ToolAwareContentStreamTranslator:
                 if idx > 0 and self._trailing[:idx].strip():
                     pre = self._sanitize_prefix_before_tool(self._trailing[:idx])
                     deltas.extend(self._content_delta(pre))
-                self._pending = self._trailing[idx:]
+                self._begin_tag(self._trailing[idx:])
                 self._trailing = ""
-                self._mode = "tool"
                 deltas.extend(self._tool_deltas_if_complete(final=False))
                 return deltas
             return []
@@ -16947,8 +17117,7 @@ class _ToolAwareContentStreamTranslator:
                     pass
                 else:
                     deltas.extend(self._content_delta(pre))
-            self._pending = self._pending[idx:]
-            self._mode = "tool"
+            self._begin_tag(self._pending[idx:])
             deltas.extend(self._tool_deltas_if_complete(final=False))
         if self._mode in ("tool", "done"):
             return deltas
@@ -16989,6 +17158,8 @@ class _ToolAwareContentStreamTranslator:
         # One lowered copy per scan, shared by every marker family below.
         lowered = text.lower()
         idx = lowered.find(self._START_MARKER)
+        while idx >= 0 and lowered.startswith("|", idx + len(self._START_MARKER)):
+            idx = lowered.find(self._START_MARKER, idx + 1)  # Gemma's closing tag
         if idx >= 0:
             candidates.append(idx)
         if self._mistral_tool_codec:
@@ -17117,7 +17288,13 @@ class _ToolAwareContentStreamTranslator:
         *,
         defer_content_resolution: bool = False,
     ) -> list[dict[str, Any]]:
-        deltas = self._finish_reading(defer_content_resolution=defer_content_resolution)
+        self._ended = True
+        deltas: list[dict[str, Any]] = []
+        if self._mode == "tool" and self._tool_parser is None:
+            # A call in code waited for words behind it. None came: it is read
+            # as in the middle of an answer, and the end of its block is content.
+            deltas = self._read_pending()
+        deltas += self._finish_reading(defer_content_resolution=defer_content_resolution)
         if self._since_said_tag and not self.tool_calls:
             deltas.extend(self._calls_with_words_ahead())
         return deltas
@@ -17133,7 +17310,13 @@ class _ToolAwareContentStreamTranslator:
             mistral_tool_codec=self._mistral_tool_codec,
         )
         plain._judges_tags = False
-        deltas = plain.feed("content", "".join(self._since_said_tag)) + plain.finish()
+        text, _examples = _set_examples_aside(
+            "".join(self._since_said_tag),
+            self._tokenizer,
+            self._tools,
+            mistral=self._mistral_tool_codec,
+        )
+        deltas = plain.feed("content", text) + plain.finish()
         self.tool_calls = plain.tool_calls
         self._emitted_tool_deltas = plain._emitted_tool_deltas
         return [delta for delta in deltas if self.tool_calls and "tool_calls" in delta]
@@ -17235,15 +17418,18 @@ class _ToolAwareContentStreamTranslator:
                 verdict = _tool_tag_verdict(stripped_pending, self._position, final=final)
                 if verdict == "hold":
                     return []
-                block = self._CLOSE_MARKER_SEARCH_RE.split(stripped_pending, 1)[0]
-                if verdict == "text" or (
-                    # An example that arrives with the text behind it: the XML
-                    # parser would look for its function in that text.
-                    len(block) < len(stripped_pending)
-                    and not self._FUNCTION_OPEN_SEARCH_RE.search(block)
-                    and self._only_said(stripped_pending)
-                ):
+                if verdict == "text":
                     return self._say_tag(stripped_pending)
+            example = self._example_end(stripped_pending)
+            if example is None:
+                return []
+            if example or (
+                # A closed block that is no call: the XML parser would look for
+                # its function in the text behind it.
+                self._only_said(stripped_pending)
+                and self._call_end(stripped_pending) == 0
+            ):
+                return self._say_tag(stripped_pending, example)
             self._tool_parser = self._make_tool_parser(self._pending)
             self.tool_parser_dialect = self._tool_parser.dialect
         chunk = self._pending
@@ -17258,14 +17444,6 @@ class _ToolAwareContentStreamTranslator:
             deltas.extend(fed_deltas)
             chunk = ""
             if self._tool_parser.fallback_reason:
-                if (
-                    not final
-                    and self._position.in_code
-                    and self._judges(self._tool_parser.raw_text)
-                    and not self._CLOSE_MARKER_SEARCH_RE.search(self._tool_parser.raw_text)
-                ):
-                    # An example in code is judged when its block is complete.
-                    return deltas
                 self.fallback_reason = self._tool_parser.fallback_reason
                 return self._fallback_raw_tool_text_as_content(
                     self._tool_parser.raw_text,
@@ -17287,11 +17465,8 @@ class _ToolAwareContentStreamTranslator:
                     if idx > 0 and remaining[:idx].strip():
                         pre = self._sanitize_prefix_before_tool(remaining[:idx])
                         deltas.extend(self._content_delta(pre))
-                    self._tool_parser = self._make_tool_parser(remaining[idx:])
-                    self.tool_parser_dialect = self._tool_parser.dialect
-                    chunk = remaining[idx:]
-                    self._mode = "tool"
-                    continue
+                    self._begin_tag(remaining[idx:])
+                    return deltas + self._tool_deltas_if_complete(final=final)
                 self._trailing += remaining
                 self._mode = "done"
                 return deltas
@@ -17344,11 +17519,8 @@ class _ToolAwareContentStreamTranslator:
                     if idx > 0 and remaining[:idx].strip():
                         pre = self._sanitize_prefix_before_tool(remaining[:idx])
                         deltas.extend(self._content_delta(pre))
-                    self._tool_parser = self._make_tool_parser(remaining[idx:])
-                    self.tool_parser_dialect = self._tool_parser.dialect
-                    chunk = remaining[idx:]
-                    self._mode = "tool"
-                    continue
+                    self._begin_tag(remaining[idx:])
+                    return deltas + self._tool_deltas_if_complete(final=final)
                 self._trailing += remaining
                 self._mode = "done"
                 return deltas
@@ -17471,9 +17643,8 @@ class _ToolAwareContentStreamTranslator:
                     if idx > 0 and self._trailing[:idx].strip():
                         pre = self._sanitize_prefix_before_tool(self._trailing[:idx])
                         extra_deltas.extend(self._content_delta(pre))
-                    self._pending = self._trailing[idx:]
+                    self._begin_tag(self._trailing[idx:])
                     self._trailing = ""
-                    self._mode = "tool"
                     return (
                         buffered_deltas
                         + extra_deltas
