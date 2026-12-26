@@ -232,14 +232,13 @@ def _codex_turn(headers: dict[str, str]) -> tuple[str, str]:
 
 
 def _never_a_tool_call(state: Any) -> dict[str, Any]:
-    """The sampling control that keeps an answer from opening a tool call; {} where nothing that drafts applies it."""
-    srv, tokenizer = _srv(), getattr(getattr(state, "runtime", None), "tokenizer", None)
+    """The sampling control that keeps an answer from opening a tool call; {} where the model has no single word for it."""
+    tokenizer = getattr(getattr(state, "runtime", None), "tokenizer", None)
     find, name = getattr(tokenizer, "convert_tokens_to_ids", None), getattr(tokenizer, "convert_ids_to_tokens", None)
     token = find("<tool_call>") if callable(find) and callable(name) else None
     if not isinstance(token, int) or name(token) != "<tool_call>":
         return {}
-    controls = {"logit_bias": ((token, -100.0),)}
-    return {} if srv._controls_need_plain_decoding(state, controls) else controls
+    return {"logit_bias": ((token, -100.0),)}
 
 
 #: Samplers other servers know and this one does not have, each with the value that switches it off.

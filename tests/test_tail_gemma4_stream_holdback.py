@@ -209,6 +209,7 @@ def _patch_speculative_round(monkeypatch, script) -> None:
         draft_sampler,
         rng,
         draft_block_size,
+        **_more,
     ):
         del runtime, hidden, shared_kv_states, kv_offset, cache
         del sampler, draft_sampler, rng

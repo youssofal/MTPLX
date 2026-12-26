@@ -1,9 +1,4 @@
-"""Client controls (logit_bias, min_p, repetition_penalty) keep drafting on every model whose drafted rounds apply them.
-
-The block drafter's check, the shared loop of the models' own draft heads and Inkling's loop do. Gemma 4's own loop
-never reads them: _run_generation_dispatched sends those requests to plain decoding, which does, and says so with
-mtp_disabled_reason="client_controls".
-"""
+"""Client controls (logit_bias, min_p, repetition_penalty) keep drafting on every model: each one's drafted rounds apply them."""
 
 from __future__ import annotations
 
@@ -49,16 +44,13 @@ def _dispatch(monkeypatch, state, **extra):
     ],
     ids=["logit_bias", "repetition_penalty", "min_p"],
 )
-def test_client_controls_keep_drafting_but_on_gemma(monkeypatch, sent):
-    seen = _dispatch(monkeypatch, _serial_mtp_state(), client_controls=parse_client_controls(**sent))
-    lane = seen["request_observability"]
-    assert seen["generation_mode"] == "mtp" and "mtp_disabled_reason" not in lane
-    assert lane["scheduler_lane"] == "solo_client_controls" and lane["ar_batch_bypass_reason"] == "client_controls"
-
-    gemma = _serial_mtp_state()
-    gemma.runtime.backend_id = "gemma4_assistant"
-    seen = _dispatch(monkeypatch, gemma, client_controls=parse_client_controls(**sent))
-    assert seen["generation_mode"] == "ar" and seen["request_observability"]["mtp_disabled_reason"] == "client_controls"
+def test_client_controls_keep_drafting(monkeypatch, sent):
+    state = _serial_mtp_state()
+    for state.runtime.backend_id in ("qwen3_next_mtp", "gemma4_assistant"):
+        seen = _dispatch(monkeypatch, state, client_controls=parse_client_controls(**sent))
+        lane = seen["request_observability"]
+        assert seen["generation_mode"] == "mtp" and "mtp_disabled_reason" not in lane
+        assert lane["scheduler_lane"] == "solo_client_controls" and lane["ar_batch_bypass_reason"] == "client_controls"
 
 
 def test_plain_request_stays_on_mtp(monkeypatch):

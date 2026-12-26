@@ -18051,14 +18051,6 @@ def _is_nemochonk_runtime(rt: Any) -> bool:
     return _default_lossless_block_drafter_family_name(rt) == "nemochonk"
 
 
-def unsupported_draft_client_controls(rt: Any, sampler: Any) -> tuple[str, ...]:
-    """The client's sampling controls that this model's drafted rounds do not apply: such a request is decoded plainly.
-
-    The shared loop, Mistral 5 Nano's included, and the block drafter's check apply them all; Gemma 4 has a loop of its own.
-    """
-    return client_controls(sampler) if getattr(rt, "backend_id", None) == "gemma4_assistant" else ()
-
-
 def _default_lossless_block_drafter_family(rt: Any) -> bool:
     """True for lossless default-ON DFlash2 MoE flagships (Qwen4-35B-A3B and Mistral 5 Nano)."""
     return _default_lossless_block_drafter_family_name(rt) is not None
@@ -21930,39 +21922,6 @@ def generate_mtpk(
     if _block_draft_mtp_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_mtp_out, _mtp_dispatch_before)
         return _block_draft_mtp_out
-    if unsupported_draft_client_controls(rt, sampler):
-        # The loop below would ignore these controls. Plain decoding applies them.
-        return generate_ar(
-            rt,
-            prompt_ids,
-            max_tokens=max_tokens,
-            sampler=sampler,
-            seed=seed,
-            stop_token_ids=stop_token_ids,
-            token_callback=token_callback,
-            trace_label=trace_label,
-            trace_metadata=trace_metadata,
-            prefill_callback=prefill_callback,
-            repetition_stop=repetition_stop,
-            loop_guard=loop_guard,
-            thinking_guard=thinking_guard,
-            constraint=constraint,
-            session_bank=session_bank,
-            session_id=session_id,
-            session_restore_mode=session_restore_mode,
-            session_template_hash=session_template_hash,
-            session_draft_head_identity=session_draft_head_identity,
-            session_policy_fingerprint=session_policy_fingerprint,
-            capture_final_state=capture_final_state,
-            abort_check=abort_check,
-            first_token_logprobs_top_k=first_token_logprobs_top_k,
-            store_prefix_snapshot=store_prefix_snapshot,
-            commit_prompt_state_to_bank=commit_prompt_state_to_bank,
-            vision_splice=vision_splice,
-            compute_mode=compute_mode,
-            speculation_mode=speculation_mode,
-            live_handover=live_handover,
-        )
     # FR-Spec legacy lane (2026-08-25): when the pruned draft head is swapped
     # in globally (MTPLX_FRSPEC_LEGACY), sampled draft ids are LOCAL rows of
     # the shortlist. They are remapped to full-vocab ids at the single draft

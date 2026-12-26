@@ -37726,11 +37726,7 @@ class _Qwen4ConcurrencyGate:
             # only HTTP/dashboard counts exceed 1 (e.g. an overlapping CPU-fast-path
             # title call or a background aux call entering enter_background()), wait
             # up to wait_s so transient aux calls finish without demoting DFlash2.
-            # A logit bias, a repetition penalty or min_p enters alone too where only the model's own
-            # heads draft: the shared rounds apply them compiled and draft, their solo lane writes
-            # plainly, stepped by Python. The block drafter's rounds apply every setting.
-            controls_draft_here = kwargs.get("client_controls") and not getattr(state, "block_drafter_active", False)
-            if controls_draft_here or self.waiting > 0 or _has_confirmed_peer():
+            if self.waiting > 0 or _has_confirmed_peer():
                 self.active_v3 += 1
                 self._cond.notify_all()
                 return True
@@ -57942,18 +57938,6 @@ def _enter_v3_scheduler_adapter(
     return False, None
 
 
-def _controls_need_plain_decoding(state: Any, controls: Mapping[str, Any] | None) -> bool:
-    """Whether a client control was sent that nothing which drafts on this server applies."""
-    runtime = getattr(state, "runtime", None)
-    if not controls or getattr(runtime, "backend_id", None) == "inkling2_loop":
-        return False
-    if getattr(state, "block_drafter_active", False):
-        return False  # its check applies them all, and an answer it declines is decoded plainly
-    from mtplx.generation import unsupported_draft_client_controls
-
-    return bool(unsupported_draft_client_controls(runtime, SamplerConfig(**dict(controls))))
-
-
 def _run_generation_dispatched(
     state: ServerState,
     prompt_ids: list[int],
@@ -57981,15 +57965,6 @@ def _run_generation_dispatched(
         finally:
             if qwen4_gate is not None:
                 qwen4_gate.leave_v3()
-    if effective_mode != "ar" and _controls_need_plain_decoding(state, kwargs.get("client_controls")):
-        # logit_bias / min_p / repetition_penalty: on the older Qwen packs the MTP
-        # loop of generate_mtpk never reads them. SamplerConfig (sampling.py)
-        # requires such a request to go to a path that applies them: generate_ar
-        # (ClientControlledDraw). The block drafter's check, Mistral 5 Nano's
-        # rounds and Inkling's own loop apply them.
-        effective_mode = "ar"
-        kwargs["generation_mode"] = "ar"
-        request_observability_for_lane["mtp_disabled_reason"] = "client_controls"
     _ttft_clock = request_spans.clock_from_observability(request_observability_for_lane)
     if _ttft_clock is not None:
         if _ttft_clock.has_mark("dispatch"):

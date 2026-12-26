@@ -224,8 +224,9 @@ CHAT = [_user("Count the lines."), _call("c1", "wc -l a"), _output("c1", "12 a")
 SUMMARY = [*CHAT, _assistant("Twelve."), _user("Write a summary for the one who goes on.")]
 
 
-def test_a_compaction_goes_on_from_the_chat_and_cannot_call_a_tool(monkeypatch):
-    codex = Codex(monkeypatch)
+@pytest.mark.parametrize("drafter", [True, False], ids=["block drafter", "the model's own heads"])
+def test_a_compaction_goes_on_from_the_chat_and_cannot_call_a_tool(monkeypatch, drafter):
+    codex = Codex(monkeypatch, drafter=drafter)
     chat, forbidden = codex.ask(CHAT)
     assert "exec_command" in chat and not forbidden
     prompt, forbidden = codex.ask(SUMMARY, kind="compaction", tools=())
@@ -245,8 +246,9 @@ def test_only_a_threads_own_compaction_shows_its_tools(monkeypatch):
     assert codex.ask(SUMMARY, kind="compaction", tools=())[0].startswith("[]")  # sixty-four threads are remembered
 
 
-def test_a_server_that_cannot_forbid_a_word_while_it_drafts_leaves_the_compaction_as_it_is(monkeypatch):
-    codex = Codex(monkeypatch, drafter=False)
+def test_a_model_without_a_word_for_a_tool_call_leaves_the_compaction_as_it_is(monkeypatch):
+    monkeypatch.setattr(TemplateTokenizer, "convert_tokens_to_ids", lambda self, word: None)
+    codex = Codex(monkeypatch)
     codex.ask(CHAT)
     prompt, forbidden = codex.ask(SUMMARY, kind="compaction", tools=())
     assert prompt.startswith("[]") and not forbidden

@@ -22,8 +22,9 @@ import numpy as np
 
 from mtplx.backends import DraftTokens, ModelState, MTPBackend, VerifyOutput
 from mtplx.backends.descriptors import GEMMA4_ASSISTANT_DESCRIPTOR
+from mtplx.kernels import sampler_law
 from mtplx.profiles import DEFAULT_PROFILE_NAME
-from mtplx.sampling import SamplerConfig
+from mtplx.sampling import SamplerConfig, client_controls
 
 
 ARCH_ID = GEMMA4_ASSISTANT_DESCRIPTOR.architecture_id
@@ -2510,6 +2511,33 @@ def load_gemma4_assistant_model(assistant_path: Path | str):
     return model
 
 
+def _whole_law(sampler: SamplerConfig, prompt_ids: Sequence[int], tokens: Sequence[int], rng: np.random.Generator):
+    """How a request with a penalty, a bias or min-p takes its words. None where temperature, top-p and top-k say it all.
+
+    ``draw(rows, drafts)`` gives how many drafts stand and the word behind them (``kernels/sampler_law.py``). A draft
+    stands as often as the target would have drawn that very word, the rule of every round here. The words in
+    ``tokens`` and those of the round are counted.
+    """
+
+    if not (sampler_law.law_row(sampler)[7] or client_controls(sampler)):
+        return None
+    from mtplx.generation import _nemochonk_mtp_on_device_accept
+
+    table = None
+
+    def draw(rows: Any, drafts: Sequence[int] = ()) -> tuple[int, int]:
+        nonlocal table
+        table = table or sampler_law.Shape(sampler, prompt_ids, int(rows.shape[-1]))
+        told = table.told(tokens)
+        if not drafts:
+            return 0, sampler_law.draw_word(rows, sampler_law.laws([sampler]), told, float(rng.random()))
+        kept, instead, bonus, _ = _nemochonk_mtp_on_device_accept(
+            rows, drafts, (), sampler, rng.random(len(drafts)).tolist(), float(rng.random()), need_bonus=True, shape=told)
+        return kept, bonus if instead is None else instead
+
+    return draw
+
+
 def gemma4_exact_speculative_round(
     runtime: Gemma4AssistantRuntime,
     *,
@@ -2524,10 +2552,12 @@ def gemma4_exact_speculative_round(
     draft_block_size: int | None = None,
     draft_sampler: SamplerConfig | None = None,
     copied: Sequence[int] = (),
+    draw: Any | None = None,
 ) -> Gemma4ExactRoundResult:
     """Run one B=1 exact Gemma assistant-backed speculative round.
 
-    ``copied`` words (mtplx/copied_rounds.py) are checked in place of the assistant's.
+    ``copied`` words (mtplx/copied_rounds.py) are checked in place of the assistant's. ``draw`` (``_whole_law``)
+    takes the target's words in place of ``sampler``.
 
     Gemma uses target-sampled prefix verification: the target samples one token
     from every verifier row, assistant drafts are accepted while they match that
@@ -2553,7 +2583,7 @@ def gemma4_exact_speculative_round(
     draft_time_s = time.perf_counter() - draft_started
     verify_started = time.perf_counter()
     # A round of drafts often ends early, so its rows are read one by one. Most of a copy stands: one read for all.
-    lazy_target_sampling = not copied and float(getattr(sampler, "temperature", 0.0) or 0.0) > 0.0
+    lazy_target_sampling = draw is None and not copied and float(getattr(sampler, "temperature", 0.0) or 0.0) > 0.0
     verify = runtime.verify_block(
         primary_token_id=primary_token_id,
         draft_token_ids=drafts,
@@ -2584,7 +2614,12 @@ def gemma4_exact_speculative_round(
     }
 
     target_sample_started = time.perf_counter()
-    if lazy_target_sampling:
+    if draw is not None:
+        kept, word = draw(verify.output.logits[0, : len(drafts) + 1], drafts)
+        accepted = list(drafts[:kept])
+        correction, bonus = (word, None) if kept < len(drafts) else (None, word)
+        row_distribution_evals = len(drafts) + 1
+    elif lazy_target_sampling:
         for depth in range(len(drafts) + 1):
             row_logits = runtime.target.logits_from_hidden(
                 verify.output.hidden[:, depth : depth + 1, :]
@@ -3873,9 +3908,9 @@ def generate_gemma4_ar(
     )
 
     first_logprobs = None
+    draw = _whole_law(sampler, prompt_ids, tokens, rng)
     for step in range(int(max_tokens)):
-        token, _dist = _sample_from_logits(logits[0], sampler, rng)
-        token = int(token)
+        token = int(draw(logits)[1] if draw is not None else _sample_from_logits(logits[0], sampler, rng)[0])
         if first_token_logprobs_top_k is not None and not tokens:
             first_logprobs = first_token_logprobs(
                 logits[0], token_id=token, top_k=first_token_logprobs_top_k
@@ -4158,7 +4193,8 @@ def generate_gemma4_assistant(
     draft_block_sizes_used: list[int] = []
     interval_100: dict[int, dict[str, Any]] = {}
 
-    primary, _dist = _sample_from_logits(prompt_state.logits[0], sampler, rng)
+    draw = _whole_law(sampler, prompt_ids, tokens, rng)
+    primary = draw(prompt_state.logits)[1] if draw is not None else _sample_from_logits(prompt_state.logits[0], sampler, rng)[0]
     first_logprobs = (
         first_token_logprobs(
             prompt_state.logits[0],
@@ -4243,6 +4279,7 @@ def generate_gemma4_assistant(
             rng=rng,
             draft_block_size=round_block_size,
             copied=copied,
+            draw=draw,
         )
         verify_calls += 1
         drafted_tokens += round_block_size - 1

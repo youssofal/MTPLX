@@ -140,16 +140,6 @@ def test_copied_words_follow_the_same_law(monkeypatch, name: str, strategy: str)
     assert stat < 3 * dof, (stat, dof)
 
 
-def test_the_server_keeps_drafting_with_a_clients_controls_but_on_gemma() -> None:
-    from mtplx.server.openai import _controls_need_plain_decoding as plain
-
-    controls = {"min_p": 0.05}
-    for backend, block, needs in ((None, False, False), ("nemochonk", False, False), ("gemma4_assistant", False, True), (None, True, False)):
-        rt = SimpleNamespace(backend_id=backend, model=None, config={"model_type": "qwen4_moe"}, model_path=None)
-        assert plain(SimpleNamespace(runtime=rt, block_drafter_active=block), controls) is needs
-        assert plain(SimpleNamespace(runtime=rt, block_drafter_active=block), None) is False
-
-
 def test_a_server_wide_min_p_holds_for_a_client_that_sends_none(monkeypatch) -> None:
     # ``mtplx serve --min-p 0.05``: the first word obeyed, then the model's own heads
     # drafted words the cutoff forbids, because only a min_p in the request was looked at.

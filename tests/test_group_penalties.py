@@ -250,27 +250,21 @@ def test_every_stream_of_a_group_can_have_penalties(streams) -> None:
             assert group.said[sid] == want[:len(group.said[sid])]
 
 
-def test_an_agent_alone_with_a_bias_or_min_p_takes_the_shared_rounds() -> None:
-    """Where the model's own heads draft, its own lane writes plainly, every word stepped by Python. The shared
-    rounds draft, for one agent too. The block drafter's rounds apply every setting: there it keeps its lane."""
+def test_an_agent_alone_keeps_its_own_lane_whatever_its_settings() -> None:
+    """It drafts there under every setting, as fast as without."""
     adapter = SimpleNamespace(max_lanes=4, scheduler=None)
     state = SimpleNamespace(_http_active_generation_requests=1)
-    for controls, joins in ({"min_p": 0.05}, True), ({"repetition_penalty": 1.1}, True), ({}, False), (None, False):
+    for controls in ({"min_p": 0.05}, {"repetition_penalty": 1.1}, {}, None):
         gate = server._Qwen4ConcurrencyGate()
-        assert gate.enter_if_concurrent(state, adapter, {"client_controls": controls}) is joins
-        assert gate.active_v3 == int(joins) and gate.waiting == 0
-        block_drafter = SimpleNamespace(_http_active_generation_requests=1, block_drafter_active=True)
-        assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(block_drafter, adapter, {"client_controls": controls})
-    # What only the lane of one agent can do still goes there, and one lane means one lane.
-    for only in ({"background_request": True}, {"thinking_guard": object()}):
-        assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(state, adapter, {"client_controls": {"min_p": 0.05}, **only})
+        assert not gate.enter_if_concurrent(state, adapter, {"client_controls": controls})
+        assert gate.active_v3 == gate.waiting == 0
+        gate.active_v3 = 1  # others write: it joins them
+        assert gate.enter_if_concurrent(state, adapter, {"client_controls": controls})
     # A grammar joins agents that are writing. Alone it keeps its own lane, which can draft with it.
     gate = server._Qwen4ConcurrencyGate()
     assert not gate.enter_if_concurrent(state, adapter, {"constraint_spec": object()})
     gate.active_v3 = 1
     assert gate.enter_if_concurrent(state, adapter, {"constraint_spec": object()})
-    alone = SimpleNamespace(max_lanes=1, scheduler=None)
-    assert not server._Qwen4ConcurrencyGate().enter_if_concurrent(state, alone, {"client_controls": {"min_p": 0.05}})
 
 
 @pytest.mark.parametrize("bias", [13.0, 14.0])
@@ -376,12 +370,11 @@ def test_the_masks_of_a_real_grammar_are_the_ones_its_own_lane_uses(monkeypatch)
 
 
 def _served(**request) -> dict:
-    """One request through the server's own dispatch, alone, on a tiny model."""
+    """One request through the server's own dispatch into the shared rounds, on a tiny model."""
     from tests.test_qwen4_concurrency_v3 import _make_fake_qwen4_state, _tiny_qwen4_model
 
     state = _make_fake_qwen4_state(_tiny_qwen4_model(with_mtp=True, with_ple=False, seed=409), max_lanes=4)
-    if "constraint_spec" in request:
-        state.v3_scheduler_dispatch_enabled = True  # as if others were writing
+    state.v3_scheduler_dispatch_enabled = True  # as if others were writing
     out = server._run_generation_dispatched(
         state, [10, 20, 30, 40, 50, 60], batch_key="test", response_id="test", max_tokens=16, temperature=0.0,
         top_p=1.0, top_k=0, seed=42, generation_mode="mtp", depth=3, stop_token_ids=set(), **request)
@@ -390,7 +383,7 @@ def _served(**request) -> dict:
     return dict(out, driver=driver)
 
 
-def test_a_lone_request_with_a_bias_is_served_by_the_shared_rounds_and_obeyed() -> None:
+def test_the_shared_rounds_of_the_server_obey_a_requests_settings() -> None:
     free = _served(client_controls={"min_p": 0.001})
     assert free["driver"].mtp_batched_steps > 0 and len(free["tokens"]) == 16
     said = max(set(free["tokens"]), key=free["tokens"].count)
