@@ -144,14 +144,25 @@ private actor SupervisionSignal {
 
 private actor RestartGate {
     private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
 
     func wait() async {
+        if released {
+            released = false
+            return
+        }
         await withCheckedContinuation { continuation = $0 }
     }
 
+    /// The restart is announced before it sleeps, so a test can release it
+    /// before it waits. That release was lost, and the suite stood still.
     func release() {
-        continuation?.resume()
+        guard let waiting = continuation else {
+            released = true
+            return
+        }
         continuation = nil
+        waiting.resume()
     }
 }
 
@@ -241,10 +252,12 @@ private actor FanRestoreRecorder {
 }
 
 private actor HealthProbeGate {
+    private var didEnter = false
     private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
     private var responseContinuation: CheckedContinuation<HealthPayload?, Never>?
 
     func waitForResponse() async -> HealthPayload? {
+        didEnter = true
         let entered = enteredWaiters
         enteredWaiters.removeAll()
         entered.forEach { $0.resume() }
@@ -252,6 +265,7 @@ private actor HealthProbeGate {
     }
 
     func waitUntilEntered() async {
+        if didEnter { return }
         await withCheckedContinuation { enteredWaiters.append($0) }
     }
 
