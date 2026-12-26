@@ -3206,8 +3206,10 @@ class ReplaySite:
         return out
 
     def _mark_tails(self, engine: Any, entry: _Entry, replay_inputs: list) -> dict[int, tuple[int, int]]:
-        """Mark the room past every written input of a check (its private copy),
-        so the run can show whether the program uses it: ``{index: (seed, bytes)}``."""
+        """Mark the room past every written input of a check (its private copy, or
+        the live bank), so the run can show whether the program uses it:
+        ``{index: (seed, bytes)}``. No bytes: this one arrived in a buffer shorter
+        than the recorded one, and the run works on a longer copy of it."""
 
         mark = getattr(engine, "mark_tail", None)
         if mark is None or not entry.clobbered:
@@ -3216,9 +3218,18 @@ class ReplaySite:
         # Right after an evaluation MLX's command buffer still holds what it
         # touched; a tail is only marked on data nobody else holds.
         self._settle(engine, arrays)
+        places = dict(zip(entry.clobbered, engine.describe(arrays)))
         del arrays
+        recorded = self._recorded_lengths(entry)
         marks: dict[int, tuple[int, int]] = {}
         for index in entry.clobbered:
+            place = places[index]
+            if index in recorded and (
+                place.buffer_length - place.offset < recorded[index]
+                or place.offset < entry.ir.inputs[index].offset
+            ):
+                marks[index] = (0, 0)
+                continue
             seed = (hash((entry.digest, index, entry.calls)) & 0xFFFFFFFFFFFF) | 1
             marked = int(mark(replay_inputs[index], seed) or 0)
             if marked:
@@ -3240,6 +3251,9 @@ class ReplaySite:
         one declined the shorter (``input_buffer_small``) for every round of
         a request once the bank was larger than the executor copies (8 MiB):
         98 of 154 rounds of a cold 130K prompt on 12 November.
+
+        An input that arrived short itself keeps its recorded length: the run
+        worked on a longer copy of it. That says nothing about the others.
         """
 
         intact = getattr(engine, "tail_intact", None)
@@ -3250,13 +3264,15 @@ class ReplaySite:
             grown = int((engine.last_run() or {}).get("grown", 0) or 0)
         except Exception:  # noqa: BLE001 - without the run's figures nothing is relaxed
             return
-        if grown:
-            # The run worked on a longer copy of some input, not on the marked
-            # one: its marks say nothing.
+        if grown != sum(not marked for _seed, marked in marks.values()):
+            # The run worked on a longer copy of an input that is marked: which
+            # one is not known, so the marks say nothing.
             return
         relaxed = 0
         kept = []
         for index, (seed, marked) in marks.items():
+            if not marked:
+                continue
             if intact(replay_inputs[index], seed, marked):
                 if relax(entry.program, index):
                     relaxed += 1

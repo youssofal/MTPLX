@@ -67,7 +67,7 @@ class _Conversation:
     entry, handed to the site with the call's own list, and replaced by the
     lazy outputs before MLX evaluates them (so MLX writes the bank in place)."""
 
-    def __init__(self, site, engine, *, room: int, rows: int = ROWS):
+    def __init__(self, site, engine, *, room: int, rows: int = ROWS, small: int = 0):
         self.site = site
         self.engine = engine
         self.bank_bytes = rows * WIDTH * 2
@@ -76,7 +76,11 @@ class _Conversation:
         self.cache = {
             "bank": engine.clone_layout(bank, min_length=self.bank_bytes + room) if room else bank
         }
-        self.reference = mx.array(bank)  # what MLX alone computes, for comparison
+        self.reference = [mx.array(bank)]  # what MLX alone computes, for comparison
+        if small:  # a second bank of so many rows
+            self.reference.append(bank[:small] + 0)
+            mx.eval(self.reference)
+            self.cache["small"] = engine.clone_layout(self.reference[1], min_length=small * WIDTH * 2 + room)
         mx.eval(self.reference)
         self.offset = 16
         self.kinds: list[str] = []
@@ -89,23 +93,24 @@ class _Conversation:
         ref = self.engine.describe([self.cache["bank"]])[0]
         return int(ref.buffer_length) - int(ref.nbytes)
 
-    def restore_exact(self) -> None:
+    def restore_exact(self, name: str = "bank") -> None:
         """What a restore by copy leaves: the bank in a buffer of its own size."""
 
         mx.clear_cache()
-        exact = self.cache["bank"] + 0
+        exact = self.cache[name] + 0
         mx.eval(exact)
-        self.cache["bank"] = exact
-        assert self.bank_room() == 0, self.bank_room()
+        self.cache[name] = exact
+        ref = self.engine.describe([exact])[0]
+        assert ref.buffer_length == ref.nbytes, (ref.buffer_length, ref.nbytes)
 
     def round(self, n: int, *, admit=None, windows=None, declared_offset: int = 0) -> None:
         rows = _rows(n)
         at = mx.array(self.offset, dtype=mx.int32)
         mx.eval(rows, at)
-        expected = _step(self.reference, rows, at)
+        expected = [out for bank in self.reference for out in _step(bank, rows, at)]
         mx.eval(*expected)
-        self.reference = expected[0]
-        inputs = [self.cache["bank"], rows, at]
+        self.reference = expected[::3]
+        inputs = [self.cache["bank"], rows, at, *([self.cache["small"]] if "small" in self.cache else [])]
         if declared_offset:
             # A window named wrong: the offset input of the declaration says
             # rows other than the ones the call writes.
@@ -117,12 +122,11 @@ class _Conversation:
         try:
             ticket = self.site.begin("bank", inputs, admit=admit, extra_refs=1, windows=windows)
             del inputs
-            if ticket.native:
-                outputs = ticket.outputs
-                self.cache["bank"] = outputs[0]
-            else:
-                outputs = _step(self.cache["bank"], rows, at)
-                self.cache["bank"] = outputs[0]
+            outputs = ticket.outputs if ticket.native else [
+                out for name in self.cache for out in _step(self.cache[name], rows, at)
+            ]
+            self.cache.update(zip(self.cache, outputs[::3]))
+            if not ticket.native:
                 mx.async_eval(*outputs)
             ticket.finish(outputs)
             mx.eval(*outputs)
@@ -179,6 +183,27 @@ def test_without_the_room_check_a_restored_bank_leaves_the_engine(monkeypatch):
 
 # The bank is written at rows [at, at + STEP) of axis 0, ``at`` being input 2.
 WINDOWS = [(0, 0, 2, STEP)]
+
+
+def test_a_short_small_bank_does_not_keep_the_room_of_the_long_one():
+    """The first check runs on the live banks. One that arrives in a shorter buffer than the recorded one is lengthened
+    for the run, if it is small. What the run shows about the other banks still counts: the long one may come back in a
+    buffer of its own size, and no round leaves the engine."""
+
+    engine = runtime.engine()
+    site = ReplaySite("long.bank.two", engine=engine, log=lambda line: None)
+    talk = _Conversation(site, engine, room=16384, small=512)
+    windows = [*WINDOWS, (3, 0, 2, STEP)]
+    while talk.kinds.count("record") < 2:  # two recordings that agree, then the check
+        talk.round(len(talk.kinds), windows=windows)
+    talk.restore_exact("small")
+    talk.round(len(talk.kinds), windows=windows)
+    assert talk.kinds[-1] == "verify" and site.counters["checks_in_place"] == 1, (talk.kinds, site.counters)
+    assert site.counters["inputs_relaxed"] == 1, site.counters
+    talk.restore_exact()
+    for _ in range(4):
+        talk.round(len(talk.kinds), windows=windows)
+    assert talk.kinds[-4:] == ["native"] * 4, (talk.kinds, _fallbacks(site))
 
 
 def _no_room_for_a_bank(need: int) -> bool:
