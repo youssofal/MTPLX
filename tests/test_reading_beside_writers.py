@@ -288,6 +288,28 @@ def test_no_prompt_ends_in_a_narrow_piece(_virtual_time, tokens, pieces, beside)
     assert read == pieces if not beside else min(read) >= min(2048, tokens)
 
 
+@pytest.mark.parametrize("tokens", [2_100, 3_300, 6_000, 9_000])
+def test_nobody_reads_between_the_end_of_a_prompt_and_its_first_round(_virtual_time, tokens):
+    """In that round its agent joins the others: 300 to 600 ms, and another prompt had read for 135 ms just before."""
+    gpu = Gpu(_virtual_time, tokens_per_s=2430.0)
+    sched, events = _scheduler(_virtual_time, gpu), []
+    read, write = gpu.prefill_chunk, gpu.decode_microbatch
+
+    def reading(slot, **kw):
+        result = read(slot, **kw)
+        events.append(f"{slot.request_id} {'ended' if result.done_prefill else 'read'}")
+        return result
+
+    gpu.prefill_chunk, gpu.decode_microbatch = reading, lambda *a, **kw: (events.append("round"), write(*a, **kw))[1]
+    writer = _submit(sched, "w", 256, agent=True)
+    while writer.tokens_generated < 10:
+        assert sched.step()
+    short, long = _submit(sched, "short", tokens, agent=True), _submit(sched, "long", 30_000, agent=True)
+    while long.first_token_s is None:
+        assert sched.step()
+    assert events[events.index("short ended") + 1] == "round"
+
+
 def test_one_slow_round_does_not_lengthen_the_pauses_after_it(_virtual_time):
     """A round after a join, or one that is recorded, takes 200 to 600 ms. The next ones do not."""
     gpu, rounds = Gpu(_virtual_time), []
