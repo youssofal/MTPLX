@@ -4298,6 +4298,8 @@ class V3ContinuousScheduler:
         round takes longer. Otherwise the next chunk starts in the same pause.
         """
         if not self._has_any_active_decoder_locked():
+            if ended and dt >= 0.25 * _AGENTS_GAP_S:
+                self._round_due = {"group"}  # its agent is the only one who writes
             return
         left = self.read_budget_s() - dt
         self._read_since_round_s += dt
