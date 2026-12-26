@@ -16,7 +16,7 @@ import pytest
 from test_a_chat_at_rest_in_its_groups_pages import OTHER, _third_turn
 from test_chat_rows_held_once import Agents, _attention, _on_the_processor, _spells  # noqa: F401
 
-from mtplx.cache_bank import SessionBankColdTier
+from mtplx.cache_bank import SessionBankColdTier, chat_save
 from mtplx.cache_bank.chat_save import REST_S, in_host_memory
 from mtplx.cache_bank.codec import TreeCodec
 from mtplx.model_scheduler import ModelWorkScheduler
@@ -82,6 +82,27 @@ def test_a_chat_that_waits_for_its_agents_is_written_while_they_write(ssd, home)
     assert _spells((again := agents.restore(longest + [5])).cache, again.mtp_history_cache, longest)
     got = _comes_back_from_the_ssd(ssd, longest)
     assert [r[0] for r in got.entry.gdn_boundaries or got.entry.gdn_boundary_loader()] == [r[0] for r in agents.checkpoints]
+
+
+@pytest.mark.parametrize("home", ["rows of its own", "its group's pages", "a lease that names no attention layers"])
+def test_a_round_waits_for_one_part_of_the_chat_at_a_time(ssd, monkeypatch, home):
+    """A lease that is too large for a snapshot does not say which layers hold its rows. Copied whole, ten gigabytes
+    would stand between two rounds."""
+
+    agents, copied, copy = ssd(), [], chat_save.in_host_memory
+    states = agents.turns(2)
+    if home == "its group's pages":
+        states = list(_third_turn(agents, states)[1].values())
+    entry = agents.held()[-1]
+    if home == "a lease that names no attention layers":
+        entry.attention_layers = ()
+    monkeypatch.setattr(chat_save, "PART_NBYTES", 1)
+    monkeypatch.setattr(chat_save, "in_host_memory", lambda tree: (copied.append(tree), copy(tree))[1])
+    _waited(agents)
+    _rounds(agents)
+    layers = [[key for key in part if isinstance(key, int)] for part in copied if isinstance(part, dict)]
+    assert max(map(len, layers)) == 1 and sum(map(len, layers)) >= len(entry.cache_ref) + 1  # and the draft's
+    _comes_back_from_the_ssd(ssd, max(states, key=len))
 
 
 def test_the_group_goes_on_writing_in_its_own_pages(ssd):

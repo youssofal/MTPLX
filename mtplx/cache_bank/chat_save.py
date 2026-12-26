@@ -25,7 +25,18 @@ from .codec import ColdEncodeInterrupted, HostTensor
 #: back within a second or two, and each of its states would be written for nothing.
 REST_S = 10.0
 
+#: Layers are copied together until they make up this much: a millisecond or two of the GPU, whatever the model.
+PART_NBYTES = 256 << 20
+
 _BITS = {1: mx.uint8, 2: mx.uint16, 4: mx.uint32, 8: mx.uint64}
+
+
+def _nbytes(tree: Any) -> int:
+    if isinstance(tree, dict):
+        return sum(map(_nbytes, tree.values()))
+    if isinstance(tree, (list, tuple)):
+        return sum(map(_nbytes, tree))
+    return int(getattr(tree, "nbytes", 0) or 0)
 
 
 def in_host_memory(tree: Any) -> Any:
@@ -135,23 +146,15 @@ class ChatSave:
 
         entry = self.entry
         trunk, draft = self._now()
-        rows = set(entry.attention_layers)
         aux = {position: state for position, state in entry.boundary_aux_state.items() if state}
-
-        def small_pieces(trunk: CacheSnapshot, _draft: Any) -> dict[Any, Any]:
-            return {
+        rest = _Part(
+            self,
+            lambda *_: {
                 "logits": entry.logits,
                 "hidden": entry.hidden,
                 **{("aux", position): state for position, state in aux.items()},
-                **{index: state for index, state in enumerate(trunk.states) if index not in rows},
-            }
-
-        small = _Part(self, small_pieces)
-        layers = [
-            _Part(self, lambda trunk, _draft, index=index: {index: trunk.states[index]}) if index in rows else small
-            for index in range(len(trunk.states))
-        ]
-        history = _Part(self, lambda _trunk, draft: dict(enumerate(draft.states)))
+            },
+        )
         boundaries = []
         for position, snapshot, hidden in entry.gdn_boundaries:
             record = _Part(self, lambda *_, states=snapshot.states, hidden=hidden: {"states": states, "hidden": hidden})
@@ -164,23 +167,29 @@ class ChatSave:
             )
         return replace(
             entry,
-            cache_snapshot=CacheSnapshot(
-                states=tuple(layer.loan(index, state) for index, (layer, state) in enumerate(zip(layers, trunk.states))),
-                meta_states=in_host_memory(trunk.meta_states),
-            ),
-            mtp_history_snapshot=None if draft is None else CacheSnapshot(
-                states=tuple(history.loan(index, state) for index, state in enumerate(draft.states)),
-                meta_states=in_host_memory(draft.meta_states),
-            ),
-            logits=small.loan("logits", entry.logits),
-            hidden=small.loan("hidden", entry.hidden),
+            cache_snapshot=self._layers_on_loan(trunk, lambda trunk, _draft: trunk),
+            mtp_history_snapshot=draft and self._layers_on_loan(draft, lambda _trunk, draft: draft),
+            logits=rest.loan("logits", entry.logits),
+            hidden=rest.loan("hidden", entry.hidden),
             gdn_boundaries=boundaries,
-            boundary_aux_state={position: small.loan(("aux", position)) for position in aux},
+            boundary_aux_state={position: rest.loan(("aux", position)) for position in aux},
             nbytes=int(entry.held_nbytes or entry.oversized_nbytes or entry.nbytes),
             live_ref_only=False,
             cache_ref=None,
             mtp_history_cache_ref=None,
         )
+
+    def _layers_on_loan(self, snapshot: CacheSnapshot, find: Callable[..., CacheSnapshot]) -> CacheSnapshot:
+        loans, room = [], -1
+        for index, state in enumerate(snapshot.states):
+            if (size := _nbytes(state)) > room:
+                layers: list[int] = []
+                part = _Part(self, lambda *now, layers=layers: {i: find(*now).states[i] for i in layers})
+                room = PART_NBYTES
+            layers.append(index)
+            room -= size
+            loans.append(part.loan(index, state))
+        return CacheSnapshot(states=tuple(loans), meta_states=in_host_memory(snapshot.meta_states))
 
     # ---- from any thread
 
