@@ -185,8 +185,8 @@ def test_a_rule_that_looks_at_the_word_is_caught(chat, monkeypatch):
 @gpu
 def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypatch):
     """Every size after every other is a check of its own, and recording one takes a few slow rounds. An answer on memory
-    no trial run has been in records one of them and stays with it. Behind the trial run it has all sizes, and no round
-    leaves the engine."""
+    no trial run has been in records those of whole drafts, four rows and eight, and the next one runs in the engine.
+    Behind the trial run it has all sizes, and no round leaves the engine."""
 
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "0")
@@ -207,7 +207,9 @@ def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypat
     chat, warm = SimpleNamespace(rt=rt, drafter=FastBlockDrafterRuntime(drafter, TargetHead(rt.model))), Sampler(0.7, 1.0, 4)
     outside = lambda out: out.rounds - out.native_verify_rounds
     first = _answer(chat, warm, 150, seed_explicit=False)
-    assert len(first.extra["verify_width_counts"]) == 1 and outside(first) <= 8, (first.extra["verify_width_counts"], outside(first))
+    assert set(first.extra["verify_width_counts"]) == {4, 8} and outside(first) <= 20, (first.extra["verify_width_counts"], outside(first))
+    second = _answer(chat, warm, 150, seed_explicit=False)
+    assert set(second.extra["verify_width_counts"]) == {4, 8} and outside(second) <= 4, (second.extra["verify_width_counts"], outside(second))
     with rehearsing() as trial:
         walk = trial.start((8, 4, 2))
         _answer(chat, warm, 150, walk=walk)  # as many words as the answers, so the same memory

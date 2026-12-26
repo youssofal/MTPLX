@@ -182,7 +182,7 @@ def test_only_recorded_sizes_are_taken():
     assert chooser.choose(unsure, unsure, room=99) == 2
 
 
-def test_on_new_memory_an_answer_records_one_size_and_stays_with_it():
+def test_on_new_memory_an_answer_records_one_size_first():
     chooser = CheckRows(LARGE, Learned())
     sure, unsure, taken = [0.99] * 7, [0.12] * 7, []
     for row in (sure, unsure, unsure, sure):  # nothing recorded yet
@@ -192,12 +192,27 @@ def test_on_new_memory_an_answer_records_one_size_and_stays_with_it():
         chooser.observe(taken[-1], 0, words=1)
     assert taken == [4] * 4 and chooser.draft(1) == chooser.draft(99) == 4
     chooser.only((4,), 4)  # its own check is recorded by now, the others are not
-    assert chooser.choose(sure[:3], sure[:3], room=99) == 4
+    assert chooser.choose(sure[:3], sure[:3], room=99) == 4 and chooser.open == (4, 8)
     chooser.only((2, 4, 8), 8)  # the idle server has been here
     assert chooser.choose(unsure, unsure, room=99) == 2 and chooser.draft(99) == 4
     # Hard text drafts three words, so that is what a chat records that grows further.
     chooser.only((), 4)
     assert chooser.choose(unsure[:3], unsure[:3], room=99) == 4 and chooser.draft(99) == 4
+
+
+def test_a_check_of_eight_rows_does_not_shut_the_way_back_to_four():
+    """A size counts as recorded when its check behind the last one is, and copied words had recorded eight rows behind
+    four and behind eight, but not four behind eight. So the first sure words of a plain answer took it to eight rows for
+    good: 2.1 words a round as before, 16 milliseconds instead of 13."""
+
+    recorded, before, taken = {(4, 4), (8, 4), (8, 8)}, 4, []  # (rows of a check, rows of the one before it)
+    chooser = CheckRows(LARGE, Learned())
+    for sure in (0.12, 0.12, 0.99, 0.12, 0.12, 0.12, 0.99, 0.12):
+        chooser.only([n for n in LARGE if {(n, before), (n, n)} <= recorded], 8)
+        taken.append(chooser.choose([sure] * 7, [sure] * 7, room=99))
+        chooser.observe(taken[-1], 7 if sure > 0.5 else 1, words=1)
+        before = taken[-1]
+    assert taken == [4, 4, 8, 4, 4, 4, 8, 4]
 
 
 def _after(stands, rounds=400, seed=3):

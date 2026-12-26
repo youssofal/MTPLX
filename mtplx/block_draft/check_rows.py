@@ -104,15 +104,17 @@ class CheckRows:
         self._round: list[tuple[int, int, int]] = []
 
     def only(self, proved: Sequence[int], drafted: int) -> None:
-        """Take none but the ``proved`` sizes: those whose check the engine has recorded for this much memory.
+        """Take the ``proved`` sizes, whose check the engine has recorded for this much memory, and those of a whole draft.
 
         Recording one takes a few slow rounds, and every pair of sizes has a check of its own. Where a chat has grown
-        into memory the idle server has not got to yet, it records one alone, of what is ``drafted`` at most, and stays
-        with it until there are more. An agent that makes no pause may stay with it for thousands of words.
+        into memory the idle server has not got to yet, it records one alone, of what is ``drafted`` at most. From then on
+        four rows and eight are both open, whatever is still missing between them. With the proved ones only, a check of eight
+        rows shut the way back until "four behind eight" was recorded too, which then never happened: a plain answer behind
+        one with code checked eight rows to its end and was 20% slower.
         """
 
         if proved:
-            self.open = tuple(proved)
+            self.open = tuple(n for n in self.sizes if n in proved or n in self.drafts)
         elif len(self.open) > 1:
             self.open = (self._alone(drafted),)
 
