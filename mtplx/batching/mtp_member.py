@@ -146,7 +146,7 @@ def member_steps(lane, request):
         round_depth = min(depth, remaining)
         draft_hidden, token = hidden, primary
         proposals = []
-        reserve_member_cache(mtp_cache, round_depth)
+        reserve_member_cache(mtp_cache, round_depth, dense_capacity_step=step)
         for level in range(depth):
             if level >= round_depth:
                 # Other requests may have room for more drafts. This member consumes no extra draw or history row.
@@ -238,7 +238,7 @@ def member_steps(lane, request):
         # accepted suffix from the target verifier, never from speculative hidden rows.
         _advance(mtp_cache, 1 - round_depth, rewind=round_depth > 1)
         if accepted:
-            reserve_member_cache(mtp_cache, accepted)
+            reserve_member_cache(mtp_cache, accepted, dense_capacity_step=step)
             yield "append", ids[:, 1:keep], mtp_cache, verify_hidden[:, :accepted]
             _advance(mtp_cache, accepted, rewind=False)
         else:

@@ -82,6 +82,29 @@ def test_growing_dense_members_keep_the_solo_verify_bank_capacity():
         assert row.keys.shape == solo.keys.shape and row.keys.shape[2] % DENSE_CAPACITY_STEP == 0
 
 
+def test_a_members_draft_history_meets_the_few_sizes_a_chat_alone_meets():
+    """Each size of the history is a draft step of its own. With the prompt's own rows a group met a new one every 256 words
+    of each chat, and learned it inside everybody's answers."""
+
+    import mlx.core as mx
+    from mlx_lm.models.cache import KVCache
+    from mtplx.batching.cohort_cache import reserve_member_cache
+    from mtplx.graphbank import DENSE_CAPACITY_STEP
+    from mtplx.kernels.draft_step import _draft_extent
+
+    src = KVCache()
+    src.update_and_fetch(*(mx.zeros((1, 1, 300, 4), mx.float16) for _ in range(2)))
+    member = CohortKV([src], geometry=None)
+    sizes = set()
+    for written in range(300, 3 * DENSE_CAPACITY_STEP - 3, 3):
+        member.bounds[0] = written
+        reserve_member_cache([member], 3, dense_capacity_step=DENSE_CAPACITY_STEP)
+        rows = member.rows[0].keys.shape[2]
+        sizes.update((rows, _draft_extent(written + word, rows)) for word in (1, 2, 3))
+    assert {rows for rows, _ in sizes} == {DENSE_CAPACITY_STEP * n for n in (1, 2, 3)}
+    assert len(sizes) <= 6, sizes
+
+
 def test_mixed_growth_prices_every_replacement_before_either_bank_changes(monkeypatch):
     import mlx.core as mx
     from mtplx import cache_state

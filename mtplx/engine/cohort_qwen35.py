@@ -482,9 +482,8 @@ class CohortProgram:
                     start = len(flat)
                     layout = KVLayout.of(row)
                     if self.draft_row and width == 1 and not layout.block_size:
-                        from ..graphbank import _dense_lane_rows
-                        extent = min(row.keys.shape[2], _dense_lane_rows(entry.bounds[i] + 1, 1, row.step))
-                        layout = replace(layout, draft_extent=extent)
+                        from ..kernels.draft_step import _draft_extent  # a lone chat's: a few for each size of the history
+                        layout = replace(layout, draft_extent=_draft_extent(entry.bounds[i] + 1, row.keys.shape[2]))
                     bank_layouts.append(layout)
                     bank_starts.append(start)
                     flat.extend(row.cache)
