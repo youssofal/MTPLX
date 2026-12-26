@@ -26796,6 +26796,13 @@ def _overdrive_health_payload(state: Any) -> dict[str, Any]:
     )
 
 
+def _slider(value: Any) -> float:
+    """A slider's 0.6000000000000001 is 0.6: the GPU reads the same number, but as part of a
+    step's key it would ask for steps that nobody has prepared."""
+
+    return round(float(value), 9)
+
+
 def _coerce_setting(name: str, value: Any) -> Any:
     """Apply minimal type coercion so JSON ``"3"`` becomes int ``3``."""
 
@@ -26840,7 +26847,7 @@ def _coerce_setting(name: str, value: Any) -> Any:
         return text
     if name in {"temperature", "top_p", "draft_temperature", "draft_top_p"}:
         try:
-            coerced = float(value)
+            coerced = _slider(value)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{name} must be a number") from exc
         if name in {"top_p", "draft_top_p"} and coerced <= 0:
@@ -54216,9 +54223,9 @@ def _generation_params(
                 decode_lease_tokens < semantic_effective_max
             )
     sampler_temperature = (
-        state.args.temperature if temperature is None else float(temperature)
+        state.args.temperature if temperature is None else _slider(temperature)
     )
-    sampler_top_p = state.args.top_p if top_p is None else float(top_p)
+    sampler_top_p = state.args.top_p if top_p is None else _slider(top_p)
     sampler_top_k = state.args.top_k if top_k is None else int(top_k)
     # OpenAI-style penalties: per-request value wins; else the server default
     # (--default-presence-penalty / --default-frequency-penalty, so a serve can
@@ -60728,15 +60735,22 @@ class _BackgroundWarmup:
         return next((i for i, s in enumerate(self.steps) if s["state"] in ("pending", "waiting_idle", "yielded")
                      and kind in (None, s["kind"])), len(self.steps))
 
+    def _asked(self) -> tuple[Any, ...]:
+        """What a round's program depends on beside its size. The app's sliders move it while the server runs."""
+
+        return tuple(getattr(self.state.args, name, None) for name in ("temperature", "top_p", "top_k", "depth"))
+
     def follow(self, tokens: int) -> None:
         """A chat has reached ``tokens``: prove the sizes it is in and grows into next."""
 
         if self._rows_of is None:
             return
+        asked = self._asked()
         sizes = [self._rows_of(int(tokens))]
         for _ in range(self.SIZES_AHEAD if tokens > 65536 else 1):
             sizes.append(self._rows_of(sizes[-1]))
-        known = {s["rows"] for s in self.steps if s["kind"] == "rehearsal" and s.get("error") != self.NO_ROOM}
+        known = {s["rows"] for s in self.steps if s["kind"] == "rehearsal" and s.get("error") != self.NO_ROOM
+                 and s.get("asked", asked) == asked}
         steps = _rehearsal_steps(self.state, [rows for rows in sizes if rows not in known])
         if not steps:
             return
@@ -60754,6 +60768,7 @@ class _BackgroundWarmup:
         """Run one rehearsal on the model's thread. True when all it wanted is proved."""
 
         stop = _ForegroundYield(self.state)
+        step["asked"] = self._asked()
         if step["kind"] == "drafts":
             made = _prewarm_qwen4_draft_for_state(self.state, cancel_event=stop)
             if made.get("cancelled"):

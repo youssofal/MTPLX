@@ -269,6 +269,41 @@ def test_a_chat_that_outgrows_the_prepared_sizes_gets_the_next_one(monkeypatch):
     assert [bank_rows(c) for c in contexts[3:]] == [49152]
 
 
+def test_a_moved_slider_leaves_no_chat_without_its_sizes(monkeypatch):
+    """The temperature and the number of drafts are in a step's key. What the start proved is of no use after the app has
+    moved one, so the sizes a chat is in and grows into are proved again: once, in the next pause."""
+
+    ran = []
+    monkeypatch.setattr(server._BackgroundWarmup, "LONGEST_REHEARSAL", 0)
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (lambda tokens: (tokens // 4096 + 1) * 4096, (4096, 8192, 12288)))
+    monkeypatch.setattr(server, "_warmup_ladder_contexts", lambda state: [])
+
+    def generate(state, prompt_ids, **kwargs):
+        ran.append((rehearsal.active().context // 4096 * 4096 + 4096, kwargs["temperature"]))
+        rehearsal.active().walk, rehearsal.active().held = SimpleNamespace(proved=True), rehearsal.active().context
+        return {"stats": {}}
+
+    monkeypatch.setattr(server, "_run_generation", generate)
+    scheduler = FakeScheduler()
+    state = make_state(scheduler)
+    warming = server._BackgroundWarmup(state, {}, [1])
+    warming.submit(0)
+    scheduler.drain()
+    warming.follow(3000)
+    scheduler.drain()
+    assert ran == [(4096, 0.6), (8192, 0.6), (12288, 0.6)]
+    ran.clear()
+    state.args.temperature = server._coerce_setting("temperature", 0.6000000000000001)  # as the app's slider sends 0.6
+    warming.follow(3000)
+    scheduler.drain()
+    assert ran == []
+    state.args.temperature = 0.8
+    for _ in range(2):
+        warming.follow(3000)
+        scheduler.drain()
+    assert ran == [(4096, 0.8), (8192, 0.8)]
+
+
 @pytest.fixture
 def his_mac(monkeypatch):
     """The 35B beside a day's other apps, with 37 GB free. Returns (the Mac, the sizes that ran, a new server's state)."""
