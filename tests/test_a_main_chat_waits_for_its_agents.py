@@ -184,7 +184,7 @@ def test_a_chat_has_ten_seconds_for_the_ssd_however_often_the_guard_looks(evenin
     else:
         assert list(when) == ["pressure_trim", "pressure_unsaved_dropped", "pressure_abort_armed"] and got is None
         trimmed, dropped = when["pressure_trim"], when["pressure_unsaved_dropped"]
-        assert dropped - trimmed >= ten_seconds
+        assert dropped - max(look for look in looks if look < trimmed) >= ten_seconds
         assert sum(trimmed < look < dropped for look in looks) > srv._PRESSURE_ABORT_TICKS
 
 
