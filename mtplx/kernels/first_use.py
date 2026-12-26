@@ -64,6 +64,8 @@ def _stray(pairs):
 def _race_decision(stock, candidate):
     """The middle pair decides. ``win``: the new kernel is 5% faster or more. ``loss``: 5% slower or more. ``tie``: in
     between. ``inconclusive``: too many pairs say otherwise."""
+    if len(stock) < 6 and any(max(arm) > 1.15 * min(arm) for arm in (stock, candidate)):
+        return "inconclusive"  # so few pairs agree by chance on a busy Mac
     apart = _apart(stock, candidate)
     stray = _stray(len(apart))
     low, high = apart[stray], apart[-1 - stray]
@@ -81,12 +83,17 @@ def _quiet_races():
     return json.loads((Path(__file__).resolve().parents[1] / "data/quiet_races.json").read_text())["apart"]
 
 
+def raced_size(shape):
+    """A race's size as the table names it. Inkling's shapes begin with the fingerprint of one pack on one Mac."""
+    return re.sub(r'"[0-9a-f]{64}",?', "", json.dumps(shape, separators=(",", ":")))
+
+
 def apart_when_quiet(name, shape):
     """What the new kernel cost more on a quiet Mac at this size, in the measured GPU generation nearest to this Mac's.
     None: never measured."""
     import mlx.core as mx
 
-    raced = _quiet_races().get(name, {}).get(json.dumps(shape, separators=(",", ":")))
+    raced = _quiet_races().get(name, {}).get(raced_size(shape))
     own = re.search(r"g(\d+)", os.getenv("MLX_METAL_GPU_ARCH") or mx.device_info(mx.gpu).get("architecture") or "")
     return raced[min(raced, key=lambda g: abs(int(g) - int(own[1])))] if raced and own else None
 
@@ -370,9 +377,9 @@ class ProofCache:
 
         Which of the two is faster is settled by pairs of runs (:func:`_race_decision`). Pairs that disagree, on a busy
         Mac, are run again at once. If they still do, the kernel serves where it was the faster one on a quiet Mac of
-        this generation (:func:`apart_when_quiet`); elsewhere the older one serves until the idle server has raced them
-        again (:meth:`race_again`). ``idle=False``: the race holds a chat's memory or changes what serves, so it runs
-        again where it is asked for.
+        this generation (:func:`apart_when_quiet`), elsewhere the older one, until the idle server has raced them again
+        on this Mac (:meth:`race_again`). ``idle=False``: the race holds a chat's memory or changes what serves, so it
+        runs again where it is asked for.
 
         A saved result comes back exactly as it was served when proved. A first probe that fails without a result is
         made again on the next install.
@@ -410,11 +417,11 @@ class ProofCache:
                 self._races.setdefault(name, {})[key] = {**timing, "from_cache": False}
                 if not timing["serves"]:
                     plan, reason = None, timing["why"]
-                    if timing["decision"] == "inconclusive":
-                        if idle:
-                            self._open[key] = name, shape, prove, race
-                        else:
-                            timing["again_after"] += _NOT_IDLE_HOLDS_S
+                if timing["decision"] == "inconclusive":
+                    if idle:
+                        self._open[key] = name, shape, prove, race
+                    else:
+                        timing["again_after"] += _NOT_IDLE_HOLDS_S
         except Exception as exc:  # GPU or compiler failure is a verdict for this load only
             plan, reason = None, f"{name} first-use check raised {type(exc).__name__}: {exc}"
             persist = False
@@ -458,6 +465,7 @@ class ProofCache:
         if not timing["serves"]:
             cost = f"{samples.apart:+.0%} against the older kernel" if samples is not None else failed
             timing["why"] = f"{decision}: {cost}; {_WHY_OLDER[decision]}"
+        if decision != "win":  # also where the table let it serve: it was measured on another Mac
             timing["again_after"] = time.time() + (_NOT_FASTER_HOLDS_S if timing["confirmed"] else 0)
         return timing
 

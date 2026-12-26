@@ -280,11 +280,45 @@ def test_an_open_race_keeps_the_kernel_that_was_faster_on_a_quiet_mac(tmp_path, 
     for shape in ("slower", "never measured"):
         plan, why = cache.decide("tile", shape, lambda: ("new", None), race=_race(*DISAGREE))
         assert plan is None and "raced again when it is quiet" in why
-    assert cache.unsettled == 2
+    assert cache.unsettled == 3  # the table was measured on another Mac: this one has its say in an idle minute
     assert cache.places() == {"raced": 3, "older_kernel": 2, "new_from_next_start": 0,
                               "because": {"not settled on a busy Mac, raced again when it is quiet": 2}}
     # The bits come first: no table lets a kernel serve that differs.
     assert cache.decide("tile", "faster too", lambda: (None, Mismatch("bits")), race=_race(*DISAGREE)) == (None, "bits")
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_what_the_table_decided_is_settled_on_this_mac_too(idle, tmp_path, monkeypatch):
+    """The table lets a kernel serve that costs 30% more here. It does until the next idle minute, inside an answer for a day."""
+    from mtplx.kernels import first_use
+
+    now, plans = [1000.0], []
+    monkeypatch.setattr(first_use.time, "time", lambda: now[0])
+    monkeypatch.setattr(first_use, "apart_when_quiet", lambda name, shape: -0.1)
+    for race in (_race(*DISAGREE), _race([100] * 9, [130] * 9), pytest.fail):
+        cache = ProofCache("device", tmp_path)
+        plans.append(cache.decide("tile", 1, lambda: ("new", None), race=race, idle=idle)[0])
+        if len(plans) > 1:
+            cache.race_again()
+        now[0] += first_use._NOT_IDLE_HOLDS_S
+    assert plans == ["new", "new" if idle else None, None]
+
+
+def test_two_pairs_settle_a_race_on_a_quiet_mac_only():
+    """Inkling's races have two pairs. On a busy Mac they agree by chance half the time: a kernel 10% slower won one race in ten."""
+    from mtplx.kernels.first_use import _RACE_TRIES, _race_decision
+
+    assert (_race_decision((100, 101), (90, 91)), _race_decision((100, 101), (112, 110))) == ("win", "loss")
+    chance, wins = random.Random(7), 0
+    for _ in range(2000):
+        stock, new = [], []
+        for _try in range(_RACE_TRIES):
+            stock += [1000 * (1 + abs(chance.gauss(0, 0.35))) for _ in range(2)]
+            new += [1100 * (1 + abs(chance.gauss(0, 0.35))) for _ in range(2)]
+            if (said := _race_decision(stock, new)) != "inconclusive":
+                break
+        wins += said == "win"
+    assert wins < 100
 
 
 def test_an_open_race_is_run_again_in_an_idle_minute_and_counts_from_the_next_start(tmp_path, monkeypatch):
@@ -380,7 +414,7 @@ def test_a_timer_that_fails_leaves_the_race_open(tmp_path, monkeypatch):
     cache = ProofCache("device", tmp_path)
     assert cache.decide("tile", "known", lambda: ("new", None), race=broken) == ("new", None)
     plan, why = cache.decide("tile", 1, lambda: ("new", None), race=broken)
-    assert plan is None and "timestamp unavailable" in why and cache.unsettled == 1
+    assert plan is None and "timestamp unavailable" in why and cache.unsettled == 2
     assert "timestamp unavailable" in cache.timing_for("tile", 1)["race_error"]
 
 
@@ -405,6 +439,17 @@ def test_the_table_that_ships_knows_the_dense_packs_recurrent_kernels(monkeypatc
             best = [first_use.apart_when_quiet("dense_recurrent_rows", [1, 8192, 2048, 32, 16, 3, f"mlx.core.{dtype}", "mlx.core.float32",
                                                                         1e-06, rows, "compiled", layout]) for layout in ("rows32", "head256")]
             assert min(apart for apart in best if apart is not None) < -0.2, (arch, rows, best)
+
+
+def test_the_table_knows_inklings_races_on_any_mac(monkeypatch):
+    """Their shapes begin with the fingerprint of one pack on one Mac. They run inside an answer, so no idle minute settles them."""
+    from mtplx.kernels.first_use import apart_when_quiet
+
+    monkeypatch.setenv("MLX_METAL_GPU_ARCH", "applegpu_g17s")
+    for name, size, apart in (("projection", [7, 4608, 768, "mlx.core.float32", "mlx.core.float32"], -0.1),
+                              ("head.panel", ["mlx.core.bfloat16", 1, 8, 2304, 200058], -0.6)):
+        seen = {apart_when_quiet(name, [mac * 64, "Device(gpu, 0)", *size]) for mac in "0a"}
+        assert len(seen) == 1 and seen.pop() < apart
 
 
 def test_a_race_that_waits_times_its_own_size(monkeypatch):

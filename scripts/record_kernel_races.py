@@ -17,6 +17,8 @@ import re
 from pathlib import Path
 from statistics import median
 
+from mtplx.kernels.first_use import raced_size
+
 
 def quiet(race: dict) -> float | None:
     """What the new kernel cost more, or None: the race was not a quiet one."""
@@ -43,11 +45,8 @@ def main() -> None:
             continue
         for path in marker.parent.glob("*.json"):
             saved = json.loads(path.read_text())
-            size = json.dumps(saved.get("shape"), separators=(",", ":"))
-            if not (race := saved.get("race")) or re.search(r'"[0-9a-f]{64}"', size):  # named after one build of one pack
-                continue
-            if (apart := quiet(race)) is not None:
-                found.setdefault((saved["cut"], size, generation[1]), []).append(apart)
+            if (race := saved.get("race")) and (apart := quiet(race)) is not None:
+                found.setdefault((saved["cut"], raced_size(saved["shape"]), generation[1]), []).append(apart)
     table: dict[str, dict[str, dict[str, float]]] = {}
     for (cut, size, generation), seen in sorted(found.items()):
         table.setdefault(cut, {}).setdefault(size, {})[generation] = round(median(seen), 3)

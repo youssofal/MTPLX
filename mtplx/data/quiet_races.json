@@ -604,6 +604,154 @@
 "13": -0.407
 }
 },
+"experts.nvfp4": {
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1024,1,2304,128,2304,288,8192]": {
+"17": -0.879
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",123,1,2304,128,2304,288,984]": {
+"17": -0.542
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1237,1,2304,128,2304,288,9896]": {
+"17": -0.857
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1280,1,2304,128,2304,288,10240]": {
+"17": -0.861
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",161,1,2304,128,2304,288,1288]": {
+"17": -0.676
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1645,1,2304,128,2304,288,13160]": {
+"17": -0.894
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1827,1,2304,128,2304,288,14616]": {
+"17": -0.879
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",2047,1,2304,128,2304,288,16376]": {
+"17": -0.902
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",2048,1,2304,128,2304,288,16384]": {
+"17": -0.883
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",211,1,2304,128,2304,288,1688]": {
+"17": -0.663
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",255,1,2304,128,2304,288,2040]": {
+"17": -0.832
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",256,1,2304,128,2304,288,2048]": {
+"16": -0.497,
+"17": -0.8
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",280,1,2304,128,2304,288,2240]": {
+"17": -0.762
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",281,1,2304,128,2304,288,2248]": {
+"17": -0.755
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",440,1,2304,128,2304,288,3520]": {
+"17": -0.809
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",447,1,2304,128,2304,288,3576]": {
+"17": -0.812
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",511,1,2304,128,2304,288,4088]": {
+"17": -0.818
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",512,1,2304,128,2304,288,4096]": {
+"17": -0.811
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",599,1,2304,128,2304,288,4792]": {
+"17": -0.818
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",64,1,2304,128,2304,288,512]": {
+"17": -0.735
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",91,1,2304,128,2304,288,728]": {
+"17": -0.504
+}
+},
+"head.panel": {
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,10,2304,200058]": {
+"17": -0.693
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,12,2304,200058]": {
+"17": -0.694
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,13,2304,200058]": {
+"17": -0.696
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,14,2304,200058]": {
+"17": -0.699
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,15,2304,200058]": {
+"17": -0.704
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,16,2304,200058]": {
+"17": -0.708
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,18,2304,200058]": {
+"17": -0.707
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,2,2304,200058]": {
+"17": -0.183
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,20,2304,200058]": {
+"17": -0.703
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,21,2304,200058]": {
+"17": -0.692
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,22,2304,200058]": {
+"17": -0.7
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,24,2304,200058]": {
+"17": -0.695
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,26,2304,200058]": {
+"17": -0.694
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,27,2304,200058]": {
+"17": -0.695
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,28,2304,200058]": {
+"17": -0.687
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,3,2304,200058]": {
+"17": -0.355
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,30,2304,200058]": {
+"17": -0.691
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,32,2304,200058]": {
+"17": -0.679
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,4,2304,200058]": {
+"17": -0.471
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,5,2304,200058]": {
+"17": -0.552
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,6,2304,200058]": {
+"17": -0.609
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,7,2304,200058]": {
+"17": -0.64
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",1,8,2304,200058]": {
+"17": -0.663
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",2,4,2304,200058]": {
+"17": -0.619
+},
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",8,16,2304,200058]": {
+"17": -0.646
+}
+},
+"head.singleton": {
+"[\"Device(gpu, 0)\",\"mlx.core.bfloat16\",2304,200058]": {
+"17": -0.743
+}
+},
 "moe_wide": {
 "[[\"c635b95528b13a89\",\"4\",\"32\",\"8\",\"64\",\"8\",\"64\",\"8\",\"64\",\"True\",\"8\",\"64\",\"lut4_lm\",\"affine\",\"True\",\"False\",\"2048\",\"256\",\"8\",\"512\",\"512\",\"4\",\"True\",\"bfloat\"],12]": {
 "17": -0.05
@@ -692,6 +840,269 @@
 },
 "[16,4,256,8,\"mlx.core.float16\",\"gqa_packed_sdpa\",4096,128]": {
 "13": 1.831
+}
+},
+"projection": {
+"[\"Device(gpu, 0)\",2,2304,1024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.038
+},
+"[\"Device(gpu, 0)\",2,2304,128,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.04
+},
+"[\"Device(gpu, 0)\",2,2304,201024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.465
+},
+"[\"Device(gpu, 0)\",2,2304,2048,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": 0.01
+},
+"[\"Device(gpu, 0)\",2,2304,24,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.067
+},
+"[\"Device(gpu, 0)\",2,2304,3072,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.109
+},
+"[\"Device(gpu, 0)\",2,2304,32,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.138
+},
+"[\"Device(gpu, 0)\",2,2304,384,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.036
+},
+"[\"Device(gpu, 0)\",2,3072,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.144
+},
+"[\"Device(gpu, 0)\",2,4608,64,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.082
+},
+"[\"Device(gpu, 0)\",2,4608,768,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"16": -0.011,
+"17": -0.03
+},
+"[\"Device(gpu, 0)\",2,64,2304,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.067
+},
+"[\"Device(gpu, 0)\",3,2304,1024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.062
+},
+"[\"Device(gpu, 0)\",3,2304,128,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.1
+},
+"[\"Device(gpu, 0)\",3,2304,201024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.632
+},
+"[\"Device(gpu, 0)\",3,2304,2048,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.068
+},
+"[\"Device(gpu, 0)\",3,2304,24,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.097
+},
+"[\"Device(gpu, 0)\",3,2304,3072,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.105
+},
+"[\"Device(gpu, 0)\",3,2304,32,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.116
+},
+"[\"Device(gpu, 0)\",3,2304,384,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.064
+},
+"[\"Device(gpu, 0)\",3,3072,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.13
+},
+"[\"Device(gpu, 0)\",3,4608,64,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.02
+},
+"[\"Device(gpu, 0)\",3,4608,768,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.043
+},
+"[\"Device(gpu, 0)\",3,64,2304,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.071
+},
+"[\"Device(gpu, 0)\",4,2304,1024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.079
+},
+"[\"Device(gpu, 0)\",4,2304,128,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.091
+},
+"[\"Device(gpu, 0)\",4,2304,201024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.725
+},
+"[\"Device(gpu, 0)\",4,2304,2048,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.064
+},
+"[\"Device(gpu, 0)\",4,2304,24,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.123
+},
+"[\"Device(gpu, 0)\",4,2304,3072,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.14
+},
+"[\"Device(gpu, 0)\",4,2304,32,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.112
+},
+"[\"Device(gpu, 0)\",4,2304,384,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.073
+},
+"[\"Device(gpu, 0)\",4,3072,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.178
+},
+"[\"Device(gpu, 0)\",4,4096,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.303
+},
+"[\"Device(gpu, 0)\",4,4096,4096,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.464
+},
+"[\"Device(gpu, 0)\",4,4608,64,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.077
+},
+"[\"Device(gpu, 0)\",4,4608,768,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"16": -0.174,
+"17": -0.087
+},
+"[\"Device(gpu, 0)\",4,64,2304,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.127
+},
+"[\"Device(gpu, 0)\",5,2304,1024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.167
+},
+"[\"Device(gpu, 0)\",5,2304,128,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.112
+},
+"[\"Device(gpu, 0)\",5,2304,201024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.778
+},
+"[\"Device(gpu, 0)\",5,2304,24,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.083
+},
+"[\"Device(gpu, 0)\",5,2304,3072,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.335
+},
+"[\"Device(gpu, 0)\",5,2304,32,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.068
+},
+"[\"Device(gpu, 0)\",5,2304,384,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.095
+},
+"[\"Device(gpu, 0)\",5,3072,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.303
+},
+"[\"Device(gpu, 0)\",5,4608,64,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.092
+},
+"[\"Device(gpu, 0)\",5,4608,768,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.123
+},
+"[\"Device(gpu, 0)\",5,64,2304,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.108
+},
+"[\"Device(gpu, 0)\",6,2304,1024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.161
+},
+"[\"Device(gpu, 0)\",6,2304,128,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.158
+},
+"[\"Device(gpu, 0)\",6,2304,201024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.814
+},
+"[\"Device(gpu, 0)\",6,2304,24,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.138
+},
+"[\"Device(gpu, 0)\",6,2304,3072,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.275
+},
+"[\"Device(gpu, 0)\",6,2304,32,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.11
+},
+"[\"Device(gpu, 0)\",6,2304,384,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.104
+},
+"[\"Device(gpu, 0)\",6,3072,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.266
+},
+"[\"Device(gpu, 0)\",6,4608,64,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.14
+},
+"[\"Device(gpu, 0)\",6,4608,768,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.156
+},
+"[\"Device(gpu, 0)\",6,64,2304,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.186
+},
+"[\"Device(gpu, 0)\",7,2304,1024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.19
+},
+"[\"Device(gpu, 0)\",7,2304,128,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.193
+},
+"[\"Device(gpu, 0)\",7,2304,201024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.839
+},
+"[\"Device(gpu, 0)\",7,2304,2048,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.21
+},
+"[\"Device(gpu, 0)\",7,2304,24,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.202
+},
+"[\"Device(gpu, 0)\",7,2304,3072,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.401
+},
+"[\"Device(gpu, 0)\",7,2304,32,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.18
+},
+"[\"Device(gpu, 0)\",7,2304,384,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.086
+},
+"[\"Device(gpu, 0)\",7,3072,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.305
+},
+"[\"Device(gpu, 0)\",7,4608,64,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.199
+},
+"[\"Device(gpu, 0)\",7,4608,768,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"16": -0.253,
+"17": -0.171
+},
+"[\"Device(gpu, 0)\",7,64,2304,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.172
+},
+"[\"Device(gpu, 0)\",8,2304,1024,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.19
+},
+"[\"Device(gpu, 0)\",8,2304,128,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.159
+},
+"[\"Device(gpu, 0)\",8,2304,18432,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.749
+},
+"[\"Device(gpu, 0)\",8,2304,2048,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.17
+},
+"[\"Device(gpu, 0)\",8,2304,24,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.169
+},
+"[\"Device(gpu, 0)\",8,2304,3072,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.327
+},
+"[\"Device(gpu, 0)\",8,2304,32,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.148
+},
+"[\"Device(gpu, 0)\",8,2304,384,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.177
+},
+"[\"Device(gpu, 0)\",8,2304,5120,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.435
+},
+"[\"Device(gpu, 0)\",8,2304,9216,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.564
+},
+"[\"Device(gpu, 0)\",8,3072,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.313
+},
+"[\"Device(gpu, 0)\",8,4608,64,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.145
+},
+"[\"Device(gpu, 0)\",8,64,2304,\"mlx.core.float32\",\"mlx.core.float32\"]": {
+"17": -0.229
+},
+"[\"Device(gpu, 0)\",8,9216,2304,\"mlx.core.bfloat16\",\"mlx.core.bfloat16\"]": {
+"17": -0.537
 }
 },
 "recurrent_projections": {
