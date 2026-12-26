@@ -129,7 +129,10 @@ public struct ModelFeasibility: Sendable {
             return nil
         case .tightFit:
             // The next Mac that has the room: no Mac comes with 65 or 117 GB.
-            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", Double(macGiB(holding: memoryRequirementGiB(for: model).comfortable)))
+            // A pack that also runs from the SSD is all in memory by now, so
+            // its room is that of the whole pack.
+            let room = (model.ssdResidentMemoryGiB ?? model.peakMemoryGiB) * memorySafetyFactor
+            return tr("Runs on this Mac with little room for long chats. %.0f GB or more is comfortable.", Double(macGiB(holding: room)))
         case .streamsFromSSD(let percent):
             return tr("Runs partly from the SSD on this Mac, at about %lld%% of full speed.", percent)
         case .insufficientMemory:

@@ -24,15 +24,19 @@ final class OnboardingPolishTests: XCTestCase {
         XCTAssertLessThan(memory.minimum, memory.comfortable)
     }
 
-    /// No card names a size Macs do not come in: 117 GB stood on
-    /// Flash-Next's card on a 96 GB Mac.
+    /// No card names a size Macs do not come in (117 GB stood on
+    /// Flash-Next's card on a 96 GB Mac), and the Mac that has more room is
+    /// larger than the one it is said on.
     func testEveryCardNamesASizeMacsComeIn() throws {
-        let sizes: Set<Int> = [8, 16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512]
+        let sizes = [8, 16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512]
         for model in MTPLXModelOption.officialCatalog {
             for verdict in [ModelFeasibilityVerdict.tightFit, .insufficientMemory(needsGiB: 0)] {
                 let note = try XCTUnwrap(ModelFeasibility.note(for: verdict, model: model))
                 let size = try XCTUnwrap(note.split(separator: " ").compactMap { Int($0) }.first, note)
                 XCTAssertTrue(sizes.contains(size), "\(model.id): \(note)")
+                for mac in sizes where verdict == .tightFit && ModelFeasibility.memoryVerdict(for: model, ramGiB: Double(mac)) == .tightFit {
+                    XCTAssertGreaterThan(size, mac, "\(model.id) on \(mac) GB: \(note)")
+                }
             }
         }
         let flash = try XCTUnwrap(MTPLXModelOption.officialCatalog.first { $0.id == "flash-next-bare-speed" })
