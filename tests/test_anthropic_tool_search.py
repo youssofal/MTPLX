@@ -339,6 +339,37 @@ def test_the_tool_encoding_probe_reads_how_the_template_lists_tools():
     assert not openai._template_lists_tools_as_json_lines("<tools>\nnot json\n</tools>")
 
 
+@pytest.mark.parametrize("template, moves", [("tools-first", True), ("tools-behind", False), ("refuses-the-probe", False)])
+def test_the_session_context_moves_only_where_the_tools_come_first(template, moves):
+    """Mistral 5 Nano and Gemma 4 write the tools behind the system text. With the context in it a chat on the next day would read them again."""
+
+    class Tokenizer(QwenToolsTokenizer):
+        def apply_chat_template(self, messages, **kwargs):
+            if template == "refuses-the-probe" and openai._SYSTEM_TEXT_PROBE in str(messages):
+                raise ValueError("no")
+            text = super().apply_chat_template(messages, **{**kwargs, "tokenize": False})
+            if template == "tools-behind":
+                tools, _, rest = text.partition("</tools>\n")
+                text = rest + tools + "</tools>\n"
+            return self.encode(text) if kwargs.get("tokenize", True) else text
+
+    state = _fake_state()
+    state.runtime.tokenizer = Tokenizer()
+    response = TestClient(create_app(state)).post(
+        "/v1/messages/count_tokens",
+        headers={"user-agent": "claude-cli/2.1.358 (external, cli)"},
+        json={
+            "model": "mtplx-test-model",
+            "system": "Rules.",
+            "messages": [ASK, {"role": "system", "content": "# Environment"}],
+            "tools": [BASH],
+        },
+    )
+    assert response.status_code == 200, response.text
+    messages, _ = state.runtime.tokenizer.calls[-1]
+    assert ("# Environment" in str(messages[0]["content"])) is moves
+
+
 def test_the_served_template_is_probed_once_per_tokenizer():
     state = _fake_state()
     state.runtime.tokenizer = QwenToolsTokenizer()

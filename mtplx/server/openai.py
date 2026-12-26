@@ -142,7 +142,7 @@ from mtplx.chat_encoding import (
     tekken_v15_tokenizer,
 )
 from mtplx.token_prefix import common_prefix_len
-from mtplx.server.call_ids import arguments_as_written, id_with_argument_order
+from mtplx.server.call_ids import arguments_as_written, begun_before_orders, id_with_argument_order
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
     _append_metrics_row,
@@ -2558,6 +2558,8 @@ class ChatCompletionRequest(BaseModel):
     # Tools that asked to be loaded on demand but are declared up front: the
     # served template does not list tools the way a loaded one is written.
     _defer_loading_declined_names: frozenset[str] = PrivateAttr(default=frozenset())
+    # Claude Code's session context stands in front of the user's first words.
+    _session_context_first: bool = PrivateAttr(default=False)
 
     @property
     def auto_mode_classifier(self) -> bool:
@@ -2570,6 +2572,10 @@ class ChatCompletionRequest(BaseModel):
     @property
     def defer_loading_declined_names(self) -> frozenset[str]:
         return self._defer_loading_declined_names
+
+    @property
+    def session_context_first(self) -> bool:
+        return self._session_context_first
 
     @property
     def deferred_tool_names(self) -> frozenset[str]:
@@ -10828,15 +10834,46 @@ def _anthropic_output_config_effort(output_config: Any) -> str | None:
     return _ANTHROPIC_EFFORT_TO_REASONING_EFFORT.get(effort.strip().lower())
 
 
+def _put_session_context_first(
+    messages: list[ChatMessage], sent: Sequence[AnthropicMessage]
+) -> bool:
+    """Claude Code's session context goes in front of the user's first words, not behind them.
+
+    It sends the environment and the tools, agents and skills there are as one system message right
+    behind the first user message, 1,900 to 25,000 tokens and the same for every agent it starts. But
+    whatever stands behind an agent's own task is read again by each of them, so five agents that
+    started together read it five times. In front it is part of the start they share. Every other
+    system message keeps its place, and in later requests of the chat this one is sent, and moved,
+    the same way.
+
+    A chat begun before 3.2 is saved in the old order and keeps it. Says whether it was moved.
+    """
+    first = 1 if messages and messages[0].role == "system" else 0  # the request's own system text
+    if [message.role for message in messages[first : first + 2]] != ["user", "system"]:
+        return False
+    if begun_before_orders(
+        (str(block.get("id") or ""), block.get("input") or {})
+        for message in sent
+        if message.role == "assistant"
+        for block in _anthropic_content_blocks(message.content)
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    ):
+        return False
+    messages[first], messages[first + 1] = messages[first + 1], messages[first]
+    return True
+
+
 def _anthropic_to_chat_request(
     request: AnthropicMessagesRequest,
     *,
     fold_client_metadata: bool = False,
     defer_tools: bool = True,
+    context_may_move: bool = False,
 ) -> ChatCompletionRequest:
     """``defer_tools``: whether tools with ``defer_loading`` may stay out of
     the prompt (`_served_template_lists_tools_as_json_lines`); when not, every
-    tool is declared up front and the request log counts the declined ones."""
+    tool is declared up front and the request log counts the declined ones.
+    ``context_may_move``: see `_session_context_may_move`."""
     messages: list[ChatMessage] = []
     system_text = _anthropic_system_to_text(request.system)
     if system_text:
@@ -10855,6 +10892,7 @@ def _anthropic_to_chat_request(
                 message, fold_client_metadata=fold_client_metadata, schemas=schemas
             )
         )
+    context_first = context_may_move and _put_session_context_first(messages, request.messages)
     enable_thinking = _anthropic_thinking_to_enable_thinking(request.thinking)
     extra_fields: dict[str, Any] = {}
     if isinstance(request.chat_template_kwargs, dict):
@@ -10915,6 +10953,7 @@ def _anthropic_to_chat_request(
         dict.fromkeys(name for name in loaded if name in tools.deferred)
     )
     chat_request._defer_loading_declined_names = tools.declined
+    chat_request._session_context_first = context_first
     return chat_request
 
 
@@ -10924,6 +10963,7 @@ def _anthropic_to_chat_request(
 # templates do; Gemma 4's and others do not, and a definition written that way
 # would reach their model in a format it was never trained on.
 _TOOL_ENCODING_PROBE_NAME = "mtplx_tool_encoding_probe"
+_SYSTEM_TEXT_PROBE = "mtplx_system_text_probe"
 _TOOL_ENCODING_PROBE = {
     "type": "function",
     "function": {
@@ -10956,42 +10996,59 @@ def _template_lists_tools_as_json_lines(rendered: str) -> bool:
     return False
 
 
-def _served_template_lists_tools_as_json_lines(state: "ServerState") -> bool:
-    """Whether a tool Claude Code loads through its tool search can be written
-    inline for the served model (rendered once per tokenizer). False keeps
-    every tool up front: no deferral on a template this cannot read, and a
-    template that fails to render is treated the same way (logged once)."""
+def _served_template_probe(state: "ServerState") -> tuple[bool, bool]:
+    """What the served chat template does with a tool, rendered once per tokenizer: whether it lists it as a
+    JSON line, and whether it writes it in front of the system text. A template this cannot read, or that
+    fails to render, counts as no to both (logged once)."""
 
     if _is_qwen4_state(state):
-        return True
+        return True, True
     tokenizer = getattr(getattr(state, "runtime", None), "tokenizer", None)
     if tokenizer is None:
-        return False
+        return False, False
     # Kept with the tokenizer it was rendered with, so a reloaded model is
     # probed again.
-    cached = getattr(state, "_tool_json_lines_probe", None)
+    cached = getattr(state, "_tool_template_probe", None)
     if isinstance(cached, tuple) and cached[0] is tokenizer:
-        return bool(cached[1])
+        return cached[1]
     try:
         rendered = _render_messages_with_chat_template(
             tokenizer,
-            [{"role": "user", "content": "Hi."}],
+            [{"role": "system", "content": _SYSTEM_TEXT_PROBE}, {"role": "user", "content": "Hi."}],
             add_generation_prompt=True,
             enable_thinking=False,
             reasoning_effort=None,
             preserve_thinking=False,
             tools=[_TOOL_ENCODING_PROBE],
+        ) or ""
+        result = (
+            _template_lists_tools_as_json_lines(rendered),
+            -1 < rendered.find(_TOOL_ENCODING_PROBE_NAME) < rendered.find(_SYSTEM_TEXT_PROBE),
         )
-        result = _template_lists_tools_as_json_lines(rendered or "")
     except Exception as exc:
         LOGGER.warning(
             "tool search: the served chat template did not render a probe tool (%s); "
             "every tool stays up front",
             exc,
         )
-        result = False
-    state._tool_json_lines_probe = (tokenizer, result)
+        result = (False, False)
+    state._tool_template_probe = (tokenizer, result)
     return result
+
+
+def _served_template_lists_tools_as_json_lines(state: "ServerState") -> bool:
+    """Whether a tool Claude Code loads through its tool search can be written
+    inline for the served model. False keeps every tool up front."""
+
+    return _served_template_probe(state)[0]
+
+
+def _session_context_may_move(state: "ServerState", headers: Mapping[str, str]) -> bool:
+    """Whether `_put_session_context_first` helps: Claude Code asks, and the served template writes the tools in
+    front of the system text. Mistral 5 Nano and Gemma 4 write them behind it, and with a session's context in
+    the system text a chat on the next day would read all the tools again."""
+
+    return _request_client_hint_from_request(headers, {}) == "claude_code" and _served_template_probe(state)[1]
 
 
 # The first sentence of the system prompt of Claude Code's auto-mode safety
@@ -49809,6 +49866,7 @@ def _request_observability(
         "request_session_source": session_source,
         "request_session_candidate_headers": candidate_headers,
         "request_agent": _agent_of(headers),
+        "request_session_context_first": getattr(request, "session_context_first", False),
         "request_generation_mode": request_generation_mode,
         "request_depth": int(request_depth),
         "request_depth_explicit": _request_depth_value(request) is not None,
@@ -75407,6 +75465,7 @@ def create_app(state: ServerState) -> FastAPI:
             request,
             fold_client_metadata=_reasoning_history_scoped_active(state),
             defer_tools=_served_template_lists_tools_as_json_lines(state),
+            context_may_move=_session_context_may_move(state, raw_request.headers),
         )
         chat_request.stream = bool(request.stream)
         pending = asyncio.ensure_future(chat_completions(raw_request, chat_request))
@@ -75558,6 +75617,7 @@ def create_app(state: ServerState) -> FastAPI:
             request,
             fold_client_metadata=_reasoning_history_scoped_active(state),
             defer_tools=_served_template_lists_tools_as_json_lines(state),
+            context_may_move=_session_context_may_move(state, raw_request.headers),
         )
         headers = dict(raw_request.headers)
         metadata = _request_metadata(chat_request)

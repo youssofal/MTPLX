@@ -15,7 +15,7 @@ the client sent, only in that order.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from string import ascii_lowercase
 from typing import Any
 
@@ -26,6 +26,18 @@ def id_with_argument_order(call_id: str, arguments: Mapping[str, Any]) -> str:
     if not 0 < len(names) <= min(len(ascii_lowercase), 39 - len(call_id)):
         return call_id
     return call_id + "_" + "".join(ascii_lowercase[names.index(name)] for name in arguments)
+
+
+def begun_before_orders(calls: Iterable[tuple[str, Mapping[str, Any]]]) -> bool:
+    """Whether 3.1 or another server began the chat with these ``calls`` (id, arguments): the first id that could tell an
+    order tells none."""
+    for call_id, arguments in calls:
+        order = call_id.rpartition("_")[2]
+        if order and sorted(order) == list(ascii_lowercase[: len(order)]):
+            return False
+        if id_with_argument_order(call_id, arguments) != call_id:
+            return True
+    return False
 
 
 def arguments_as_written(

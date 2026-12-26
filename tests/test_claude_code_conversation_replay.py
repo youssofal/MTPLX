@@ -29,6 +29,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from mtplx.server import openai as oa
+from mtplx.server.flight_history import _metrics
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_w3a_server_e2e import (  # noqa: E402
@@ -277,6 +278,64 @@ def test_compaction_reads_only_its_own_instruction(served):
     assert sessions[-1] == SESSION
     shared = next(i for i, (a, b) in enumerate(zip(prompts[2], prompts[3])) if a != b)
     assert shared > len(json.dumps(TOOLS)) * 0.8
+
+
+def test_agents_of_one_session_differ_only_in_their_task(served, monkeypatch):
+    """The session context stands behind the task on the wire, 19,480 tokens in a real run. Five agents read it five times."""
+    client, prompts, _sessions, replies = served
+    run, starts, logged = oa._run_generation, [], []
+
+    def noted(*args, **kwargs):
+        starts.append(kwargs["request_observability"]["system_prefix_tokens"])
+        logged.append(_metrics(kwargs["request_observability"]).get("request_session_context_first"))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(oa, "_run_generation", noted)
+    replies += [READ, READ, DONE]
+    helpers = [ClaudeCode(client, agent=letter * 16) for letter in "ab"]
+    for helper, task in zip(helpers, ("Check the ledger.", "Read what the notes say about taxes.")):
+        helper.say(task)
+        helper.messages[1]["content"] += "\n - a skill that every agent may use" * 200
+        helper.turn()
+
+    first, second = prompts
+    shared = next(i for i, (a, b) in enumerate(zip(first, second)) if a != b)
+    assert max(len(first), len(second)) - shared < 100  # a token is a letter here
+    assert starts[0] == starts[1] > shared - 300  # the start they are known to share ends where the first user message begins
+    helpers[0].result("1\tdef available(a, b):")
+    helpers[0].turn()
+    assert _new_tokens(first, prompts[2]) < 200
+    assert logged == [True] * 3  # the request log says so
+
+
+FRONT, BEHIND = ["system", "system", "user"], ["system", "user", "system"]
+NEW, OLD = "call_0123456789abcdef01234567_a", "call_0123456789abcdef01234567"
+
+
+@pytest.mark.parametrize("calls, order", [
+    ([], FRONT),
+    ([(NEW, {"file_path": "/p/a"}), (OLD, {"file_path": "/p/b"})], FRONT),
+    ([(OLD, {}), (NEW, {"file_path": "/p/a"})], FRONT),  # a call without arguments has no order to tell
+    ([(OLD, {"file_path": "/p/a"}), (NEW, {"file_path": "/p/b"})], BEHIND),  # begun with 3.1, continued with 3.2
+    ([("toolu_01A09q90qw90lq917835lq9", {"file_path": "/p/a"})], BEHIND),  # begun in the cloud
+], ids=["no-call-yet", "3.2", "3.2-first-without-arguments", "3.1", "cloud"])
+def test_a_chat_keeps_the_order_it_began_with(served, calls, order):
+    window = ClaudeCode(served[0])
+    window.say("Fix the failing tests.")
+    for call_id, arguments in calls:
+        window.messages += [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": "Read", "input": arguments}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "a + b"}]},
+        ]
+    late = [{"role": "system", "content": "# claudeMd\nA note that arrived later."}]
+    for more in ([], late):  # a later note stays where it is, also right behind the context
+        request = oa.AnthropicMessagesRequest(**window.body(window.wire() + more))
+        chat = oa._anthropic_to_chat_request(request, context_may_move=True)
+        assert [message.role for message in chat.messages] == order + ["assistant", "tool"] * len(calls) + ["system"] * len(more)
+        assert chat.session_context_first is (order == FRONT)
+        assert "# Environment" in chat.messages[order.index("system", 1)].content
+    # Nobody else's messages move.
+    assert [message.role for message in oa._anthropic_to_chat_request(request).messages][:3] == BEHIND
 
 
 @pytest.mark.parametrize("labels", [True, False], ids=["terminal", "claude-app"])

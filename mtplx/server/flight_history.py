@@ -26,6 +26,7 @@ _NUMBERS = frozenset("""
     gpu_temp_avg_c soc_hotspot_temp_c fan_rpm telemetry_age_s powermode battery_pct
     logged_at_s completed_at_s request_received_monotonic_s request_elapsed_s decode_elapsed_s
     request_cancelled request_vision_images active_priority prefill_preemptions prefill_preemption_wait_s
+    request_session_context_first
     completion_tokens new_prefill_tokens ssd_cached_tokens ssd_suffix_tokens ssd_cache_hit ssd_restore_s
     session_cache_hit stable_prefix_len prompt_cached_share_pct cumulative_prompt_cached_share_pct
     prefix_reuse_pct cumulative_prefix_reuse_pct prefix_matched_tokens prefix_restored_tokens
