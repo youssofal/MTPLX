@@ -291,6 +291,7 @@ final class AppUpgradeHardeningTests: XCTestCase {
         let calls = pipInvocations(fixture)
         XCTAssertEqual(calls.count, 3, "\(calls)")
         XCTAssertTrue(calls[1].hasSuffix("[server] -c \(tested.path)"), calls[1])
+        XCTAssertTrue(calls.allSatisfy { $0.contains(" --no-compile ") }, "\(calls)")
     }
 
     func testAMissingTestedVersionLeavesTheChoiceToPip() throws {

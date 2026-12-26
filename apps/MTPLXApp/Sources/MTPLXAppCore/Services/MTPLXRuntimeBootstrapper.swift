@@ -746,9 +746,13 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         // to install the bundled wheel, so a PyPI hiccup or blocked
         // network here must not fail first-run setup - the wheel
         // install below is the step that actually gates readiness.
+        //
+        // `--no-compile`, here and below: compiling 6,000 files was most of
+        // the wait. The first start compiles the quarter it loads, and keeps
+        // that.
         _ = try? run(
             executable: venvPython,
-            arguments: ["-m", "pip", "install", "-U", "pip"],
+            arguments: ["-m", "pip", "install", "--no-compile", "-U", "pip"],
             displayCommand: "runtime python -m pip install -U pip"
         )
         let wheel = try selectedBundledRuntimeWheel(fallback: fallback, python: venvPython)
@@ -762,7 +766,7 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
             do {
                 _ = try run(
                     executable: venvPython,
-                    arguments: ["-m", "pip", "install", "-U", "\(wheel.path)[server]"] + versions,
+                    arguments: ["-m", "pip", "install", "--no-compile", "-U", "\(wheel.path)[server]"] + versions,
                     displayCommand: "runtime python -m pip install -U bundled MTPLX"
                 )
                 failure = nil
@@ -780,7 +784,7 @@ public struct MTPLXRuntimeBootstrapper: Sendable {
         // no network and unpacks one wheel.
         _ = try run(
             executable: venvPython,
-            arguments: ["-m", "pip", "install", "--force-reinstall", "--no-deps", wheel.path],
+            arguments: ["-m", "pip", "install", "--no-compile", "--force-reinstall", "--no-deps", wheel.path],
             displayCommand: "runtime python -m pip install --force-reinstall bundled MTPLX"
         )
         if let failure {
