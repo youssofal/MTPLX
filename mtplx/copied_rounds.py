@@ -65,11 +65,11 @@ def ladder(
     elif family == "flash":  # Flash-Next, and the 35B on its built-in heads: their kernels for checks end at 16 rows
         rungs = {4: 0.85, 9: 1.3, 13: 1.7}
     elif family == "routed":  # every row reads experts of its own, so a wide check costs more than a dense model's
-        rungs = {own: 0.85, 8: 1.5, 32: 3.0} if tensor_units else {own: 0.85, 8: 1.8, 32: 4.0}
+        rungs = {own: 0.85, 8: 1.2, 32: 3.0} if tensor_units else {own: 0.85, 8: 1.8, 32: 4.0}
     elif not tensor_units:
         rungs = {own: 0.85, 32: 2.1}
-    elif hidden > 4096 and not greedy:
-        rungs = {own: 0.85, 16: 1.25, 64: 2.2}
+    elif hidden > 4096 and not greedy:  # Gemma 4 has no kernels of its own for a few rows
+        rungs = {own: 0.85, 16: 3.0, 64: 3.5} if family == "gemma" else {own: 0.85, 16: 1.25, 64: 2.2}
     else:
         rungs = {own: 0.85, 8: 1.2, 32: 1.9, 128: 3.8}
     if greedy:
