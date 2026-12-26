@@ -4551,6 +4551,7 @@ class SessionBank:
                         key=lambda item: item[0],
                     )
                 _inherit_pinned_and_aux(prefix_donor)
+        normalized_boundaries = self._points_held_once(tokens, normalized_boundaries, _donor_compatible)
         detected_sys_end = (
             explicit_sys_end if explicit_sys_end is not None else system_segment_end(tokens)
         )
@@ -10487,6 +10488,33 @@ class SessionBank:
             entry.session_id, protected_tokens=tokens
         )
         self._evict_if_needed(protected_tokens=tokens)
+
+    def _points_held_once(
+        self, tokens: tuple[int, ...], records: list[Any], compatible: Callable[[SessionBankEntry], bool]
+    ) -> list[Any]:
+        """``records`` of a chat being saved, with the recurrent states that other chats keep for the same tokens.
+
+        Agents that begin alike each read the end of what they share, and each kept a state of its own for that place:
+        64 MB on the 35B for every one of them. The point at the end of ``tokens`` is this chat's own state and stays.
+        """
+
+        wanted = {int(record[0]): at for at, record in enumerate(records) if int(record[0]) < len(tokens)}
+        for entry in reversed(list(self._entries.values())):
+            for theirs in entry.gdn_boundaries or ():
+                if (at := wanted.get(int(theirs[0]))) is None:
+                    continue
+                (place, state, hidden), theirs = records[at], (*theirs, None)[:3]
+                if theirs[1] is not state and (
+                    entry.token_ids[:place] != tokens[:place]
+                    or (hidden is not None and theirs[2] is None)
+                    or not compatible(entry)
+                ):
+                    continue
+                records[at] = theirs
+                del wanted[place]
+            if not wanted:
+                break
+        return records
 
     def _hold_rows_once(self, newest: SessionBankEntry) -> None:
         """Let every state of ``newest``'s chat read its rows from one buffer.
