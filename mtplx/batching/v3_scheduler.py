@@ -4291,14 +4291,14 @@ class V3ContinuousScheduler:
         """A stretch of reading is over: the writers are owed a round if it filled the pause.
 
         A paused chunk did, because its next layer no longer fitted. A finished one did when it used
-        half of it, or when its prompt ended: that one joins the writers, and no round takes longer.
-        Otherwise the next chunk starts in the same pause.
+        half of it, and the end of a prompt when it used a quarter: its agent joins the writers, and no
+        round takes longer. Otherwise the next chunk starts in the same pause.
         """
         if not self._has_any_active_decoder_locked():
             return
         left = self.read_budget_s() - dt
         self._read_since_round_s += dt
-        if paused or ended or left < self._read_since_round_s:
+        if paused or left < (3 if ended else 1) * self._read_since_round_s:
             self._round_due = self._writers_locked()
         self.stats.max_active_decode_prefill_chunk_s = max(self.stats.max_active_decode_prefill_chunk_s, dt)
         threshold = float(self.config.prefill_stall_overrun_threshold_s)
@@ -4757,7 +4757,7 @@ class V3ContinuousScheduler:
                     [s for s in read.slots if int(s.slot_id) in results],
                     dt,
                     paused=any(res.paused for res in results.values()),
-                    ended=any(res.done_prefill for res in results.values()),
+                    ended=any(res.done_prefill and res.tokens_consumed for res in results.values()),
                 )
         self._settle_read(read, results, started, ended)
         return True

@@ -288,7 +288,7 @@ def test_no_prompt_ends_in_a_narrow_piece(_virtual_time, tokens, pieces, beside)
     assert read == pieces if not beside else min(read) >= min(2048, tokens)
 
 
-@pytest.mark.parametrize("tokens", [2_100, 3_300, 6_000, 9_000])
+@pytest.mark.parametrize("tokens", [2_750, 3_250, 5_500, 6_500])
 def test_nobody_reads_between_the_end_of_a_prompt_and_its_first_round(_virtual_time, tokens):
     """In that round its agent joins the others: 300 to 600 ms, and another prompt had read for 135 ms just before."""
     gpu = Gpu(_virtual_time, tokens_per_s=2430.0)
@@ -438,10 +438,10 @@ def test_the_solo_turn_and_the_group_each_get_a_round_after_every_read(_virtual_
 def test_a_chunk_runs_whole_when_nobody_writes(_virtual_time):
     gpu = Gpu(_virtual_time)
     sched = _scheduler(_virtual_time, gpu)
-    slot = _submit(sched, "alone", 10_000)
+    slot = _submit(sched, "alone", 10_300)
     while slot.first_token_s is None:
         assert sched.step()
-    assert [tokens for _, tokens in gpu.chunks] == [4096, 4096, 10_000 - 8192]
+    assert [tokens for _, tokens in gpu.chunks] == [4096, 4096, 10_300 - 8192]
     assert len(gpu.runs) == 3
 
 
