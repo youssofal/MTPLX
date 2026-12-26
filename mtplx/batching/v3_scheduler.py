@@ -3304,6 +3304,8 @@ class V3ContinuousScheduler:
         allowance while preserving active aged-bypass bounds and decode-growth sharing.
         On empty-machine timeout expiration, probes the smallest-footprint waiter once
         so remaining expired waiters can settle cleanly without a synchronous guard burst.
+        The next turn of a chat in memory comes before those: a helper that begins like that
+        chat waits for it, and does not push it out.
         """
         if self._step_soft_probes_used >= 1:
             return None
@@ -3318,6 +3320,7 @@ class V3ContinuousScheduler:
         )
         best_slot: V3Slot | None = None
         best_key: tuple[Any, ...] | None = None
+        goes_on = getattr(self.hooks, "its_chat_is_in_memory", None)
         for idx, candidate in enumerate(self._waiting):
             if idx >= scan_limit:
                 break
@@ -3355,6 +3358,7 @@ class V3ContinuousScheduler:
                 due_at = self._soft_retry_due_at_locked(candidate)
                 rows = qwen4_capacity_rows(candidate.prompt_len + candidate.verify_width + 1)
                 key = (
+                    not (callable(goes_on) and goes_on(candidate)),
                     rows,
                     rec[2] if due_at is None else due_at,
                     rec[1],

@@ -47692,6 +47692,9 @@ class _ServerV3SchedulerHooks:
     def growth_fits(self, peak_bytes: int, slot: Any, **how: Any) -> bool:
         return self.qwen4_driver.growth_fits(peak_bytes, slot, **how)
 
+    def its_chat_is_in_memory(self, slot: Any) -> bool:
+        return self.qwen4_driver is not None and self.qwen4_driver.its_chat_is_in_memory(slot)
+
     def will_read_from(self, slot: Any, start: int) -> None:
         if self.qwen4_driver is not None:
             self.qwen4_driver.will_read_from(slot, start)

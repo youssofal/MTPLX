@@ -158,6 +158,23 @@ def test_a_question_that_outlasts_the_second_is_not_the_last_one() -> None:
     assert asked == ["helper"] and helper.refusal is None
 
 
+def test_the_next_turn_of_a_chat_goes_before_a_helper_that_begins_like_it() -> None:
+    """The smallest request was asked for first and the others refused with it, the chat's own turn too."""
+    clock, asked, room = VirtualClock(), [], {"chat": False, "helper": True}
+    sched, hooks = _unit_qwen4_scheduler(clock=clock, guard=lambda _peak, _slot: False)
+    hooks.its_chat_is_in_memory = lambda slot: slot.request_id == "chat"
+    hooks.growth_fits = lambda _peak, slot, **_: (asked.append(slot.request_id), room[slot.request_id])[1]
+    helper, chat = sched.submit(_ask("helper", 4_000)), sched.submit(_ask("chat", 30_000))
+    sched.step()
+    clock.advance(1.0)
+    sched.step()
+    assert asked == ["chat"] and chat.refusal.reason == "live_memory_pressure"
+    # It needed more than the helper, so the helper is asked for by itself and not refused with it.
+    assert helper.refusal is None
+    sched.step()
+    assert asked == ["chat", "helper"] and helper.refusal is None and sched.stats.refused == 1
+
+
 def test_nobody_is_let_in_who_could_not_write_a_short_answer() -> None:
     """Its prompt ended ten tokens under a page boundary. Let in for the prompt alone, its answer was cut after ten words."""
     clock, peaks = VirtualClock(), []
