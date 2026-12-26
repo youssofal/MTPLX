@@ -7,6 +7,7 @@ the ready line, or one decline counter that moved, fails the run and is named.
 
   fallback_gate.py --model PACK [--start app|serve|start] [--only chat,tool] [--json OUT]
       app: as the app starts it. serve: plain `mtplx serve`. start: as `mtplx start pi` does.
+      The server's request log and flight record are written beside OUT.
   fallback_gate.py --log ~/.mtplx/logs/request-log-8000.jsonl --since EPOCH
 
 The second form judges a server that already ran, for example the one the app started.
@@ -28,6 +29,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -331,7 +333,12 @@ def main() -> int:
     if args.note_kernels:
         env.update(runpy.run_path(str(Path(__file__).resolve().with_name("record_kernel_texts.py")))["environment"](args.note_kernels))
     command = [args.python, "-m", "mtplx.cli", *argv_for(args, os.path.expanduser(args.model)), *args.flag]
-    log = Path.home() / f".mtplx/logs/request-log-{args.port}.jsonl"
+    # Its logs stand beside its result, never among the user's own.
+    folder = (args.json or args.server_log or Path(tempfile.mkdtemp()) / "gate.json").expanduser().resolve().parent
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, file in (("MTPLX_REQUEST_LOG_JSONL", "request-log"), ("MTPLX_FLIGHT_RECORDER", "flight")):
+        env.setdefault(name, str(folder / f"{file}-{args.port}.jsonl"))
+    log = Path(env["MTPLX_REQUEST_LOG_JSONL"])
     offset = log.stat().st_size if log.exists() else 0
     sink = args.server_log.open("w") if args.server_log else subprocess.DEVNULL
     began = time.time()
@@ -382,7 +389,7 @@ def main() -> int:
                 break
             time.sleep(1)
         if plan:
-            done = [s for s in plan["steps"] if s["state"] not in ("pending", "running", "waiting_idle")]
+            done = [s for s in plan["steps"] if s["state"] not in ("pending", "running", "waiting_idle", "yielded")]
             print(f"idle for {time.time() - ready:.0f} s: {len(done)} of {len(plan['steps'])} steps of the plan done, "
                   f"up to {max((s.get('rows') or 0 for s in done), default=0)} rows", flush=True)
         session(client, args, picked, steps)
