@@ -1148,8 +1148,9 @@ def install_exact_kernels(dtype: Any, proofs: Any, *, scored: bool = True) -> di
         if not (launch_cuts.requested(kernel.CUT) and kernel.available()):
             continue
         error, refused = proofs.verdict(kernel.CUT, [str(dtype)], lambda: kernel.check(dtype))
-        if refused is None and kernel is not qsa_group_attend and not proofs.unless_slower(
-            kernel.CUT, [str(dtype), 8], lambda _, kernel=kernel: one_read_rows.race(kernel.product, 8, 64, dtype, 8)
+        # Of these only ``one_read_group`` serves GPUs nobody has timed it on (M3, M4).
+        if refused is None and kernel is one_read_group and not proofs.unless_slower(
+            kernel.CUT, [str(dtype), 8], lambda _: one_read_rows.race(one_read_group.product, 8, 64, dtype, 8)
         ):
             refused = "slower than the library on this Mac"
         if refused is None:

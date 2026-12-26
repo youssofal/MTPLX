@@ -573,9 +573,10 @@ def test_a_mac_gives_the_library_back_exactly_what_it_timed_as_slower(monkeypatc
         monkeypatch.setattr(kernel, "available", lambda: True)
         monkeypatch.setattr(kernel, "PROVEN", set())
     monkeypatch.setattr(launch_cuts, "requested", lambda name: True)
-    report = qwen4_qproduct.install_exact_kernels(mx.bfloat16, Timed((one_read_group.CUT,)), scored=False)
+    timed = Timed((one_read_group.CUT,))
+    report = qwen4_qproduct.install_exact_kernels(mx.bfloat16, timed, scored=False)
     assert report[one_read_group.CUT] == {"refused": "slower than the library on this Mac"} and report[packed_products.CUT] == {"error": 0}
-    assert packed_products.PROVEN == {mx.bfloat16} and not one_read_group.PROVEN
+    assert packed_products.PROVEN == {mx.bfloat16} and not one_read_group.PROVEN and [a[0] for a in timed.asked] == [one_read_group.CUT]
 
 
 @pytest.mark.parametrize("rows", [4, 8])
@@ -599,6 +600,22 @@ def test_the_races_a_start_leaves_to_the_idle_server_run_on_this_gpu(rows):
     ours = partial(one_read_rows.product, bits=8, group=64)
     for race in (gdn_rows_fused.race(layer, rows), one_read_rows.race(ours, 8, 64, dtype, rows)):
         assert len(race.stock) == len(race.candidate) == 9 and min(race.stock + race.candidate) > 0
+
+
+def test_the_race_of_a_shared_rounds_products_runs_as_it_is_installed(monkeypatch):
+    import mlx.core as mx
+    from mtplx.engine.site import load_early
+    from mtplx.kernels import one_read_group, packed_products, qwen4_qproduct
+
+    if mx.default_device() != mx.gpu or not one_read_group.available():
+        pytest.skip("times the GPU of an M3 or later")
+    load_early()
+    for kernel in (packed_products, one_read_group):
+        monkeypatch.setattr(kernel, "PROVEN", set())
+    timed = []
+    store = SimpleNamespace(verdict=lambda name, shape, prove: (0, None), unless_slower=lambda name, shape, race: timed.append(race(None)) or True)
+    qwen4_qproduct.install_exact_kernels(mx.bfloat16, store, scored=False)
+    assert len(timed) == 1 and len(timed[0].stock) == len(timed[0].candidate) == 9
 
 
 def test_native_race_repeats_private_arithmetic_in_one_command_buffer():
