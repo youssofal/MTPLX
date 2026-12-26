@@ -48,6 +48,7 @@ import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, KVCache
 import numpy as np
 
+from mtplx import copied_rounds
 from mtplx.engine import runtime as engine_runtime
 from mtplx.engine import sites
 
@@ -4598,7 +4599,7 @@ def prove(rt: Any, rows: int, should_stop: Callable[[], bool]) -> bool | None:
     first = rows <= BANK_STEP
     lengths = (int(rows) - BANK_STEP // 2,) if not first else (100, 256, 1100, 3000) if rows else (100,)
     # One row is the round without a draft; the load proved it for the first capacity.
-    widths = round_widths(rt) if first else (1, *round_widths(rt))
+    widths = tuple(sorted({*round_widths(rt), *copied_rounds.ladder("inkling", tensor_units=rt.dflash2.budget.nax), *(() if first else (1,))}))
     verifier, rng, live = FastTreeVerifier(rt), np.random.default_rng(int(rows)), True
     vocab, taps = int(rt.model.embed_tokens.weight.shape[0]), tuple(rt.dflash2.capture_ids)
     for length in lengths:

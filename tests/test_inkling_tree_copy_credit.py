@@ -15,6 +15,24 @@ from tests.test_inkling_dflash2_history import _tiny, _generate
 from tests.test_inkling_dflash2_integration_cpu import _make_branching_tree
 
 
+def known_words_beside_the_tree(monkeypatch, target):
+    """The lane finds the right words every round and never makes them a round of their own."""
+
+    def beside(self, words, constraint=None):
+        self._way = "beside"
+        return target[self.at : self.at + words]
+
+    def propose(self, tokens, remaining, constraint=None):
+        self.at = len(tokens)
+
+    def shared(self, tokens, remaining, constraint=None):
+        self.at = len(tokens)
+        return beside(self, remaining)
+
+    for name, call in (("propose", propose), ("beside", beside), ("shared", shared)):
+        monkeypatch.setattr(PromptCopy, name, call)
+
+
 def test_winning_neural_branch_partial_rejection_and_stop():
     base = _make_branching_tree([0, 1, 2], [-1, 0, 1])
     guesses = [1, 3, 4, 5]
@@ -45,11 +63,7 @@ def test_positive_copy_through_real_generation_and_shared_commits(monkeypatch, s
         target = _generate(rt, ids, max_tokens=12).tokens
         # Force a known lookup hit. The real drafter, splicing, verification,
         # stopping, target commit, callbacks, and feedback run unmodified.
-        def match(self, tokens, remaining, constraint=None):
-            self.last_source = "prompt"
-            return target[len(tokens):len(tokens) + remaining]
-
-        monkeypatch.setattr(PromptCopy, "propose", match)
+        known_words_beside_the_tree(monkeypatch, target)
         streamed = []
         if shared:
             requests = [
@@ -62,7 +76,7 @@ def test_positive_copy_through_real_generation_and_shared_commits(monkeypatch, s
             result = _generate(rt, ids, max_tokens=len(target), token_callback=streamed.extend)
         assert streamed == result.tokens == target
         stats = json.loads(json.dumps(result.stats.to_dict()))
-        source = stats["inkling_draft_sampling"]["copy"]["prompt"]
+        source = stats["inkling_draft_sampling"]["copy"]["beside"]
         assert source["verified"] == stats["context_copy_drafted_tokens"]
         assert 0 < source["committed"] == source["streamed"] == stats["context_copy_accepted_tokens"]
         assert source["committed"] <= stats["accepted_drafts"]
@@ -78,11 +92,7 @@ def test_thinking_guard_cuts_a_matching_branch_before_commit(monkeypatch):
         target = _generate(rt, ids, max_tokens=6).tokens
         close = next(i for i in range(1, 90) if i not in target)
 
-        def match(self, tokens, remaining, constraint=None):
-            self.last_source = "prompt"
-            return target[len(tokens):]
-
-        monkeypatch.setattr(PromptCopy, "propose", match)
+        known_words_beside_the_tree(monkeypatch, target)
         guard = ThinkingGuardConfig(enabled=True, budget_tokens=2, starts_in_think=True,
                                     think_close_token=close, forced_close_ids=(close,), reentry_ban_tokens=1)
         output = _generate(rt, ids, _bank(), max_tokens=3, thinking_guard=guard)
@@ -103,7 +113,7 @@ def test_cancel_during_commit_and_calibrate_only_the_surviving_parent(monkeypatc
                 str(i), tuple(ids), 5, SamplerConfig(temperature=0),
                 cancel_event=left if i == 0 else None, token_callback=outputs[i].extend,
             )
-            slot = batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+            slot = batch._BatchSlot(req, stop_tokens=frozenset())
             batch._prefill_slot(rt, slot)
             slot.stop = {expected[1]}
             slots.append(slot)

@@ -14,7 +14,6 @@ import mlx.core as mx
 import pytest
 
 from mtplx.models.inkling import head
-from mtplx.models.inkling.copy_draft import PromptCopy
 from mtplx.models.inkling.fast import attn_output, engine_site, round as fast_round, step
 from mtplx.models.inkling import runtime as runtime_module
 
@@ -277,50 +276,6 @@ def test_wide_decide_matches_reference_at_copy_widths(rows, temperature):
     status = int(pkt[1].item())
     assert status == 0
     assert list(pkt[2 : 2 + n + 1].tolist()) == ref_out
-
-
-def test_align_verify_proposals_snaps_unwarmed_copy_widths():
-    """Every wide proposal count past 7 aligns to an 8-row tile boundary."""
-    # verify_rows in 2..8 stay untouched
-    for length in range(1, 8):
-        assert PromptCopy.align_verify_proposals(length, 31) == length
-    # Unaligned / intermediate widths snap down so (proposals + 1) % 8 == 0
-    expected = {
-        8: 7,   # w9 -> w8 (probation)
-        12: 7,  # w13 -> w8
-        15: 15, # w16 exact
-        16: 15, # w17 -> w16
-        18: 15, # w19 -> w16
-        20: 15, # w21 -> w16
-        23: 23, # w24 exact
-        24: 23, # w25 -> w24
-        31: 31, # w32 exact
-    }
-    for length, want in expected.items():
-        assert PromptCopy.align_verify_proposals(length, 31) == want
-    # Non-wide engines (max_proposals < 15, where a 16-row tile is unreachable) are left alone,
-    # including explicit MTPLX_CONTEXT_COPY_K in 9..14.
-    assert PromptCopy.align_verify_proposals(7, 7) == 7
-    assert PromptCopy.align_verify_proposals(5, 7) == 5
-    for explicit_k in (9, 10, 12, 14):
-        assert PromptCopy.align_verify_proposals(explicit_k, explicit_k) == explicit_k
-
-
-def test_prompt_copy_propose_clips_grammar_and_eof_to_tile_widths():
-    """Partial budget / end_of_prompt / grammar clips past 8 rows still land on w8/w16/w24."""
-    prompt = list(range(1000, 1400))
-    lane = PromptCopy(prompt, session_id=None, verify_rows=32)
-    for _ in range(3):
-        lane.observe(8, 8, 50, 0.0)
-    # end_of_prompt truncates a 24-match down to 18 tokens (w19 -> w16 -> 15 proposals)
-    proposals_eof = lane.propose(prompt[-26:-18], 100)
-    assert proposals_eof is not None
-    assert len(proposals_eof) == 15 and (len(proposals_eof) + 1) % 8 == 0
-    # remaining budget = 20 (w21 -> w16 -> 15 proposals)
-    proposals_rem = lane.propose(prompt[:8], 20)
-    assert proposals_rem is not None
-    assert len(proposals_rem) == 15 and (len(proposals_rem) + 1) % 8 == 0
-    assert lane.limits["tile_align"] == 2
 
 
 def test_inkling_runtime_warms_all_wide_copy_widths(monkeypatch):

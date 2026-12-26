@@ -355,11 +355,9 @@ def test_mixed_copy_and_fused_rounds_and_host_path_timings(monkeypatch):
         k = width - 1
         return fast_round.Decision(k, 0, list(range(1, width + 1)), [1.0] * k)
 
-    # Prompt contains [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] so copy matches after initial K3 round.
-    prompt = [20, 21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23]
+    # Every fused round writes 1, 2, 3, 4: after a few of them the answer repeats itself.
+    prompt = [20, 21, 22, 23]
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_NGMIN", "2")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_NGMAX", "6")
     monkeypatch.setattr(generation, "restore_or_prefill_prompt_state", rt.prefill)
     monkeypatch.setattr(generation, "perf_counter", clock)
     monkeypatch.setattr(generation, "settle_owner_work", lambda *a: None)
@@ -369,7 +367,7 @@ def test_mixed_copy_and_fused_rounds_and_host_path_timings(monkeypatch):
     monkeypatch.setattr(generation.fast_round, "decide", fake_decide)
     monkeypatch.setattr(generation.fast_round, "read_packet", fake_read_packet)
 
-    out_mixed = _run_generate(rt, prompt, max_tokens=15, depth=3)
+    out_mixed = _run_generate(rt, prompt, max_tokens=48, depth=3)
     assert served_count >= 1
     assert out_mixed.stats.context_copy_rounds >= 1
     _assert_timing_invariants(out_mixed.stats, min_calls=2)

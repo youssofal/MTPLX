@@ -105,8 +105,6 @@ def test_fast_topk_target_distribution_exact_parity_vs_reference(cfg):
                 stop_token_ids=frozenset(),
             ),
             stop_tokens=frozenset(),
-            verify_rows=W,
-            prompt_indexes=None,
         )
         for b in range(B)
     ]
@@ -157,8 +155,6 @@ def test_fast_topk_cutoff_tie_spillover_and_non_finite_detection():
             stop_token_ids=frozenset(),
         ),
         stop_tokens=frozenset(),
-        verify_rows=2,
-        prompt_indexes=None,
     )
 
     # 1. Exact tie spillover: 20 tokens tied at the K=4 cutoff (> k_fetch=8).
@@ -247,8 +243,6 @@ def test_monte_carlo_50k_lossless_exactness_fast_topk_and_full_gpu():
             stop_token_ids=frozenset(),
         ),
         stop_tokens=frozenset(),
-        verify_rows=2,
-        prompt_indexes=None,
     )
     t_ids, t_vals, t_se, t_bad = _extract_gpu_topk_target(
         mx.array(target_logits_np[None, None, :]), [(0, slot_a)]
@@ -793,9 +787,6 @@ def test_sampled_copy_lane_logit_bias_tie_spillover_and_non_finite_round(tmp_pat
     4. End-to-end ``NonFiniteLogitsError`` propagation on ``topk`` and ``full_gpu`` lanes.
     """
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_SELF", "1")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_NGMIN", "3")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_NGMAX", "6")
     monkeypatch.setenv(BATCH_FAST_VERIFY_ENV, "force")
 
     rt = _tiny_runtime(tmp_path, sliding_window_size=6, width=4, seed=79)
@@ -901,8 +892,6 @@ def test_sampled_copy_lane_logit_bias_tie_spillover_and_non_finite_round(tmp_pat
                 stop_token_ids=frozenset(),
             ),
             stop_tokens=frozenset(),
-            verify_rows=4,
-            prompt_indexes=None,
         )
         for i in range(2)
     ]
@@ -931,8 +920,6 @@ def test_sampled_copy_lane_logit_bias_tie_spillover_and_non_finite_round(tmp_pat
                 stop_token_ids=frozenset(),
             ),
             stop_tokens=frozenset(),
-            verify_rows=4,
-            prompt_indexes=None,
         )
         slot_nan.tokens.append(1)
         with pytest.raises(NonFiniteLogitsError):

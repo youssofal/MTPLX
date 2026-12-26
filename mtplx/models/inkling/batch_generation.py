@@ -27,7 +27,7 @@ import numpy as np
 from mlx_lm.models.cache import KVCache
 
 from mtplx.attention_context import attention_phase
-from mtplx.context_copy import JoinedTokens
+from mtplx import copied_rounds
 from mtplx.decode_timing import decode_rate
 from mtplx.engine.site import private_copy
 from mtplx.model_scheduler import current_owner_scheduler
@@ -46,7 +46,7 @@ from mtplx.generation import (
     restore_or_prefill_prompt_state,
 )
 from mtplx.one_copy import one_copy_store
-from mtplx.token_ids import token_id_bytes
+from mtplx.token_ids import JoinedTokens, token_id_bytes
 from mtplx.sampling import (
     NonFiniteLogitsError,
     SamplerConfig,
@@ -83,7 +83,7 @@ _FP32_TOP_P_BOUNDARY_EPS = 1e-5
 # Largest top_k kept on the compact host-sparse lane; larger valid top_k values
 # route to the GPU full-vocab lane so huge candidate lists never cross to CPU.
 _MAX_SPARSE_TOPK = 512
-from .copy_draft import PromptCopy, SessionPromptIndexes
+from .copy_draft import PromptCopy
 from .customer_controls import RepetitionOutput
 from .dflash2.config import configured_tree_width_cap, dflash2_mode
 from .dflash2.history import DraftPromptBank, finish_prefill, measure_prefill, prompt_bank, record_prefill
@@ -216,6 +216,7 @@ class _InklingReply:
     finish_reason: str
     prompt_boundary_logits: Any
     prompt_gdn_boundaries: tuple
+    copied_index: Any = None
 
     @property
     def safe_to_commit(self):
@@ -249,6 +250,7 @@ class _InklingReply:
             prompt_boundary_logits=self.prompt_boundary_logits,
             prompt_gdn_boundaries=self.prompt_gdn_boundaries,
             final_block_draft_ring=ring,
+            copied_index=self.copied_index,
         ), None
 
 
@@ -260,8 +262,7 @@ class _BatchSlot:
         request: InklingBatchRequest,
         *,
         stop_tokens: frozenset[int],
-        verify_rows: int,
-        prompt_indexes: SessionPromptIndexes | None,
+        rt: Any = None,
         prompt_copy: PromptCopy | None = None,
     ) -> None:
         self.request = request
@@ -301,10 +302,10 @@ class _BatchSlot:
         )
         self.copy = prompt_copy or PromptCopy(
             self.prompt_ids,
-            session_id=request.session_id,
-            verify_rows=verify_rows,
+            rt=rt,
+            rungs=copied_rounds.ladder("inkling"),
             image_pad=getattr(request.vision_splice, "image_pad_token_id", None),
-            indexes=prompt_indexes if request.session_id else None,
+            steady=request.seed is not None or float(self.sampler.temperature) <= 0.0,
         )
         self.tokens: list[int] = []
         self.token_times: list[float] = []
@@ -563,7 +564,7 @@ class _BatchSlot:
         reply = _InklingReply(
             cache, self.reply_bank, self.prompt_ids, self.request.vision_splice, tuple(self.tokens),
             _finish_reason_from_tokens(self.tokens, stop_token_ids=self.stop, max_tokens=self.request.max_tokens),
-            self.prompt_boundary_logits, self.prompt_boundaries,
+            self.prompt_boundary_logits, self.prompt_boundaries, self.copy.index(),
         )
         if peers and logits is None and self.request.defer_reply:
             # Enqueue the private copy before filtering. Native replay waits
@@ -758,7 +759,7 @@ class _BatchSlot:
             thinking_guard=(self.guard.summary() if self.guard is not None else {}),
             **dflash2_batch_stage,
             **control_stats,
-            **self.copy.finish(len(self.tokens)),
+            **self.copy.finish(self.tokens),
         )
         record_prefill(stats, self.prefill_steps)
         tokenizer = getattr(rt, "tokenizer", None)
@@ -1918,7 +1919,7 @@ def _step_batch_dflash2_round_body(
     copied_by_row: list[list[int] | None] = [
         None
         if slot.steer_active
-        else slot.copy.propose(slot.tokens, slot.remaining, slot.request.constraint)
+        else slot.copy.shared(slot.tokens, slot.remaining, slot.request.constraint)
         for slot in active
     ]
     any_copy = any(bool(c) for c in copied_by_row)
@@ -2553,7 +2554,7 @@ def _step_batch_round_body(
     copied_by_row: list[list[int] | None] = [
         None
         if slot.steer_active
-        else slot.copy.propose(slot.tokens, slot.remaining, slot.request.constraint)
+        else slot.copy.shared(slot.tokens, slot.remaining, slot.request.constraint)
         for slot in active
     ]
     all_copied = all(c is not None and len(c) >= 1 for c in copied_by_row)
@@ -3293,13 +3294,6 @@ def generate_batch(
         if tokenizer is not None
         else frozenset()
     )
-    dflash2_rt = getattr(rt, "dflash2", None)
-    verify_rows = (
-        int(dflash2_rt.max_tree_width)
-        if dflash2_rt is not None and batch_dflash2_enabled()
-        else (rt.drafter.width if rt.drafter is not None else 1)
-    )
-    prompt_indexes = SessionPromptIndexes.for_runtime(rt)
 
     slots: list[_BatchSlot] = []
     for req in reqs:
@@ -3308,8 +3302,7 @@ def generate_batch(
             _BatchSlot(
                 req,
                 stop_tokens=stops,
-                verify_rows=verify_rows,
-                prompt_indexes=prompt_indexes,
+                rt=rt,
             )
         )
 
@@ -3778,13 +3771,6 @@ class InklingMTPBatchService:
                 if tokenizer is not None
                 else frozenset()
             )
-            dflash2_rt = getattr(rt, "dflash2", None)
-            verify_rows = (
-                int(dflash2_rt.max_tree_width)
-                if dflash2_rt is not None and batch_dflash2_enabled()
-                else (rt.drafter.width if rt.drafter is not None else 1)
-            )
-            prompt_indexes = SessionPromptIndexes.for_runtime(rt)
 
             def build_slots(jobs: list[_ServiceJob]) -> list[tuple[_ServiceJob, _BatchSlot]]:
                 built: list[tuple[_ServiceJob, _BatchSlot]] = []
@@ -3814,8 +3800,7 @@ class InklingMTPBatchService:
                     slot = _BatchSlot(
                         job.request,
                         stop_tokens=stops,
-                        verify_rows=verify_rows,
-                        prompt_indexes=prompt_indexes,
+                        rt=rt,
                     )
                     slot.isolate_errors = True
                     slot.defer_prompt_commit = True

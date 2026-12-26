@@ -44,7 +44,7 @@ def engine(monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize("nax, widths", [(True, (4, 8, 12, 16)), (False, (4, 8))])
+@pytest.mark.parametrize("nax, widths", [(True, (4, 8, 12, 16, 32)), (False, (4, 8, 32))])
 @pytest.mark.parametrize("rows, lengths", [(0, (100,)), (4096, (100, 256, 1100, 3000)), (16384, (14336,))])
 def test_every_step_a_chat_of_that_size_takes_is_proved(rows, lengths, nax, widths, engine):
     engine.rt.dflash2.budget.nax = nax

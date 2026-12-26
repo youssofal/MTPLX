@@ -267,7 +267,7 @@ def test_peer_keeps_bundled_draft_after_missing_taps(tmp_path, monkeypatch):
     active = []
     for i, limit in enumerate((2, 4)):
         req = batch.InklingBatchRequest(str(i), (1, 2, 3 + i), limit, SamplerConfig(temperature=0))
-        slot = batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+        slot = batch._BatchSlot(req, stop_tokens=frozenset())
         batch._prefill_slot(rt, slot)
         active.append(slot)
     active[1].dflash_ctx = None
@@ -465,7 +465,7 @@ def test_finished_row_memory_refusal_keeps_prompt_and_exposes_decline():
     rt, bank = _tiny(), _bank()
     req = batch.InklingBatchRequest("a", (1, 2, 3), 2, SamplerConfig(temperature=0),
                                     session_bank=bank, session_id="a", stop_token_ids=frozenset())
-    slot = batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+    slot = batch._BatchSlot(req, stop_tokens=frozenset())
     slot.reply_growth_check = lambda n: n == 0
     batch._prefill_slot(rt, slot)
     cache = batch.merge_inkling_caches([slot.cache])
@@ -812,7 +812,7 @@ def test_cancellation_at_reply_admission_avoids_the_private_tail(monkeypatch):
     rt, bank, stop = _tiny(), _bank(), Event()
     request = batch.InklingBatchRequest("a", (1, 2, 3), 2, SamplerConfig(temperature=0),
                                         session_bank=bank, session_id="a", cancel_event=stop)
-    slot = batch._BatchSlot(request, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+    slot = batch._BatchSlot(request, stop_tokens=frozenset())
     batch._prefill_slot(rt, slot)
     slot.reply_growth_check = lambda _: stop.set() or True
     cache = batch.merge_inkling_caches([slot.cache])
@@ -833,7 +833,7 @@ def test_bundled_history_joins_the_tree_commit_before_a_mixed_round(tmp_path, mo
     for i in range(2):
         req = batch.InklingBatchRequest(str(i), tuple(range(26 + i)), 12, SamplerConfig(temperature=0),
                                         session_id=str(i), session_bank=bank)
-        slot = batch._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+        slot = batch._BatchSlot(req, stop_tokens=frozenset())
         batch._prefill_slot(rt, slot)
         active.append(slot)
     cache = batch.merge_inkling_caches([slot.cache for slot in active])

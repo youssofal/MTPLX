@@ -835,15 +835,11 @@ def test_generate_batch_with_intra_turn_copy_lane(monkeypatch):
     """Verify intra-turn copy lane fires cleanly inside `generate_batch` for B=2
     concurrent slots emitting repeated rows, staying 100% lossless."""
     monkeypatch.setenv("MTPLX_CONTEXT_COPY", "1")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_SELF", "1")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_NGMIN", "3")
-    monkeypatch.setenv("MTPLX_CONTEXT_COPY_NGMAX", "8")
 
-    row_a = [10, 11, 12, 13, 14, 15, 16, 17]
-    row_b = [20, 21, 22, 23, 24, 25, 26, 27]
+    row_a, row_b = list(range(3, 27)), list(range(27, 51))
     seqs = [
-        [40, *row_a, 41, *row_a, 42, *row_a],
-        [50, *row_b, 51, *row_b, 52, *row_b],
+        [60, *row_a, 61, *row_a, 59, *row_a],
+        [58, *row_b, 57, *row_b, 56, *row_b],
     ]
 
     class BatchPosCache:

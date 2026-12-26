@@ -1154,7 +1154,7 @@ def test_batch_dflash2_width_table_kill_switch_and_mixed_fallback(monkeypatch):
                 max_tokens=rem,
                 sampler=SamplerConfig(temperature=0.0),
             )
-            slots.append(bg._BatchSlot(req, stop_tokens=frozenset(), verify_rows=8, prompt_indexes=None))
+            slots.append(bg._BatchSlot(req, stop_tokens=frozenset()))
         return slots
 
     monkeypatch.delenv(bg.BATCH_DFLASH2_WIDTH_ENV, raising=False)

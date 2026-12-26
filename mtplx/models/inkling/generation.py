@@ -12,7 +12,7 @@ import mlx.core as mx
 import numpy as np
 
 from mtplx.attention_context import attention_phase
-from mtplx.context_copy import JoinedTokens
+from mtplx import copied_rounds
 from mtplx.decode_timing import decode_rate
 from mtplx.engine import runtime as _native_engine
 from mtplx.generation import (
@@ -36,7 +36,7 @@ from mtplx.route_tape import RouteTape, counter_deltas
 from mtplx.sampling import client_controls
 from mtplx.thinking_guard import ThinkingGuard
 from .cache import cache_arrays, prompt_rows
-from .copy_draft import PromptCopy, SessionPromptIndexes
+from .copy_draft import PromptCopy
 from .customer_controls import ProposalSampler, RepetitionOutput
 from .dflash2.history import DraftPromptBank, finish_prefill, measure_prefill, prompt_bank, record_prefill
 from .dflash2.tree import TreeCalib
@@ -59,7 +59,7 @@ from .fast import shared_round
 from .protocol import completion_text
 from .runtime import observe_dflash2_prefill
 from .sampling import NativeDrawsAhead, draw_native, is_native_sampler
-from mtplx.token_ids import token_id_bytes
+from mtplx.token_ids import JoinedTokens, token_id_bytes
 from . import default_draft_depth
 from .batch_generation import (
     InklingBatchRequest,
@@ -1234,25 +1234,17 @@ def _stream_body(
         if tokens:
             depth_control.follow(tokens)
     flexible_kind = flexible_kind_of(target_temperature, depth_control is not None, seed_explicit)
-    copy_verify_rows = (
-        dflash2.max_tree_width
-        if use_dflash2
-        else (
-            MAX_PANEL
-            if fast_enabled()
-            and getattr(rt, "fast", None) is not None
-            and wide_rows_exact(rt.model, stage_spec())
-            else rt.drafter.width
-        )
-    )
     copy = PromptCopy(
-        # The fast step verifies up to 32 rows, every row equal to the one-row step, so a long
-        # copied run is verified in one round; RC6's path, and a pack whose stage A or MLP read
-        # still takes the reference product on some visit, keep the drafter's 8-row block.
-        prompt_ids, session_id=session_id,
-        verify_rows=copy_verify_rows,
+        prompt_ids,
+        rt=rt,
+        # The fast step verifies up to 32 rows, every row equal to the one-row step. RC6's path, and a pack whose
+        # stage A or MLP read still takes the reference product on some visit, keep the drafter's 8-row block.
+        rungs=copied_rounds.ladder("inkling", tensor_units=bool(getattr(getattr(dflash2, "budget", None), "nax", False)),
+                                   greedy=target_temperature <= 0.0) if use_dflash2
+        else copied_rounds.ladder("inkling heads", greedy=target_temperature <= 0.0, widest=MAX_PANEL if fast_enabled() and getattr(rt, "fast", None) is not None
+                                  and wide_rows_exact(rt.model, stage_spec()) else rt.drafter.width if rt.drafter is not None else 0),
         image_pad=getattr(vision_splice, "image_pad_token_id", None),
-        indexes=SessionPromptIndexes.for_runtime(rt) if session_id else None,
+        steady=seed_explicit or target_temperature <= 0.0,
     )
 
     tape = RouteTape()
@@ -1367,8 +1359,7 @@ def _stream_body(
                 if peer is not None:
                     # The last emitted token is the pending anchor in both
                     # decoders. Move all other state without replaying it.
-                    slot = _BatchSlot(request, stop_tokens=stop, verify_rows=copy_verify_rows,
-                                      prompt_indexes=None, prompt_copy=copy)
+                    slot = _BatchSlot(request, stop_tokens=stop, prompt_copy=copy)
                     slot.adopt_prompt(prompt)
                     slot.prompt_commit = prompt_commit
                     slot.prefill_chunk_size, slot.prefill_steps = _prefill_chunk_size(), prefill_steps
@@ -1436,7 +1427,10 @@ def _stream_body(
                 continue
 
             with attention_phase("decode_verify"):
-                copied = copy.propose(tokens, remaining, None)
+                copied = copy.propose(tokens, remaining)
+                copy_alone = copied is not None
+                if not copy_alone:
+                    copied = copy.beside(min(remaining, copied_rounds.TREE_WORDS))
                 step_draft_before = (
                     _snapshot_dflash2_counter_dict(dflash2_drafter.draft_replay_stats())
                     if dflash2_drafter is not None
@@ -1468,6 +1462,7 @@ def _stream_body(
                         top_k=int(sampler.top_k or 0),
                         min_p=float(sampler.min_p or 0.0),
                         copy_ids=copied,
+                        copy_alone=copy_alone,
                         commit_limit=draft_commit_limit if abort_check or guard is not None else None,
                         stop_token_ids=stop,
                         remaining=remaining,
@@ -1543,6 +1538,7 @@ def _stream_body(
                 copy.observe_tree(
                     out.copy_credit if copied else None, out.tree_width, len(tokens), round_s,
                     streamed=token_callback is not None and repetition is None,
+                    native=dflash2_verifier.last_route.startswith("fast_native"),
                 )
             if tape.enabled:
                 tape.emit("route", "round", rounds - 1, {
@@ -2022,6 +2018,7 @@ def _stream_body(
                 session_bank.final_snapshot(prompt_ids, vision_splice, tokens)
                 if use_dflash2 and isinstance(session_bank, DraftPromptBank) else None
             ),
+            copied_index=copy.index(),
         )
     elif cache and one_copy_store(rt):
         pending_lease = cache_arrays(cache)
@@ -2152,7 +2149,7 @@ def _stream_body(
         thinking_guard=(guard.summary() if guard is not None else {}),
         **dflash2_stage_kwargs,
         **control_stats,
-        **copy.finish(len(tokens)),
+        **copy.finish(tokens),
     )
     record_prefill(stats, prefill_steps)
     return GenerationOutput(

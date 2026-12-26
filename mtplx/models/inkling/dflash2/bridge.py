@@ -530,6 +530,7 @@ class DFlash2Bridge:
         presence_penalty: float = 0.0,
         frequency_penalty: float = 0.0,
         copy_ids: Sequence[int] | None = None,
+        copy_alone: bool = False,
         commit_limit: Callable[[list[int]], int] | None = None,
         stop_token_ids: Iterable[int] = (),
         remaining: int | None = None,
@@ -547,6 +548,9 @@ class DFlash2Bridge:
           - ``captures``: 4 target tap tensors ``[1, W, H]`` for visits ``[5, 23, 41, final_norm]``.
           - ``commit_target_fn(path_rows)``: callback that compacts target KV and conv tails to
             ``path_rows``.
+
+        ``copy_ids`` are words copied from the chat: a branch beside the drafter's own, or with
+        ``copy_alone`` the whole tree, one line of them, and the drafter does not run.
         """
         if float(presence_penalty or 0.0) != 0.0 or float(frequency_penalty or 0.0) != 0.0:
             raise ValueError(
@@ -563,7 +567,8 @@ class DFlash2Bridge:
         t_draft_start = perf_counter()
         # 1. Bypass the 5-layer drafter completely when W=1 is already predetermined
         #    (last remaining token, exponential stall cooldown without copy rescue, or ctx cap <= 1).
-        if self.budget.try_bypass_draft(
+        copy_alone = bool(copy_alone and copy_ids)
+        if copy_alone or self.budget.try_bypass_draft(
             int(context_len),
             remaining=remaining,
             copy_active=bool(copy_ids),
@@ -579,7 +584,9 @@ class DFlash2Bridge:
                 node_is_copy=np.array([False], dtype=bool),
                 is_stochastic=False,
             )
-            copy_spliced = False
+            if copy_alone:
+                active_tree = splice_copy_chain(active_tree, copy_ids, max_width=32, calib=self.calib)
+            copy_spliced = copy_alone
         else:
             # 1b. Parallel 5-layer draft forward + selector candidate lattice.
             raw_lat = self.drafter.draft_lattice(

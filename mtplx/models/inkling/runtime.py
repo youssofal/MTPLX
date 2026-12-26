@@ -11,6 +11,7 @@ import sys
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 
+from mtplx import copied_rounds
 from mtplx.engine import buffer_limits as _buffer_limits
 from mtplx.engine import runtime as _engine_runtime
 from mtplx.memory_plan import effective_attention_kv_copy_bytes_per_token
@@ -162,9 +163,7 @@ def wide_copy_widths(model):
     """Warmed 8-row-aligned wide copy verify widths for packs supporting wide panels."""
     if not wide_rows_exact(model, stage_spec()):
         return ()
-    from mtplx import context_copy
-
-    limit = min(MAX_PANEL, context_copy.context_copy_block_k() + 1)
+    limit = min(MAX_PANEL, max(copied_rounds.ladder("inkling heads")))
     snapped = (limit // engine_site.MAX_WARM_WIDTH) * engine_site.MAX_WARM_WIDTH
     if snapped <= engine_site.MAX_WARM_WIDTH:
         return ()

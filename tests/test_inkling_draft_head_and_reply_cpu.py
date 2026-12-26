@@ -93,7 +93,7 @@ def test_prefill_slot_streams_tok0_before_real_reply_anchor_and_skips_finished_o
         commit_prompt_state_to_bank=False,
         token_callback=lambda toks: events.append(f"tok0:{toks[0]}"),
     )
-    slot = bg._BatchSlot(req, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None)
+    slot = bg._BatchSlot(req, stop_tokens=frozenset())
     bg._prefill_slot(rt, slot)
     assert len(slot.tokens) == 1
     first_tok = slot.tokens[0]
@@ -115,7 +115,7 @@ def test_prefill_slot_streams_tok0_before_real_reply_anchor_and_skips_finished_o
         commit_prompt_state_to_bank=False,
     )
     slot_stop = bg._BatchSlot(
-        req_stop, stop_tokens=frozenset({first_tok}), verify_rows=4, prompt_indexes=None
+        req_stop, stop_tokens=frozenset({first_tok})
     )
     bg._prefill_slot(rt, slot_stop)
     assert slot_stop.finished is True
@@ -144,7 +144,7 @@ def test_prefill_slot_streams_tok0_before_real_reply_anchor_and_skips_finished_o
         token_callback=_cancel_on_tok0,
     )
     slot_cancel = bg._BatchSlot(
-        req_cancel, stop_tokens=frozenset(), verify_rows=4, prompt_indexes=None
+        req_cancel, stop_tokens=frozenset()
     )
     bg._prefill_slot(rt, slot_cancel)
     assert events == [f"tok0:{first_tok}"]

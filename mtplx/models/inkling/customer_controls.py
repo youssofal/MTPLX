@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from mtplx.context_copy import JoinedTokens
+from mtplx.token_ids import JoinedTokens
 from mtplx.generation import (
     _detect_repeated_token_suffix, _long_cycle_stop, _RepetitionStreamGate,
     _repetition_stop_config, _repetition_stream_holdback_tokens, _sample_from_logits,
