@@ -517,7 +517,7 @@
 "Drop this session's cached prefix" = "Buang prefiks yang di-cache sesi ini";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "Dtype untuk bobot yang tidak dikuantisasi. FP16 memproses prompt lebih cepat di Mac M1/M2, yang tidak memiliki BF16 native.";
 "DURATION" = "DURASI";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "Kuantisasi dinamis 4-bit dengan atensi 8-bit. Kualitas lebih tinggi dan sedikit lebih lambat.";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "Kuantisasi dinamis 4-bit dengan bagian sensitif 8-bit. Kualitas lebih tinggi dan sedikit lebih lambat.";
 "Earlier heavy history hidden" = "Riwayat berat sebelumnya disembunyikan";
 "Edit" = "Edit";
 "effective %@" = "efektif %@";

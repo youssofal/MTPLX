@@ -2635,7 +2635,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             id: "flash-next-optimized-speed",
             displayName: "Qwen 3.8 Flash-Next Optimized Speed",
             shortName: "Flash-Next Optimized Speed",
-            localizedDetailKey: "Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower.",
+            localizedDetailKey: "Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower.",
             hfModelID: "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",

@@ -517,7 +517,7 @@
 "Drop this session's cached prefix" = "Abandonner le préfixe en cache de cette session";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "Dtype pour les poids non quantifiés. FP16 traite les invites plus rapidement sur les Mac M1/M2, qui n'ont pas de BF16 natif.";
 "DURATION" = "DURÉE";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "Quantification 4-bit dynamique avec attention 8-bit. Meilleure qualité et légèrement plus lent.";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "Quantification 4-bit dynamique, parties sensibles en 8-bit. Meilleure qualité et légèrement plus lent.";
 "Earlier heavy history hidden" = "Historique volumineux antérieur masqué";
 "Edit" = "Modifier";
 "effective %@" = "effectif %@";

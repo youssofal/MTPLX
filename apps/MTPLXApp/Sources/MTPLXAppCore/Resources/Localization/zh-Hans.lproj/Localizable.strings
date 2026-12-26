@@ -517,7 +517,7 @@
 "Drop this session's cached prefix" = "舍弃此会话已缓存的前缀";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "非量化权重的 Dtype。FP16 在没有原生 BF16 的 M1/M2 Mac 上提示处理速度更快。";
 "DURATION" = "时长";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "动态 4 位量化配 8 位注意力。质量更高且稍慢。";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "动态 4 位量化，敏感部分保持 8 位。质量更高且稍慢。";
 "Earlier heavy history hidden" = "已隐藏较早的大量历史记录";
 "Edit" = "编辑";
 "effective %@" = "有效 %@";

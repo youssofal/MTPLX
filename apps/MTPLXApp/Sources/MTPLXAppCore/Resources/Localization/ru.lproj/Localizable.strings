@@ -515,7 +515,7 @@
 "Drop this session's cached prefix" = "Сбросить кэшированный префикс этой сессии";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "Dtype для неквантованных весов. FP16 быстрее обрабатывает промпты на Mac с M1/M2, у которых нет нативного BF16.";
 "DURATION" = "ДЛИТЕЛЬНОСТЬ";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "Динамическое 4-битное квантование с 8-битным вниманием. Выше качество, немного медленнее.";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "Динамическое 4-битное квантование, чувствительные части в 8 битах. Выше качество, немного медленнее.";
 "Earlier heavy history hidden" = "Ранняя тяжёлая история скрыта";
 "Edit" = "Изменить";
 "effective %@" = "фактически %@";
