@@ -1788,6 +1788,9 @@ def _cmd_build(args: Any, *, model_root: str | Path | None = None) -> int:
         if isinstance(calibration, dict):
             calibration_diagnostic = str(calibration.get("diagnostic") or "").strip() or None
         _patch_config_for_mtp_contract(destination, mtp_contract)
+        # The app identifies the failed phase by its last progress file.
+        # A server can fail to start before it produces the first row.
+        _write_verify(run, [])
         rows = _run_verify(
             destination,
             run,
@@ -5384,6 +5387,8 @@ def _build_outcome_payload(
 
 
 def _build_outcome_message(verdict: str, failure_reasons: list[str]) -> str:
+    if verdict == "native_engine_fallback":
+        return "The converted model did not pass native Metal verification."
     if verdict == "mtp_acceptance_collapsed" or "mtp_acceptance_collapsed" in failure_reasons:
         return "MTP did not accelerate this model; draft acceptance collapsed."
     if verdict == "no_quality_passed_mtp_depth_beat_ar":
