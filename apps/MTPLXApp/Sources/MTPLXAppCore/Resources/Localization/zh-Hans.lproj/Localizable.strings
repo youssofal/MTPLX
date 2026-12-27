@@ -398,6 +398,7 @@
 "Convert" = "转换";
 "Convert to MLX" = "转换为 MLX";
 "Converted, not accelerated" = "已转换，未加速";
+"Converted, verification failed" = "已转换，验证失败";
 "Converting to MLX" = "正在转换为 MLX";
 "Cooling" = "冷却";
 "Copied" = "已复制";

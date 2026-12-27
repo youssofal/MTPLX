@@ -398,6 +398,7 @@
 "Convert" = "Dönüştür";
 "Convert to MLX" = "MLX'e dönüştür";
 "Converted, not accelerated" = "Dönüştürüldü, hızlandırılmadı";
+"Converted, verification failed" = "Dönüştürüldü, doğrulama başarısız";
 "Converting to MLX" = "MLX'e dönüştürülüyor";
 "Cooling" = "Soğutma";
 "Copied" = "Kopyalandı";

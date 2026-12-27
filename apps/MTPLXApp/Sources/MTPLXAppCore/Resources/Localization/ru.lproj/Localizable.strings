@@ -397,6 +397,7 @@
 "Convert" = "Преобразовать";
 "Convert to MLX" = "Преобразовать в MLX";
 "Converted, not accelerated" = "Преобразована, но не ускорена";
+"Converted, verification failed" = "Преобразована, проверка не прошла";
 "Converting to MLX" = "Преобразование в MLX";
 "Cooling" = "Охлаждение";
 "Copied" = "Скопировано";
