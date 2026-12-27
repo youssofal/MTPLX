@@ -42,7 +42,7 @@ def test_a_float32_stream_with_gdn_key_head_128_verifies_eagerly(monkeypatch):
     assert fixed.tokens == eager.tokens and len(fixed.tokens) == MAX_TOKENS
 
 
-@pytest.mark.parametrize("bits", [3, 6])
+@pytest.mark.parametrize("bits", [3, 6, (4, 6)])
 def test_a_pack_of_a_width_the_lane_is_not_proven_on_answers_instead_of_failing(monkeypatch, bits):
     """A 3-bit or 6-bit community pack failed every request that drafts (#803)."""
     import mlx.nn as nn
@@ -51,11 +51,11 @@ def test_a_pack_of_a_width_the_lane_is_not_proven_on_answers_instead_of_failing(
         rt = _runtime()
         inner = rt.model.language_model.model
         for layer in inner.layers:
-            for owner in ("self_attn", "linear_attn"):
+            for i, owner in enumerate(("self_attn", "linear_attn")):
                 module = getattr(layer, owner, None)
                 if module is not None:
                     nn.quantize(
-                        module, group_size=32, bits=bits,
+                        module, group_size=32, bits=bits[i] if isinstance(bits, tuple) else bits,
                         class_predicate=lambda path, m: isinstance(m, nn.Linear) and m.weight.shape[-1] % 32 == 0,
                     )
         mx.eval(rt.model.parameters())

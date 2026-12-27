@@ -3399,7 +3399,13 @@ def _runtime_trunk_quant_bits(runtime: Any) -> int | tuple[int, ...] | None:
     inner = getattr(text, "model", text)
     widths = set()
     for layer in getattr(inner, "layers", ()) or ():
-        for owner, name in (("self_attn", "q_proj"), ("mlp", "gate_proj"), ("linear_attn", "in_proj_qkvz")):
+        for owner, name in (
+            ("self_attn", "q_proj"), ("mlp", "gate_proj"), ("linear_attn", "in_proj_qkvz"),
+            # Qwen4 leaves these separate when their packing differs.
+            ("linear_attn", "in_proj_qkv"), ("linear_attn", "in_proj_z"),
+            ("linear_attn", "in_proj_a"), ("linear_attn", "in_proj_b"),
+            ("linear_attn", "in_proj_fused"),
+        ):
             projection = getattr(getattr(layer, owner, None), name, None)
             bits = getattr(projection, "bits", None)
             if bits is not None:
