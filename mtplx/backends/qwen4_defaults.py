@@ -19,7 +19,35 @@ packaging tools can all share one source of truth.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
+
+
+def _is_prime(v: int) -> bool:
+    if v < 2:
+        return False
+    if v % 2 == 0:
+        return v == 2
+    for d in range(3, math.isqrt(v) + 1, 2):
+        if v % d == 0:
+            return False
+    return True
+
+
+def _head_vocab_layout(base: int, heads: int, ple_index: int):
+    sizes, offsets, total = [], [], 0
+    prime = base - 1
+    # global head index runs across PLE layers; sizes are consecutive primes
+    for h in range(ple_index * heads + heads):
+        prime += 1
+        while not _is_prime(prime):
+            prime += 1
+        if h >= ple_index * heads:
+            sizes.append(prime)
+            offsets.append(total)
+            total += prime
+    return sizes, offsets, total
+
 
 QWEN4_EXP_VARIANT = "qwen4_exp"
 QWEN4_DENSE_VARIANT = "qwen4"
