@@ -163,3 +163,26 @@ def test_bad_pack_never_published(tmp_path, mutate):
         prepare_mirror(src, dst, _mirror_model_tree)
     assert list(tmp_path.iterdir()) == [src]
     assert before == {p: p.read_bytes() for p in src.iterdir()}
+
+
+def test_split_wide_groups_preserves_dequantized_rows(tmp_path):
+    module = PREFIX + "shards.1"
+
+    def wider(config, values):
+        config["quantization"][module]["group_size"] = 64
+        values[module + ".scales"] = np.array([[0.5], [2], [-0.25]], np.float16)
+        values[module + ".biases"] = np.array([[-2], [3], [0.125]], np.float16)
+        values[module + ".weight"][:] = 0x76543210
+
+    src, dst = tmp_path / "src", tmp_path / "out"
+    _source(src, mutate=wider)
+    prepare_mirror(src, dst, _mirror_model_tree)
+    table = load_file(dst / "ngram-table.safetensors")
+    packed = table["ngram.weight"][3:6]
+    codes = ((packed[..., None] >> (4 * np.arange(8))) & 15).reshape(3, 64)
+    scales = table["ngram.scales"][3:6].repeat(32, axis=1)
+    biases = table["ngram.biases"][3:6].repeat(32, axis=1)
+    expected = np.tile(np.arange(8), 8) * np.array([[0.5], [2], [-0.25]]) + np.array(
+        [[-2], [3], [0.125]]
+    )
+    np.testing.assert_array_equal(codes * scales + biases, expected)

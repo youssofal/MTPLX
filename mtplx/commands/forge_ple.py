@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mtplx.backends.qwen4_defaults import _head_vocab_layout, resolve_qwen4_text_config
@@ -38,6 +38,7 @@ class _Tensor:
     size: int
     dtype: str
     shape: list[int]
+    repeats: int = 1
 
     def read(self):
         with self.path.open("rb") as src:
@@ -83,10 +84,18 @@ def _write(path, header, parts):
                 src.seek(part.offset)
                 left = part.size
                 while left:
-                    data = src.read(min(left, 8 << 20))
-                    _require(data, f"Short read from {part.path.name}")
-                    out.write(data)
+                    count = min(left, 8 << 20)
+                    data = src.read(count)
+                    _require(len(data) == count, f"Short read from {part.path.name}")
                     left -= len(data)
+                    if part.repeats > 1:
+                        # Split wider affine groups without re-quantizing. Each
+                        # subgroup keeps the source scale and bias bit for bit.
+                        import numpy as np
+
+                        out.write(np.frombuffer(data, "<u2").repeat(part.repeats))
+                    else:
+                        out.write(data)
 
 
 def _gain(tensor):
@@ -195,23 +204,36 @@ def _table(config, tensors, prefix):
     _require(sections, "Missing PLE quantization")
     seen = 0
     for module in modules:
+        groups = set()
         for section in sections:
             rule = section.pop(module, section)
             _require(
-                rule.get("mode", "affine") == "affine"
-                and (rule["bits"], rule["group_size"]) == (bits, group),
-                f"Unsupported PLE quantization for {module}, expected affine Q{bits}/g{group}",
+                rule.get("mode", "affine") == "affine" and rule["bits"] == bits,
+                f"Unsupported PLE quantization for {module}, expected affine Q{bits}",
             )
+            groups.add(rule["group_size"])
+        _require(len(groups) == 1, f"Conflicting group sizes for {module}")
+        source_group = groups.pop()
+        _require(
+            type(source_group) is int
+            and source_group >= group
+            and source_group % group == 0
+            and dim % source_group == 0,
+            f"Cannot split {module} group size {source_group} into groups of {group}",
+        )
         n = tensors[module + ".weight"].shape[0]
         for field in fields:
-            tensor = tensors[module + "." + field]
+            key = module + "." + field
+            tensor = tensors[key]
             spec = layout["ngram." + field]
+            repeats = 1 if field == "weight" else source_group // group
             _require(
                 n > 0
                 and tensor.dtype == spec["dtype"]
-                and tensor.shape == [n, spec["shape"][1]],
-                f"Invalid {module}.{field}",
+                and tensor.shape == [n, spec["shape"][1] // repeats],
+                f"Invalid {key}",
             )
+            tensors[key] = replace(tensor, repeats=repeats)
         seen += n
     _require(seen == rows, f"PLE has {seen} rows, expected {rows}")
     return layout, [tensors[m + "." + field] for field in fields for m in modules]
