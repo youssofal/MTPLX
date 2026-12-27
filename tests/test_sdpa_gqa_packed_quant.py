@@ -142,3 +142,98 @@ def test_quant_contract_bails():
         queries=q, k_q=k_q, k_scale=k_scale.astype(mx.float16), v_q=k_q,
         v_scale=k_scale, offset=500, scale=SCALE, bits=8,
     ) is None
+
+
+def _as_pages(x: mx.array, block_size: int) -> mx.array:
+    _, hk, cap, width = (int(v) for v in x.shape)
+    return mx.contiguous(x[0].transpose(1, 0, 2)).reshape(
+        cap // block_size, block_size, hk, width
+    )
+
+
+@pytest.mark.skipif(not METAL, reason="requires Metal")
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("q_len", [1, 4, 8])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_token_major_paged_is_bit_exact_with_head_major(bits, head_dim, q_len, dtype):
+    offset, block_size = 515, 16
+    capacity = ((offset + 173 + block_size - 1) // block_size) * block_size
+    scale = head_dim**-0.5
+    mx.random.seed(head_dim * 100 + q_len * 10 + bits + int(dtype == mx.float16))
+    q = mx.random.normal((1, HQ, q_len, head_dim)).astype(dtype)
+    k_q, k_s = quantize_symmetric(mx.random.normal((1, HK, capacity, head_dim)).astype(dtype), bits=bits)
+    v_q, v_s = quantize_symmetric(mx.random.normal((1, HK, capacity, head_dim)).astype(dtype), bits=bits)
+    kp, vp, ksp, vsp = (_as_pages(t, block_size) for t in (k_q, v_q, k_s, v_s))
+    mx.eval(q, k_q, k_s, v_q, v_s, kp, vp, ksp, vsp)
+
+    ref = sdpa_gqa_packed_tail_quant(
+        queries=q, k_q=k_q, k_scale=k_s, v_q=v_q, v_scale=v_s,
+        offset=offset, scale=scale, bits=bits,
+    )
+    got = sdpa_gqa_packed_tail_quant(
+        queries=q, k_q=kp, k_scale=ksp, v_q=vp, v_scale=vsp,
+        offset=offset, scale=scale, bits=bits, token_major=True,
+    )
+    assert ref is not None and got is not None and got.dtype == dtype
+    mx.eval(ref, got)
+    assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()) == 0.0
+
+
+@pytest.mark.skipif(not METAL, reason="requires Metal")
+def test_token_major_paged_3d_scales_compile_constant_space_and_bounds():
+    # 3D scales + mx.compile with array offset + max_offset.
+    offset, block_size, capacity = 1024, 16, 1152
+    mx.random.seed(1024)
+    q = mx.random.normal((1, HQ, 4, D)).astype(mx.bfloat16)
+    k_q, k_s = quantize_symmetric(mx.random.normal((1, HK, capacity, D)).astype(mx.bfloat16), bits=4)
+    v_q, v_s = quantize_symmetric(mx.random.normal((1, HK, capacity, D)).astype(mx.bfloat16), bits=4)
+    kp, vp, ksp, vsp = (_as_pages(t, block_size) for t in (k_q, v_q, k_s, v_s))
+    mx.eval(q, k_q, k_s, v_q, v_s, kp, vp, ksp, vsp)
+    ref = sdpa_gqa_packed_tail_quant(
+        queries=q, k_q=k_q, k_scale=k_s, v_q=v_q, v_scale=v_s,
+        offset=offset, scale=SCALE, bits=4, max_offset=offset,
+    )
+    out_3d = sdpa_gqa_packed_tail_quant(
+        queries=q, k_q=kp, k_scale=ksp[..., 0], v_q=vp, v_scale=vsp[..., 0],
+        offset=offset, scale=SCALE, bits=4, max_offset=offset, token_major=True,
+    )
+    compiled = mx.compile(
+        lambda qq, off: sdpa_gqa_packed_tail_quant(
+            queries=qq, k_q=kp, k_scale=ksp, v_q=vp, v_scale=vsp,
+            offset=off, scale=SCALE, bits=4, max_offset=offset, token_major=True,
+        )
+    )(q, mx.array(offset, dtype=mx.int32))
+    mx.eval(ref, out_3d, compiled)
+    assert float(mx.max(mx.abs(out_3d.astype(mx.float32) - ref.astype(mx.float32))).item()) == 0.0
+    assert float(mx.max(mx.abs(compiled.astype(mx.float32) - ref.astype(mx.float32))).item()) == 0.0
+
+    # Tiny <8-element scales (Metal constant address space).
+    tq = mx.random.normal((1, 2, 1, 64)).astype(mx.bfloat16)
+    tk_q, tk_s = quantize_symmetric(mx.random.normal((1, 1, 4, 64)).astype(mx.bfloat16), bits=4)
+    tv_q, tv_s = quantize_symmetric(mx.random.normal((1, 1, 4, 64)).astype(mx.bfloat16), bits=4)
+    t_ref = sdpa_gqa_packed_tail_quant(
+        queries=tq, k_q=tk_q, k_scale=tk_s, v_q=tv_q, v_scale=tv_s, offset=4, scale=0.125, bits=4,
+    )
+    t_got = sdpa_gqa_packed_tail_quant(
+        queries=tq, k_q=_as_pages(tk_q, 4), k_scale=_as_pages(tk_s, 4),
+        v_q=_as_pages(tv_q, 4), v_scale=_as_pages(tv_s, 4),
+        offset=4, scale=0.125, bits=4, token_major=True,
+    )
+    mx.eval(t_ref, t_got)
+    assert float(mx.max(mx.abs(t_got.astype(mx.float32) - t_ref.astype(mx.float32))).item()) == 0.0
+
+    # Layout mismatch, int overflow bail, and eager array overflow ValueError.
+    assert sdpa_gqa_packed_tail_quant(
+        queries=q, k_q=kp, k_scale=ksp, v_q=vp[:2], v_scale=vsp,
+        offset=32, scale=SCALE, bits=4, token_major=True,
+    ) is None
+    assert sdpa_gqa_packed_tail_quant(
+        queries=q, k_q=kp, k_scale=ksp, v_q=vp, v_scale=vsp,
+        offset=capacity + 1, scale=SCALE, bits=4, token_major=True,
+    ) is None
+    with pytest.raises(ValueError, match="past the KV buffers"):
+        sdpa_gqa_packed_tail_quant(
+            queries=q, k_q=kp, k_scale=ksp, v_q=vp, v_scale=vsp,
+            offset=mx.array(capacity + 1, dtype=mx.int32), scale=SCALE, bits=4, token_major=True,
+        )

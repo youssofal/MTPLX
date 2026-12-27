@@ -33,6 +33,10 @@
         constexpr int k_bytes_per_thread =
             (KBITS == 8) ? qk_per_thread : (qk_per_thread / 2);
         constexpr int KROW = (KBITS == 8) ? D : (D / 2);
+        constexpr size_t k_row =
+            (TOKEN_MAJOR == 1) ? ((size_t)HKV * KROW) : (size_t)KROW;
+        constexpr size_t s_row =
+            (TOKEN_MAJOR == 1) ? (size_t)HKV : (size_t)1;
 
         typedef float U;
 
@@ -77,18 +81,18 @@
         float4 max_score2 = Limits<float>::finite_min;
         float4 sum_exp2 = 0.0f;
 
+        const size_t k_off0 = (TOKEN_MAJOR == 1)
+            ? (size_t)kv_head_idx : (size_t)kv_head_idx * k_head_seq;
+        const size_t v_off0 = (TOKEN_MAJOR == 1)
+            ? (size_t)kv_head_idx : (size_t)kv_head_idx * v_head_seq;
         const device uint8_t* k_ptr = k_q
-            + (size_t)kv_head_idx * k_head_seq * KROW
-            + (size_t)block_idx * KROW
+            + k_off0 * KROW + (size_t)block_idx * k_row
             + simd_lid * k_bytes_per_thread;
         const device uint8_t* v_ptr = v_q
-            + (size_t)kv_head_idx * v_head_seq * KROW
-            + (size_t)block_idx * KROW
+            + v_off0 * KROW + (size_t)block_idx * k_row
             + simd_lid * k_bytes_per_thread;
-        auto ks_ptr = k_scale
-            + (size_t)kv_head_idx * k_head_seq + block_idx;
-        auto vs_ptr = v_scale
-            + (size_t)kv_head_idx * v_head_seq + block_idx;
+        auto ks_ptr = k_scale + k_off0 + (size_t)block_idx * s_row;
+        auto vs_ptr = v_scale + v_off0 + (size_t)block_idx * s_row;
 
         const int n_full = n_kv - QL;
 
@@ -125,10 +129,10 @@
             const float4 es1 = exp_score * vs;
             const float4 es2v = exp_score2 * vs;
             MTPLX_VUPD(v_ptr, es1, es2v, factor, factor2)
-            k_ptr += (size_t)blocks * KROW;
-            v_ptr += (size_t)blocks * KROW;
-            ks_ptr += blocks;
-            vs_ptr += blocks;
+            k_ptr += (size_t)blocks * k_row;
+            v_ptr += (size_t)blocks * k_row;
+            ks_ptr += (size_t)blocks * s_row;
+            vs_ptr += (size_t)blocks * s_row;
         }
 
         {
@@ -139,15 +143,13 @@
                 n0 += steps * blocks;
             }
             const device uint8_t* k_tail = k_q
-                + (size_t)kv_head_idx * k_head_seq * KROW
-                + (size_t)n0 * KROW + simd_lid * k_bytes_per_thread;
+                + k_off0 * KROW + (size_t)n0 * k_row
+                + simd_lid * k_bytes_per_thread;
             const device uint8_t* v_tail = v_q
-                + (size_t)kv_head_idx * v_head_seq * KROW
-                + (size_t)n0 * KROW + simd_lid * k_bytes_per_thread;
-            auto ks_tail = k_scale
-                + (size_t)kv_head_idx * k_head_seq + n0;
-            auto vs_tail = v_scale
-                + (size_t)kv_head_idx * v_head_seq + n0;
+                + v_off0 * KROW + (size_t)n0 * k_row
+                + simd_lid * k_bytes_per_thread;
+            auto ks_tail = k_scale + k_off0 + (size_t)n0 * s_row;
+            auto vs_tail = v_scale + v_off0 + (size_t)n0 * s_row;
             for (int n = n0; n < n_kv; n += blocks) {
                 const U ks = static_cast<U>(*ks_tail);
                 float4 dot1 = 0.0f;
@@ -190,10 +192,10 @@
                 const float4 es1 = exp_score * vs;
                 const float4 es2v = exp_score2 * vs;
                 MTPLX_VUPD(v_tail, es1, es2v, factor, factor2)
-                k_tail += (size_t)blocks * KROW;
-                v_tail += (size_t)blocks * KROW;
-                ks_tail += blocks;
-                vs_tail += blocks;
+                k_tail += (size_t)blocks * k_row;
+                v_tail += (size_t)blocks * k_row;
+                ks_tail += (size_t)blocks * s_row;
+                vs_tail += (size_t)blocks * s_row;
             }
         }
 

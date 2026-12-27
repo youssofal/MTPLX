@@ -90,19 +90,17 @@ class TestQuantizedSnapshot:
         # Not the 4.9 GiB of its q4 pages.
         assert growth["publish_copy_bytes"] > 3 * (250_000 * Q4)
 
-    def test_q4_decode_builds_its_head_major_bank_beside_the_pages(self):
-        """The kernel route builds the bank at decode's first call (the
-        prompt's 250,000 rows) and regrows it at the next to the pages'
-        capacity (266,386 rows), the first buffer alive while the second is
-        filled (``_quant_bank_arrays``)."""
+    def test_q4_decode_on_the_kernel_route_builds_no_working_copy(self):
+        """The kernel route walks the token-major q4 pages directly
+        (``sdpa_gqa_packed_tail_quant(..., token_major=True)``): no duplicate
+        head-major bank beside the pages."""
 
         growth = _cold(_geometry("q4"), 250_000, publish=False)
-        assert growth["quant_working_bytes"] == (250_000 + 266_386) * Q4
+        assert growth["quant_working_bytes"] == 0
         assert growth["quant_working"]["route"] == "kernel"
-        assert growth["quant_working"]["rows"] == 250_000 + 266_386
-        assert growth["decode_start_bytes"] == (
-            (250_000 + 16_386) * Q4 + (250_000 + 266_386) * Q4
-        )
+        assert growth["quant_working"]["builds"] is None
+        assert growth["quant_working"]["rows"] == 0
+        assert growth["decode_start_bytes"] == (250_000 + 16_386) * Q4
 
     def test_q8_decode_on_the_kernel_route_builds_no_mirror(self):
         """A 100K prompt latches the q8 kernel, whose calls read the pages:
@@ -216,19 +214,15 @@ class TestTheWorkingCopyOfALease:
     def test_the_geometry_carries_the_attention_shape(self):
         assert _geometry("q4").attention_shape == (24, 4, 256, 256)
 
-    def test_a_q4_lease_whose_bank_holds_the_reach_adds_nothing(self):
-        """150K tokens with spare capacity, the bank already allocated past
-        the request's reach (150,000 + 16,386): it was charged 2.75 GiB."""
+    def test_a_q4_lease_adds_no_working_copy(self):
+        """q4 walks the quantized pages directly, so a lease adds zero working
+        copy bytes regardless of reach."""
 
-        growth = _lease(_geometry("q4"), prompt=150_000, working_rows=175_000)
+        growth = _lease(_geometry("q4"), prompt=150_000, working_rows=0)
         assert growth["quant_working_bytes"] == 0
-        assert round(150_000 * Q4 / GIB, 2) == 2.75
-
-    def test_a_q4_lease_whose_bank_must_grow_adds_the_new_buffer(self):
-        growth = _lease(_geometry("q4"), prompt=150_000, working_rows=150_000)
-        # min(capacity, 1.5 x 150,000) rows, the old buffer already resident.
-        assert growth["quant_working_bytes"] == 196_608 * Q4
-        assert growth["quant_working"]["rows"] == 196_608
+        assert growth["quant_working"]["route"] == "kernel"
+        assert growth["quant_working"]["builds"] is None
+        assert growth["quant_working"]["rows"] == 0
 
     def test_a_one_token_q8_extension_on_the_kernel_route_needs_no_mirror(self):
         """It was charged 9.16 GiB of bf16 mirror."""

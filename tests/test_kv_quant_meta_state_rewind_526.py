@@ -1,8 +1,9 @@
 """A meta_state rewind must shorten the kv_quant derived views like trim() does.
 
-``VllmMetalPagedKVCache`` keeps two views of its quantized pages that extend
-tail-only from a ``tokens`` count: the q8 dequant mirror and the q4 head-major
-quant bank. ``trim()`` shortens that count; the ``meta_state`` setter moved the
+``VllmMetalPagedKVCache`` keeps a derived view of its quantized pages for q8
+that extends tail-only from a ``tokens`` count (the q8 dequant mirror; q4
+walks the token-major quantized pages directly with no derived view).
+``trim()`` shortens that count; the ``meta_state`` setter moved the
 offset back without it. The read-time guard (``tokens > offset``) only fires
 while the offset is still below the old count, but a forward writes before it
 reads: rewind 20 -> 12, write 6 new rows (offset 18), and the next read found
@@ -14,7 +15,6 @@ from __future__ import annotations
 
 import mlx.core as mx
 import numpy as np
-import pytest
 
 from mtplx.cache_state import VllmMetalPagedKVCache
 from mtplx.kv_quant import PagedKVQuantConfig
@@ -59,32 +59,40 @@ def test_q8_dequant_mirror_is_truncated_by_a_meta_state_rewind():
     assert np.array_equal(np.array(values.astype(mx.float32)), np.array(want_v.astype(mx.float32)))
 
 
-def test_q4_quant_bank_is_truncated_by_a_meta_state_rewind():
+def test_q4_meta_state_rewind_reads_rewritten_pages_directly(monkeypatch):
     cache = _cache("q4")
-    cache._quant_bank_arrays()  # the bank now covers rows [0, 20)
-    assert cache._quant_bank["tokens"] == 20
+    assert cache.kv_quant_working_rows() == 0
 
     _rewind_then_rewrite(cache)
-    bank = cache._quant_bank_arrays()
-    heads = int(cache.key_cache.shape[2])
-    for got, pages in zip(
-        bank,
-        (cache.key_cache, cache.value_cache, cache.key_scale_cache, cache.value_scale_cache),
-    ):
-        want = pages.reshape(-1, heads, int(pages.shape[3]))[:18].transpose(1, 0, 2)[None]
-        # Old code: bank rows 12..17 still held the pre-rewind payloads/scales.
-        assert np.array_equal(np.array(got[:, :, :18, :]), np.array(want))
+    keys, values = cache._dequant_active_arrays()
+    want_k, want_v = cache._paged_range(0, 18)
+    assert np.array_equal(np.array(keys.astype(mx.float32)), np.array(want_k.astype(mx.float32)))
+    assert np.array_equal(np.array(values.astype(mx.float32)), np.array(want_v.astype(mx.float32)))
+    assert cache.kv_quant_working_rows() == 0
+
+    if mx.metal.is_available():
+        monkeypatch.setenv("MTPLX_KV_QUANT_2PASS_KERNEL", "1")
+        monkeypatch.setenv("MTPLX_KV_QUANT_Q4_KERNEL", "1")
+        monkeypatch.setenv("MTPLX_VLLM_METAL_PAGED_ATTN_2PASS_THRESHOLD", "8")
+        mx.random.seed(99)
+        q = mx.random.normal((1, HEADS * 2, 1, HEAD_DIM)).astype(mx.bfloat16)
+        out = cache.paged_attention(q, scale=HEAD_DIM**-0.5, mask="causal")
+        assert out is not None
+        ref = mx.fast.scaled_dot_product_attention(
+            q, want_k, want_v, scale=HEAD_DIM**-0.5, mask="causal"
+        )
+        mx.eval(out, ref)
+        assert cache.kv_quant_kernel_calls == 1
+        assert cache.kv_quant_working_rows() == 0
+        assert float(mx.max(mx.abs(out.astype(mx.float32) - ref.astype(mx.float32))).item()) < 2e-2
 
 
-@pytest.mark.parametrize("mode", ["q8", "q4"])
-def test_meta_state_rewind_matches_trim_on_the_derived_views(mode):
-    via_trim, via_meta = _cache(mode), _cache(mode)
+def test_meta_state_rewind_matches_trim_on_the_derived_views():
+    via_trim, via_meta = _cache("q8"), _cache("q8")
     for cache in (via_trim, via_meta):
-        cache._dequant_active_arrays() if mode == "q8" else cache._quant_bank_arrays()
+        cache._dequant_active_arrays()
     via_trim.trim(8)
     via_meta.meta_state = (str(via_meta.block_size), str(via_meta.num_blocks), "12")
-    for key in ("_dequant_memo", "_quant_bank"):
-        a, b = getattr(via_trim, key), getattr(via_meta, key)
-        assert (a is None) == (b is None)
-        if a is not None:
-            assert a["tokens"] == b["tokens"] == 12
+    a, b = via_trim._dequant_memo, via_meta._dequant_memo
+    assert a is not None and b is not None
+    assert a["tokens"] == b["tokens"] == 12

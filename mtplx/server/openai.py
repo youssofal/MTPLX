@@ -27288,7 +27288,7 @@ def _paged_kv_quantization_detail() -> dict[str, Any]:
     over unquantized pages are not used. An eager decode call reads the
     quantized pages directly when its request started at or past the
     two-pass threshold (q8 through sdpa_2pass_paged_q8, q4 through
-    sdpa_gqa_packed_quant over its quant bank); a request that starts below
+    sdpa_gqa_packed_quant directly over the quantized pages); a request that starts below
     it dequantizes instead. The compiled verify bank keeps running on the
     quantized pages, and its attention dequantizes them on each verify step.
     Every value here comes from the reader the runtime itself uses.
@@ -31029,8 +31029,9 @@ def _admission_quant_working(
     The route latches at the request's first call on the quantized pages
     (``cache_state.kv_quant_decode_route``): a lease's suffix prefill, from
     the reused prefix; a repaged prompt's decode, from the prompt's end; a
-    prompt paged from the start, at its first chunk. q4 builds its
-    head-major bank only on the kernel route and keeps it across requests.
+    prompt paged from the start, at its first chunk. q4 walks the token-major
+    quantized pages directly on the kernel route (and runs bounded-chunk
+    dequant on fallback), so it never allocates a persistent working copy.
     q8 builds its bf16 mirror on every call the kernel does not take (the
     dequant route, or a call wider than the kernel's query rows: a suffix
     prefill chunk, a verify burst), and a request that latches the kernel
@@ -31072,8 +31073,8 @@ def _admission_quant_working(
         route_offset = max(1, body_q)
         prefill_offset = route_offset
     if shape is None:
-        # An unknown attention shape prices the route that builds most: the
-        # q4 bank (kernel), the q8 mirror (dequant).
+        # An unknown attention shape prices the route that builds most:
+        # q8 mirror (dequant); q4 never builds a persistent working copy.
         route = "kernel" if bits == 4 else "dequant"
     else:
         route = kv_quant_decode_route(
@@ -31086,12 +31087,10 @@ def _admission_quant_working(
     )
     detail: dict[str, Any] = {"route": route, "kernel_q_len": int(kernel_q)}
     if bits == 4:
-        if route != "kernel":
-            return 0, {**detail, "builds": None, "rows": 0}
-        # Kernel calls (decode's, a lease's one-token tail) build the bank
-        # from the prompt's end and extend it through the reservation.
-        existing, first, last = int(existing_rows), P, reach
-        builds = "q4_head_major_bank"
+        # q4 walks the token-major quantized pages directly on the kernel
+        # route (sdpa_gqa_packed_tail_quant, token_major=True) and uses
+        # bounded-chunk dequant on fallback — no persistent working copy.
+        return 0, {**detail, "builds": None, "rows": 0}
     elif route == "dequant":
         existing = int(existing_rows)
         first = prefill_offset if prefill_offset is not None else P + verify

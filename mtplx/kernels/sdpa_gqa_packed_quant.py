@@ -138,13 +138,16 @@ def sdpa_gqa_packed_tail_quant(
     bits: int,
     max_q_len: int = 8,
     max_offset: int | None = None,
+    token_major: bool = False,
 ):
     """Packed-quant GQA tail attention. Returns None (bail) on contract miss.
 
-    queries: (1, HQ, QL, D) bf16/fp16. k_q/v_q: (1, HKV, capacity, D) int8 for
-    q8 or (1, HKV, capacity, D//2) uint8 for q4 (kv_quant even|odd<<4 packing).
-    k_scale/v_scale: (1, HKV, capacity, 1) fp32 rowwise. Same whole-buffer
-    contract as the bf16 kernel: pass allocated buffers, never sliced views.
+    queries: (1, HQ, QL, D) bf16/fp16.
+    When ``token_major=False`` (default): head-major banks ``(1, HKV, capacity,
+    packed)`` + ``(1, HKV, capacity, 1)`` fp32 scales.
+    When ``token_major=True``: flat sequential KV pages ``(num_blocks,
+    block_size, HKV, packed)`` + ``(num_blocks, block_size, HKV[, 1])`` fp32
+    scales, walked directly with no head-major transpose copy.
 
     ``offset`` may be an ``mx.array`` scalar (compiled cache state) and
     ``max_offset`` a static attention ceiling (compiled verify bucket): with
@@ -159,18 +162,38 @@ def sdpa_gqa_packed_tail_quant(
         return _bail("batch_size")
     if q_len < 1 or q_len > min(8, int(max_q_len)):
         return _bail("q_len")
-    hk = int(k_q.shape[1])
-    capacity = int(k_q.shape[2])
-    if int(v_q.shape[1]) != hk or int(v_q.shape[2]) != capacity:
-        return _bail("kv_layout_mismatch")
     packed = d if bits == 8 else d // 2
-    if int(k_q.shape[3]) != packed or int(v_q.shape[3]) != packed:
-        return _bail("packed_dim_mismatch")
-    for s in (k_scale, v_scale):
-        if int(s.shape[1]) != hk or int(s.shape[2]) != capacity:
-            return _bail("scale_layout_mismatch")
-        if s.dtype != mx.float32:
-            return _bail("scale_dtype")
+    if token_major:
+        if len(k_q.shape) != 4 or len(v_q.shape) != 4:
+            return _bail("kv_layout_mismatch")
+        num_blocks, block_size, hk, k_packed = (int(x) for x in k_q.shape)
+        if num_blocks <= 0 or block_size <= 0 or tuple(int(x) for x in v_q.shape) != (
+            num_blocks, block_size, hk, k_packed
+        ):
+            return _bail("kv_layout_mismatch")
+        if k_packed != packed:
+            return _bail("packed_dim_mismatch")
+        capacity = num_blocks * block_size
+        for s in (k_scale, v_scale):
+            if tuple(int(x) for x in s.shape) not in (
+                (num_blocks, block_size, hk, 1),
+                (num_blocks, block_size, hk),
+            ):
+                return _bail("scale_layout_mismatch")
+            if s.dtype != mx.float32:
+                return _bail("scale_dtype")
+    else:
+        hk = int(k_q.shape[1])
+        capacity = int(k_q.shape[2])
+        if int(v_q.shape[1]) != hk or int(v_q.shape[2]) != capacity:
+            return _bail("kv_layout_mismatch")
+        if int(k_q.shape[3]) != packed or int(v_q.shape[3]) != packed:
+            return _bail("packed_dim_mismatch")
+        for s in (k_scale, v_scale):
+            if int(s.shape[1]) != hk or int(s.shape[2]) != capacity:
+                return _bail("scale_layout_mismatch")
+            if s.dtype != mx.float32:
+                return _bail("scale_dtype")
     if d not in (64, 128, 256):
         return _bail("head_dim_unsupported")
     if hk <= 0 or hq % hk:
@@ -247,6 +270,8 @@ def sdpa_gqa_packed_tail_quant(
             ("GQA_F", gqa_factor),
             ("QL", q_len),
             ("KBITS", bits),
+            ("HKV", hk if token_major else 1),
+            ("TOKEN_MAJOR", 1 if token_major else 0),
         ],
         grid=(hk * 32, gqa_factor, blocks),
         threadgroup=(32, gqa_factor, 1),

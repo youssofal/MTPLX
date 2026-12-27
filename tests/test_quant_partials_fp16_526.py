@@ -156,25 +156,29 @@ def test_q8_paged_two_pass_kernel_fp16_overflow_fixture_is_finite(monkeypatch):
 
 @pytest.mark.skipif(not METAL, reason="requires Metal")
 @pytest.mark.parametrize("bits", [8, 4])
-def test_packed_quant_kernel_fp16_overflow_fixture_is_finite(bits, monkeypatch):
+@pytest.mark.parametrize("token_major", [False, True])
+def test_packed_quant_kernel_fp16_overflow_fixture_is_finite(
+    bits, token_major, monkeypatch
+):
     from mtplx.kernels.sdpa_gqa_packed_quant import sdpa_gqa_packed_tail_quant
 
     monkeypatch.setenv("MTPLX_GQA_PACKED_SDPA_BLOCKS", "32")
     head_dim, rows = 256, 320  # q4 is enveloped to head dim 256
     q, (k_q, k_s, v_q, v_s), want = _mx_overflow_rows(head_dim, rows, bits=bits)
 
-    def bank(x):
-        return x[None, None, ...]  # (1, H_kv=1, rows, width)
+    def layout(x):
+        return x.reshape(rows // 16, 16, 1, x.shape[-1]) if token_major else x[None, None, ...]
 
     out = sdpa_gqa_packed_tail_quant(
         queries=mx.array(q).astype(mx.float16).reshape(1, 1, 1, head_dim),
-        k_q=bank(k_q),
-        k_scale=bank(k_s),
-        v_q=bank(v_q),
-        v_scale=bank(v_s),
+        k_q=layout(k_q),
+        k_scale=layout(k_s),
+        v_q=layout(v_q),
+        v_scale=layout(v_s),
         offset=rows,
         scale=1.0,
         bits=bits,
+        token_major=token_major,
     )
     assert out is not None and out.dtype == mx.float16
     got = np.array(out.astype(mx.float32)).reshape(-1)
