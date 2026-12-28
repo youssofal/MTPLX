@@ -173,6 +173,7 @@ export type LifetimeSnapshot = {
   tokens_total: number;
   requests_total: number;
   cancelled_total: number;
+  joules_per_token?: number | null;
 };
 
 export type PrefillState = {
@@ -280,6 +281,11 @@ export type MemSnapshot = {
   active_memory_bytes?: number | null;
   cache_memory_bytes?: number | null;
   peak_memory_bytes?: number | null;
+  model_weights_bytes?: number | null;
+  session_bank_bytes?: number | null;
+  generation_working_bytes?: number | null;
+  phys_footprint_bytes?: number | null;
+  host_overhang_bytes?: number | null;
   error?: string;
 };
 
@@ -289,12 +295,15 @@ export type ThermalFan = {
   actual_rpm?: number | null;
   max_capacity_rpm?: number | null;
   mode?: string | null;
+  // The tool's own entry (ThermalForge): carries min_rpm the fan ring reads.
+  raw?: { min_rpm?: number | null; max_rpm?: number | null } | null;
 };
 
 export type ThermalSnapshot = {
   ok: boolean;
   min_rpm: number | null;
   max_rpm: number | null;
+  capacity_max_rpm?: number | null;
   fans: ThermalFan[];
 };
 
@@ -345,10 +354,29 @@ export type HealthPayload = {
   [key: string]: unknown;
 };
 
+export type RetrievalStatus = {
+  enabled: boolean;
+  resident_bytes?: number;
+  models?: unknown[];
+};
+
+export type MemoryPlanStatus = {
+  available?: boolean;
+  usable_bytes?: number | null;
+  ngram_table_streamed_bytes?: number | null;
+};
+
+export type MemoryGuardEventRow = {
+  ts?: number | null;
+  action?: string | null;
+  bank_entries_evicted?: number | null;
+};
+
 export type DashboardSnapshot = {
   ts: number;
   model_id: string;
   profile: ProfileInfo;
+  retrieval?: RetrievalStatus | null;
   context_window: number;
   active_requests: number;
   in_flight: InFlightSnapshot[];
@@ -362,6 +390,10 @@ export type DashboardSnapshot = {
   mem: MemSnapshot;
   thermal: ThermalSnapshot | null;
   thermal_when_s: number;
+  allocator_fraction?: number;
+  memory_pressure_level?: number;
+  memory_plan?: MemoryPlanStatus | null;
+  memory_guard_events?: MemoryGuardEventRow[] | null;
   settings: MutableSettings;
   machine: MachineInfo;
   uptime_s: number;

@@ -37,8 +37,6 @@ const barTabs = [
   ["memory", Cpu, "System"],
   ["forge", Hammer, "Forge"],
 ] as const;
-const system = [["memory", "Memory"], ["cache", "Cache"], ["thermal", "Fans"]] as const;
-const activity = [["requests", "Activity"], ["speculative", "MTP"], ["benchmark", "Benchmark"]] as const;
 
 type ShellProps = {
   active: TabId;
@@ -93,8 +91,6 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
   const chat = useRef<HTMLDialogElement>(null);
   const authRequired = useDashboardStore((s) => s.authRequired);
   useMetricsStream(!authRequired && !checking && (!status || running));
-  const inSystem = system.some(([id]) => id === active);
-  const inActivity = activity.some(([id]) => id === active);
   const state = paused ? "Paused" : status?.pending || command.isPending ? "in progress"
     : status?.state === "stopped" ? "Stopped" : connection === "open" ? "Running"
     : connection === "failed" ? "Offline" : "Connecting…";
@@ -150,10 +146,6 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
       {(!status || running) && <ReconnectBanner />}
       {(command.error || status?.failed) && <p role="alert">{t("Error")} · {command.error?.message ?? state}</p>}
       <main>
-        {(inSystem || inActivity) && <div className="segments">
-          {(inSystem ? system : activity).map(([id, en]) => <button key={id} aria-pressed={id === active}
-            onClick={() => onSelect(id)}>{t(en)}</button>)}
-        </div>}
         <div className={active === "settings" ? "options" : "hidden"}>
           <LanguagePicker />
           <button title={t(paused ? "Resume" : "Pause")} onClick={togglePause}>
@@ -179,7 +171,7 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
         </button>
         <nav className="tabbar">
           {barTabs.map(([id, Icon, en]) => {
-            const selected = id === active || (id === "memory" && inSystem) || (id === "requests" && inActivity);
+            const selected = id === active;
             return (
               <button key={id} aria-current={selected ? "page" : undefined} onClick={() => onSelect(id)}>
                 <span className="tab-icon">

@@ -1,4 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
+import { fmt } from "../lib/format";
 import { cn } from "../lib/utils";
 
 // The Mac app's common surfaces (Views/Common/*.swift) as web primitives:
@@ -148,5 +149,100 @@ export function SmallButton({
     <button type="button" className="small-button" onClick={onClick} disabled={disabled} title={title}>
       {children}
     </button>
+  );
+}
+
+// MetricRow.swift: label left at 75% body, rounded medium value right.
+export function MetricRow({
+  label,
+  value,
+  tint = "var(--mtplx-accent-chrome)",
+}: {
+  label: ReactNode;
+  value: ReactNode;
+  tint?: string;
+}) {
+  return (
+    <div className="metric-row">
+      <span>{label}</span>
+      <b style={{ color: tint }}>{value}</b>
+    </div>
+  );
+}
+
+// StackedBar.swift: proportional segments on a hairline track, legend of
+// dot+label+value below; legendExtras label without taking a share.
+export type StackedSegment = {
+  label: ReactNode;
+  value: number;
+  tint: string;
+  valueLabel?: string;
+};
+
+export function StackedBar({
+  segments,
+  total,
+  height = 22,
+  legendExtras = [],
+}: {
+  segments: StackedSegment[];
+  total?: number;
+  height?: number;
+  legendExtras?: StackedSegment[];
+}) {
+  const resolved = total && total > 0 ? total : Math.max(1, segments.reduce((sum, s) => sum + s.value, 0));
+  return (
+    <div className="stacked-wrap">
+      <div className="stacked-bar" style={{ height }}>
+        {segments.map((s, i) => (
+          <div
+            key={i}
+            style={{ width: `${Math.max(0, (s.value / resolved) * 100)}%`, background: s.tint }}
+          />
+        ))}
+      </div>
+      <div className="stacked-legend">
+        {[...segments, ...legendExtras].map((s, i) => (
+          <span className="legend-item" key={i}>
+            <i style={{ background: s.tint }} />
+            <span className="legend-label">{s.label}</span>
+            <b className="legend-value">{s.valueLabel ?? fmt.percent(s.value / resolved)}</b>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ChromeTag (ChromeSegmentedControl.swift): 9.5px heavy mono, uppercase,
+// +1.1 tracking, tinted plate at 10% with a 32% hairline.
+export function ChromeTag({
+  text,
+  tint = "var(--mtplx-accent-chrome)",
+}: {
+  text: string;
+  tint?: string;
+}) {
+  return (
+    <span
+      className="chrome-tag"
+      style={{
+        color: tint,
+        background: `color-mix(in srgb, ${tint} 10%, transparent)`,
+        borderColor: `color-mix(in srgb, ${tint} 32%, transparent)`,
+      }}
+    >
+      {text.toUpperCase()}
+    </span>
+  );
+}
+
+// V3Badge (V3Badge.swift): the boxed red "V3" — MTPLX's Metal engine serves
+// this model on this Mac.
+export function V3Badge({ title }: { title?: string }) {
+  return (
+    <span className="v3-badge" title={title} aria-label={title}>
+      V3
+    </span>
   );
 }

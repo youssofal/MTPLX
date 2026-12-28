@@ -112,6 +112,11 @@ export const fmt = {
     if (value === null || value === undefined || !Number.isFinite(value)) return "--";
     return `${(value * 100).toFixed(fractionDigits)}%`;
   },
+  /** Format.gigabytes: compact GB-only with one decimal ("27.5 GB"). */
+  gigabytes(value: number | null | undefined): string {
+    if (value === null || value === undefined || !Number.isFinite(value) || value < 0) return "--";
+    return `${(Number(value) / 1024 / 1024 / 1024).toFixed(1)} GB`;
+  },
   /** Format.relative: "now", "3s ago", "12m ago", "5h ago". */
   relative(ageS: number | null | undefined): string {
     if (ageS === null || ageS === undefined || !Number.isFinite(ageS) || ageS < 0) return "--";

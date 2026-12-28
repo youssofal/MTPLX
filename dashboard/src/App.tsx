@@ -6,12 +6,12 @@ import { BottomStatsBar } from "./components/BottomStatsBar";
 import { CacheTab } from "./components/CacheTab";
 import { ControlsSidebar } from "./components/ControlsSidebar";
 import { KeyboardShortcutsOverlay } from "./components/KeyboardShortcutsOverlay";
-import { MemoryTab } from "./components/MemoryTab";
 import { NewMaxTPSToast } from "./components/NewMaxTPSToast";
 import { OverviewTab } from "./components/OverviewTab";
 import { Shell, type TabId } from "./components/Shell";
 import { SignInGate } from "./components/SignInGate";
 import { SpeculativeTab } from "./components/SpeculativeTab";
+import { SystemTab } from "./components/SystemTab";
 import { ThermalTab } from "./components/ThermalTab";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { UnauthorizedError } from "./lib/api";
@@ -61,7 +61,7 @@ function DashboardRoot() {
       ) : active === "cache" ? (
         <CacheTab />
       ) : active === "memory" ? (
-        <MemoryTab />
+        <SystemTab onOpenSettings={() => setActive("settings")} />
       ) : active === "thermal" ? (
         <ThermalTab />
       ) : active === "requests" ? (
