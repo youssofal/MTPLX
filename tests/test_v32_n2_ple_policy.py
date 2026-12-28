@@ -239,6 +239,23 @@ def test_qwen35b_control_stays_pinned_and_prewarm_untouched(tmp_path: Path, limi
     assert dec.prewarm_cap_bytes == prg.PLE_PREWARM_CAP_UNBOUNDED
 
 
+def test_metadata_scales_with_a_tight_engine_budget(tmp_path: Path):
+    path = _write_header_only_ngram_safetensors(
+        tmp_path / "ngram-table.safetensors", num_rows=QWEN35B_ROWS
+    )
+    args = dict(
+        total_ram_bytes=48 * GIB, model_weights_bytes=21 * GIB,
+        ngram_path=path, memory_limit_bytes=40 * GIB,
+    )
+    decision = prg.resolve_ple_pin_policy(**args)
+    assert decision.reason == "scoped_auto_unpin_budget"
+    assert decision.pinned_bytes == 0
+    assert prg.resolve_ple_pin_policy(**args, explicit_env=True).pin_metadata
+    assert prg.resolve_ple_pin_policy(**args, allow_scoped_auto_unpin=False).pin_metadata
+    args["model_weights_bytes"] = 12 * GIB
+    assert prg.resolve_ple_pin_policy(**args).pin_metadata
+
+
 def test_flash_next_on_192gb_mac_stays_pinned_even_when_scoped_unpin_enabled(tmp_path: Path):
     fn_path = _write_header_only_ngram_safetensors(
         tmp_path / "flash-192" / "ngram-table.safetensors",

@@ -726,6 +726,8 @@ def resolve_ple_pin_policy(
     3. Unquantized tables with no scales/biases do not pin metadata.
     4. When ``allow_scoped_auto_unpin=True`` (default after Stage G3), unpin when
        ``source_meta_bytes >= 4 GiB`` and ``total_ram_bytes <= 128 GiB``.
+       Scale that metadata threshold with RAM when weights and metadata
+       already take at least 55% of the engine budget.
     5. Prewarm reserve tightens when
        ``model_weights_bytes + source_meta_bytes >= 0.55 * total_ram_bytes``;
        otherwise ``prewarm_cap_bytes is None`` (``PLE_PREWARM_CAP_UNBOUNDED``).
@@ -814,6 +816,16 @@ def resolve_ple_pin_policy(
             f"scoped_auto_unpin(meta={meta_bytes / _GIB:.3f}GiB>=4GiB,"
             f"ram={ram_bytes / _GIB:.0f}GiB<=128GiB)"
         )
+    elif (
+        allow_scoped_auto_unpin
+        and ram_bytes and 0 < ram_bytes < PLE_PIN_SCOPED_UNPIN_MAX_RAM_BYTES
+        and weights_bytes > 0
+        and meta_bytes * PLE_PIN_SCOPED_UNPIN_MAX_RAM_BYTES >= ram_bytes * PLE_PIN_SCOPED_UNPIN_META_BYTES
+        and (weights_bytes + meta_bytes) * 100
+        >= 55 * _resolve_effective_engine_limit_bytes(ram_bytes, memory_limit_bytes)
+    ):
+        pin_metadata = False
+        reason = "scoped_auto_unpin_budget"
     else:
         pin_metadata = True
         if scoped_candidate and not allow_scoped_auto_unpin:
