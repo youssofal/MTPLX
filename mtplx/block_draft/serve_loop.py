@@ -4040,6 +4040,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     )
                     _tokens_since_clear = 0
                     _clear_token_cadence = max(1, int(chunk_size)) * 4
+                    clear_pending = False
                     from ..batching.v3_scheduler import (
                         current_round_context,
                         owner_prefill_spans,
@@ -4049,6 +4050,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                     for chunk_idx, (start, end) in enumerate(reads, start=1):
                         if abort_check is not None and abort_check():
                             raise _BlockDraftAborted()
+                        # Check supply while the pool is still accounted for.
+                        # Clearing it just before the guard leaves a gap until
+                        # macOS reports the released pages as available.
+                        if clear_pending:
+                            mx.clear_cache()
+                            clear_pending = False
                         chunk_started_s = time.perf_counter()
                         last = end == total
                         chunk_len = end - start
@@ -4247,7 +4254,10 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                 cache_bytes=_held,
                                 total_ram_bytes=_eff_ram,
                             ):
-                                mx.clear_cache()
+                                if last:
+                                    mx.clear_cache()
+                                else:
+                                    clear_pending = True
             finally:
                 if set_force_nax_env:
                     if prev_force_nax_env is None:
