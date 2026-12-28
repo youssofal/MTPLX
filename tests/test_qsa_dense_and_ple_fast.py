@@ -704,6 +704,18 @@ def test_qsa_dense_verify_fused_compile_dynamic_kv_len_replaysite_pattern(dtype)
     for live in (8, 16, 64, 257, 513, 1024, 2048):
         live_arr = mx.array([live], dtype=mx.int32)
         got = compiled_step(q, k_bank, v_bank, gate, live_arr)
+        # The stock cache exposes only live rows. A common reduction plan
+        # must reproduce the padded bank even across the split-K threshold.
+        eager = qsa_dense_verify_fused(
+            q,
+            k_bank[:, :, :live, :],
+            v_bank[:, :, :live, :],
+            gate,
+            scale=scale,
+            kv_len=live,
+            split_capacity=cap,
+        )
+        assert _bits_equal(got, eager), (dtype, live)
         ref_attn = mx.fast.scaled_dot_product_attention(
             q, k_bank[:, :, :live, :], v_bank[:, :, :live, :], scale=scale, mask="causal"
         )

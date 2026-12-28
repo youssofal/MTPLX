@@ -1115,6 +1115,7 @@ def test_build_zero_agreement_contract_still_measures_speed_rows(tmp_path, monke
         prompt_suite=None,
     ):
         calls["verify"] += 1
+        assert json.loads((run / "verify.json").read_text()) == {"rows": []}
         assert mtp_contract["calibration"]["status"] == "no_agreement_signal"
         return rows
 

@@ -398,6 +398,7 @@
 "Convert" = "تحويل";
 "Convert to MLX" = "تحويل إلى MLX";
 "Converted, not accelerated" = "تم التحويل، غير مسرّع";
+"Converted, verification failed" = "تم التحويل، فشل التحقق";
 "Converting to MLX" = "جارٍ التحويل إلى MLX";
 "Cooling" = "التبريد";
 "Copied" = "تم النسخ";

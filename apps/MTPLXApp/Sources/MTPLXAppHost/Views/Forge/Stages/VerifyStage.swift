@@ -231,13 +231,21 @@ struct VerifyStage: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(Brand.warning)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(tr("Converted, not accelerated"))
+                    Text(outcome.verdict == "native_engine_fallback"
+                         ? tr("Converted, verification failed")
+                         : tr("Converted, not accelerated"))
                         .font(.system(.title3, design: .rounded).weight(.semibold))
                         .foregroundStyle(Brand.typeHi)
                     Text(outcome.message)
                         .font(.system(size: 12))
                         .foregroundStyle(Brand.typeSecondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let detail = outcome.diagnostic, !detail.isEmpty, detail != outcome.message {
+                        Text(detail)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 0)
             }

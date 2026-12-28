@@ -1664,8 +1664,9 @@ def qwen4_wide_prefill_chunk_tokens(
 
 
 _FIXED_M4_PACK_WIDTH_SKIP_REASON = (
-    "this pack's weights are not 4-bit or 8-bit, the only widths the compiled "
-    "verifier is proven on: drafts are checked by the slower eager verifier"
+    "the compiled verifier supports 4-bit or 8-bit projections and fixed-M4 "
+    "also supports affine 5-bit and 6-bit projections in groups of 64. "
+    "This pack uses eager draft verification"
 )
 _FIXED_M4_RETIRED_SKIP_REASON = (
     "the compiled verifier failed to dispatch on this GPU earlier in this "

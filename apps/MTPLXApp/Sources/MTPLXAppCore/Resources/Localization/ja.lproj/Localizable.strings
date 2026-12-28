@@ -398,6 +398,7 @@
 "Convert" = "変換";
 "Convert to MLX" = "MLXに変換";
 "Converted, not accelerated" = "変換済み、高速化なし";
+"Converted, verification failed" = "変換済み、検証に失敗";
 "Converting to MLX" = "MLXに変換中";
 "Cooling" = "冷却";
 "Copied" = "コピーしました";

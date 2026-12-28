@@ -398,6 +398,7 @@
 "Convert" = "변환";
 "Convert to MLX" = "MLX로 변환";
 "Converted, not accelerated" = "변환됨, 가속되지 않음";
+"Converted, verification failed" = "변환됨, 검증 실패";
 "Converting to MLX" = "MLX로 변환 중";
 "Cooling" = "냉각";
 "Copied" = "복사됨";

@@ -1204,13 +1204,16 @@ def qsa_dense_verify_fused(
     kv_len: Optional[int | Sequence[int] | mx.array] = None,
     n_splits: Optional[int] = None,
     gate_table: Optional[mx.array] = None,
+    split_capacity: int | None = None,
 ) -> mx.array:
     """Fused dense causal SDPA + ``sigmoid(gate)`` output multiply -> ``[B, M, Hq * D]``.
 
-    * Short contexts (``kv_len <= 256`` or ``n_splits=1``): **1 Metal launch**
+    * ``split_capacity`` sets the planning length for automatic split-K.
+      It leaves the live length and explicit ``n_splits`` unchanged.
+    * Short contexts (planning length <= 256 or ``n_splits=1``): **1 Metal launch**
       for causal SDPA, head transpose, gate un-striding, exact ``sigmoid(gate)``,
       multiply, and row-major store.
-    * Medium/long contexts (``kv_len > 256``): **2 Metal launches** — Pass 1
+    * Medium/long contexts (planning length > 256): **2 Metal launches** — Pass 1
       shares KV tiles across all GQA heads and ``M_TILE`` query rows per KV head
       with lock-free split-K partitioning, and Pass 2 reduces splits in registers
       and applies ``sigmoid(gate)`` directly before storing ``[B, M, Hq * D]``.
@@ -1294,10 +1297,19 @@ def qsa_dense_verify_fused(
                 gate_table=gate_table,
             )
 
+    # A fixed bank and a growing cache can hold the same visible rows in
+    # different allocations. Use the shared dense budget for the reduction
+    # order when supplied. Only kv_len determines which rows are read.
     splits = (
         int(n_splits)
         if n_splits is not None
-        else choose_n_splits(static_len_hint, hq, hkv, rows, batch_size=batch_size)
+        else choose_n_splits(
+            split_capacity if split_capacity is not None else static_len_hint,
+            hq,
+            hkv,
+            rows,
+            batch_size=batch_size,
+        )
     )
     if splits <= 0 or splits > MAX_METAL_GRID_TGS:
         raise ValueError(f"n_splits must be in [1, {MAX_METAL_GRID_TGS}], got {splits}")

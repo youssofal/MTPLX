@@ -397,6 +397,7 @@
 "Convert" = "Convertir";
 "Convert to MLX" = "Convertir a MLX";
 "Converted, not accelerated" = "Convertido, no acelerado";
+"Converted, verification failed" = "Convertido, la verificación falló";
 "Converting to MLX" = "Convirtiendo a MLX";
 "Cooling" = "Refrigeración";
 "Copied" = "Copiado";
