@@ -129,3 +129,49 @@ body:has(dialog[open]) { overflow: hidden; }
   .tiles svg { display: none; }
   .segments, .options { gap: 5px; font-size: 13px; }
 }
+
+.toolbar .model-name {
+  display: block;
+  min-width: 0;
+  flex: 1 1 auto;
+  text-align: start;
+  color: var(--text-muted);
+  background: transparent;
+  border: none;
+}
+.panel button:disabled { opacity: .45; }
+.stopped { display: grid; gap: 22px; justify-items: center; padding-top: 16vh; }
+.stopped h1 { font-weight: 700; font-size: 28px; }
+.stopped button, .management button, .language, .management input, .management select {
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-soft);
+  color: var(--text-primary);
+  padding: 9px 16px;
+}
+.stopped button:first-of-type, .management button[aria-pressed=true] {
+  background: var(--text-primary);
+  color: var(--bg-canvas);
+}
+.stopped button { min-width: 180px; }
+.management { max-width: 890px; margin: auto; }
+.manage-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 15px 0; border-top: 1px solid var(--border-soft); overflow-wrap: anywhere; }
+.manage-row > :first-child { flex: 1; min-width: 140px; }
+.manage-row small { display: block; color: var(--text-muted); }
+.management button:hover { border-color: var(--text-muted); }
+.language { max-width: 140px; font-size: 13px; }
+.panel [role=alert] { text-align: center; padding: 15px; color: #fe9999; overflow-wrap: anywhere; }
+.panel nav button { min-width: 0; text-align: center; overflow-wrap: anywhere; }
+.options { flex-wrap: wrap; }
+@media (max-width: 640px) {
+  .toolbar .model-name { flex-basis: 100%; height: 22px; }
+  .segments { flex-wrap: wrap; }
+  .panel nav { align-items: start; }
+  .panel nav button { padding-inline: 3px; }
+  .panel article h2 { overflow-wrap: anywhere; }
+}
+
+.stopped p { font-size: 14px; text-align: center; color: var(--text-muted); }
+.stopped { gap: 16px; padding-top: 12vh; }
+.stopped h1 { font-size: clamp(19px, 4.5vw, 28px); }
+.toolbar .model-name { font-family: "SF Mono", Menlo, monospace; }

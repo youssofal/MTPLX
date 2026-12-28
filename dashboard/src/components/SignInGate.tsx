@@ -1,4 +1,5 @@
-import { useLanguage } from "../lib/language";
+import { LanguagePicker } from "./LanguagePicker";
+import { useLanguage, useText } from "../lib/language";
 import { useState, type FormEvent } from "react";
 import { KeyRound } from "lucide-react";
 import { browserSignIn, UnauthorizedError } from "../lib/api";
@@ -9,7 +10,8 @@ import { useDashboardStore } from "../state/store";
 // expired). The key is exchanged for the cookie on a same-origin POST and
 // the page reloads with the session in place.
 export function SignInGate() {
-  const { ru, toggle } = useLanguage();
+  const ru = useLanguage(s => s.code === "ru");
+  const t = useText();
   const authRequired = useDashboardStore((s) => s.authRequired);
   const [apiKey, setApiKey] = useState("");
   const [pending, setPending] = useState(false);
@@ -49,14 +51,14 @@ export function SignInGate() {
           <h2 className="text-base font-semibold text-[var(--text-primary)]">
             {ru ? "Вход в панель MTPLX" : "Sign in to the dashboard"}
           </h2>
-          <button type="button" className="ml-auto" onClick={toggle}>{ru ? "EN" : "RU"}</button>
+          <LanguagePicker />
         </div>
         <p className="text-sm text-[var(--text-muted)] leading-relaxed">
           {ru ? "Введите API-ключ этого сервера для доступа к панели и чату."
             : "Enter this server’s API key to access the dashboard and chat."}
         </p>
         <label className="block mt-4">
-          <span className="text-xs text-[var(--text-muted)]">{ru ? "API-ключ" : "API key"}</span>
+          <span className="text-xs text-[var(--text-muted)]">{t("API key")}</span>
           <input
             type="password"
             autoComplete="off"
@@ -72,7 +74,7 @@ export function SignInGate() {
           disabled={pending || apiKey.trim().length === 0}
           className="mt-4 w-full rounded-md bg-[var(--accent)] text-black text-sm font-semibold py-2 disabled:opacity-50"
         >
-          {pending ? "…" : ru ? "Войти" : "Sign in"}
+          {pending ? "…" : t("Continue")}
         </button>
       </form>
     </div>

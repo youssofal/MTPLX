@@ -1,3 +1,4 @@
+import { Forge, Benchmark } from "./components/Management";
 import { useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BottomStatsBar } from "./components/BottomStatsBar";
@@ -13,7 +14,6 @@ import { SignInGate } from "./components/SignInGate";
 import { SpeculativeTab } from "./components/SpeculativeTab";
 import { ThermalTab } from "./components/ThermalTab";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { useMetricsStream } from "./hooks/useMetricsStream";
 import { UnauthorizedError } from "./lib/api";
 import { useDashboardStore } from "./state/store";
 
@@ -41,7 +41,6 @@ export default function App() {
 
 function DashboardRoot() {
   const [active, setActive] = useState<TabId>("overview");
-  useMetricsStream();
   useKeyboardShortcuts(setActive);
   const pauseStream = useDashboardStore((s) => s.pauseStream);
 
@@ -67,6 +66,10 @@ function DashboardRoot() {
         <ThermalTab />
       ) : active === "requests" ? (
         <RequestsTab />
+      ) : active === "forge" ? (
+        <Forge />
+      ) : active === "benchmark" ? (
+        <Benchmark />
       ) : active === "settings" ? (
         <ControlsSidebar />
       ) : null}

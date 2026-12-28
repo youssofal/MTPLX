@@ -9,6 +9,8 @@ const TAB_ORDER: TabId[] = [
   "memory",
   "thermal",
   "requests",
+  "forge",
+  "benchmark",
   "settings",
 ];
 

@@ -1,5 +1,5 @@
 import { AlignLeft, ChartColumn, Cpu, Gauge, Inbox } from "lucide-react";
-import { useLanguage } from "../lib/language";
+import { useText } from "../lib/language";
 import { BigNumber, Card } from "./Card";
 import { PrefillPanel } from "./PrefillPanel";
 import { TPSGauge } from "./TPSGauge";
@@ -11,7 +11,7 @@ import { useDashboardStore, usePrimaryActivePrefill } from "../state/store";
 export function OverviewTab() {
   const latest = useDashboardStore((s) => s.latest);
   const inFlight = useDashboardStore((s) => s.inFlight);
-  const ru = useLanguage((s) => s.ru);
+  const t = useText();
   const mem = useDashboardStore((s) => s.mem?.active_memory_bytes);
   const total = useDashboardStore((s) => s.machine?.unified_memory_bytes);
   const rolling = useDashboardStore((s) => s.rolling);
@@ -29,12 +29,12 @@ export function OverviewTab() {
   const gb = (n: number) => (n / 2 ** 30).toFixed(1) + " GiB";
   const speed = (n?: number | null) => n?.toFixed(1) ?? "—";
   const stats = [
-    [AlignLeft, ru ? "Контекст" : "Context", fmtNumber(contextLen), contextWindow ? "/ " + fmtNumber(contextWindow) : ""],
-    [Inbox, ru ? "Из кэша" : "Cached", fmtNumber(prefill.active ? prefill.cached_tokens : latest?.cached_tokens), ru ? "токенов" : "tokens"],
-    [Cpu, ru ? "Память MLX" : "MLX memory", mem != null ? gb(mem) : "—", total ? "/ " + gb(total) : ""],
-    [ChartColumn, ru ? "Мин / макс" : "Min / max", speed(rolling?.min) + " / " + speed(rolling?.max),
-      rolling ? rolling.window_s / 60 + (ru ? " мин" : " min") : ""],
-    [Gauge, ru ? "Ср. обработка" : "Avg prefill", speed(mean), ru ? "ток/с" : "tps"],
+    [AlignLeft, t("Context"), fmtNumber(contextLen), contextWindow ? "/ " + fmtNumber(contextWindow) : ""],
+    [Inbox, t("Cached"), fmtNumber(prefill.active ? prefill.cached_tokens : latest?.cached_tokens), t("Tokens")],
+    [Cpu, t("Memory"), mem != null ? gb(mem) : "—", total ? "/ " + gb(total) : ""],
+    [ChartColumn, t("5-min Min/Max"), speed(rolling?.min) + " / " + speed(rolling?.max),
+      "tps"],
+    [Gauge, t("Avg Prefill"), speed(mean), t("tps")],
   ] as const;
 
   return (
@@ -51,14 +51,14 @@ export function OverviewTab() {
           ))}
         </div>
         <article>
-          <h2>{ru ? "Принято MTP" : "Acceptance"}</h2>
+          <h2>{t("ACCEPTANCE")}</h2>
           {drafted > 0 ? (
             <div className="flex items-center gap-4">
               <strong>{(100 * accepted / drafted).toFixed(1)}%</strong>
               <progress className="grow min-w-0 w-0" value={accepted} max={drafted} />
               <small>{fmtNumber(accepted)} / {fmtNumber(drafted)}</small>
             </div>
-          ) : <p>{ru ? "Статистика появится после первого ответа с MTP." : "Counters appear after your first MTP response."}</p>}
+          ) : <p>{t("Counters appear after your first response.")}</p>}
         </article>
       </div>
       <div className="col-span-12"><TPSTimeSeries /></div>

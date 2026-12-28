@@ -2,6 +2,22 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+
+// Ship only the shared labels that occur in the dashboard source.
+const tables = path.resolve(__dirname, "../apps/MTPLXApp/Sources/MTPLXAppCore/Resources/Localization");
+const labels = new Set<string>();
+for (const file of readdirSync(path.resolve(__dirname, "src"), { recursive: true })) {
+  if (!/\.tsx?$/.test(String(file))) continue;
+  const source = readFileSync(path.resolve(__dirname, "src", String(file)), "utf8");
+  for (const match of source.matchAll(/"([^"\n]{1,100})"/g)) labels.add(match[1]);
+}
+const locales = Object.fromEntries(readdirSync(tables).filter(d => d.endsWith(".lproj")).map(d => {
+  const text = readFileSync(path.join(tables, d, "Localizable.strings"), "utf8");
+  const entries = [...text.matchAll(/^"([^"]+)" = "(.*)";$/gm)]
+    .filter(m => labels.has(m[1])).map(m => [m[1], m[2].replaceAll('\\"', '"')]);
+  return [d.slice(0, -6), Object.fromEntries(entries)];
+}));
 
 const MTPLX_BACKEND = process.env.MTPLX_BACKEND_URL ?? "http://127.0.0.1:8000";
 
@@ -17,6 +33,7 @@ const proxyTarget = {
 };
 
 export default defineConfig({
+  define: { __APP_LOCALES__: JSON.stringify(locales) },
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {

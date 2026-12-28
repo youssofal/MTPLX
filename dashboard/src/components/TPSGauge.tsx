@@ -1,6 +1,6 @@
 import { useDashboardStore, usePrimaryActivePrefill } from "../state/store";
 import { arcFraction, decodeFace } from "../lib/gauge";
-import { useLanguage } from "../lib/language";
+import { useText } from "../lib/language";
 
 function point(fraction: number, radius: number) {
   const angle = Math.PI * (0.75 + 1.5 * fraction);
@@ -13,17 +13,13 @@ export function TPSGauge() {
   const peak = useDashboardStore((s) => s.rolling?.sticky_all_time_max ?? 0);
   const connected = useDashboardStore((s) => s.connection === "open" && !s.pauseStream);
   const prefill = usePrimaryActivePrefill();
-  const ru = useLanguage((s) => s.ru);
+  const t = useText();
   const value = live ?? last;
   const ticks = decodeFace(Math.max(peak, value ?? 0));
   const mark = point(arcFraction(peak, ticks), 136);
   const filling = prefill.active && connected;
   const progress = filling ? prefill.pct / 100 : arcFraction(value ?? 0, ticks);
-  const status = !connected ? (ru ? "нет обновлений" : "not live")
-    : filling ? (ru ? "обработка" : "prefill")
-    : live != null ? (ru ? "генерация" : "decode")
-    : last != null ? (ru ? "последний запрос" : "last request")
-    : (ru ? "ожидание" : "idle");
+  const status = t(!connected ? "Offline" : filling ? "Prefill" : live != null ? "Generation" : last != null ? "Last request" : "Idle");
 
   return (
     <svg className="dial" viewBox="0 0 300 264" role="img" aria-label={status}>
@@ -48,7 +44,7 @@ export function TPSGauge() {
           fontWeight="850" fill="url(#metal)">
           {filling ? prefill.pct.toFixed(1) + "%" : value?.toFixed(1) ?? "—"}
         </text>
-        {!filling && <text x="150" y="189" fill="currentColor">{ru ? "ток/с" : "tps"}</text>}
+        {!filling && <text x="150" y="189" fill="currentColor">tps</text>}
         <text x="150" y="209">{status}</text>
       </g>
     </svg>
