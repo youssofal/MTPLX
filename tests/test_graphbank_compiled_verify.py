@@ -2509,6 +2509,32 @@ def test_compiled_verify_quant_bits_gate(monkeypatch):
     assert parity_bank.permanent_eager is False
 
 
+def test_fixed_m4_checks_each_extra_width_and_layout(monkeypatch):
+    from types import SimpleNamespace
+
+    from mtplx.graphbank import _compiled_verify_bits_gate_ok
+
+    monkeypatch.delenv("MTPLX_COMPILED_VERIFY_FORCE", raising=False)
+    fused = SimpleNamespace(bits=5, mode="affine", group_size=64)
+    split = SimpleNamespace(bits=6, mode="affine", group_size=64)
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(qkv_fused=fused),
+        linear_attn=SimpleNamespace(in_proj_qkv=split, in_proj_z=SimpleNamespace(bits=8)),
+    )
+    runtime = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+    assert not _compiled_verify_bits_gate_ok(runtime)
+    runtime.qwen4_fixed_m4_compiled_verify = True
+    assert _compiled_verify_bits_gate_ok(runtime)
+    fused.mode = "unknown"
+    assert not _compiled_verify_bits_gate_ok(runtime)
+    fused.mode = "affine"
+    split.group_size = 32
+    assert not _compiled_verify_bits_gate_ok(runtime)
+    split.group_size = 64
+    split.bits = 3
+    assert not _compiled_verify_bits_gate_ok(runtime)
+
+
 def _gdn_runtime(*, embed, norm=None, head_k_dim=128, quantized_embed=False):
     """The attributes admission reads: embedding, layer norms, GDN key head size."""
     from types import SimpleNamespace

@@ -3392,24 +3392,28 @@ def _post_restore_min_tokens() -> int:
     return 2048
 
 
-def _runtime_trunk_quant_bits(runtime: Any) -> int | tuple[int, ...] | None:
-    """Widths of the projections covered by the general compiled-bank policy."""
+def _runtime_trunk_projections(runtime: Any) -> Iterator[Any]:
+    """Quantized projections covered by the compiled-bank policy."""
     model = getattr(runtime, "model", None)
     text = getattr(model, "language_model", model)
     inner = getattr(text, "model", text)
-    widths = set()
     for layer in getattr(inner, "layers", ()) or ():
         for owner, name in (
             ("self_attn", "q_proj"), ("mlp", "gate_proj"), ("linear_attn", "in_proj_qkvz"),
+            ("self_attn", "qkv_fused"),
             # Qwen4 leaves these separate when their packing differs.
             ("linear_attn", "in_proj_qkv"), ("linear_attn", "in_proj_z"),
             ("linear_attn", "in_proj_a"), ("linear_attn", "in_proj_b"),
             ("linear_attn", "in_proj_fused"),
         ):
             projection = getattr(getattr(layer, owner, None), name, None)
-            bits = getattr(projection, "bits", None)
-            if bits is not None:
-                widths.add(int(bits))
+            if getattr(projection, "bits", None) is not None:
+                yield projection
+
+
+def _runtime_trunk_quant_bits(runtime: Any) -> int | tuple[int, ...] | None:
+    """Widths of the projections covered by the general compiled-bank policy."""
+    widths = {int(p.bits) for p in _runtime_trunk_projections(runtime)}
     if len(widths) == 1:
         return widths.pop()
     return tuple(sorted(widths)) if widths else None
@@ -3468,6 +3472,19 @@ def _compiled_verify_pack_refusal(runtime: Any) -> str | None:
     bits = _runtime_trunk_quant_bits(runtime)
     widths = bits if isinstance(bits, tuple) else (() if bits is None else (bits,))
     if all(b in (4, 8) for b in widths):
+        return None
+    # Fixed-M4 records MLX's affine products, including split GDN projections.
+    # Limit the extra widths to the layouts exercised by this route. Replay
+    # still has to match the recorded graph on first use.
+    if (
+        getattr(runtime, "qwen4_fixed_m4_compiled_verify", False)
+        and all(b in (4, 5, 6, 8) for b in widths)
+        and all(
+            getattr(p, "mode", None) == "affine" and getattr(p, "group_size", None) == 64
+            for p in _runtime_trunk_projections(runtime)
+            if int(p.bits) in (5, 6)
+        )
+    ):
         return None
     if sites_qwen35.serves(runtime):
         return None
