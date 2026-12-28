@@ -8340,6 +8340,7 @@ class SessionBank:
                 self._sync_entry_hits(entry)
                 entry.release_live_refs()
             self._entries.clear()
+            self._parting_places = ()
             self._release_unbounded_block_draft_rings_for(release_all_unbounded=True)
             self._session_hits.clear()
             self._oversized_skips.clear()
