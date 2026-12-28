@@ -116,7 +116,71 @@
 @media (prefers-reduced-motion: no-preference) {
   .dial circle { transition: stroke-dasharray .24s ease-out; }
 }
-.tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+
+/* LiveTile (TileRow.swift): label cap, 24pt black rounded value with a
+ * reserved unit slot, reserved caption slot; radius M; chrome lift once
+ * the daemon runs. */
+.tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.live-tile {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  padding: 14px;
+  border-radius: var(--mtplx-radius-m);
+  background: var(--mtplx-card-surface);
+  border: var(--mtplx-hairline) solid var(--mtplx-separator);
+  transition: background .3s ease-out, border-color .3s ease-out, box-shadow .3s ease-out;
+}
+[data-lifted="true"] .live-tile {
+  background: linear-gradient(175deg, var(--mtplx-panel-surface-top), var(--mtplx-panel-surface-bottom));
+  border-color: var(--mtplx-separator-strong);
+  box-shadow: var(--mtplx-shadow-mid);
+}
+.tile-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mtplx-type-tertiary);
+  font: 800 10px var(--mtplx-font-mono);
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  line-height: 1;
+}
+.tile-value { display: flex; align-items: baseline; gap: 4px; line-height: 1; }
+.tile-value b {
+  font: 900 24px var(--mtplx-font-rounded);
+  color: var(--mtplx-type-hi);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.tile-value small {
+  font: 600 10px var(--mtplx-font-mono);
+  letter-spacing: 1px;
+  color: var(--mtplx-type-secondary);
+}
+.tile-caption {
+  font: 500 10px var(--mtplx-font-mono);
+  letter-spacing: .5px;
+  color: var(--mtplx-type-tertiary);
+  min-height: 12px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+/* AcceptanceSection: header with the mean, then per-depth rows: label +
+ * "rate (accepted/drafted)" on top, capsule bar, mean-P line below. */
+.accept-rows { display: grid; gap: 14px; }
+.accept-row { display: grid; gap: 4px; }
+.accept-row .row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.accept-row .row-top b { font: 800 12px var(--mtplx-font-rounded); color: var(--mtplx-type-hi); }
+.accept-row .row-top small { font: 500 11px var(--mtplx-font-mono); font-variant-numeric: tabular-nums; color: var(--mtplx-type-hi); opacity: .85; }
+.accept-row .bar { height: 10px; border-radius: 5px; background: var(--mtplx-separator); overflow: hidden; }
+.accept-row .bar i { display: block; height: 100%; border-radius: 5px; }
+.accept-row .row-sub { font: 400 9px var(--mtplx-font-mono); color: var(--mtplx-type-hi); opacity: .45; }
+
 .panel article {
   border-radius: var(--mtplx-radius-l);
   padding: 18px;
@@ -243,9 +307,7 @@ body:has(dialog[open]) { overflow: hidden; }
 
 /* MARK: - responsive */
 @media (max-width: 960px) {
-  .tiles { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
-  .tiles article { grid-column: span 2; }
-  .tiles article:nth-last-child(-n+2) { grid-column: span 3; }
+  .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .panel article { padding: 12px; }
   .panel h2 { font-size: 10px; letter-spacing: .09em; gap: 5px; }
 }
@@ -258,10 +320,10 @@ body:has(dialog[open]) { overflow: hidden; }
   .dial { height: 31dvh; min-height: 215px; margin: 10px auto 22px; }
   .tabbar { padding: 6px 8px; }
   .tab-label { font-size: 10px; letter-spacing: 0; }
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .panel article { padding: 10px 8px; border-radius: var(--mtplx-radius-m); }
   .panel article small { display: block; font-size: 11px; }
   .panel article strong { font-size: 16px; }
-  .tiles svg { display: none; }
   .segments, .options { gap: 5px; font-size: 13px; }
   .panel article h2 { overflow-wrap: anywhere; }
 }
