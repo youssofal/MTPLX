@@ -4260,6 +4260,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
 
         assert logits is not None
         last_row = logits[0, -1] if logits.ndim == 3 else (logits[-1] if logits.ndim == 2 else logits)
+        # Block-draft warmup bypasses generation._emit_prefill_complete.
+        # Measure the recurrent anchor even when no prompt is being banked.
+        from ..one_copy import note_anchor, one_copy_runtime
+
+        if one_copy_runtime(self.rt):
+            note_anchor(self.rt, self.cache)
         if on_prompt_prefilled is not None:
             on_prompt_prefilled(self.cache, last_row)
 
