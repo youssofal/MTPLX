@@ -2895,7 +2895,7 @@ def test_openai_server_health_metrics_and_models_fake_state():
     root_head = client.head("/")
     assert root_head.status_code == 200
 
-    root = client.get("/")
+    root = client.get("/chat")
     assert root.status_code == 200
     assert "text/html" in root.headers["content-type"]
     # Brand and chat scaffold
@@ -3239,7 +3239,7 @@ def test_chat_stream_response_reports_served_model_when_request_model_is_stale(
 def test_browser_auth_bootstrap_unlocks_api_key_chat_ui():
     client = TestClient(create_app(_fake_state(api_key="test-key")))
 
-    blocked = client.get("/", follow_redirects=False)
+    blocked = client.get("/chat", follow_redirects=False)
     assert blocked.status_code == 401
 
     bad_bootstrap = client.get(
@@ -3260,7 +3260,7 @@ def test_browser_auth_bootstrap_unlocks_api_key_chat_ui():
     assert "HttpOnly" in cookie_header
     assert "SameSite=lax" in cookie_header
 
-    root = client.get("/")
+    root = client.get("/chat")
     assert root.status_code == 200
     assert 'id="messages"' in root.text
     health = client.get("/health")
@@ -3273,7 +3273,7 @@ def test_startup_browser_urls_use_auth_bootstrap_when_api_key_is_required():
         ["--warmup-tokens", "0", "--port", "8020", "--api-key", "key with space"]
     )
 
-    assert openai._startup_chat_url(args) == "http://127.0.0.1:8020/"
+    assert openai._startup_chat_url(args) == "http://127.0.0.1:8020/chat"
     chat_url = openai._startup_browser_chat_url(args)
     dashboard_url = openai._startup_browser_dashboard_url(args)
 
@@ -3569,7 +3569,7 @@ def test_chat_ui_uses_server_depth_default():
     state.args.depth = 2
     client = TestClient(create_app(state))
 
-    root = client.get("/")
+    root = client.get("/chat")
 
     assert root.status_code == 200
     assert '"depth": 2' in root.text
@@ -16802,7 +16802,7 @@ def test_completions_nonstream_keeps_its_blank_retry_answer_per_shape(monkeypatc
 
 def test_web_chat_topbar_model_badge_popover_shows_model_and_switch_commands():
     client = TestClient(create_app(_fake_state()))
-    root = client.get("/")
+    root = client.get("/chat")
     assert root.status_code == 200
     body = root.text
     assert 'id="model-badge"' in body

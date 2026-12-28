@@ -62,6 +62,6 @@ def test_the_root_page_follows_the_served_models_vision_tower(monkeypatch):
     state = _fake_state()
     client = TestClient(create_app(state))
     monkeypatch.setattr(openai, "_server_vision_spec", lambda _state: SimpleNamespace())
-    assert "const VISION_INPUT = true;" in client.get("/").text
+    assert "const VISION_INPUT = true;" in client.get("/chat").text
     monkeypatch.setattr(openai, "_server_vision_spec", lambda _state: None)
-    assert "const VISION_INPUT = false;" in client.get("/").text
+    assert "const VISION_INPUT = false;" in client.get("/chat").text

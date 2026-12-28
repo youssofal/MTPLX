@@ -3437,7 +3437,7 @@ def _startup_dashboard_url(args: argparse.Namespace) -> str:
 
 
 def _startup_chat_url(args: argparse.Namespace) -> str:
-    return _startup_server_url(args) + "/"
+    return _startup_server_url(args) + "/chat"
 
 
 _BROWSER_AUTH_PATH = "/mtplx/browser-auth"
@@ -3538,7 +3538,7 @@ def _startup_browser_chat_url(args: argparse.Namespace) -> str:
     return _browser_auth_url(
         _startup_server_url(args),
         getattr(args, "api_key", None),
-        next_path="/",
+        next_path="/chat",
     )
 
 
@@ -8914,7 +8914,9 @@ def _request_is_dashboard_bundle(method: str, path: str) -> bool:
     everything under ``/mtplx``, ``/v1``, and ``/admin``, keeps the gate.
     """
 
-    return method in {"GET", "HEAD"} and (path == "/dashboard" or path.startswith("/dashboard/"))
+    return method in {"GET", "HEAD"} and (
+        path in {"/", "/dashboard"} or path.startswith("/dashboard/")
+    )
 
 
 # Cross-origin browser pages never reach these, not even from an origin the
@@ -67536,8 +67538,8 @@ def create_app(state: ServerState) -> FastAPI:
             },
         )
 
-    @app.get("/", response_class=HTMLResponse)
-    def root(request: Request) -> HTMLResponse:
+    @app.get("/chat", response_class=HTMLResponse)
+    def chat_page(request: Request) -> HTMLResponse:
         server_url = str(request.base_url).rstrip("/")
         return HTMLResponse(
             _chat_ui_html(
@@ -77037,6 +77039,15 @@ def _mount_dashboard(app: FastAPI) -> None:
     if has_static_bundle():
         from fastapi.staticfiles import StaticFiles
 
+        # Keep one asset tree for both entry points. Only this static shell
+        # is public. The chat page, metrics and settings require authentication.
+        index = (DASHBOARD_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        root_html = index.replace("<head>", '<head><base href="/dashboard/">', 1)
+
+        @app.get("/", response_class=HTMLResponse)
+        def dashboard_home() -> HTMLResponse:
+            return HTMLResponse(root_html, headers={"Cache-Control": "no-cache"})
+
         app.mount(
             "/dashboard",
             StaticFiles(directory=str(DASHBOARD_STATIC_DIR), html=True),
@@ -77058,6 +77069,7 @@ def _mount_dashboard(app: FastAPI) -> None:
         "</body>"
     )
 
+    @app.get("/", response_class=HTMLResponse)
     @app.get("/dashboard", response_class=HTMLResponse)
     @app.get("/dashboard/", response_class=HTMLResponse)
     def dashboard_fallback() -> HTMLResponse:

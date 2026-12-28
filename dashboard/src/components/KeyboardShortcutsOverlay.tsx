@@ -33,7 +33,7 @@ export function KeyboardShortcutsOverlay() {
         type="button"
         onClick={() => setOpen(true)}
         title="Keyboard shortcuts (?)"
-        className="fixed bottom-16 right-4 z-30 inline-flex items-center justify-center rounded-full p-2 bg-[var(--bg-card)] border border-[var(--border-soft)] text-[var(--text-muted)] hover:text-[var(--text-primary)] shadow"
+        className="fixed bottom-24 right-4 z-30 inline-flex items-center justify-center rounded-full p-2 bg-[var(--bg-card)] border border-[var(--border-soft)] text-[var(--text-muted)] hover:text-[var(--text-primary)] shadow"
       >
         <Keyboard className="size-4" />
       </button>

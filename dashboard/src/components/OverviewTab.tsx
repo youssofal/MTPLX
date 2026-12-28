@@ -1,36 +1,68 @@
+import { AlignLeft, ChartColumn, Cpu, Gauge, Inbox } from "lucide-react";
+import { useLanguage } from "../lib/language";
 import { BigNumber, Card } from "./Card";
 import { PrefillPanel } from "./PrefillPanel";
 import { TPSGauge } from "./TPSGauge";
 import { TPSTimeSeries } from "./TPSTimeSeries";
 import { TokensServedTile } from "./TokensServedTile";
-import { fmtNumber, fmtSeconds, fmtTokS } from "../lib/utils";
-import { useDashboardStore } from "../state/store";
+import { depthTotal, fmtNumber, fmtSeconds, fmtTokS } from "../lib/utils";
+import { useDashboardStore, usePrimaryActivePrefill } from "../state/store";
 
 export function OverviewTab() {
   const latest = useDashboardStore((s) => s.latest);
   const inFlight = useDashboardStore((s) => s.inFlight);
-  const sessionBank = useDashboardStore((s) => s.sessionBank);
+  const ru = useLanguage((s) => s.ru);
+  const mem = useDashboardStore((s) => s.mem?.active_memory_bytes);
+  const total = useDashboardStore((s) => s.machine?.unified_memory_bytes);
+  const rolling = useDashboardStore((s) => s.rolling);
+  const recent = useDashboardStore((s) => s.recent);
+  const speeds = recent.flatMap((r) => r.prefill_tok_s != null && r.prefill_tok_s > 0 ? [r.prefill_tok_s] : []);
+  const mean = speeds.length ? speeds.reduce((a, b) => a + b, 0) / speeds.length : null;
+  const drafted = depthTotal(latest?.drafted_tokens, latest?.drafted_by_depth ?? []);
+  const accepted = depthTotal(latest?.accepted_drafts, latest?.accepted_by_depth ?? []);
   const contextWindow = useDashboardStore((s) => s.contextWindow);
 
-  const contextLen = latest?.context_len ?? 0;
-  const contextPct = contextWindow ? Math.min(100, (contextLen / contextWindow) * 100) : 0;
+  const sessionBank = useDashboardStore((s) => s.sessionBank);
+  const prefill = usePrimaryActivePrefill();
+  const contextLen = prefill.active ? prefill.tokens_done : latest?.context_len;
+  const contextPct = contextWindow ? Math.min(100, ((contextLen ?? 0) / contextWindow) * 100) : 0;
+  const gb = (n: number) => (n / 2 ** 30).toFixed(1) + " GiB";
+  const speed = (n?: number | null) => n?.toFixed(1) ?? "—";
+  const stats = [
+    [AlignLeft, ru ? "Контекст" : "Context", fmtNumber(contextLen), contextWindow ? "/ " + fmtNumber(contextWindow) : ""],
+    [Inbox, ru ? "Из кэша" : "Cached", fmtNumber(prefill.active ? prefill.cached_tokens : latest?.cached_tokens), ru ? "токенов" : "tokens"],
+    [Cpu, ru ? "Память MLX" : "MLX memory", mem != null ? gb(mem) : "—", total ? "/ " + gb(total) : ""],
+    [ChartColumn, ru ? "Мин / макс" : "Min / max", speed(rolling?.min) + " / " + speed(rolling?.max),
+      rolling ? rolling.window_s / 60 + (ru ? " мин" : " min") : ""],
+    [Gauge, ru ? "Ср. обработка" : "Avg prefill", speed(mean), ru ? "ток/с" : "tps"],
+  ] as const;
 
   return (
     <div className="grid grid-cols-12 gap-4">
-      <div className="col-span-12 lg:col-span-5">
-        <TPSGauge />
-      </div>
-      <div className="col-span-12 lg:col-span-7">
-        <TPSTimeSeries />
-      </div>
-
-      {/* Prefill panel: hero status while the model is chewing the prompt
-       *  (decode TPS is meaningless during this window). Full-width so the
-       *  progress bar is impossible to miss. */}
       <div className="col-span-12">
-        <PrefillPanel />
+        <TPSGauge />
+        {prefill.active && <div className="mb-4"><PrefillPanel /></div>}
+        <div className="tiles">
+          {stats.map(([Icon, label, value, unit]) => (
+            <article key={label}>
+              <h2><Icon size={15} />{label}</h2>
+              <strong>{value}</strong> <small>{unit}</small>
+            </article>
+          ))}
+        </div>
+        <article>
+          <h2>{ru ? "Принято MTP" : "Acceptance"}</h2>
+          {drafted > 0 ? (
+            <div className="flex items-center gap-4">
+              <strong>{(100 * accepted / drafted).toFixed(1)}%</strong>
+              <progress className="grow min-w-0 w-0" value={accepted} max={drafted} />
+              <small>{fmtNumber(accepted)} / {fmtNumber(drafted)}</small>
+            </div>
+          ) : <p>{ru ? "Статистика появится после первого ответа с MTP." : "Counters appear after your first MTP response."}</p>}
+        </article>
       </div>
-
+      <div className="col-span-12"><TPSTimeSeries /></div>
+      {!prefill.active && <div className="col-span-12"><PrefillPanel /></div>}
       <div className="col-span-12 lg:col-span-4">
         <TokensServedTile />
       </div>
@@ -64,7 +96,7 @@ export function OverviewTab() {
           <BigNumber
             value={`${contextPct.toFixed(0)}%`}
             unit="context used"
-            tone={contextPct >= 75 ? "warm" : contextPct >= 95 ? "hot" : "cool"}
+            tone={contextPct >= 95 ? "hot" : contextPct >= 75 ? "warm" : "cool"}
             caption={`${fmtNumber(contextLen)} / ${fmtNumber(contextWindow)} tokens`}
           />
         </Card>

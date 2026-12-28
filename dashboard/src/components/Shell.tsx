@@ -1,40 +1,24 @@
-import { useState, type ReactNode } from "react";
-import {
-  Activity,
-  Cpu,
-  Database,
-  HardDrive,
-  Layers,
-  Settings,
-  Sliders,
-  Thermometer,
-} from "lucide-react";
-import { cn } from "../lib/utils";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, ChevronUp, Cpu, Gauge, Layers, Pause, Play, SlidersHorizontal, X } from "lucide-react";
+import wordmark from "../../../apps/MTPLXApp/Sources/MTPLXAppHost/Resources/Wordmark/Wordmark.png";
 import { useDashboardStore } from "../state/store";
-import { ConnectionDot } from "./ConnectionDot";
+import { useLanguage } from "../lib/language";
 import { ReconnectBanner } from "./ReconnectBanner";
 import { SessionFilterDropdown } from "./SessionFilterDropdown";
 import { SoundToggle } from "./SoundToggle";
 import { ThemeToggle } from "./ThemeToggle";
+import "../styles/panel.css";
 
-export type TabId =
-  | "overview"
-  | "speculative"
-  | "cache"
-  | "memory"
-  | "thermal"
-  | "requests"
-  | "settings";
+export type TabId = "overview" | "speculative" | "cache" | "memory" | "thermal" | "requests" | "settings";
 
-const TABS: { id: TabId; label: string; icon: typeof Activity }[] = [
-  { id: "overview", label: "Overview", icon: Activity },
-  { id: "speculative", label: "Speculative", icon: Layers },
-  { id: "cache", label: "Cache", icon: Database },
-  { id: "memory", label: "Memory", icon: HardDrive },
-  { id: "thermal", label: "Thermal", icon: Thermometer },
-  { id: "requests", label: "Requests", icon: Sliders },
-  { id: "settings", label: "Settings", icon: Settings },
-];
+const groups = [
+  ["overview", Gauge, "Live", "Обзор"],
+  ["requests", Activity, "Activity", "Запросы"],
+  ["memory", Cpu, "System", "Система"],
+  ["speculative", Layers, "MTP", "MTP"],
+  ["settings", SlidersHorizontal, "Settings", "Настройки"],
+] as const;
+const system = [["memory", "Memory", "Память"], ["cache", "Cache", "Кэш"], ["thermal", "Thermals", "Датчики"]] as const;
 
 type ShellProps = {
   active: TabId;
@@ -44,134 +28,73 @@ type ShellProps = {
 };
 
 export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
-  const modelId = useDashboardStore((s) => s.modelId);
-  const profileName = useDashboardStore((s) => s.profileName);
-  const activeRequests = useDashboardStore((s) => s.inFlight.length);
-  const [collapsed, setCollapsed] = useState(false);
+  const model = useDashboardStore((s) => s.modelId);
+  const profile = useDashboardStore((s) => s.profileName);
+  const count = useDashboardStore((s) => s.inFlight.length);
+  const connection = useDashboardStore((s) => s.connection);
+  const paused = useDashboardStore((s) => s.pauseStream);
+  const togglePause = useDashboardStore((s) => s.togglePauseStream);
+  const { ru, toggle } = useLanguage();
+  const [mounted, setMounted] = useState(false);
+  const chat = useRef<HTMLDialogElement>(null);
+  const authRequired = useDashboardStore((s) => s.authRequired);
+  const inSystem = system.some(([id]) => id === active);
+  const state = paused ? ["Paused", "Пауза"]
+    : connection === "open" ? ["Running", "Работает"]
+    : connection === "unauthorized" ? ["Sign in", "Войти"]
+    : connection === "failed" ? ["Offline", "Нет связи"] : ["Connecting", "Подключение"];
+  useEffect(() => { document.documentElement.lang = ru ? "ru" : "en"; }, [ru]);
+  useEffect(() => { window.scrollTo(0, 0); }, [active]);
+
+  if (authRequired) return null;
 
   return (
-    <div className="min-h-dvh flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="panel">
+      <header className="toolbar">
+        <img src={wordmark} alt="MTPLX" />
+        <span className={connection === "open" && !paused ? "online" : ""}>{state[ru ? 1 : 0]}</span>
+        <div className="truncate grow" title={model ?? ""}>{model} {profile}</div>
+        <button onClick={toggle} title="English / Русский">{ru ? "EN" : "RU"}</button>
+        <button onClick={togglePause} title={paused ? (ru ? "Возобновить метрики" : "Resume metrics")
+          : (ru ? "Приостановить метрики" : "Pause metrics")}>
+          {paused ? <Play size={16} /> : <Pause size={16} />}
+        </button>
+        <button onClick={() => onSelect("settings")} title={ru ? "Настройки" : "Settings"}>
+          <SlidersHorizontal size={17} />
+        </button>
+      </header>
       <ReconnectBanner />
-      <TopBar
-        modelId={modelId}
-        profileName={profileName}
-        activeRequests={activeRequests}
-      />
-      <div className="flex-1 flex">
-        <LeftRail
-          active={active}
-          onSelect={onSelect}
-          collapsed={collapsed}
-          setCollapsed={setCollapsed}
-        />
-        <main className="flex-1 min-w-0 px-6 lg:px-8 py-6 lg:py-8 pb-24 overflow-x-hidden">
-          {children}
-        </main>
-      </div>
-      {bottomBar ? (
-        <div className="fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--border-soft)] bg-[var(--bg-elevated)]/90 backdrop-blur">
-          {bottomBar}
+      <main>
+        {inSystem && <div className="segments">
+          {system.map(([id, en, label]) => <button key={id} aria-pressed={id === active}
+            onClick={() => onSelect(id)}>{ru ? label : en}</button>)}
+        </div>}
+        <div className={active === "settings" ? "options" : "hidden"}>
+          <SessionFilterDropdown /><SoundToggle /><ThemeToggle />
         </div>
-      ) : null}
-    </div>
-  );
-}
-
-function TopBar({
-  modelId,
-  profileName,
-  activeRequests,
-}: {
-  modelId: string | null;
-  profileName: string | null;
-  activeRequests: number;
-}) {
-  return (
-    <div className="h-14 px-4 lg:px-6 flex items-center justify-between border-b border-[var(--border-soft)] bg-[var(--bg-elevated)]">
-      <div className="flex items-center gap-3 min-w-0">
-        <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-[var(--accent)] text-black font-bold text-sm">
-          M
-        </span>
-        <div className="hidden sm:block leading-none">
-          <div className="text-sm font-semibold">MTPLX</div>
-          <div className="text-[10px] uppercase tracking-widest text-[var(--text-muted)]">
-            Live Dashboard
-          </div>
-        </div>
-        <div className="hidden md:flex items-center gap-2 ml-4 text-xs text-[var(--text-muted)] min-w-0">
-          <Cpu className="size-3.5 shrink-0" />
-          <span className="truncate max-w-[280px]">{modelId ?? "—"}</span>
-          {profileName ? (
-            <span className="px-2 py-0.5 rounded-full border border-[var(--border-soft)] text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-              {profileName}
-            </span>
-          ) : null}
-          {activeRequests > 0 ? (
-            <span className="px-2 py-0.5 rounded-full bg-[var(--accent)]/15 text-[var(--accent)] text-[10px] uppercase tracking-wider">
-              {activeRequests} in flight
-            </span>
-          ) : null}
-        </div>
-      </div>
-      <div className="flex items-center gap-3">
-        <SessionFilterDropdown />
-        <SoundToggle />
-        <ThemeToggle />
-        <ConnectionDot />
-      </div>
-    </div>
-  );
-}
-
-function LeftRail({
-  active,
-  onSelect,
-  collapsed,
-  setCollapsed,
-}: {
-  active: TabId;
-  onSelect: (tab: TabId) => void;
-  collapsed: boolean;
-  setCollapsed: (next: boolean) => void;
-}) {
-  return (
-    <nav
-      className={cn(
-        "shrink-0 border-r border-[var(--border-soft)] bg-[var(--bg-elevated)] flex flex-col py-3 transition-[width]",
-        collapsed ? "w-14" : "w-56",
-      )}
-    >
-      <div className="px-2 flex flex-col gap-1">
-        {TABS.map((tab) => {
-          const Icon = tab.icon;
-          const isActive = active === tab.id;
-          return (
-            <button
-              key={tab.id}
-              onClick={() => onSelect(tab.id)}
-              className={cn(
-                "group w-full flex items-center gap-3 px-3 py-2 rounded-lg text-left text-sm transition-colors",
-                isActive
-                  ? "bg-[var(--bg-card)] text-[var(--text-primary)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)]/60",
-              )}
-              title={collapsed ? tab.label : undefined}
-            >
-              <Icon className="size-4 shrink-0" />
-              {!collapsed ? <span className="truncate">{tab.label}</span> : null}
-              {isActive ? (
-                <span className="ml-auto w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
-              ) : null}
+        {children}
+        {bottomBar}
+      </main>
+      <footer>
+        <button className="expand" onClick={() => { setMounted(true); chat.current?.showModal(); }}>
+          <ChevronUp size={16} />{ru ? "Открыть чат" : "Expand chat"}
+        </button>
+        <nav>
+          {groups.map(([id, Icon, en, label]) => (
+            <button key={id} aria-current={(id === active || (id === "memory" && inSystem)) ? "page" : undefined}
+              onClick={() => onSelect(id)}>
+              <Icon size={21} />{ru ? label : en}
+              {id === "requests" && count > 0 && <b>{count}</b>}
             </button>
-          );
-        })}
-      </div>
-      <button
-        onClick={() => setCollapsed(!collapsed)}
-        className="mt-auto mx-2 mb-2 text-[10px] uppercase tracking-widest text-[var(--text-muted)] hover:text-[var(--text-primary)] py-2"
-      >
-        {collapsed ? "Expand" : "Collapse"}
-      </button>
-    </nav>
+          ))}
+        </nav>
+      </footer>
+      <dialog ref={chat} aria-label={ru ? "Чат" : "Chat"}>
+        <button className="expand" onClick={() => chat.current?.close()}>
+          <X size={16} />{ru ? "Свернуть чат" : "Collapse chat"}
+        </button>
+        {mounted && <iframe title="MTPLX" src="/chat" />}
+      </dialog>
+    </div>
   );
 }

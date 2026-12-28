@@ -757,12 +757,13 @@ def test_dashboard_static_mount_responds_with_html():
 # ---- Existing public surface untouched -----------------------------------
 
 
-def test_root_chat_ui_still_renders():
+def test_dashboard_home_and_chat_are_separate():
     client = TestClient(create_app(_fake_state()))
     root = client.get("/")
     assert root.status_code == 200
     assert "MTPLX" in root.text
-    assert 'id="messages"' in root.text
+    assert 'id="messages"' not in root.text
+    assert 'id="messages"' in client.get("/chat").text
 
 
 def test_metrics_endpoint_unchanged_shape():

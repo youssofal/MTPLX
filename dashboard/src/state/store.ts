@@ -82,12 +82,12 @@ export type DashboardStore = {
 const THEME_KEY = "mtplx.dashboard.theme";
 
 function readPersistedTheme(): ThemeName {
-  if (typeof window === "undefined") return "hippo";
+  if (typeof window === "undefined") return "mono";
   const raw = window.localStorage.getItem(THEME_KEY);
   if (raw === "hippo" || raw === "river" || raw === "light" || raw === "mono") {
     return raw;
   }
-  return "hippo";
+  return "mono";
 }
 
 function persistTheme(theme: ThemeName): void {

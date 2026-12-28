@@ -22,6 +22,8 @@ export function useKeyboardShortcuts(setActive: (tab: TabId) => void): void {
       // Avoid hijacking when the user is typing in an input/textarea.
       const target = e.target as HTMLElement | null;
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+      if (document.querySelector("dialog[open]") || useDashboardStore.getState().authRequired) return;
+      if (e.key === " " && target?.closest("button")) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       switch (e.key) {
         case "t":

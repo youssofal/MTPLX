@@ -39,6 +39,7 @@ export default defineConfig({
     port: 5173,
     strictPort: false,
     proxy: {
+      "/chat": proxyTarget,
       "/v1": proxyTarget,
       "/health": proxyTarget,
       "/metrics": proxyTarget,
