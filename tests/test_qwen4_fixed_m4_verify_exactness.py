@@ -159,6 +159,21 @@ def _assert_every_round_exact(result):
         assert record[name] == 0.0, (name, record[name])
 
 
+def test_gdn_runs_separate_sampled_warmup_from_greedy_verify(monkeypatch):
+    from mtplx.attention_context import row_stable_verify
+
+    monkeypatch.setenv("MTPLX_ROW_STABLE_GREEDY_VERIFY", "1")
+    inner = _runtime().model.language_model.model
+    with row_stable_verify(False):
+        sampled = inner._get_run_fn((0,), capture=True)
+    with row_stable_verify(True):
+        greedy = inner._get_run_fn((0,), capture=True)
+        assert greedy is not sampled
+        assert inner._get_run_fn((0,), capture=True) is greedy
+    with row_stable_verify(False):
+        assert inner._get_run_fn((0,), capture=True) is sampled
+
+
 @pytest.mark.parametrize("q_bits,gdn_bits", [(5, 6), (6, 5)])
 def test_fixed_m4_mixed_affine_projections(monkeypatch, q_bits, gdn_bits):
     rt = _runtime()

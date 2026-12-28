@@ -11722,8 +11722,19 @@ class QSAIndexer(nn.Module):
         # kill-switches (MTPLX_FUSED_QSA_INDEXER=0) and row-tiling guards.
         tile_rows = _qsa_score_tile_rows()
         tile_guard_active = 0 < tile_rows < S
+        # V3 emits blocks in chronological order. Fixed-bank verification
+        # gathers in score order, so even the same set of keys can round
+        # differently. Keep the stock selector's order on both verify paths.
+        verify_gather = (
+            not decode
+            and current_attention_phase() == "decode_verify"
+            and _qsa_gather_enabled()
+            and S <= _qsa_gather_max_rows()
+            and T >= _qsa_gather_min_context()
+        )
         if (
             _v3_qsa_index_enabled()
+            and not verify_gather
             and _is_gpu_metal_context()
             and pooled is not None
             and nb_total > 0
@@ -13644,6 +13655,9 @@ class Attention(nn.Module):
 
             if qsa_dense_verify_supported(q, k, v, gate_heads):
                 kv_live = pos_start + S if fixed else int(T)
+                split_capacity = None
+                if self.indexer is not None and current_attention_phase() == "decode_verify":
+                    split_capacity = self.indexer.block_topk * self.indexer.ratio
                 out = qsa_dense_verify_fused(
                     q,
                     k,
@@ -13651,6 +13665,7 @@ class Attention(nn.Module):
                     gate_heads,
                     scale=self.scale,
                     kv_len=kv_live,
+                    split_capacity=split_capacity,
                 )
                 return out
 
@@ -17693,6 +17708,13 @@ class Qwen4ExpTextModel(nn.Module):
         has_pending_in: bool = False,
         defer_out: bool = False,
     ):
+        from mtplx.attention_context import (
+            exact_verify_required,
+            row_stable_verify_required,
+        )
+
+        # The first trace bakes the projection kernels into this run. A
+        # sampled warmup must not supply a greedy verifier's products.
         key = (
             idxs,
             bool(capture),
@@ -17700,6 +17722,8 @@ class Qwen4ExpTextModel(nn.Module):
             bool(defer_active),
             bool(has_pending_in),
             bool(defer_out),
+            exact_verify_required(),
+            row_stable_verify_required(),
         )
         fn = self._decode_run_fns.pop(key, None)
         if fn is not None:
