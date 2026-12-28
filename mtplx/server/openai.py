@@ -29195,7 +29195,7 @@ class _PrefillSystemGuard:
         footprint, where the Mac's supply line is the one crossed and the
         footprint sits above this request's steady overhang
         (``_settle_released_memory``). Counted; at most a quarter second a
-        check."""
+        check for the process and one more for the system counters."""
 
         if verdict.get("reason") != "under_abort_floor":
             return verdict
@@ -29208,6 +29208,22 @@ class _PrefillSystemGuard:
             # not wait for it again.
             self.steady_overhang = int(waited["overhang_after_bytes"])
         verdict = self._evaluate()
+        # The Mac's wired count can still include a pool that just left the
+        # process. Wait only after a measured release and require the normal
+        # supply check to pass. Never credit bytes that are still unavailable.
+        if verdict["reason"] == "under_abort_floor" and not waited["timed_out"]:
+            started = time.monotonic()
+            while time.monotonic() - started < _RELEASE_SETTLE_MAX_S:
+                time.sleep(_RELEASE_SETTLE_POLL_S)
+                reading = _read_system_memory()
+                if reading is None:
+                    break
+                _, floor = _system_reading_floors(reading)
+                if reading.available_bytes + verdict["pool"] >= verdict["reserve"] + floor:
+                    verdict = self._evaluate()
+                    break
+            waited["system_wait_s"] = round(time.monotonic() - started, 3)
+            waited["waited_s"] += waited["system_wait_s"]
         waited["reason_after"] = verdict.get("reason")
         self.settles += 1
         self.settle_s += float(waited.get("waited_s") or 0.0)

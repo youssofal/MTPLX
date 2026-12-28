@@ -1445,6 +1445,31 @@ class TestReleasedMemoryLeavesTheFootprint:
         assert guard.settle_last["reason_after"] is None
         assert guard.trajectory()["footprint_settles"] == 1
 
+    @pytest.mark.parametrize("recovers", [True, False])
+    def test_system_counters_can_lag_a_released_pool(self, monkeypatch, recovers):
+        state, _ = self._mac(monkeypatch, [])
+        guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=GIB)
+        monkeypatch.setattr(srv, "_RELEASE_SETTLE_MAX_S", 0.01)
+        monkeypatch.setattr(srv, "_settle_released_memory", lambda _: {
+            "timed_out": False, "waited_s": 0.01,
+        })
+        reads = 0
+
+        def read():
+            nonlocal reads
+            reads += 1
+            available = 4 * GIB if recovers and reads > 2 else GIB
+            return sm.SystemMemory(
+                available_bytes=available, total_bytes=self.RAM, level_percent=10,
+                free_bytes=available, file_backed_bytes=0, wired_bytes=18 * GIB,
+                compressor_bytes=GIB, swap_used_bytes=0, monotonic_s=time.monotonic(),
+            )
+
+        monkeypatch.setattr(srv, "_read_system_memory", read)
+        result = guard._settled({"reason": "under_abort_floor"})
+        assert result["reason"] == (None if recovers else "under_abort_floor")
+        assert reads >= 3
+
     def test_memory_that_stays_still_stops_the_read(self, monkeypatch):
         # Held, not leaving: the wait runs out (a quarter second at most) and the Mac's floor stops the read.
         monkeypatch.setattr(srv, "_RELEASE_SETTLE_MAX_S", 0.02)
