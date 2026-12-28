@@ -337,6 +337,33 @@ def test_a_new_session_goes_on_from_where_the_last_one_left_the_others(chat, mon
     assert read == reads[3]
 
 
+def test_only_a_full_clear_forgets_where_waiting_prompts_part():
+    from tests.test_checkpoint_anchors import _boundary, _KV, _Recurrent, _runtime
+
+    bank = SessionBank()
+    shared = _words(1024, 1)
+    prompt = _message(USER, shared + [2]) + OPEN_ANSWER
+    other = _message(USER, shared + [3]) + OPEN_ANSWER
+
+    # Two waiting prompts can teach the bank a boundary before it stores any entry.
+    places = bank.learn_parting_place(prompt, 0, [other])
+    assert places
+    assert bank.clear() == 0
+    assert bank.parting_places(prompt) == ()
+    assert bank.learn_parting_place(prompt, 0, [other]) == places
+
+    for name, tokens in (("a", prompt), ("b", other)):
+        assert bank.put(
+            runtime=_runtime(), token_ids=tokens, cache=[_KV(len(tokens)), _Recurrent(len(tokens))],
+            logits=mx.zeros((1, 4)), hidden=None, mtp_history_policy="cycle", session_id=name,
+            gdn_boundaries=[_boundary(places[0])],
+        )
+    assert bank.clear(session_id="a") == 1
+    assert bank.parting_places(other) == places
+    assert bank.clear() == 1
+    assert bank.parting_places(other) == ()
+
+
 def test_a_place_is_remembered_only_where_it_saves_something(monkeypatch):
     from tests.test_checkpoint_anchors import _boundary, _KV, _Recurrent, _runtime
 
