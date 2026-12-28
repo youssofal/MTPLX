@@ -13656,7 +13656,10 @@ class Attention(nn.Module):
             if qsa_dense_verify_supported(q, k, v, gate_heads):
                 kv_live = pos_start + S if fixed else int(T)
                 split_capacity = None
-                if self.indexer is not None and current_attention_phase() == "decode_verify":
+                if (
+                    self.indexer is not None
+                    and current_attention_phase() == "decode_verify"
+                ):
                     split_capacity = self.indexer.block_topk * self.indexer.ratio
                 out = qsa_dense_verify_fused(
                     q,

@@ -1208,10 +1208,12 @@ def qsa_dense_verify_fused(
 ) -> mx.array:
     """Fused dense causal SDPA + ``sigmoid(gate)`` output multiply -> ``[B, M, Hq * D]``.
 
-    * Short contexts (``kv_len <= 256`` or ``n_splits=1``): **1 Metal launch**
+    * ``split_capacity`` sets the planning length for automatic split-K.
+      It leaves the live length and explicit ``n_splits`` unchanged.
+    * Short contexts (planning length <= 256 or ``n_splits=1``): **1 Metal launch**
       for causal SDPA, head transpose, gate un-striding, exact ``sigmoid(gate)``,
       multiply, and row-major store.
-    * Medium/long contexts (``kv_len > 256``): **2 Metal launches** — Pass 1
+    * Medium/long contexts (planning length > 256): **2 Metal launches** — Pass 1
       shares KV tiles across all GQA heads and ``M_TILE`` query rows per KV head
       with lock-free split-K partitioning, and Pass 2 reduces splits in registers
       and applies ``sigmoid(gate)`` directly before storing ``[B, M, Hq * D]``.
