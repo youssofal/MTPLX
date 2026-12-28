@@ -644,7 +644,8 @@ def test_scheduler_queue_wait_is_none_without_a_dispatch():
     assert clock.scheduler_queue_wait_s() is None
 
 
-def test_the_log_says_what_a_chat_among_others_waited_for(monkeypatch):
+@pytest.mark.parametrize("streaming, timed", [(True, True), (False, True), (False, False)])
+def test_the_log_says_what_a_chat_among_others_waited_for(monkeypatch, streaming, timed):
     """The group's row had one number for the first word: nobody could see whether it waited in line or was read."""
 
     from concurrent.futures import Future
@@ -652,12 +653,19 @@ def test_the_log_says_what_a_chat_among_others_waited_for(monkeypatch):
     from mtplx.engine.contracts import EnergySource
     from test_server_openai import _fake_state
 
-    sent = time.monotonic() - 2.0
-    clock = request_spans.open_clock("chatcmpl-five", arrival=time.perf_counter() - 2.1, handler_start=time.perf_counter() - 2.05)
+    # Keep the scheduler's monotonic clock 100 s behind the emission clock.
+    fake_time = SimpleNamespace(perf_counter=lambda: 202.0, monotonic=lambda: 102.0, time=time.time)
+    monkeypatch.setattr(openai, "time", fake_time)
+    sent = 100.0
+    clock = request_spans.open_clock("chatcmpl-five", arrival=199.9, handler_start=199.95)
+    if streaming:
+        # The callback sent the first delta before the scheduler finished its batch.
+        clock.mark("first_delta_sent", 201.01)
     slot = SimpleNamespace(
-        slot_id=3, submitted_s=sent, admitted_s=sent + 0.25, first_token_s=sent + 1.0, finished_s=sent + 1.5,
+        slot_id=3, submitted_s=sent, admitted_s=sent + 0.25,
+        first_token_s=sent + (1.05 if timed else 1.0), finished_s=sent + 1.5,
         emitted_tokens=[65, 66], decode_rounds_run=1, accepted_draft_tokens=0,
-        metadata={"token_times": [sent + 1.0, sent + 1.5], "v3_read_s": 0.5},
+        metadata={"token_times": [201.0, 201.5] if timed else [], "v3_read_s": 0.5},
     )
     done = Future()
     done.set_result(slot)
@@ -679,4 +687,8 @@ def test_the_log_says_what_a_chat_among_others_waited_for(monkeypatch):
     assert spans["exclusive_s"]["admission_s"] == pytest.approx(0.25, abs=0.01)
     assert spans["exclusive_s"]["engine_first_token_s"] == pytest.approx(0.75, abs=0.01)
     assert spans["details"]["engine"]["prompt_eval_time_s"] == pytest.approx(0.5)
-    assert spans["ttft_s"] == pytest.approx(1.1, abs=0.05)
+    assert spans["ttft_s"] == pytest.approx(1.11 if streaming else 1.1)
+    assert "after_first_token" not in spans
+    assert spans["sum_s"] == pytest.approx(spans["ttft_s"])
+    if streaming:
+        assert spans["exclusive_s"]["first_delta_sent_s"] == pytest.approx(0.01)

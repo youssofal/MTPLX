@@ -58606,13 +58606,17 @@ def _run_v3_scheduler_generation_dispatched(
     envelope.update(_mlx_allocator_public_stats())
     clock = request_spans.clock_from_observability(request_observability)
     if clock is not None:
-        # The scheduler stamps time.monotonic(). In line behind others until ``admission``; from there to the
-        # first token this chat's own reading (``prompt_eval_time_s``) and what the others ran in between.
+        # The scheduler uses monotonic. A request waits until admission, then shares the engine with other reads.
+        # Emissions already use perf_counter and can reach the stream before the scheduler finishes the batch.
         ahead = time.perf_counter() - time.monotonic()
         queued_s = getattr(slot, "submitted_s", None)
-        for name, stamp in (("scheduler_queue", queued_s), ("admission", admitted_s), ("engine_first_token", first_token_s)):
+        for name, stamp in (("scheduler_queue", queued_s), ("admission", admitted_s)):
             if stamp is not None:
                 clock.mark(name, float(stamp) + ahead)
+        if token_times:
+            clock.mark("engine_first_token", token_times[0])
+        elif first_token_s is not None:
+            clock.mark("engine_first_token", float(first_token_s) + ahead)
         request_spans.publish(clock, envelope, stats=stats)
     if request_observability:
         envelope.update(request_observability)
