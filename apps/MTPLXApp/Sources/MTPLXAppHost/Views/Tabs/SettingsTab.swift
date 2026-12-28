@@ -534,6 +534,7 @@ private struct SettingsTabContent: View {
         }
         if draft.host != saved.host
             || draft.port != saved.port
+            || draft.keepWebDashboardRunning != saved.keepWebDashboardRunning
             || draft.apiKey != saved.apiKey
             || draft.hermesWorkspacePath != saved.hermesWorkspacePath {
             sections.insert(.clients)
@@ -1498,6 +1499,13 @@ private struct SettingsTabContent: View {
     @ViewBuilder
     private var clientsSection: some View {
         SettingsGroup(group: .connection) {
+            SettingsToggleRow(item: .webDashboard, isOn: Binding(
+                get: { drafts.draft.keepWebDashboardRunning },
+                set: { enabled in
+                    drafts.draft.keepWebDashboardRunning = enabled
+                    if enabled && drafts.draft.port == 8000 { drafts.draft.port = 8001 }
+                }
+            ))
             SettingsRow(item: .hostPort) {
                 HStack(spacing: 6) {
                     TextField("127.0.0.1", text: $drafts.draft.host)
@@ -2438,6 +2446,7 @@ private struct SettingsTabContent: View {
 
     private func normalizedConfigurationForSave(_ source: MTPLXAppConfiguration) -> MTPLXAppConfiguration {
         var config = source
+        if config.keepWebDashboardRunning && config.port == 8000 { config.port = 8001 }
         let normalizedFanMode = MTPLXFanMode.normalized(config.fanMode)
         config.fanMode = normalizedFanMode.rawValue
         config.pinFansAtMaxOnStart = normalizedFanMode == .max

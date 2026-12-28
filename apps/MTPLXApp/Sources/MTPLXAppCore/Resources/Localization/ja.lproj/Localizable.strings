@@ -1,4 +1,5 @@
 /* MTPLX app strings: Japanese. Keys are the English source text. */
+"Keep web dashboard running" = "Webダッシュボードを常時起動";
 
 " (%@ target + draft)" = " (%@ ターゲット + ドラフト)";
 " (target + draft)" = " (ターゲット + ドラフト)";

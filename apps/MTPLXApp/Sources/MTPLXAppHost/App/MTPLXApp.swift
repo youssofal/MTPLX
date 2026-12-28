@@ -258,6 +258,7 @@ struct MTPLXApp: App {
                 backend.health?.executionWindow?.tokens ?? backend.health?.contextWindow
             }
         )
+        let webDashboard = WebDashboardService(backend: backend)
         _backend = State(initialValue: backend)
         _languageStore = StateObject(wrappedValue: languageStore)
         _chatViewModel = StateObject(wrappedValue: viewModel)
@@ -309,7 +310,8 @@ struct MTPLXApp: App {
             await backend.stopDaemon()
             await hermesAgentStore.stop()
         }
-        AppTerminationCoordinator.shared.cleanup = { [stopCoordinator, backend] in
+        AppTerminationCoordinator.shared.cleanup = { [stopCoordinator, backend, webDashboard] in
+            webDashboard.stop()
             // A pack download, a tune or a Forge build runs as its own
             // child. Left behind by a quit, most of all the quit an app
             // update asks for, it keeps writing while the new app

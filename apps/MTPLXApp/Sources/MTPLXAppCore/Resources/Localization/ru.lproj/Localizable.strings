@@ -1,4 +1,5 @@
 /* MTPLX app strings: Russian. Keys are the English source text. */
+"Keep web dashboard running" = "Оставлять веб-панель включённой";
 
 " (%@ target + draft)" = " (%@ целевая + черновая)";
 " (target + draft)" = " (целевая + черновая)";

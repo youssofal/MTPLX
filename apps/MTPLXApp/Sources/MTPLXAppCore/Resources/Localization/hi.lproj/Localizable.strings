@@ -1,4 +1,5 @@
 /* MTPLX app strings: Hindi. Keys are the English source text. */
+"Keep web dashboard running" = "वेब डैशबोर्ड चालू रखें";
 
 " (%@ target + draft)" = " (%@ टारगेट + ड्राफ़्ट)";
 " (target + draft)" = " (टारगेट + ड्राफ़्ट)";

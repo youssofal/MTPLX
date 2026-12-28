@@ -201,6 +201,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     public var profile: String
     public var host: String
     public var port: Int
+    public var keepWebDashboardRunning = false
     public var generationMode: String
     public var loadMTP: Bool
     public var schedulerMode: String
@@ -891,6 +892,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case profile
         case host
         case port
+        case keepWebDashboardRunning = "keep_web_dashboard_running"
         case generationMode = "generation_mode"
         case loadMTP = "load_mtp"
         case schedulerMode = "scheduler_mode"
@@ -1006,6 +1008,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         profile = field(String.self, .profile) ?? defaults.profile
         host = field(String.self, .host) ?? defaults.host
         port = field(Int.self, .port) ?? defaults.port
+        keepWebDashboardRunning = field(Bool.self, .keepWebDashboardRunning) ?? false
         generationMode = field(String.self, .generationMode) ?? defaults.generationMode
         loadMTP = field(Bool.self, .loadMTP) ?? defaults.loadMTP
         schedulerMode = field(String.self, .schedulerMode) ?? defaults.schedulerMode

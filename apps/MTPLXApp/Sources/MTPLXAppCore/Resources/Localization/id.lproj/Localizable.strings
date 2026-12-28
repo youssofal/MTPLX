@@ -1,4 +1,5 @@
 /* MTPLX app strings: Indonesian. Keys are the English source text. */
+"Keep web dashboard running" = "Biarkan dasbor web tetap berjalan";
 
 " (%@ target + draft)" = " (%@ target + draf)";
 " (target + draft)" = " (target + draf)";

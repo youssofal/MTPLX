@@ -1,4 +1,5 @@
 /* MTPLX app strings: Arabic. Keys are the English source text. */
+"Keep web dashboard running" = "إبقاء لوحة الويب قيد التشغيل";
 
 " (%@ target + draft)" = " (%@ الهدف + المسودة)";
 " (target + draft)" = " (الهدف + المسودة)";

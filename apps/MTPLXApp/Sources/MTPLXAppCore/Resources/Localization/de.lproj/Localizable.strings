@@ -1,4 +1,5 @@
 /* MTPLX app strings: German. Keys are the English source text. */
+"Keep web dashboard running" = "Web-Dashboard aktiv lassen";
 
 " (%@ target + draft)" = " (%@ Ziel + Entwurf)";
 " (target + draft)" = " (Ziel + Entwurf)";

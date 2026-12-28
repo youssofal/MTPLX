@@ -152,7 +152,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case ssdPolicy, ssdFolder, ssdMaxSize, ssdMinPrompt
     case clearCache
     // Clients
-    case hostPort, apiKey
+    case hostPort, apiKey, webDashboard
     case piOpensIn, openCodeOpensIn, hermesOpensIn, claudeCodeOpensIn, codexOpensIn, deepseekHarnessOpensIn
     case agentWorkspace
     case hermes
@@ -194,7 +194,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap: return .ramCache
         case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt: return .ssdCache
         case .clearCache: return .cacheReset
-        case .hostPort, .apiKey: return .connection
+        case .hostPort, .apiKey, .webDashboard: return .connection
         case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn,
              .deepseekHarnessOpensIn:
             return .openIn
@@ -252,6 +252,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ssdMinPrompt: return tr("Save prompts ≥")
         case .clearCache: return tr("Clear prompt cache")
         case .hostPort: return tr("Host / Port")
+        case .webDashboard: return tr("Keep web dashboard running")
         case .apiKey: return tr("API key (optional)")
         case .piOpensIn: return tr("Pi")
         case .openCodeOpensIn: return tr("OpenCode")
@@ -322,6 +323,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ssdMinPrompt: return tr("Prompts shorter than this are not saved to SSD.")
         case .clearCache: return tr("Clears every saved prompt cache. Running requests are not affected.")
         case .hostPort: return tr("Where clients reach MTPLX on this Mac.")
+        case .webDashboard: return "http://127.0.0.1:8000/"
         case .apiKey: return tr("When set, clients must send this key.")
         case .piOpensIn: return tr("Pi runs in the terminal you pick.")
         case .openCodeOpensIn: return tr("OpenCode Desktop, or OpenCode in the terminal you pick.")
@@ -385,6 +387,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return ["ssd", "disk", "session-bank", "cache", "persistent"]
         case .clearCache: return ["clear", "delete", "reset", "cache"]
         case .hostPort: return ["port", "host", "lan", "localhost", "127.0.0.1", "url"]
+        case .webDashboard: return ["dashboard", "web", "8000"]
         case .apiKey: return ["key", "token", "auth", "password"]
         case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn:
             return ["terminal", "open in", "ghostty", "iterm", "warp", "desktop", "app"]
