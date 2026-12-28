@@ -1,6 +1,7 @@
 import { Forge, Benchmark } from "./components/Management";
 import { useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { ActivityTab } from "./components/ActivityTab";
 import { BottomStatsBar } from "./components/BottomStatsBar";
 import { CacheTab } from "./components/CacheTab";
 import { ControlsSidebar } from "./components/ControlsSidebar";
@@ -8,7 +9,6 @@ import { KeyboardShortcutsOverlay } from "./components/KeyboardShortcutsOverlay"
 import { MemoryTab } from "./components/MemoryTab";
 import { NewMaxTPSToast } from "./components/NewMaxTPSToast";
 import { OverviewTab } from "./components/OverviewTab";
-import { RequestsTab } from "./components/RequestsTab";
 import { Shell, type TabId } from "./components/Shell";
 import { SignInGate } from "./components/SignInGate";
 import { SpeculativeTab } from "./components/SpeculativeTab";
@@ -65,7 +65,7 @@ function DashboardRoot() {
       ) : active === "thermal" ? (
         <ThermalTab />
       ) : active === "requests" ? (
-        <RequestsTab />
+        <ActivityTab />
       ) : active === "forge" ? (
         <Forge />
       ) : active === "benchmark" ? (
