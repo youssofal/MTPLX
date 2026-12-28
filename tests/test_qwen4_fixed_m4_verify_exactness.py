@@ -168,7 +168,9 @@ def test_fixed_m4_mixed_affine_projections(monkeypatch, q_bits, gdn_bits):
             module,
             group_size=64,
             bits=gdn_bits if layer.is_linear else q_bits,
-            class_predicate=lambda path, m: isinstance(m, nn.Linear) and m.weight.shape[-1] % 64 == 0,
+            class_predicate=lambda path, m: (
+                isinstance(m, nn.Linear) and m.weight.shape[-1] % 64 == 0
+            ),
         )
     mx.eval(rt.model.parameters())
     assert graphbank._runtime_trunk_quant_bits(rt) == (5, 6)

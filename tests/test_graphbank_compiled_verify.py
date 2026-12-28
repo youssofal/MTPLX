@@ -2519,7 +2519,9 @@ def test_fixed_m4_checks_each_extra_width_and_layout(monkeypatch):
     split = SimpleNamespace(bits=6, mode="affine", group_size=64)
     layer = SimpleNamespace(
         self_attn=SimpleNamespace(qkv_fused=fused),
-        linear_attn=SimpleNamespace(in_proj_qkv=split, in_proj_z=SimpleNamespace(bits=8)),
+        linear_attn=SimpleNamespace(
+            in_proj_qkv=split, in_proj_z=SimpleNamespace(bits=8)
+        ),
     )
     runtime = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
     assert not _compiled_verify_bits_gate_ok(runtime)

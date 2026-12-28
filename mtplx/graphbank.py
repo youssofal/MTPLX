@@ -3399,11 +3399,15 @@ def _runtime_trunk_projections(runtime: Any) -> Iterator[Any]:
     inner = getattr(text, "model", text)
     for layer in getattr(inner, "layers", ()) or ():
         for owner, name in (
-            ("self_attn", "q_proj"), ("mlp", "gate_proj"), ("linear_attn", "in_proj_qkvz"),
+            ("self_attn", "q_proj"),
+            ("mlp", "gate_proj"),
+            ("linear_attn", "in_proj_qkvz"),
             ("self_attn", "qkv_fused"),
             # Qwen4 leaves these separate when their packing differs.
-            ("linear_attn", "in_proj_qkv"), ("linear_attn", "in_proj_z"),
-            ("linear_attn", "in_proj_a"), ("linear_attn", "in_proj_b"),
+            ("linear_attn", "in_proj_qkv"),
+            ("linear_attn", "in_proj_z"),
+            ("linear_attn", "in_proj_a"),
+            ("linear_attn", "in_proj_b"),
             ("linear_attn", "in_proj_fused"),
         ):
             projection = getattr(getattr(layer, owner, None), name, None)
@@ -3480,7 +3484,8 @@ def _compiled_verify_pack_refusal(runtime: Any) -> str | None:
         getattr(runtime, "qwen4_fixed_m4_compiled_verify", False)
         and all(b in (4, 5, 6, 8) for b in widths)
         and all(
-            getattr(p, "mode", None) == "affine" and getattr(p, "group_size", None) == 64
+            getattr(p, "mode", None) == "affine"
+            and getattr(p, "group_size", None) == 64
             for p in _runtime_trunk_projections(runtime)
             if int(p.bits) in (5, 6)
         )
