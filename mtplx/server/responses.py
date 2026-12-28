@@ -565,6 +565,7 @@ def _input_to_chat_messages(
     input_value: Any,
     *,
     namespace_flat_names: Mapping[tuple[str, str], str],
+    reserved_tool_names: set[str] | frozenset[str] | None = None,
     inlined_tools_by_index: Mapping[int, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     if isinstance(input_value, str):
@@ -572,6 +573,12 @@ def _input_to_chat_messages(
     if not isinstance(input_value, list) or not input_value:
         raise unsupported("input must be a non-empty text string or item list")
 
+    resolved_namespace_flat_names: dict[tuple[str, str], str] = dict(
+        namespace_flat_names
+    )
+    used_chat_names: set[str] = set(reserved_tool_names or ()) | set(
+        resolved_namespace_flat_names.values()
+    )
     messages: list[dict[str, Any]] = []
     seen_function_calls: set[str] = set()
     pending_reasoning: list[str] = []
@@ -609,12 +616,18 @@ def _input_to_chat_messages(
             namespace = str(item.get("namespace") or "").strip()
             chat_name = name
             if namespace:
-                chat_name = namespace_flat_names.get((namespace, name), "")
+                pair = (namespace, name)
+                chat_name = resolved_namespace_flat_names.get(pair, "")
                 if not chat_name:
-                    raise unsupported(
-                        f"input[{index}] references undeclared namespace function "
-                        f"{namespace}.{name}"
+                    # Historical turns (e.g., Codex auto_compact sending tools=[])
+                    # can replay calls to namespaces omitted from the current request.
+                    # Reuse the same deterministic flattening as tool declaration so
+                    # history stays valid and prefix-aligned without re-exposing the
+                    # tool.
+                    chat_name = _namespace_chat_name(
+                        namespace, name, used_chat_names
                     )
+                    resolved_namespace_flat_names[pair] = chat_name
             arguments = (
                 json.dumps(
                     {
@@ -1024,6 +1037,7 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
     messages = _input_to_chat_messages(
         request.input,
         namespace_flat_names=tool_conversion.namespace_flat_names,
+        reserved_tool_names=tool_conversion.top_level_tool_names,
         inlined_tools_by_index=inlined_tools_by_index or None,
     )
     first_message_is_inlined_tools = False

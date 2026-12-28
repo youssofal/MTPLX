@@ -366,6 +366,229 @@ def test_parallel_namespace_continuation_uses_original_names_and_matching_output
     ]
 
 
+@pytest.mark.parametrize("tools", [None, []])
+def test_undeclared_historical_namespace_call_matches_declared_flat_name(tools):
+    declared_flat_name = responses_api.convert_tools(
+        [
+            {
+                "type": "namespace",
+                "name": "message_user",
+                "description": "User messaging tools.",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "request_user_input",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+            }
+        ]
+    ).namespace_flat_names[("message_user", "request_user_input")]
+
+    request = responses_api.ResponsesRequest.model_validate(
+        {
+            "model": "m",
+            "tools": tools,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Continue."}],
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_15",
+                    "namespace": "message_user",
+                    "name": "request_user_input",
+                    "arguments": '{"question":"proceed?"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_15",
+                    "output": "yes",
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Summarize."}],
+                },
+            ],
+        }
+    )
+
+    converted = responses_api.translate_request(request)
+    messages = converted.chat["messages"]
+
+    assert [message["role"] for message in messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "user",
+    ]
+    assert messages[1]["tool_calls"][0]["function"]["name"] == declared_flat_name
+    assert messages[2]["tool_call_id"] == "call_15"
+    assert messages[2]["content"] == "yes"
+    assert converted.chat["tools"] == tools
+    assert converted.namespace_functions == {}
+    assert converted.custom_tool_names == set()
+
+
+def test_undeclared_historical_namespace_calls_reuse_name_and_avoid_declared_collisions():
+    base_flat_name = responses_api.convert_tools(
+        [
+            {
+                "type": "namespace",
+                "name": "message_user",
+                "description": "User messaging tools.",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "request_user_input",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+            }
+        ]
+    ).namespace_flat_names[("message_user", "request_user_input")]
+
+    declared_tools = [
+        {
+            "type": "function",
+            "name": base_flat_name,
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "type": "namespace",
+            "name": "agents",
+            "description": "Agent lifecycle tools.",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "wait",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+        },
+    ]
+    declared_agents_wait = responses_api.convert_tools(
+        declared_tools
+    ).namespace_flat_names[("agents", "wait")]
+
+    request = responses_api.ResponsesRequest.model_validate(
+        {
+            "model": "m",
+            "tools": declared_tools,
+            "input": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_u1",
+                    "namespace": "message_user",
+                    "name": "request_user_input",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_u2",
+                    "namespace": "message_user",
+                    "name": "request_user_input",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_other",
+                    "namespace": "multi_agent_v1",
+                    "name": "wait_agent",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_declared",
+                    "namespace": "agents",
+                    "name": "wait",
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": "call_u1", "output": "a"},
+                {"type": "function_call_output", "call_id": "call_u2", "output": "b"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_other",
+                    "output": "c",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_declared",
+                    "output": "d",
+                },
+            ],
+        }
+    )
+
+    converted = responses_api.translate_request(request)
+    tool_calls = converted.chat["messages"][0]["tool_calls"]
+    by_id = {call["id"]: call["function"]["name"] for call in tool_calls}
+
+    assert by_id["call_u1"] == by_id["call_u2"]
+    assert by_id["call_u1"] != base_flat_name
+    assert by_id["call_u1"] != by_id["call_other"]
+    assert by_id["call_declared"] == declared_agents_wait
+    assert converted.namespace_functions == {
+        declared_agents_wait: responses_api.NamespaceFunction("agents", "wait")
+    }
+    assert len(converted.chat["tools"]) == 2
+    assert {tool["function"]["name"] for tool in converted.chat["tools"]} == {
+        base_flat_name,
+        declared_agents_wait,
+    }
+
+
+def test_undeclared_historical_namespace_custom_tool_call_translates_without_exposing_tool():
+    declared_flat_name = responses_api.convert_tools(
+        [
+            {
+                "type": "namespace",
+                "name": "functions",
+                "description": "Editing tools.",
+                "tools": [{"type": "custom", "name": "apply_patch"}],
+            }
+        ]
+    ).namespace_flat_names[("functions", "apply_patch")]
+
+    patch_text = "*** Begin Patch\n*** End Patch"
+    request = responses_api.ResponsesRequest.model_validate(
+        {
+            "model": "m",
+            "tools": [],
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch",
+                    "namespace": "functions",
+                    "name": "apply_patch",
+                    "input": patch_text,
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_patch",
+                    "output": "applied",
+                },
+            ],
+        }
+    )
+
+    converted = responses_api.translate_request(request)
+    messages = converted.chat["messages"]
+
+    assert [message["role"] for message in messages] == ["assistant", "tool"]
+    call = messages[0]["tool_calls"][0]
+    assert call["function"]["name"] == declared_flat_name
+    assert json.loads(call["function"]["arguments"]) == {"input": patch_text}
+    assert messages[1]["tool_call_id"] == "call_patch"
+    assert messages[1]["content"] == "applied"
+    assert converted.chat["tools"] == []
+    assert converted.custom_tool_names == set()
+    assert converted.namespace_functions == {}
+
+
 def test_namespace_stream_returns_official_namespace_qualified_output_item(
     monkeypatch,
 ):
