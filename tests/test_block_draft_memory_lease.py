@@ -724,12 +724,24 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     """BlockDraftTargetAdapter.prefill activates qsa_rows_target matching FixedM4CapacityPlan
     so QSAKVCache, raw_keys, and pooled pre-size directly without geometric doubling."""
 
-    observed_targets: list[int] = []
+    import weakref
+
     from mlx_lm.models.cache import ArraysCache
+
+    observed_targets: list[int] = []
+    views = []
+
+    class TrackedQSA(QSACache):
+        @property
+        def state(self):
+            state = super().state
+            if state[-2] is not None:
+                views.append(weakref.ref(state[-2]))
+            return state
 
     recurrent = ArraysCache(size=1)
     recurrent[0] = mx.zeros((1, 8, 16, 16), dtype=mx.float32)
-    qsa = QSACache(4)
+    qsa = TrackedQSA(4)
     qsa.kv.step = 4
 
     inner = SimpleNamespace(
@@ -757,6 +769,7 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("mtplx.one_copy.prefill_rows_target", lambda _rt, _tot, _plan: 32)
 
     def _fake_fwd(tm, chunk_ids, cache, *, emit_logits=False, **kw):
+        assert all(view() is None for view in views)
         observed_targets.append(qsa_rows_target_value())
         c = int(chunk_ids.shape[1])
         k = mx.zeros((1, 1, c, 8), dtype=mx.bfloat16)
@@ -776,6 +789,7 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     )
     assert qsa_rows_target_value() == 0
     adapter.prefill(list(range(12)), tail=0, reserve_tokens=16)
+    assert views
     assert rt.one_copy_anchor_nbytes == recurrent[0].nbytes
     assert qsa_rows_target_value() == 0
     assert observed_targets == [32, 32, 32]
