@@ -1,5 +1,11 @@
 /* MTPLX app strings: Indonesian. Keys are the English source text. */
 "Keep web dashboard running" = "Biarkan dasbor web tetap berjalan";
+"Web dashboard" = "Panel web";
+"Runs the web panel as its own process so it survives engine restarts." = "Menjalankan panel web sebagai proses terpisah agar tetap hidup setelah mesin dimulai ulang.";
+"The address the web panel listens on, separate from the model's port." = "Alamat tempat panel web mendengarkan, terpisah dari port model.";
+"Access from local network" = "Akses dari jaringan lokal";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "Memungkinkan perangkat lain di jaringan lokal mencapai panel. Model tetap di Mac ini.";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "Panel terbuka untuk jaringan lokal tanpa kunci API. Perangkat mana pun di jaringan dapat mengaksesnya.";
 
 " (%@ target + draft)" = " (%@ target + draf)";
 " (target + draft)" = " (target + draf)";

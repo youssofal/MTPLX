@@ -1,5 +1,11 @@
 /* MTPLX app strings: Spanish. Keys are the English source text. */
 "Keep web dashboard running" = "Mantener activo el panel web";
+"Web dashboard" = "Panel web";
+"Runs the web panel as its own process so it survives engine restarts." = "Ejecuta el panel web como un proceso propio para que sobreviva a los reinicios del motor.";
+"The address the web panel listens on, separate from the model's port." = "La dirección en la que escucha el panel web, separada del puerto del modelo.";
+"Access from local network" = "Acceso desde la red local";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "Permite que otros dispositivos de la red local accedan al panel. El modelo permanece en este Mac.";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "El panel está abierto a la red local sin clave API. Cualquier dispositivo de la red puede acceder.";
 
 " (%@ target + draft)" = " (%@ objetivo + borrador)";
 " (target + draft)" = " (objetivo + borrador)";

@@ -1,5 +1,11 @@
 /* MTPLX app strings: Arabic. Keys are the English source text. */
 "Keep web dashboard running" = "إبقاء لوحة الويب قيد التشغيل";
+"Web dashboard" = "لوحة الويب";
+"Runs the web panel as its own process so it survives engine restarts." = "يشغّل لوحة الويب كعملية مستقلة حتى تنجو من إعادة تشغيل المحرك.";
+"The address the web panel listens on, separate from the model's port." = "العنوان الذي تستمع إليه لوحة الويب، منفصلاً عن منفذ النموذج.";
+"Access from local network" = "الوصول من الشبكة المحلية";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "يتيح للأجهزة الأخرى في الشبكة المحلية الوصول إلى اللوحة. يبقى النموذج على هذا الـ Mac.";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "اللوحة مفتوحة للشبكة المحلية بدون مفتاح API. يمكن لأي جهاز في الشبكة الوصول إليها.";
 
 " (%@ target + draft)" = " (%@ الهدف + المسودة)";
 " (target + draft)" = " (الهدف + المسودة)";

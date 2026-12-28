@@ -534,7 +534,6 @@ private struct SettingsTabContent: View {
         }
         if draft.host != saved.host
             || draft.port != saved.port
-            || draft.keepWebDashboardRunning != saved.keepWebDashboardRunning
             || draft.apiKey != saved.apiKey
             || draft.hermesWorkspacePath != saved.hermesWorkspacePath {
             sections.insert(.clients)
@@ -545,6 +544,9 @@ private struct SettingsTabContent: View {
         if draft.executablePath != saved.executablePath
             || draft.streamSnapshotIntervalMs != saved.streamSnapshotIntervalMs
             || draft.streamStallDeadlineSeconds != saved.streamStallDeadlineSeconds
+            || draft.keepWebDashboardRunning != saved.keepWebDashboardRunning
+            || draft.webDashboardPort != saved.webDashboardPort
+            || draft.webDashboardLan != saved.webDashboardLan
             || draft.embeddingModels != saved.embeddingModels
             || draft.rerankerModels != saved.rerankerModels
             || draft.retrievalIdleTimeout != saved.retrievalIdleTimeout
@@ -1499,13 +1501,6 @@ private struct SettingsTabContent: View {
     @ViewBuilder
     private var clientsSection: some View {
         SettingsGroup(group: .connection) {
-            SettingsToggleRow(item: .webDashboard, isOn: Binding(
-                get: { drafts.draft.keepWebDashboardRunning },
-                set: { enabled in
-                    drafts.draft.keepWebDashboardRunning = enabled
-                    if enabled && drafts.draft.port == 8000 { drafts.draft.port = 8001 }
-                }
-            ))
             SettingsRow(item: .hostPort) {
                 HStack(spacing: 6) {
                     TextField("127.0.0.1", text: $drafts.draft.host)
@@ -1662,6 +1657,8 @@ private struct SettingsTabContent: View {
 
         retrievalGroup
 
+        webDashboardGroup
+
         SettingsGroup(group: .diagnostics) {
             SettingsLinkRow(item: .logs, trailingHint: "⇧⌘L") {
                 router.presentLogs()
@@ -1674,6 +1671,50 @@ private struct SettingsTabContent: View {
                 .controlSize(.small)
             }
         }
+    }
+
+    @ViewBuilder
+    private var webDashboardGroup: some View {
+        SettingsGroup(group: .webDashboard) {
+            SettingsToggleRow(item: .webDashboard, isOn: $drafts.draft.keepWebDashboardRunning)
+            if drafts.draft.keepWebDashboardRunning {
+                SettingsRow(item: .webDashboardPort) {
+                    TextField(
+                        "8001",
+                        value: $drafts.draft.webDashboardPort,
+                        format: .number.grouping(.never)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 80)
+                }
+                SettingsToggleRow(item: .webDashboardLan, isOn: $drafts.draft.webDashboardLan)
+                SettingsInfoRow(item: .webDashboard) {
+                    Text(webDashboardURLHint)
+                        .textSelection(.enabled)
+                        .font(.system(.callout, design: .monospaced))
+                }
+                if drafts.draft.webDashboardLan && (draftConfig.apiKey ?? "").isEmpty {
+                    SettingsInfoRow(item: .webDashboardLan) {
+                        Label(
+                            tr("The panel is open to the local network without an API key. Anyone on the network can reach it."),
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .foregroundStyle(Brand.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The address the web panel answers on, for the settings info row.
+    private var webDashboardURLHint: String {
+        let port = MTPLXAppConfiguration.normalizedWebDashboardPort(draftConfig.webDashboardPort)
+        if draftConfig.webDashboardLan, let lan = MTPLXLocalAddress.primaryIPv4() {
+            return "http://\(lan):\(port)/"
+        }
+        return "http://127.0.0.1:\(port)/"
     }
 
     @ViewBuilder
@@ -2446,7 +2487,12 @@ private struct SettingsTabContent: View {
 
     private func normalizedConfigurationForSave(_ source: MTPLXAppConfiguration) -> MTPLXAppConfiguration {
         var config = source
-        if config.keepWebDashboardRunning && config.port == 8000 { config.port = 8001 }
+        config.webDashboardPort = MTPLXAppConfiguration.normalizedWebDashboardPort(config.webDashboardPort)
+        // The panel and the engine must not share a port. If the user points
+        // the engine at the panel's port, move the panel aside.
+        if config.keepWebDashboardRunning && config.webDashboardPort == config.port {
+            config.webDashboardPort = config.port < 65_535 ? config.port + 1 : config.port - 1
+        }
         let normalizedFanMode = MTPLXFanMode.normalized(config.fanMode)
         config.fanMode = normalizedFanMode.rawValue
         config.pinFansAtMaxOnStart = normalizedFanMode == .max

@@ -1,5 +1,11 @@
 /* MTPLX app strings: Hindi. Keys are the English source text. */
 "Keep web dashboard running" = "वेब डैशबोर्ड चालू रखें";
+"Web dashboard" = "वेब डैशबोर्ड";
+"Runs the web panel as its own process so it survives engine restarts." = "वेब डैशबोर्ड को एक अलग प्रोसेस के रूप में चलाता है ताकि यह इंजन रीस्टार्ट से बच जाए।";
+"The address the web panel listens on, separate from the model's port." = "वह पता जिस पर वेब डैशबोर्ड सुनता है, मॉडल के पोर्ट से अलग।";
+"Access from local network" = "लोकल नेटवर्क से एक्सेस";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "लोकल नेटवर्क पर अन्य डिवाइस को डैशबोर्ड तक पहुँच देने देता है। मॉडल इसी Mac पर रहता है।";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "डैशबोर्ड बिना API कुंजी के लोकल नेटवर्क के लिए खुला है। नेटवर्क पर कोई भी डिवाइस इसे एक्सेस कर सकता है।";
 
 " (%@ target + draft)" = " (%@ टारगेट + ड्राफ़्ट)";
 " (target + draft)" = " (टारगेट + ड्राफ़्ट)";

@@ -114,7 +114,9 @@ _HOP = {
 }
 
 
-def create_panel(engine_port: int, key: str | None, bridge: AppBridge) -> FastAPI:
+def create_panel(
+    engine_port: int, key: str | None, bridge: AppBridge, lan: bool = False
+) -> FastAPI:
     upstream = f"http://127.0.0.1:{engine_port}"
     jobs = Path.home() / ".mtplx" / "forge"
     build = None
@@ -138,7 +140,13 @@ def create_panel(engine_port: int, key: str | None, bridge: AppBridge) -> FastAP
     )
     app.add_middleware(_AuthRateLimitMiddleware, state=auth)
     app.add_middleware(_OriginPolicyMiddleware, state=auth)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+    # Loopback panels only answer localhost/127.0.0.1. A LAN panel is reached
+    # by the Mac's address, so any Host header is accepted there; the API key
+    # (when set) and the origin policy remain the gate.
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=["*"] if lan else ["localhost", "127.0.0.1"],
+    )
     _mount_dashboard(app)
     attempts = _RateLimiter(20)
 
@@ -288,6 +296,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--engine-port", type=int, required=True)
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--api-key-file")
     args = parser.parse_args()
     if args.port == args.engine_port or not all(
@@ -295,9 +304,10 @@ def main() -> None:
     ):
         parser.error("Choose two distinct TCP ports")
     key = resolve_api_key(api_key_file=args.api_key_file).value
+    lan = args.host.strip().lower() not in ("127.0.0.1", "localhost", "::1", "")
     config = uvicorn.Config(
-        create_panel(args.engine_port, key, AppBridge()),
-        host="127.0.0.1",
+        create_panel(args.engine_port, key, AppBridge(), lan=lan),
+        host=args.host,
         port=args.port,
         access_log=False,
         proxy_headers=False,

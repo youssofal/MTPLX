@@ -80,7 +80,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
     case ramCache, ssdCache, cacheReset
     case connection, openIn, agents
     case fans
-    case engine, retrieval, diagnostics
+    case engine, retrieval, diagnostics, webDashboard
 
     var section: SettingsSection {
         switch self {
@@ -91,7 +91,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
         case .ramCache, .ssdCache, .cacheReset: return .cache
         case .connection, .openIn, .agents: return .clients
         case .fans: return .cooling
-        case .engine, .retrieval, .diagnostics: return .advanced
+        case .engine, .retrieval, .diagnostics, .webDashboard: return .advanced
         }
     }
 
@@ -119,6 +119,7 @@ enum SettingsGroupID: String, CaseIterable, Hashable, Sendable {
         case .engine: return tr("Engine")
         case .retrieval: return tr("Retrieval endpoints")
         case .diagnostics: return tr("Diagnostics")
+        case .webDashboard: return tr("Web dashboard")
         }
     }
 
@@ -153,6 +154,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case clearCache
     // Clients
     case hostPort, apiKey, webDashboard
+    case webDashboardPort, webDashboardLan
     case piOpensIn, openCodeOpensIn, hermesOpensIn, claudeCodeOpensIn, codexOpensIn, deepseekHarnessOpensIn
     case agentWorkspace
     case hermes
@@ -194,7 +196,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap: return .ramCache
         case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt: return .ssdCache
         case .clearCache: return .cacheReset
-        case .hostPort, .apiKey, .webDashboard: return .connection
+        case .hostPort, .apiKey: return .connection
+        case .webDashboard, .webDashboardPort, .webDashboardLan: return .webDashboard
         case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn,
              .deepseekHarnessOpensIn:
             return .openIn
@@ -253,6 +256,8 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .clearCache: return tr("Clear prompt cache")
         case .hostPort: return tr("Host / Port")
         case .webDashboard: return tr("Keep web dashboard running")
+        case .webDashboardPort: return tr("Port")
+        case .webDashboardLan: return tr("Access from local network")
         case .apiKey: return tr("API key (optional)")
         case .piOpensIn: return tr("Pi")
         case .openCodeOpensIn: return tr("OpenCode")
@@ -323,7 +328,9 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ssdMinPrompt: return tr("Prompts shorter than this are not saved to SSD.")
         case .clearCache: return tr("Clears every saved prompt cache. Running requests are not affected.")
         case .hostPort: return tr("Where clients reach MTPLX on this Mac.")
-        case .webDashboard: return "http://127.0.0.1:8000/"
+        case .webDashboard: return tr("Runs the web panel as its own process so it survives engine restarts.")
+        case .webDashboardPort: return tr("The address the web panel listens on, separate from the model's port.")
+        case .webDashboardLan: return tr("Lets other devices on the local network reach the panel. The model stays on this Mac.")
         case .apiKey: return tr("When set, clients must send this key.")
         case .piOpensIn: return tr("Pi runs in the terminal you pick.")
         case .openCodeOpensIn: return tr("OpenCode Desktop, or OpenCode in the terminal you pick.")
@@ -387,7 +394,9 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
             return ["ssd", "disk", "session-bank", "cache", "persistent"]
         case .clearCache: return ["clear", "delete", "reset", "cache"]
         case .hostPort: return ["port", "host", "lan", "localhost", "127.0.0.1", "url"]
-        case .webDashboard: return ["dashboard", "web", "8000"]
+        case .webDashboard: return ["dashboard", "web", "panel"]
+        case .webDashboardPort: return ["port", "web", "panel", "8001"]
+        case .webDashboardLan: return ["lan", "network", "local", "wifi", "share"]
         case .apiKey: return ["key", "token", "auth", "password"]
         case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn:
             return ["terminal", "open in", "ghostty", "iterm", "warp", "desktop", "app"]

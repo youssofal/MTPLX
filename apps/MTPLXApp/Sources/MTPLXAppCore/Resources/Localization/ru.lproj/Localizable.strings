@@ -1,5 +1,11 @@
 /* MTPLX app strings: Russian. Keys are the English source text. */
 "Keep web dashboard running" = "Оставлять веб-панель включённой";
+"Web dashboard" = "Веб-панель";
+"Runs the web panel as its own process so it survives engine restarts." = "Запускает веб-панель отдельным процессом, чтобы она переживала перезапуск движка.";
+"The address the web panel listens on, separate from the model's port." = "Адрес, на котором слушает веб-панель, отдельно от порта модели.";
+"Access from local network" = "Доступ из локальной сети";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "Позволяет другим устройствам в локальной сети открыть панель. Модель остаётся на этом Mac.";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "Панель открыта для локальной сети без API-ключа. Любое устройство в сети может получить к ней доступ.";
 
 " (%@ target + draft)" = " (%@ целевая + черновая)";
 " (target + draft)" = " (целевая + черновая)";

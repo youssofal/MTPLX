@@ -62,3 +62,24 @@ def test_forge_rejects_file_paths_and_unknown_operations():
             client.post("/admin/web/delete", json={}, headers=headers).status_code
             == 404
         )
+
+
+def test_lan_panel_accepts_non_loopback_host():
+    # A LAN-bound panel answers any Host header; the host check is relaxed and
+    # the API key (when set) is the gate.
+    with TestClient(
+        create_panel(18432, None, StubApp(), lan=True),
+        base_url="http://127.0.0.1:18431",
+    ) as client:
+        res = client.get("/admin/web/status", headers={"host": "192.168.1.50:18431"})
+        assert res.status_code == 200
+
+
+def test_loopback_panel_rejects_non_loopback_host():
+    # The default loopback panel only answers localhost/127.0.0.1.
+    with TestClient(
+        create_panel(18432, None, StubApp(), lan=False),
+        base_url="http://127.0.0.1:18431",
+    ) as client:
+        res = client.get("/admin/web/status", headers={"host": "192.168.1.50:18431"})
+        assert res.status_code == 400

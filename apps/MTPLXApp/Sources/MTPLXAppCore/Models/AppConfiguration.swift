@@ -194,6 +194,17 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     /// the flag is only passed when the user changed it.
     public static let defaultStreamStallDeadlineSeconds: Double = 300
 
+    /// The web panel's default port. The engine keeps `port` (default 8000);
+    /// the panel sits next to it so both are easy to reach by hand.
+    public static let defaultWebDashboardPort: Int = 8001
+
+    /// Clamps a stored web-panel port into the valid TCP range, falling back
+    /// to the default when absent or nonsense.
+    public static func normalizedWebDashboardPort(_ raw: Int?) -> Int {
+        guard let raw, raw > 0, raw <= 65_535 else { return defaultWebDashboardPort }
+        return raw
+    }
+
     public var executablePath: String?
     public var model: String {
         didSet { if model != oldValue { switchMemoryLimit(from: oldValue) } }
@@ -202,6 +213,18 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     public var host: String
     public var port: Int
     public var keepWebDashboardRunning = false
+    /// The web panel listens on its own port, separate from the engine's
+    /// `port`. The model keeps the main port (default 8000); the panel takes
+    /// this one (default 8001). Added 2026-12-28 when the dashboard stopped
+    /// evicting the engine from 8000.
+    public var webDashboardPort: Int = MTPLXAppConfiguration.defaultWebDashboardPort
+    /// When on, the panel binds 0.0.0.0 so other devices on the LAN can reach
+    /// it. The engine stays loopback-only; LAN clients only ever see the panel.
+    public var webDashboardLan = false
+    /// One-shot guard for the 2026-12-28 port-split migration: builds before
+    /// this evicted the engine from 8000 to 8001 when the dashboard was on.
+    /// This moves that engine back to 8000 once and parks the panel on 8001.
+    public var webDashboardPortMigrated = false
     public var generationMode: String
     public var loadMTP: Bool
     public var schedulerMode: String
@@ -893,6 +916,9 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case host
         case port
         case keepWebDashboardRunning = "keep_web_dashboard_running"
+        case webDashboardPort = "web_dashboard_port"
+        case webDashboardLan = "web_dashboard_lan"
+        case webDashboardPortMigrated = "web_dashboard_port_migrated"
         case generationMode = "generation_mode"
         case loadMTP = "load_mtp"
         case schedulerMode = "scheduler_mode"
@@ -1009,6 +1035,22 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         host = field(String.self, .host) ?? defaults.host
         port = field(Int.self, .port) ?? defaults.port
         keepWebDashboardRunning = field(Bool.self, .keepWebDashboardRunning) ?? false
+        let decodedWebDashboardPort = field(Int.self, .webDashboardPort)
+        webDashboardPort = Self.normalizedWebDashboardPort(decodedWebDashboardPort)
+        webDashboardLan = field(Bool.self, .webDashboardLan) ?? false
+        webDashboardPortMigrated = field(Bool.self, .webDashboardPortMigrated) ?? false
+        // One-shot migration (2026-12-28): earlier builds evicted the engine
+        // from 8000 to 8001 when the dashboard was on. A file from before the
+        // port split carries no `web_dashboard_port`, so that 8001 is the
+        // bump's fingerprint: move the engine back to 8000 and park the panel
+        // on 8001. A file that already states the web port is left alone.
+        if !webDashboardPortMigrated {
+            if port == 8001 && decodedWebDashboardPort == nil {
+                port = 8000
+                webDashboardPort = MTPLXAppConfiguration.defaultWebDashboardPort
+            }
+            webDashboardPortMigrated = true
+        }
         generationMode = field(String.self, .generationMode) ?? defaults.generationMode
         loadMTP = field(Bool.self, .loadMTP) ?? defaults.loadMTP
         schedulerMode = field(String.self, .schedulerMode) ?? defaults.schedulerMode

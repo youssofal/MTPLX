@@ -14,6 +14,8 @@ final class WebDashboardService {
         self.backend = backend
         changes = backend.$configuration.removeDuplicates {
             $0.keepWebDashboardRunning == $1.keepWebDashboardRunning &&
+                $0.webDashboardPort == $1.webDashboardPort &&
+                $0.webDashboardLan == $1.webDashboardLan &&
                 $0.port == $1.port && $0.apiKey == $1.apiKey && $0.host == $1.host
         }.sink { [weak self] config in
             self?.configure(config)
@@ -34,7 +36,7 @@ final class WebDashboardService {
 
     private func configure(_ config: MTPLXAppConfiguration) {
         cancelListener()
-        guard config.keepWebDashboardRunning, config.port != 8000 else { return }
+        guard config.keepWebDashboardRunning else { return }
         task = Task { [weak self] in
             while !Task.isCancelled {
                 do {
@@ -59,7 +61,12 @@ final class WebDashboardService {
         let input = Pipe()
         let bin = MTPLXCommandBuilder.appRuntimeBinDirectory()
         process.executableURL = URL(fileURLWithPath: bin).appendingPathComponent("python")
-        var arguments = ["-P", "-m", "mtplx.dashboard", "--engine-port", String(config.port)]
+        var arguments = ["-P", "-m", "mtplx.dashboard",
+                         "--port", String(MTPLXAppConfiguration.normalizedWebDashboardPort(config.webDashboardPort)),
+                         "--engine-port", String(config.port)]
+        if config.webDashboardLan {
+            arguments += ["--host", "0.0.0.0"]
+        }
         if let key = config.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             let url = MTPLXCommandBuilder.daemonAPIKeyFileURL().deletingLastPathComponent()
                 .appendingPathComponent("web-api-key")
