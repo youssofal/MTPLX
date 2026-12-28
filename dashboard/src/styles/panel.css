@@ -6,7 +6,6 @@
   min-height: 100dvh;
   font-variant-numeric: tabular-nums;
 }
-[data-theme="mono"] .panel { --dial: #c5d6de; --bg-canvas: #060606; --bg-elevated: #101010; }
 .panel button { cursor: pointer; }
 .panel button:disabled { cursor: default; }
 .panel button:focus-visible { outline: 2px solid var(--dial); outline-offset: -2px; }
@@ -43,8 +42,7 @@
   outline: 2px solid color-mix(in srgb, currentColor 44%, transparent);
   outline-offset: 2px;
 }
-.online { color: #86da9a; }
-[data-theme="light"] .online { color: #147034; }
+.online { color: var(--mtplx-success); }
 .toolbar button, .expand {
   background: var(--surface);
   border: 1px solid var(--border-soft);

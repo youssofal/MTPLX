@@ -17,7 +17,10 @@ import type {
   ThermalSnapshot,
 } from "../lib/types";
 
-type ThemeName = "hippo" | "river" | "light" | "mono";
+// The app ships two appearances (Brand.swift): Jet Chrome (dark) and Cream
+// (light). Legacy persisted themes map onto them: "light" -> cream,
+// everything else -> jet.
+type ThemeName = "jet" | "cream";
 
 export type DashboardStore = {
   // ---- live state slices ----
@@ -82,12 +85,12 @@ export type DashboardStore = {
 const THEME_KEY = "mtplx.dashboard.theme";
 
 function readPersistedTheme(): ThemeName {
-  if (typeof window === "undefined") return "mono";
+  if (typeof window === "undefined") return "jet";
   const raw = window.localStorage.getItem(THEME_KEY);
-  if (raw === "hippo" || raw === "river" || raw === "light" || raw === "mono") {
-    return raw;
-  }
-  return "mono";
+  // Legacy values ("hippo", "river", "light", "mono") migrate: light -> cream,
+  // everything else -> jet (the app's dark look).
+  if (raw === "light") return "cream";
+  return "jet";
 }
 
 function persistTheme(theme: ThemeName): void {
@@ -100,7 +103,7 @@ function persistTheme(theme: ThemeName): void {
   }
 }
 
-const THEME_ORDER: ThemeName[] = ["hippo", "river", "light", "mono"];
+const THEME_ORDER: ThemeName[] = ["jet", "cream"];
 
 /**
  * Keep the previously held request rows (`latest` and `recent`) when the server
