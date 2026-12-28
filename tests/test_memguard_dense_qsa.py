@@ -76,7 +76,7 @@ def test_the_planner_term_is_what_the_review_says():
 
 
 @pytest.mark.parametrize(
-    "tokens,expected", [(32768, 2048), (139103, 1024), (262144, 512)]
+    "tokens,expected", [(32768, 2048), (139103, 1024), (200000, 512), (262144, 256)]
 )
 def test_dense_indexer_cap_prices_the_width_generation_receives(monkeypatch, tokens, expected):
     from mtplx.kernels import prefill_dense_rows

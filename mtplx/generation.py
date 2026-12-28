@@ -1465,10 +1465,15 @@ def qwen4_dense_prefill_cap(rt: Any, prompt_tokens: int, width: int) -> int | No
         return None
     if _qwen4_dense_attention_keys(width, prompt_tokens, rt=rt) < prompt_tokens:
         return None
-    # Keep the standard chunk ladder so each selected width can reuse its graph.
+    # At the minimum slice height the attention pair has no room to shrink.
+    # Leave half the workspace for the other objects that grow with history.
+    args = _qwen4_text_args(rt)
+    heads = int(getattr(args, "num_attention_heads", 0) or 0)
+    if prefill_dense_rows.slice_height(heads, prompt_tokens) == prefill_dense_rows.MIN_SLICE_ROWS:
+        budget //= 2
     rows = width
-    while rows * per_row > budget and rows > 512:
-        rows = max(512, rows // 2)
+    while rows * per_row > budget and rows > 256:
+        rows = max(256, rows // 2)
     return rows if rows < width else None
 
 
