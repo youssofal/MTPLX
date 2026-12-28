@@ -30,7 +30,8 @@ rpaths() {
 listed="$(rpaths)"
 while IFS= read -r rpath; do
   case "$rpath" in
-    */usr/lib/swift-*) /usr/bin/install_name_tool -delete_rpath "$rpath" "$binary" ;;
+    */usr/lib/swift-*|*/.build/out/Products/*/PackageFrameworks)
+      /usr/bin/install_name_tool -delete_rpath "$rpath" "$binary" ;;
   esac
 done <<< "$listed"
 
