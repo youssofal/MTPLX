@@ -136,7 +136,8 @@ def test_applies_only_to_boolean_masked_forwards_of_two_slices_or_more(sliced, m
     assert pdr.applies(q, k, mask)
     assert not pdr.applies(q, k, None)
     assert not pdr.applies(q, k, "causal")
-    assert not pdr.applies(q[:, :, :127], k, mask[:, :, :127])  # under two slices: nothing to cut
+    assert pdr.applies(q[:, :, :127], k, mask[:, :, :127])
+    assert not pdr.applies(q[:, :, :64], k, mask[:, :, :64])
     assert not pdr.applies(q, k, mask.astype(mx.bfloat16))  # an additive mask is another lane
     assert not pdr.applies(q, k, mask[:, :, :, :500])  # a mask that is not [1, 1, rows, keys]
 
@@ -149,16 +150,30 @@ def test_small_planes_keep_the_single_call(sliced, monkeypatch):
     assert not pdr.applies(q, k, mask)
 
 
-def test_slices_are_never_shorter_than_the_height():
-    assert pdr.slice_bounds(4096, 1024) == [(0, 1024), (1024, 2048), (2048, 3072), (3072, 4096)]
-    assert pdr.slice_bounds(1500, 512) == [(0, 512), (512, 1500)]  # the 476-row tail is merged
-    assert pdr.slice_bounds(4097, 1024)[-1] == (3072, 4097)
-    assert pdr.slice_bounds(300, 64) == [(0, 64), (64, 128), (128, 192), (192, 300)]
+def test_long_keys_lower_the_slice_height_and_slice_the_last_chunk(sliced, monkeypatch):
+    """At 139,103 keys the final 1,887 rows must also fit the two-plane budget."""
+
+    sliced(1024)
+    assert pdr.slice_height(16, 139103) == 120
+    assert pdr.slice_height(16, 32768) == 512
+    assert pdr.slice_height(16, 16384) == 1024  # the base height still caps it
+    assert pdr.slice_height(16, 139103, 4) == pdr.MIN_SLICE_ROWS
+    monkeypatch.setattr(pdr, "_one_implementation", lambda dim: True)
+    for rows in (2048, 1887, 195, 121, 83):
+        bounds = pdr.slice_bounds(rows, 120)
+        tallest = max(b - a for a, b in bounds)
+        assert tallest <= 120
+        assert pdr.billed_rows(rows, heads=16, keys=139103, planes=2) == 2 * tallest
+    assert pdr.slice_bounds(1887, 120)[-1] == (1800, 1887)
+    assert pdr.slice_bounds(121, 120) == [(0, 60), (60, 121)]
+
+
+def test_slices_cover_the_forward_without_exceeding_the_height():
     for rows, height in ((4096, 1024), (1500, 512), (4097, 1024), (8191, 2048)):
         bounds = pdr.slice_bounds(rows, height)
         assert bounds[0][0] == 0 and bounds[-1][1] == rows
         assert all(a[1] == b[0] for a, b in zip(bounds, bounds[1:]))
-        assert all(height <= stop - start < 2 * height for start, stop in bounds)
+        assert all(32 <= stop - start <= height for start, stop in bounds)
 
 
 @pytest.mark.parametrize(
@@ -200,8 +215,10 @@ def test_a_newer_mlx_keeps_the_single_call_at_real_geometry(sliced, monkeypatch)
     [
         (4096, 8192, 1024),  # the 4K to 8K chunk of a long prompt, four even slices
         (4096, 4096, 2048),  # the first chunk: every key is in the forward
-        (1500, 6000, 512),  # a 476-row tail merged into the last slice, a looped softmax
-        (300, 3000, 64),  # the one-pass softmax, a 44-row tail merged
+        (1500, 6000, 512),
+        (300, 3000, 64),
+        (65, 3000, 64),
+        (1887, 6000, 1024),
     ],
 )
 def test_bit_identical_to_the_single_call(sliced, rows, keys, height):
@@ -212,7 +229,7 @@ def test_bit_identical_to_the_single_call(sliced, rows, keys, height):
     got = _bits(pdr.sdpa(q, k, v, scale=SCALE, mask=mask, inner=_stock))
     assert got.shape == want.shape
     assert np.array_equal(got, want)
-    assert pdr.stats() == {"calls": 1, "slices": rows // height}
+    assert pdr.stats() == {"calls": 1, "slices": (rows + height - 1) // height}
 
 
 @needs_the_fallback
@@ -295,9 +312,9 @@ def test_the_memory_bill_charges_two_slices(monkeypatch, sliced):
     assert whole["dense_attention_bytes"] == 4096 * 16384 * (2 * 24 + 7)
     sliced(1024)
     assert pdr.billed_rows(4096) == 2048
-    assert pdr.billed_rows(1500) == 1500  # under two slices: the single call, billed whole
-    assert pdr.billed_rows(2500) == 2500  # one merged slice of 1,476 plus one more is the forward
-    assert pdr.billed_rows(4500) == 1428 + 1024  # the merged last slice, plus one
+    assert pdr.billed_rows(1500) == 1500
+    assert pdr.billed_rows(2500) == 2048
+    assert pdr.billed_rows(4500) == 2048
     cut = generation._qwen4_wide_prefill_need(
         _Runtime(), rows=4096, prompt_tokens=16385, per_token=24576
     )

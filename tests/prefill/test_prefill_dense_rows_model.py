@@ -56,12 +56,12 @@ def test_the_cold_prefill_is_bit_identical_and_the_slices_engage(tiny, monkeypat
     rt, cache, logits, hidden = _run(tiny, prompt, monkeypatch)
 
     assert plain_rt.forwards == rt.forwards
-    wide = [rows for rows in rt.forwards if rows >= 2 * 64]
+    wide = [rows for rows in rt.forwards if rows > 64]
     attention_layers = sum(1 for layer in tiny.model.layers if not layer.is_linear)
     assert wide and attention_layers
     # Every attention layer of every forward of two slices or more ran sliced.
     assert pdr.stats()["calls"] == len(wide) * attention_layers
-    assert pdr.stats()["slices"] == attention_layers * sum(rows // 64 for rows in wide)
+    assert pdr.stats()["slices"] == attention_layers * sum((rows + 63) // 64 for rows in wide)
 
     assert np.array_equal(np.array(plain_logits), np.array(logits))
     assert np.array_equal(np.array(plain_hidden), np.array(hidden))
@@ -110,7 +110,7 @@ def test_with_the_switch_unset_a_mac_short_of_memory_takes_the_slices(tiny, monk
     monkeypatch.setenv(ENV_MIN, "0")
     rt, cache, logits, hidden = _run(tiny, prompt, monkeypatch)
 
-    wide = [rows for rows in rt.forwards if rows >= 2 * 64]
+    wide = [rows for rows in rt.forwards if rows > 64]
     attention_layers = sum(1 for layer in tiny.model.layers if not layer.is_linear)
     assert wide and attention_layers
     assert pdr.stats()["calls"] == len(wide) * attention_layers
