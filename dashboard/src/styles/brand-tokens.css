@@ -1,0 +1,147 @@
+/*
+ * MTPLX app design tokens, extracted 1:1 from the Mac app's Brand system
+ * (apps/MTPLXApp/Sources/MTPLXAppHost/Theme/Brand.swift). The web copy of
+ * the app reads these so rebuilt screens match the SwiftUI original's exact
+ * colours, corner radii, hairlines, shadows and typography.
+ *
+ * Two looks, exactly as the app ships them:
+ *   - Jet Chrome (dark)  -> :root default, matches BrandPalette.dark
+ *   - Cream       (light) -> [data-theme="cream"], matches BrandPalette.light
+ *
+ * Tokens are namespaced `--mtplx-*` so they never collide with the legacy
+ * dashboard themes (--bg-canvas, --accent, ...), which stay untouched.
+ * Alpha tones are written as rgba() of the source sRGB hex.
+ */
+
+:root {
+  /* Surfaces — BrandPalette.dark */
+  --mtplx-bg-inner: #121212;
+  --mtplx-bg-mid: #0a0a0a;
+  --mtplx-bg-outer: #050505;
+  --mtplx-card-surface: #101010;
+  --mtplx-raised-surface: #161616;
+  --mtplx-panel-surface-top: #1a1a1a;
+  --mtplx-panel-surface-bottom: #101010;
+  --mtplx-floor-center: #050505;
+  --mtplx-floor-edge: #050505;
+
+  /* Type */
+  --mtplx-type-hi: #efefef;
+  --mtplx-type-body: #dedede;
+  --mtplx-type-secondary: #9a9a9a;
+  --mtplx-type-tertiary: #6a6a6a;
+  --mtplx-inverted-type: #000000;
+  --mtplx-type-gradient-top: #ffffff;
+  --mtplx-type-gradient-mid: #f0f0ea;
+  --mtplx-type-gradient-bottom: #cfcfc8;
+
+  /* Chrome (polished steel) */
+  --mtplx-chrome-stop-0: #f6f6f6;
+  --mtplx-chrome-stop-1: #e0e0e0;
+  --mtplx-chrome-stop-2: #9a9a9a;
+  --mtplx-chrome-stop-3: #e0e0e0;
+  --mtplx-chrome-stop-4: #f6f6f6;
+  --mtplx-accent-chrome: #c8d0d5;
+  --mtplx-accent-warm: #d5cfc4;
+  --mtplx-cool-chrome: #bfd4e0;
+  --mtplx-chrome-halo: rgba(255, 255, 255, 0.06);
+
+  /* Status */
+  --mtplx-warning: #e9c46a;
+  --mtplx-danger: #e76f51;
+  --mtplx-native-engine-badge: #ff5050;
+  --mtplx-success: #88d498;
+
+  /* Hairlines, washes, shadows */
+  --mtplx-separator: rgba(255, 255, 255, 0.06);
+  --mtplx-separator-strong: rgba(255, 255, 255, 0.14);
+  --mtplx-wash: #ffffff;
+  --mtplx-shade: #000000;
+  --mtplx-ink: #000000;
+  --mtplx-on-ink: #efefef;
+  --mtplx-on-accent: #ffffff;
+  --mtplx-hud-fill: rgba(0, 0, 0, 0.72);
+  --mtplx-shadow-low-color: rgba(0, 0, 0, 0.3);
+  --mtplx-shadow-mid-color: rgba(0, 0, 0, 0.4);
+  --mtplx-shadow-hi-color: rgba(0, 0, 0, 0.5);
+
+  /* S-Mode crimson */
+  --mtplx-s-mode-accent: #f25555;
+  --mtplx-s-mode-sheen-bright: #ff8a8a;
+  --mtplx-s-mode-sheen-deep: #c8323a;
+
+  /* Corner radii — Brand.Radii (concentric) */
+  --mtplx-radius-s: 8px;
+  --mtplx-radius-m: 12px;
+  --mtplx-radius-l: 14px;
+  --mtplx-radius-panel: 18px;
+
+  /* Hairline weights — Brand.hairline* */
+  --mtplx-hairline: 0.5px;
+  --mtplx-hairline-strong: 0.75px;
+  --mtplx-hairline-heavy: 1px;
+
+  /* Elevation — Brand.Elevation (color radius x y) */
+  --mtplx-shadow-low: 0 2px 6px var(--mtplx-shadow-low-color);
+  --mtplx-shadow-mid: 0 6px 12px var(--mtplx-shadow-mid-color);
+  --mtplx-shadow-hi: 0 12px 24px var(--mtplx-shadow-hi-color);
+
+  /* Typography — BrandFont. SF Pro Rounded for the wordmark/hero numbers,
+   * SF Pro for body, SF Mono for data. System fonts only, like the app. */
+  --mtplx-font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Text Display", system-ui, sans-serif;
+  --mtplx-font-rounded: "SF Pro Rounded", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --mtplx-font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, monospace;
+}
+
+/* Cream — BrandPalette.light. The app's warm-paper counterpart to Jet. */
+[data-theme="cream"] {
+  --mtplx-bg-inner: #f9f5eb;
+  --mtplx-bg-mid: #f7f2e6;
+  --mtplx-bg-outer: #f5efe1;
+  --mtplx-card-surface: #fbf7ee;
+  --mtplx-raised-surface: #fffcf5;
+  --mtplx-panel-surface-top: #fffcf5;
+  --mtplx-panel-surface-bottom: #fbf7ee;
+  --mtplx-floor-center: #f7f2e6;
+  --mtplx-floor-edge: #f1eadb;
+
+  --mtplx-type-hi: #1a1612;
+  --mtplx-type-body: #2b251e;
+  --mtplx-type-secondary: #6b6257;
+  --mtplx-type-tertiary: #857c71;
+  --mtplx-inverted-type: #fbf7ee;
+  --mtplx-type-gradient-top: #1a1612;
+  --mtplx-type-gradient-mid: #2b251e;
+  --mtplx-type-gradient-bottom: #4a423a;
+
+  --mtplx-chrome-stop-0: #5c6368;
+  --mtplx-chrome-stop-1: #40474c;
+  --mtplx-chrome-stop-2: #22272b;
+  --mtplx-chrome-stop-3: #40474c;
+  --mtplx-chrome-stop-4: #5c6368;
+  --mtplx-accent-chrome: #4b5359;
+  --mtplx-accent-warm: #6e6252;
+  --mtplx-cool-chrome: #3f5566;
+  --mtplx-chrome-halo: rgba(59, 47, 31, 0.1);
+
+  --mtplx-warning: #866000;
+  --mtplx-danger: #b4432e;
+  --mtplx-native-engine-badge: #b82020;
+  --mtplx-success: #2a7247;
+
+  --mtplx-separator: rgba(43, 37, 30, 0.1);
+  --mtplx-separator-strong: rgba(43, 37, 30, 0.18);
+  --mtplx-wash: #2b251e;
+  --mtplx-shade: #3b2f1f;
+  --mtplx-ink: #1f1a14;
+  --mtplx-on-ink: #fbf7ee;
+  --mtplx-on-accent: #ffffff;
+  --mtplx-hud-fill: rgba(251, 247, 238, 0.92);
+  --mtplx-shadow-low-color: rgba(59, 47, 31, 0.11);
+  --mtplx-shadow-mid-color: rgba(59, 47, 31, 0.14);
+  --mtplx-shadow-hi-color: rgba(59, 47, 31, 0.18);
+
+  --mtplx-s-mode-accent: #c42323;
+  --mtplx-s-mode-sheen-bright: #d63a3a;
+  --mtplx-s-mode-sheen-deep: #8e1418;
+}
