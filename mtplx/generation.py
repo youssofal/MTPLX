@@ -1408,24 +1408,49 @@ def _qwen4_prefill_midloop_armed() -> bool:
         return False
 
 
-def _qwen4_dense_attention_keys(rows: int, prompt_tokens: int) -> int:
-    """The longest key length a DENSE forward of ``rows`` rows can see.
-
-    The sparse lane serves a forward whose earliest query has the crossover's
-    worth of history, so a dense forward has less than that and sees fewer
-    than ``crossover + rows`` keys.  A Mac whose sparse lane is off stays dense
-    at every length.
-    """
-
+def _qwen4_dense_attention_keys(rows: int, prompt_tokens: int, *, rt: Any) -> int:
+    """Bound dense history only when a consumer can use the selector output."""
     prompt_tokens = max(0, int(prompt_tokens))
     try:
-        from mtplx.models.qwen4_exp import _qsa_prefill_enabled, _qsa_prefill_flash_floor
+        from mtplx.kernels import qsa_indexer_select
+        from mtplx.kernels import qsa_prefill_direct as direct
+        from mtplx.kernels import qsa_prefill_flash as flash
+        from mtplx.models import qwen4_exp as qsa
 
-        if not _qsa_prefill_enabled():
+        if rows < qsa._qsa_prefill_min_rows() or not qsa._qsa_prefill_enabled():
             return prompt_tokens
-        return min(prompt_tokens, int(_qsa_prefill_flash_floor(int(rows))) + int(rows))
+        selector = qsa._qsa_prefill_floor(rows)
+        if qsa._qsa_prefill_gather_enabled():
+            return min(prompt_tokens, selector + rows)
+
+        args = _qwen4_text_args(rt)
+        heads = int(args.num_attention_heads)
+        kv_heads = int(args.num_key_value_heads)
+        dim = int(args.head_dim)
+        ratio = int(args.indexer_compress_ratio)
+        topk = int(args.indexer_budget) // ratio
+        if min(heads, kv_heads, dim, ratio, topk) <= 0 or heads % kv_heads:
+            return prompt_tokens
+        selector = max(selector, (topk + 1) * ratio)
+        if (
+            qsa_indexer_select.qsa_indexer_select_nax_available()
+            and dim % 32 == 0 and 32 * dim * 2 <= 32768
+            and heads // kv_heads <= flash._M_ROWS and 32 % ratio == 0
+            and prompt_tokens <= flash._MAX_CONTEXT
+        ):
+            return min(prompt_tokens, max(selector, qsa._qsa_prefill_flash_floor(rows)) + rows)
+        if (
+            (heads, kv_heads, dim, ratio, topk)
+            == (direct._Q_HEADS, direct._KV_HEADS, direct._HEAD_DIM,
+                direct._COMPRESS_RATIO, direct._TOP_K_BLOCKS)
+            and prompt_tokens <= direct._MAX_CONTEXT
+            and direct.qsa_prefill_direct_ready()
+        ):
+            return min(prompt_tokens, max(selector, qsa._qsa_prefill_direct_min_context()) + rows)
     except Exception:
+        # Unknown geometry or an unavailable probe must not discount dense work.
         return prompt_tokens
+    return prompt_tokens
 
 
 def _qwen4_wide_prefill_need(
@@ -1469,16 +1494,21 @@ def _qwen4_wide_prefill_need(
         per_token += per_token // max(1, geometry["n_qsa"]) + 2 * geometry["hidden"]
     kv = prompt_tokens * per_token
     forward = _WIDE_PREFILL_FORWARD_BYTES_PER_ROW * rows
-    keys = _qwen4_dense_attention_keys(rows, prompt_tokens)
-    # The score matrix is as tall as the query rows alive at once: the whole
-    # forward, or the tallest slice plus one when the dense lane runs in
-    # query-row slices (mtplx.kernels.prefill_dense_rows; the forward's own
-    # rows with that lever off).
-    from mtplx.kernels.prefill_dense_rows import billed_rows as _dense_plane_rows
+    from mtplx import nax_detect
+    from mtplx.kernels import launch_cuts, prefill_dense_rows
 
-    dense = keys * (
-        2 * geometry["heads"] * _dense_plane_rows(rows)
-        + _WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY * rows
+    keys = _qwen4_dense_attention_keys(rows, prompt_tokens, rt=rt)
+    dim = int(getattr(_qwen4_text_args(rt), "head_dim", 256) or 256)
+    # Reserve both padded buffers wherever class A prompt attention can run,
+    # without launching a kernel probe during admission.
+    pair = dim == 256 and launch_cuts.on_gpu() and not nax_detect.nax_available()
+    plane_rows = prefill_dense_rows.billed_rows(
+        rows, heads=geometry["heads"], keys=keys, head_dim=dim, planes=2 if pair else 1
+    )
+    wide = (keys + 7) // 8 * 8 if pair else keys
+    dense = (
+        wide * 2 * geometry["heads"] * plane_rows
+        + keys * _WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY * rows
     )
     at_last_dense_forward = keys * per_token + dense + forward // 2
     at_last_forward = kv + forward

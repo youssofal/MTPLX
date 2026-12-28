@@ -96,6 +96,12 @@ def _served_profile(monkeypatch):
     monkeypatch.delenv("MTPLX_VLLM_METAL_PAGED_KV_QUANT", raising=False)
     monkeypatch.delenv("MTPLX_HOST_MEMORY_ALLOWANCE_BYTES", raising=False)
     # The sparse prefill lane serves Flash-Next on an M5 (tensor units).
+    from mtplx import nax_detect
+    from mtplx.kernels import qsa_indexer_select
+
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setattr(qsa_indexer_select, "qsa_indexer_select_nax_available", lambda: True)
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE", "0")
     import mtplx.models.qwen4_exp as qwen4
 
     monkeypatch.setattr(qwen4, "_qsa_prefill_enabled", lambda: True)
@@ -230,6 +236,10 @@ def _flash_next_runtime():
     args = SimpleNamespace(
         layer_types=["linear_attention"] * 36 + ["full_attention"] * 12,
         num_attention_heads=24,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
         linear_num_key_heads=16,
         linear_key_head_dim=128,
         linear_num_value_heads=48,
@@ -1983,6 +1993,13 @@ class Test525SixtyFourGigSeat:
         monkeypatch.delenv("MTPLX_DENSE_KV_BYTES_PER_TOKEN", raising=False)
         monkeypatch.delenv("MTPLX_DENSE_KV_BYTES_PER_TOKEN_DERIVED", raising=False)
         monkeypatch.delenv("MTPLX_CONTEXT_WINDOW_TOKENS", raising=False)
+        import os
+
+        sysconf = os.sysconf
+        monkeypatch.setattr(
+            os, "sysconf", lambda key: R525_RAM // sysconf("SC_PAGE_SIZE")
+            if key == "SC_PHYS_PAGES" else sysconf(key)
+        )
         assert _dense_decode_max_context() == 157_286
         plan = _r525_plan()
         assert plan.kv_reserve_tokens == R525_WINDOW

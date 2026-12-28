@@ -304,7 +304,11 @@ def test_the_memory_bill_charges_two_slices(monkeypatch, sliced):
         mtp_enabled = False
 
     monkeypatch.delenv("MTPLX_QWEN4_PREFILL_WIDE_BILL", raising=False)
-    monkeypatch.setattr(generation, "_qwen4_dense_attention_keys", lambda rows, prompt: 16384)
+    from mtplx import nax_detect
+
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setattr(pdr, "_one_implementation", lambda dim: True)
+    monkeypatch.setattr(generation, "_qwen4_dense_attention_keys", lambda rows, prompt, rt: 16384)
     monkeypatch.setenv(ENV, "0")
     whole = generation._qwen4_wide_prefill_need(
         _Runtime(), rows=4096, prompt_tokens=16385, per_token=24576
@@ -318,8 +322,7 @@ def test_the_memory_bill_charges_two_slices(monkeypatch, sliced):
     cut = generation._qwen4_wide_prefill_need(
         _Runtime(), rows=4096, prompt_tokens=16385, per_token=24576
     )
-    assert cut["dense_attention_bytes"] == 16384 * (2 * 24 * 2048 + 7 * 4096)
-    assert whole["dense_attention_bytes"] - cut["dense_attention_bytes"] == 2 * 24 * 2048 * 16384
+    assert cut["dense_attention_bytes"] == 16384 * (2 * 24 * 1360 + 7 * 4096)
     assert cut["need_bytes"] < whole["need_bytes"]
 
 

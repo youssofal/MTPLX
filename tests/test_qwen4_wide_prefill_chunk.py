@@ -365,6 +365,7 @@ def test_the_measured_128_gb_seat(monkeypatch):
 
 
 class _FlashNextArgs:
+    indexer_budget = 2048
     layer_types = (["linear_attention"] * 3 + ["full_attention"]) * 12
     num_attention_heads = 24
     num_key_value_heads = 2
@@ -405,12 +406,61 @@ BILL_KEYS = (
 
 
 def _itemized(monkeypatch, *, sparse_lane=True, wide="4096", crossover="16384"):
+    from mtplx import nax_detect
+    from mtplx.kernels import qsa_indexer_select
+
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
+    monkeypatch.setattr(qsa_indexer_select, "qsa_indexer_select_nax_available", lambda: True)
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE", "0")
     for key in BILL_KEYS:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", wide)
     monkeypatch.setenv("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT", crossover)
     monkeypatch.setattr(qwen4_exp, "_qsa_prefill_enabled", lambda: sparse_lane)
     return _FlashNextRuntime()
+
+
+@pytest.mark.parametrize("tokens", [138619, 139103, 139651, 262144])
+def test_dense_fallback_prices_both_planes_at_full_history(monkeypatch, tokens):
+    from mtplx import nax_detect
+    from mtplx.kernels import (
+        launch_cuts,
+        prefill_dense_rows,
+        qsa_indexer_select,
+        qsa_prefill_direct,
+    )
+
+    rt = _itemized(monkeypatch)
+    args = generation._qwen4_text_args(rt)
+    monkeypatch.setattr(args, "num_attention_heads", 16)
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
+    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
+    monkeypatch.setattr(qsa_indexer_select, "qsa_indexer_select_nax_available", lambda: False)
+    monkeypatch.setattr(qsa_prefill_direct, "qsa_prefill_direct_ready", lambda: True)
+    monkeypatch.setattr(prefill_dense_rows, "_one_implementation", lambda dim: True)
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_GATHER", "0")
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE", "1024")
+    monkeypatch.delenv("MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE_MIN_MB", raising=False)
+    for rows in (2048, 1887, 83):
+        bill = generation._qwen4_wide_prefill_need(
+            rt, rows=rows, prompt_tokens=tokens, per_token=28416
+        )
+        assert bill["dense_attention_keys"] == tokens
+        height = 64 if tokens == 262144 else 120
+        tallest = max(b - a for a, b in prefill_dense_rows.slice_bounds(rows, height))
+        assert bill["dense_attention_bytes"] == (
+            ((tokens + 7) // 8 * 8) * 2 * 16 * 2 * tallest + 7 * tokens * rows
+        )
+
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE", "0")
+    whole = generation._qwen4_wide_prefill_need(rt, rows=83, prompt_tokens=tokens, per_token=28416)
+    assert whole["dense_attention_bytes"] == ((tokens + 7) // 8 * 8) * 64 * 83 + 7 * tokens * 83
+    monkeypatch.setattr(args, "num_attention_heads", 24)
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_DIRECT_MIN_CONTEXT", "49152")
+    assert generation._qwen4_dense_attention_keys(2048, tokens, rt=rt) == 49152 + 2048
+    monkeypatch.setattr(args, "num_attention_heads", 16)
+    monkeypatch.setenv("MTPLX_QSA_PREFILL_GATHER", "1")
+    assert generation._qwen4_dense_attention_keys(2048, tokens, rt=rt) == 16384 + 2048
 
 
 def test_the_geometry_the_bill_is_made_of():
