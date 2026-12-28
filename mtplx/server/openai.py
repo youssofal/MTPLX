@@ -29195,7 +29195,7 @@ class _PrefillSystemGuard:
         footprint, where the Mac's supply line is the one crossed and the
         footprint sits above this request's steady overhang
         (``_settle_released_memory``). Counted; at most a quarter second a
-        check for the process and one more for the system counters."""
+        check for the process and up to a second for the system counters."""
 
         if verdict.get("reason") != "under_abort_floor":
             return verdict
@@ -29213,7 +29213,7 @@ class _PrefillSystemGuard:
         # supply check to pass. Never credit bytes that are still unavailable.
         if verdict["reason"] == "under_abort_floor" and not waited["timed_out"]:
             started = time.monotonic()
-            while time.monotonic() - started < _RELEASE_SETTLE_MAX_S:
+            while time.monotonic() - started < 4 * _RELEASE_SETTLE_MAX_S:
                 time.sleep(_RELEASE_SETTLE_POLL_S)
                 reading = _read_system_memory()
                 if reading is None:
