@@ -1453,6 +1453,25 @@ def _qwen4_dense_attention_keys(rows: int, prompt_tokens: int, *, rt: Any) -> in
     return prompt_tokens
 
 
+def qwen4_dense_prefill_cap(rt: Any, prompt_tokens: int, width: int) -> int | None:
+    """Keep the unsliced indexer within the same budget as a dense slice pair."""
+    from mtplx.kernels import prefill_dense_rows
+
+    per_row = prompt_tokens * _WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY
+    budget = prefill_dense_rows.AUTO_SLICE_PAIR_BYTES
+    if width * per_row <= budget or _prefill_chunk_env_is_pinned():
+        return None
+    if prefill_dense_rows.memory_left() >= prefill_dense_rows.AUTO_MEMORY_LEFT_BYTES:
+        return None
+    if _qwen4_dense_attention_keys(width, prompt_tokens, rt=rt) < prompt_tokens:
+        return None
+    # Keep the standard chunk ladder so each selected width can reuse its graph.
+    rows = width
+    while rows * per_row > budget and rows > 512:
+        rows = max(512, rows // 2)
+    return rows if rows < width else None
+
+
 def _qwen4_wide_prefill_need(
     rt: Any, *, rows: int, prompt_tokens: int, per_token: int
 ) -> dict[str, int]:

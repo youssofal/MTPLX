@@ -31991,6 +31991,17 @@ def _prefill_admission_shed(
     if not _prefill_admission_shed_enabled():
         return None
     try:
+        cap = None
+        runtime = getattr(state, "runtime", None)
+        if (
+            not prompt_scoring and not wide_prefill_rungs
+            and prefill_chunk_tokens is None and _runtime_has_qsa_indexer(runtime)
+        ):
+            from mtplx.generation import qwen4_dense_prefill_cap
+
+            width = _admission_prefill_widths(runtime, len(prompt_ids), None)[0]
+            if width:
+                cap = qwen4_dense_prefill_cap(runtime, len(prompt_ids), width)
         receipt = _run_prefill_admission(
             state,
             prompt_ids=prompt_ids,
@@ -31999,7 +32010,7 @@ def _prefill_admission_shed(
             vision_splice=vision_splice,
             max_new_tokens=max_new_tokens,
             mtp_depth=mtp_depth,
-            prefill_chunk_tokens=prefill_chunk_tokens,
+            prefill_chunk_tokens=cap or prefill_chunk_tokens,
             restore_mode=restore_mode,
             commit_prompt_prefix=commit_prompt_prefix,
             restore_identity=restore_identity,
@@ -32008,6 +32019,12 @@ def _prefill_admission_shed(
             wide_prefill_rungs=wide_prefill_rungs,
             include_block_draft_ring=include_block_draft_ring,
         )
+        if cap is not None:
+            if receipt is None:
+                receipt = {"action": "prefill_dense_chunk_cap", "prompt_tokens": len(prompt_ids)}
+            receipt["prefill_chunk_requested"] = width
+            receipt.setdefault("prefill_chunk_tokens", cap)
+            receipt["prefill_chunk_capped"] = True
         _note_guard_health(state, where="prefill_admission", error=None)
         return receipt
     except Exception as exc:  # noqa: BLE001

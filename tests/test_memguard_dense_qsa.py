@@ -75,6 +75,43 @@ def test_the_planner_term_is_what_the_review_says():
     assert round(131_072 * PLANNER_TRANSIENT / GIB, 2) == 12.75
 
 
+@pytest.mark.parametrize(
+    "tokens,expected", [(32768, 2048), (139103, 1024), (262144, 512)]
+)
+def test_dense_indexer_cap_prices_the_width_generation_receives(monkeypatch, tokens, expected):
+    from mtplx.kernels import prefill_dense_rows
+
+    state = _state_without_the_sparse_lane()
+    state.runtime.model.args.num_attention_heads = 16
+    monkeypatch.setattr(prefill_dense_rows, "memory_left", lambda: 24 * GIB)
+    monkeypatch.setattr(srv, "_admission_prefill_widths", lambda *args: [2048])
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE_DENSE", raising=False)
+    monkeypatch.delenv("MTPLX_PREFILL_CHUNK_SIZE_REPAGE", raising=False)
+    seen = []
+
+    def price(state, **kwargs):
+        seen.append(kwargs["prefill_chunk_tokens"] or 2048)
+
+    monkeypatch.setattr(srv, "_run_prefill_admission", price)
+
+    def admit(width=None):
+        receipt = srv._prefill_admission_shed(
+            state, prompt_ids=[1] * tokens, session_bank=None, session_id=None,
+            prefill_chunk_tokens=width,
+        )
+        return receipt or {}
+
+    receipt = admit()
+    assert seen == [expected]
+    assert receipt.get("prefill_chunk_tokens", 2048) == expected
+    assert bool(receipt.get("prefill_chunk_capped")) == (expected < 2048)
+    assert not admit(256)
+    assert seen[-1] == 256
+    monkeypatch.setattr(prefill_dense_rows, "memory_left", lambda: 96 * GIB)
+    assert not admit()
+    assert seen[-1] == 2048
+
+
 def test_a_short_suffix_is_charged_the_itemized_bill_alone():
     state = _state_without_the_sparse_lane()
     geometry = srv._admission_geometry(state)
