@@ -243,10 +243,12 @@ def test_metadata_scales_with_a_tight_engine_budget(tmp_path: Path):
     path = _write_header_only_ngram_safetensors(
         tmp_path / "ngram-table.safetensors", num_rows=QWEN35B_ROWS
     )
-    args = dict(
-        total_ram_bytes=48 * GIB, model_weights_bytes=21 * GIB,
-        ngram_path=path, memory_limit_bytes=40 * GIB,
-    )
+    args = {
+        "total_ram_bytes": 48 * GIB,
+        "model_weights_bytes": 21 * GIB,
+        "ngram_path": path,
+        "memory_limit_bytes": 40 * GIB,
+    }
     decision = prg.resolve_ple_pin_policy(**args)
     assert decision.reason == "scoped_auto_unpin_budget"
     assert decision.pinned_bytes == 0
