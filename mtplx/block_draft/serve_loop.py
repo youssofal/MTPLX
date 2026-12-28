@@ -4130,6 +4130,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                             _a for _a in _st if _a is not None
                                         )
                         mx.eval(cache_states, fresh, _cap_leaves, logits if last else [])
+                        # QSA state includes views of the live KV and indexer buffers.
+                        # Release them before the next chunk writes to those buffers.
+                        del cache_states
                         if on_tap_chunk is not None and fresh:
                             chunk_taps = (
                                 mx.concatenate(fresh, axis=-1) if len(fresh) > 1 else fresh[0]
