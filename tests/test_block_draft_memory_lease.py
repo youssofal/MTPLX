@@ -725,6 +725,10 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     so QSAKVCache, raw_keys, and pooled pre-size directly without geometric doubling."""
 
     observed_targets: list[int] = []
+    from mlx_lm.models.cache import ArraysCache
+
+    recurrent = ArraysCache(size=1)
+    recurrent[0] = mx.zeros((1, 8, 16, 16), dtype=mx.float32)
     qsa = QSACache(4)
     qsa.kv.step = 4
 
@@ -745,7 +749,7 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     rt = SimpleNamespace(
         model=text_model,
         qwen4_fixed_m4_compiled_verify=True,
-        make_cache=lambda: [qsa],
+        make_cache=lambda: [qsa, recurrent],
     )
 
     monkeypatch.setattr(serve_loop, "_needs_qwen4_sidecar_aux", lambda _m: False)
@@ -772,6 +776,7 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     )
     assert qsa_rows_target_value() == 0
     adapter.prefill(list(range(12)), tail=0, reserve_tokens=16)
+    assert rt.one_copy_anchor_nbytes == recurrent[0].nbytes
     assert qsa_rows_target_value() == 0
     assert observed_targets == [32, 32, 32]
     assert int(qsa.kv.keys.shape[2]) == 32
