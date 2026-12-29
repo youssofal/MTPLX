@@ -405,10 +405,7 @@ class Server:
         self.tier = SessionBankColdTier(base_dir=folder, mode="on")
         self.bank = bank = SessionBank(max_entries=256, max_bytes=8 << 30, per_session_max_bytes=4 << 30, cold_tier=self.tier)
         state.sessions, state.session_bank_cold_tier, jobs = oa.EngineSessionManager(bank=bank), self.tier, state.model_scheduler
-        bank.cold_enqueue_dispatch = lambda job: jobs.submit_idle_persistence(
-            job, batch_key="ssd.cold_enqueue", coalesce_key=getattr(job, "coalesce_key", None), pinned_bytes=getattr(job, "pinned_bytes", 0) or 0
-        )
-        bank.cold_enqueue_cancel = getattr(jobs, "cancel_idle_persistence", None)
+        oa._wire_saves_to_scheduler(bank, jobs)
         oa._wire_cold_tier_to_scheduler(self.tier, jobs)
         shape = {
             "model_type": "qwen4_moe", "num_hidden_layers": 2, "full_attention_interval": 2, "num_attention_heads": 1, "num_key_value_heads": 1,
