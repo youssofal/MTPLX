@@ -1289,7 +1289,7 @@ public final class MTPLXBackendStore: ObservableObject {
             )
             return
         }
-        if let message = modelDriveNotConnectedMessage(for: next) {
+        if let message = modelDriveNotConnectedMessage(for: next) ?? modelFolderGoneMessage(for: next) {
             // The running daemon keeps the previous model; nothing is
             // downloaded again onto this Mac.
             configurationChangeFailure = message
@@ -1739,7 +1739,9 @@ public final class MTPLXBackendStore: ObservableObject {
             configuration = next
             try? persistConfiguration(next)
         }
-        if let message = modelDriveNotConnectedMessage(for: configuration) {
+        if let message = modelDriveNotConnectedMessage(for: configuration)
+            ?? modelFolderGoneMessage(for: configuration)
+        {
             recordStartupFailure(message)
             daemonState = .degraded(message)
             startupPhase = .failed(message)
@@ -5389,6 +5391,27 @@ public final class MTPLXBackendStore: ObservableObject {
             "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model.",
             name,
             (volume as NSString).lastPathComponent
+        )
+    }
+
+    /// The selected model is a folder of one's own, picked or built with
+    /// Forge, and the folder was moved, renamed or deleted. Nobody has it for
+    /// a download, so offering one ended in an error. Nil while the folder is
+    /// there, and for a model that Hugging Face has.
+    func modelFolderGoneMessage(for configuration: MTPLXAppConfiguration) -> String? {
+        let selected = NSString(string: configuration.model).expandingTildeInPath
+        guard selected.hasPrefix("/"), !FileManager.default.fileExists(atPath: selected) else { return nil }
+        if let option = downloadableModelOption(for: configuration.model),
+           MTPLXModelOption.normalizedHuggingFaceRepoID(option.hfModelID) != nil
+           || option.installedLocalPath(in: configuration.modelLibrary) != nil
+        {
+            return nil
+        }
+        let folder = selected as NSString
+        return tr(
+            "%@ is no longer in %@. Put it back and start again, or pick another model.",
+            folder.lastPathComponent,
+            (folder.deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
         )
     }
 

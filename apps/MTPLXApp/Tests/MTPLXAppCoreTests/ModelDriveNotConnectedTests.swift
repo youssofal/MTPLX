@@ -212,6 +212,37 @@ final class ModelDriveNotConnectedTests: XCTestCase {
         XCTAssertNil(store.modelDriveNotConnectedMessage(for: missing))
     }
 
+    /// A folder of one's own that was moved: nobody has it for a download, so
+    /// Start says where it is missing. A pack Hugging Face has is still offered.
+    @MainActor
+    func testStartWithAMovedModelFolderSaysSoAndOffersNoDownload() async throws {
+        let daemon = try ReconnectFakeDaemon.make()
+        var configuration = daemon.configuration(fanMode: .default)
+        let models = scratch.appendingPathComponent("my models", isDirectory: true)
+        let pack = try completePack(in: models, named: "my-own-27b")
+        configuration.model = pack.path
+        let store = daemon.makeStore(configuration: configuration, fans: FanCallRecorder())
+        addTeardownBlock { @MainActor in await store.stopDaemon() }
+        XCTAssertNil(store.modelFolderGoneMessage(for: configuration), "the folder is there")
+
+        try FileManager.default.moveItem(at: pack, to: scratch.appendingPathComponent("elsewhere"))
+        let message = try XCTUnwrap(store.modelFolderGoneMessage(for: configuration))
+        XCTAssertTrue(message.contains("my-own-27b") && message.contains("my models"), message)
+
+        await store.startDaemon()
+
+        XCTAssertNil(store.pendingModelDownload, "a folder of one's own cannot be downloaded")
+        XCTAssertEqual(store.startupPhase, .failed(message))
+        XCTAssertEqual(store.daemonState, .degraded(message))
+        XCTAssertNil(store.health, "nothing was launched")
+
+        var known = configuration
+        known.model = models.appendingPathComponent("Youssofal--Qwen3.8-27B-MTPLX-Optimized-Speed").path
+        XCTAssertNil(store.modelFolderGoneMessage(for: known), "Hugging Face has this one")
+        known.model = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
+        XCTAssertNil(store.modelFolderGoneMessage(for: known))
+    }
+
     /// #573's shape through the shared folders: a pack the user keeps in a
     /// folder named in `model_dirs` is found there by the app on every
     /// start (the app adopts the shared list), so it is never queued for a

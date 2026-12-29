@@ -52,6 +52,7 @@
 "%@ handoff from MTPLX." = "Transferência do MTPLX para o %@.";
 "%@ hit" = "%@ acertos";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ está na unidade %@, que não está conectada. Conecte-a e inicie de novo, ou escolha outro modelo.";
+"%@ is no longer in %@. Put it back and start again, or pick another model." = "%@ não está mais em %@. Coloque-o de volta e inicie de novo, ou escolha outro modelo.";
 "%@ is ready" = "%@ está pronto";
 "%@ is ready." = "%@ está pronto.";
 "%@ model ready from this folder." = "Modelo %@ pronto a partir desta pasta.";

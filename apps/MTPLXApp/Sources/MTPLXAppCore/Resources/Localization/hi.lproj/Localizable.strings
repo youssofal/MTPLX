@@ -52,6 +52,7 @@
 "%@ handoff from MTPLX." = "MTPLX से %@ हैंडऑफ़।";
 "%@ hit" = "%@ हिट";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ ड्राइव %@ पर है, जो कनेक्ट नहीं है। इसे लगाएँ और फिर से शुरू करें, या कोई दूसरा मॉडल चुनें।";
+"%@ is no longer in %@. Put it back and start again, or pick another model." = "%@ अब %@ में नहीं है। इसे वापस वहीं रखें और फिर से शुरू करें, या कोई दूसरा मॉडल चुनें।";
 "%@ is ready" = "%@ तैयार है";
 "%@ is ready." = "%@ तैयार है।";
 "%@ model ready from this folder." = "इस फ़ोल्डर से %@ मॉडल तैयार है।";
