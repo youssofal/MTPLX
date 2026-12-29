@@ -1046,7 +1046,9 @@ public final class ChatViewModel: ObservableObject {
                 finishReason: finishReason,
                 usage: finalUsage,
                 stats: finalStats,
-                toolCalls: accumulatedToolCalls,
+                // A call of an answer that was cut never ran and may be half
+                // written: the engine refuses every later request with one.
+                toolCalls: finishReason == "tool_calls" ? accumulatedToolCalls : [],
                 traces: [],
                 publishImmediately: false,
                 reasoningOverride: currentRoundReasoning(of: stream),

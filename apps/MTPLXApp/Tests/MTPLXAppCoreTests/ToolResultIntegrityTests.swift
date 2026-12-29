@@ -278,6 +278,40 @@ final class ToolResultIntegrityTests: XCTestCase {
         XCTAssertEqual(try Array(messages(ofRequest: 3).prefix(second.count)), second, "the next turn sends the same again")
     }
 
+    /// The answer ends inside a call (the window is full). The engine refuses
+    /// a chat that holds half a call, so the next message must not carry it.
+    @MainActor
+    func testACallThatBrokeOffIsNotKeptAndTheChatGoesOn() async throws {
+        let daemon = try await ChatFakeDaemon.start(chatHandler: """
+        def say(delta, finish=None):
+            self.wfile.write(sse({"id": "chatcmpl-%d" % count, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}))
+        if count == 1:
+            say({"tool_calls": [{"index": 0, "id": "call_0", "type": "function", "function": {"name": "fetch_url", "arguments": ""}}]})
+            say({"tool_calls": [{"index": 0, "function": {"arguments": '{"url":"https://example.com/' + "a" * 80}}]})
+            say({}, "length")
+        else:
+            say({"content": "Answer."})
+            say({}, "stop")
+        self.wfile.write(b"data: [DONE]\\n\\n")
+        """, refusal: #"{"message": "malformed tool_call"} if b"tool_calls" in body else None"#)
+        defer { daemon.terminate() }
+        let (viewModel, container) = try makeChatViewModel(daemon: daemon, toolFactory: offlineFactory())
+        _ = viewModel.createNewConversation()
+        viewModel.webSearchEnabled = true
+
+        for (question, settled) in [("Read this page", 2), ("And now?", 4)] {
+            viewModel.send(question)
+            try await pollUntil("the turn settles") { !viewModel.isStreaming && viewModel.visibleMessages.count == settled }
+        }
+
+        let conversation = try XCTUnwrap(viewModel.current)
+        let answers = try persistedAssistantMessages(in: container, conversationID: conversation.id)
+        XCTAssertEqual(answers.map(\.finishReason), ["length", "stop"])
+        XCTAssertEqual(answers.map(\.toolCallsJSON), [nil, nil])
+        XCTAssertEqual(answers.last?.visibleContent, "Answer.")
+        XCTAssertNil(viewModel.lastError)
+    }
+
     /// A failed fetch names its URL in the call arguments; it must not
     /// turn into a source pill for a page that was never read.
     @MainActor
