@@ -21,6 +21,7 @@ from mtplx.batching.v3_scheduler import V3AdmissionRefusalError, V3RequestSpec
 from mtplx.models.qwen4_exp import PagedBatchedQSACache, pack_qsa_cow_pages
 from tests import test_memguard_admission as memguard
 from tests.client_simulation import Talk, report
+from tests.played_mac import play_clock
 from tests.test_clients_find_their_cache import LINE, _chat_with_helpers, server  # noqa: F401  the fixture
 from tests.test_chat_rows_held_once import _attention
 from tests.test_group_growth_keeps_the_chat_that_just_ended import GROWTH, _slot, desk  # noqa: F401  the fixture
@@ -163,7 +164,7 @@ def test_a_helper_is_served_when_a_closed_program_gives_its_memory_back(desk: An
     helper, missing = _slot("helper", 0), [3 * GIB // 2]
     drv = line(-1, helper)
     monkeypatch.setattr(srv, "_system_admission_shortfall_bytes", lambda *_a, **_k: missing[0])
-    monkeypatch.setattr(srv.time, "sleep", lambda _s: missing.__setitem__(0, max(0, missing[0] - GIB // 4)))
+    play_clock(monkeypatch, lambda: missing.__setitem__(0, max(0, missing[0] - GIB // 4)))
     assert drv.growth_fits(GROWTH, helper) is False and missing == [3 * GIB // 2]  # in the second before, the line asks again by itself
     assert drv.growth_fits(GROWTH, helper, last_way_out=True) is True
 

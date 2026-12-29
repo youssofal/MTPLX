@@ -32,7 +32,7 @@ import mtplx.server.openai as srv
 import mtplx.system_memory as sm
 from mtplx.engine_session import EngineSessionManager, per_session_play_ceiling_bytes
 from mtplx.session_bank import SessionBank
-from tests.played_mac import play_mac
+from tests.played_mac import play_clock, play_mac
 
 GIB = 1024**3
 
@@ -1460,34 +1460,32 @@ class TestReleasedMemoryLeavesTheFootprint:
     def test_a_prompt_goes_on_when_a_closed_program_gives_its_memory_back(self, monkeypatch):
         # 0.9 GiB short, and it comes back in steps after everything of the engine's own has gone.
         state, _ = self._mac(monkeypatch, [])
-        others, looks = [int(6.4 * GIB)], []
+        monkeypatch.setattr(srv, "_RELEASE_SETTLE_POLL_S", 0.01)
+        others = [int(6.4 * GIB)]
+        now = play_clock(monkeypatch, lambda: others.append(max(self.OTHER_APPS, others[-1] - 200 * 1024**2)))
 
         def reader():
-            looks.append(1)
-            if len(looks) > 3:
-                others[0] = max(self.OTHER_APPS, others[0] - 200 * 1024**2)
-            available = self.RAM - self.ACTIVE - self.HOST - others[0]
+            available = self.RAM - self.ACTIVE - self.HOST - others[-1]
             return sm.SystemMemory(
                 available_bytes=available, total_bytes=self.RAM, level_percent=10, free_bytes=available,
                 file_backed_bytes=0, wired_bytes=18 * GIB, compressor_bytes=GIB, swap_used_bytes=0,
-                monotonic_s=len(looks),
+                monotonic_s=now[0],
             )
 
         monkeypatch.setattr(sm, "_reader", reader)
         guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=int(0.81 * GIB))
         assert guard() is False
-        assert guard.tripped is None
+        assert guard.tripped is None and len(others) > 1
 
     def test_nobody_waits_for_memory_that_does_not_come(self, monkeypatch):
-        monkeypatch.setattr(srv, "_RELEASE_SETTLE_POLL_S", 0.001)
-        monkeypatch.setattr(srv, "_COMING_BACK_SIGN_S", 0.05)
-        still = [5 * GIB] * 10_000
-        assert srv._while_memory_comes_back(lambda: still.pop() if still else 0) == 5 * GIB
+        now = play_clock(monkeypatch)
+        assert srv._while_memory_comes_back(lambda: 5 * GIB) == 5 * GIB
+        assert now[0] == pytest.approx(0.5, abs=0.06)  # half a second without a sign
         falls = [3 * GIB, 3 * GIB, 2 * GIB, 2 * GIB, GIB, 0]
         assert srv._while_memory_comes_back(lambda: falls.pop(0)) == 0
-        monkeypatch.setattr(srv, "_COMING_BACK_MAX_S", 0.1)  # and nobody waits without end
-        drops = iter(range(10**6, 0, -1))
+        now[0], drops = 0.0, iter(range(10**6, 0, -1))
         assert srv._while_memory_comes_back(lambda: next(drops) * GIB) > 0
+        assert now[0] == pytest.approx(10, abs=0.06)  # and nobody waits without end
 
     def test_a_steady_footprint_is_read_once(self, monkeypatch):
         # Nothing on its way out: the check reads once, as before.

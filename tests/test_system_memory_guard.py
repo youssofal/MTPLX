@@ -121,7 +121,7 @@ class TestReading:
         assert ctypes_sizeof(layout) // 4 == 40
 
     @pytest.mark.parametrize("wired", [b"vm.page_wire_count", b"vm.page_wired_count"])  # macOS 12 to 26, and 27
-    def test_memory_given_back_shows_while_macos_repeats_its_last_answer(self, monkeypatch, wired):
+    def test_memory_given_back_shows_while_macos_repeats_its_last_answer(self, monkeypatch, caplog, wired):
         """macOS answers two to ten questions a second afresh, then repeats its last answer until the second is over. On 29
         December 2026 1.5 GB were given back: the kernel's counters showed them at once, the answer 900 ms later."""
 
@@ -137,6 +137,7 @@ class TestReading:
         monkeypatch.setattr(sm, "_sysctl_int", lambda name, width: counters.get(name))
         monkeypatch.setattr(sm, "_uncounted_free_pages", 0)
         monkeypatch.setattr(sm, "_last_answer", b"")
+        monkeypatch.setattr(sm, "live_counters", None)
 
         def supply():
             answer = sm._VMStatistics64()  # as the counters stood at first; "free" also holds 0.25 GiB no counter shows
@@ -154,17 +155,19 @@ class TestReading:
         counters[wired] += pages(4)  # also where neither the wired nor the file pages have moved since the answer
         counters[b"vm.page_free_count"] += pages(3)
         assert supply()[0] == 5.75 * GIB
-        del counters[b"vm.page_purgeable_count"]  # a macOS without one of them: its answer as it is
-        assert supply() == (3.75 * GIB, 7 * GIB, 80 * GIB)
+        assert sm.live_counters is True and not caplog.records
+        del counters[b"vm.page_purgeable_count"]  # a macOS without one of them: its answer as it is, and the log says so once
+        assert supply() == supply() == (3.75 * GIB, 7 * GIB, 80 * GIB)
+        assert sm.live_counters is False and len(caplog.records) == 1
 
     @pytest.mark.skipif(sys.platform != "darwin", reason="macOS's own counters")
     def test_this_macos_tells_every_counter(self):
         """Their width differs: on macOS 27 the purgeable pages have eight bytes, and asked for four it said nothing."""
 
-        live = sm._live_pages()
-        assert live is not None and min(live) >= 0 and live[0] + live[3] + live[4] > 0
-        free, ahead, purgeable, files, wired = live
         info, page = sm._read_vm_statistics()
+        assert sm.live_counters is True
+        free, ahead, purgeable, files, wired = live = sm._live_pages()
+        assert min(live) >= 0 and free + files + wired > 0
         assert abs(info.external_page_count - files) * page < 2 * GIB and abs(info.wire_count - wired) * page < 8 * GIB
 
     def test_speculative_pages_count_once(self):

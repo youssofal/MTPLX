@@ -41,6 +41,7 @@ from test_memguard_admission import (  # noqa: F401 - _served_profile is autouse
 )
 
 import mtplx.server.openai as srv
+from tests.played_mac import play_clock
 
 LIMIT = 96 * GIB
 PAD = 7_000_000
@@ -279,14 +280,13 @@ class TestTheLastLook:
             manager, _lane = _world(ssd=False)
             machine = _Machine(manager.bank, base_gib=_base_for(1.0, 0), cache_gib=0.0, host_gib=0.0)
             _install(monkeypatch, machine)
-            monkeypatch.setattr(srv, "_COMING_BACK_SIGN_S", 0.05)
             step = GIB // 2 if comes_back else 0
-            monkeypatch.setattr(srv.time, "sleep", lambda _s, m=machine, step=step: setattr(m, "base", m.base - step))
+            play_clock(monkeypatch, lambda m=machine, step=step: setattr(m, "base", m.base - step))
             receipt = srv._prefill_admission_shed(
                 _flash_next_state(manager), prompt_ids=TEXT_PROMPT, session_bank=manager.bank, session_id="pi", vision_splice=None
             )
             assert bool(receipt.get("refused")) is not comes_back
-            assert receipt["waited_for_memory_s"] < 1
+            assert receipt["waited_for_memory_s"] == pytest.approx(0.1 if comes_back else 0.5, abs=0.06)
 
 
 class TestStillReclaimable:

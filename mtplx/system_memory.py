@@ -45,11 +45,14 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import functools
+import logging
 import os
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
+
+logger = logging.getLogger(__name__)
 
 GIB = 1024**3
 MIB = 1024**2
@@ -352,10 +355,12 @@ _FRESH_ANSWER_PAGES = 2048
 #: else next to nothing.
 _last_answer = b""
 _uncounted_free_pages = 0
+#: Whether the last reading came from the kernel's own counters (/health, ``memory_guard``). None before the first one.
+live_counters: bool | None = None
 
 
-def _live_pages() -> tuple[int, ...] | None:
-    """Free, read ahead, purgeable, file and wired pages from the kernel's own counters. None: this macOS lacks one."""
+def _live_pages() -> tuple[int | None, ...]:
+    """Free, read ahead, purgeable, file and wired pages from the kernel's own counters. None: this macOS lacks that one."""
 
     def count(name: bytes) -> int | None:
         return _sysctl_int(b"vm.page_" + name, 8)  # some are four bytes wide and some eight, not the same ones everywhere
@@ -363,8 +368,7 @@ def _live_pages() -> tuple[int, ...] | None:
     wired = count(b"wire_count")
     if wired is None:  # macOS 27
         wired = count(b"wired_count")
-    found = (*map(count, (b"free_count", b"speculative_count", b"purgeable_count", b"pageable_external_count")), wired)
-    return None if None in found else found
+    return (*map(count, (b"free_count", b"speculative_count", b"purgeable_count", b"pageable_external_count")), wired)
 
 
 def _use_live_counters(info: _VMStatistics64) -> None:
@@ -375,8 +379,15 @@ def _use_live_counters(info: _VMStatistics64) -> None:
     seconds brought 26 answers, one of them for 690 ms). Whoever makes room asks several times in a row: the engine gave
     back gigabytes, saw nothing of them, let the next chat go too, and in the end refused a prompt that had the room."""
 
-    global _last_answer, _uncounted_free_pages
-    if (live := _live_pages()) is None:
+    global _last_answer, _uncounted_free_pages, live_counters
+    live, before = _live_pages(), live_counters
+    live_counters = None not in live
+    if not live_counters:
+        if before is not False:
+            logger.warning(
+                "This macOS lacks a memory counter (free, read ahead, purgeable, file, wired pages: %s). Free memory is read from "
+                "an answer up to a second old, and a prompt can be refused that has the room.", live
+            )
         return
     free, ahead, purgeable, files, wired = live
     answer = bytes(info)

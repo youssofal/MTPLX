@@ -221,6 +221,7 @@ from mtplx.runtime_options import (
 )
 from mtplx.draft_lm_head import _install_draft_lm_head
 from mtplx import request_capture
+from mtplx import system_memory as _system_memory_mod
 from mtplx.mlx_process_env import (
     applied_command_buffer_mb as _applied_command_buffer_mb,
 )
@@ -29000,7 +29001,7 @@ def _memory_guard_health(state: Any) -> dict[str, Any]:
 
     health = getattr(getattr(state, "dashboard", None), "memory_guard_health", None)
     if not isinstance(health, dict):
-        return {"guard_degraded": False, "degraded": [], "errors": 0, "last_error": None}
+        health = {}
     degraded = sorted(
         (dict(record) for record in dict(health.get("degraded") or {}).values()),
         key=lambda record: record.get("ts") or 0.0,
@@ -29010,6 +29011,7 @@ def _memory_guard_health(state: Any) -> dict[str, Any]:
         "degraded": degraded,
         "errors": int(health.get("errors") or 0),
         "last_error": health.get("last_error"),
+        "live_counters": _system_memory_mod.live_counters,
     }
 
 
