@@ -28,6 +28,14 @@ def _mac(gib: int, *, bank=None):
     return _state(bank, plan=plan, runtime=runtime, limit_gib=plan.usable_bytes / GIB, total_gib=gib)
 
 
+# Nano's own check may settle on 1,024 to save a little. It read in pieces of 2,048 all the same, and still does.
+RUNTIMES = {
+    "the 35B": _mac(36).runtime,
+    "Nano": SimpleNamespace(backend_id="nemochonk", model=SimpleNamespace()),
+    "Nano from the SSD": SimpleNamespace(backend_id="nemochonk", model=SimpleNamespace(expert_stream=object())),
+}
+
+
 def _bill(state, width):
     geometry = srv._admission_geometry(state, prefill_width=width)
     return srv._prefill_forward_bill(state, new_tokens=60_000, width=width, prompt_tokens=60_000, geometry=geometry)
@@ -77,8 +85,8 @@ def test_shorter_pieces_come_before_a_refusal_and_after_the_saved_chats(monkeypa
         assert not receipt.get("refused") and growth["prefill_chunk_tokens"] == width
         assert ("shorter_pieces" in receipt["reclamation_steps"]) is (width < 2048)
         # What the read is told: None means the profile's own 2,048.
-        read = settle_wide_prefill_chunk(None, prompt_tokens=60_000, rungs=[4096], pricing={"growth": growth})
-        assert read == (width if width < 2048 else None)
+        read = {name: settle_wide_prefill_chunk(rt, prompt_tokens=60_000, rungs=[4096], pricing={"growth": growth}) for name, rt in RUNTIMES.items()}
+        assert read == {"the 35B": width if width < 2048 else None, "Nano": None, "Nano from the SSD": None}
     receipt, _growth, _bank = _ask(monkeypatch, quarter - 0.05)
     assert receipt["refused"] and set(receipt["growth_by_chunk"]) >= {"2048", "1024", "512"}
     # A saved chat makes room first: the prompt keeps its fastest piece.
