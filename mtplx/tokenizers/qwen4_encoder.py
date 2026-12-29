@@ -395,9 +395,9 @@ def splice_stored_reasoning(
     Many coding clients strip ``<think>...</think>`` (and omit
     ``reasoning_content``) from assistant history on subsequent turns, which
     would invalidate the KV prefix cache when ``preserve_thinking=True``.
-    ``stored_reasoning`` may be keyed either by 0-based message index or
-    provided as a sequence aligned with assistant turns (0th assistant turn,
-    1st assistant turn, ...).
+    A ``stored_reasoning`` mapping is keyed by 0-based message index; a
+    sequence is aligned with assistant turns (0th assistant turn, 1st
+    assistant turn, ...).
     """
 
     out = [dict(m) for m in messages]
@@ -412,9 +412,8 @@ def splice_stored_reasoning(
         if not existing:
             candidate: str | None = None
             if isinstance(stored_reasoning, Mapping):
+                # A missing message index is not an assistant-ordinal lookup.
                 candidate = stored_reasoning.get(msg_idx)
-                if candidate is None:
-                    candidate = stored_reasoning.get(assistant_ordinal)  # type: ignore[arg-type]
             elif isinstance(stored_reasoning, Sequence) and not isinstance(stored_reasoning, (str, bytes)):
                 if assistant_ordinal < len(stored_reasoning):
                     candidate = stored_reasoning[assistant_ordinal]
