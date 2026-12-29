@@ -35418,10 +35418,44 @@ async def _idle_persistence_pump_loop(
             raise
 
 
-# How long a stopping server waits for open streams before it closes them.
-# With the flush below this is what whoever stops a server has to wait for:
-# daemon_client.DEFAULT_STOP_GRACE_S, and the app's own stop.
-SHUTDOWN_STREAMS_CLOSE_S = 5
+# How long a stopping server waits for open streams before it closes them: time for an answer's last words, no more.
+# With the flush below this is what whoever stops a server has to wait for: daemon_client.DEFAULT_STOP_GRACE_S, and the
+# app's own stop.
+SHUTDOWN_STREAMS_CLOSE_S = 1
+
+
+def _notice_the_stop(state: Any) -> None:
+    """Have the server know at the signal that it stops, not only when its open answers are closed. Rounds that practise
+    for later give way at once, and the chats only memory has begin to go to the SSD. On 29 December 2026 a quit took 18
+    seconds: five for an answer nobody read any more, then rounds were practised on the thread the save needed, and one
+    of three chats did not get there in time. Called where uvicorn has set its handlers already."""
+
+    import signal
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+    loop = asyncio.get_running_loop()
+
+    def after(before: Callable[..., Any]) -> Callable[..., None]:
+        def stopping(signum: int, frame: Any) -> None:
+            state.stopping = True
+            loop.call_soon_threadsafe(loop.run_in_executor, None, _save_all_chats, state)
+            before(signum, frame)
+
+        return stopping
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        if callable(before := signal.getsignal(signum)):
+            signal.signal(signum, after(before))
+
+
+def _save_all_chats(state: Any) -> int:
+    """Every chat only memory has is due now. Returns how many are left to write (``SessionBank.save_all``)."""
+
+    if _shutdown_flush_timeout_s() <= 0.0 or getattr(state, "session_bank_cold_tier", None) is None:
+        return 0
+    save_all = getattr(getattr(getattr(state, "sessions", None), "bank", None), "save_all", None)
+    return int(save_all()) if callable(save_all) else 0
 
 
 def _shutdown_flush_timeout_s() -> float:
@@ -35522,6 +35556,7 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
     how many writes flushed and how many remained.
     """
     outcome = {"pending_before": 0, "flushed": 0, "remained": 0, "elapsed_s": 0.0}
+    state.stopping = True
     budget_s = _shutdown_flush_timeout_s()
     scheduler = getattr(state, "model_scheduler", None)
     cold_tier = getattr(state, "session_bank_cold_tier", None)
@@ -61429,9 +61464,10 @@ def _warmup_ladder_contexts(state: Any) -> list[int]:
 
 
 def _request_waiting(state: Any) -> bool:
-    """A request is in the server: from its arrival, before its prompt or picture is read."""
+    """A request is in the server: from its arrival, before its prompt or picture is read. Or the server stops: what
+    runs for later has to end then, too."""
 
-    if int(getattr(state, "_http_active_generation_requests", 0) or 0) > 0:
+    if getattr(state, "stopping", False) or int(getattr(state, "_http_active_generation_requests", 0) or 0) > 0:
         return True
     return _foreground_model_work_pending(state)
 
@@ -68491,6 +68527,7 @@ def create_app(state: ServerState) -> FastAPI:
         retrieval = getattr(state, "retrieval", None)
         if retrieval is not None and retrieval.idle_timeout_s > 0:
             bg_tasks.append(asyncio.create_task(_retrieval_idle_loop(state)))
+        _notice_the_stop(state)
         try:
             yield
         finally:

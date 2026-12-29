@@ -9205,7 +9205,7 @@ class SessionBank:
     def _to_save(self, busy: set[str]) -> Iterator[SessionBankEntry]:
         """The chats the SSD should have, in this order: those that wait for that to leave memory, the one used last
         first, for the Mac may stop waiting. Then those that have rested, longest first. When the server stops all of
-        them have, and the one used last comes first."""
+        them have, and the longest chat comes first: it takes the most to read again, and the time may not do for all."""
 
         tier = self.cold_tier
         if not getattr(tier, "enabled", False):
@@ -9225,7 +9225,7 @@ class SessionBank:
                 and (entry.cache_ref is not None or not entry.live_ref_only)
             )
         ]
-        waiting.sort(key=lambda e: (not e.leaves, -e.last_access_s if e.leaves or stops else e.last_access_s))
+        waiting.sort(key=lambda e: -e.prefix_len if stops else (not e.leaves, -e.last_access_s if e.leaves else e.last_access_s))
         for entry in waiting:
             if entry.leaves or (
                 now - entry.last_access_s >= self._rest_before_a_save(cold_persistence_key(entry), has_room)
