@@ -288,6 +288,34 @@ class TestTheLastLook:
             assert bool(receipt.get("refused")) is not comes_back
             assert receipt["waited_for_memory_s"] == pytest.approx(0.1 if comes_back else 0.5, abs=0.06)
 
+    @pytest.mark.parametrize("closed_after, served", [(0.3, True), (1.0, False)])
+    def test_a_chat_whose_answer_has_just_ended_makes_room(self, monkeypatch, closed_after, served):
+        """Its answer was over, but its turn still open when the idle chats went. It closes during the last look, and the
+        chat goes like the others, to the SSD first. Nobody waits longer for that: the look stands on the model's thread,
+        and a chat's last save may need it."""
+
+        class Disk(_Tier):
+            SUPPORTS_SPILL_DEADLINE = True
+
+            def spill_entry(self, entry, *, capabilities=(), raise_on_yield=False, give_up_at_s=None):
+                self.published.add(entry.token_ids)
+                return True
+
+        manager, lane = _world(ssd=True)
+        manager.bank.cold_tier = Disk()
+        chat = _put(manager.bank, range(9_000_000, 9_060_000), session_id="other", row_bytes=FN_ROW)
+        _install(monkeypatch, _Machine(manager.bank, base_gib=_base_for(1.0, chat.nbytes), cache_gib=0.0, host_gib=0.0, lane=lane))
+        now = play_clock(monkeypatch)
+        monkeypatch.setattr(srv, "_in_flight_session_ids", lambda _s: {"pi"} if now[0] >= closed_after else {"pi", "other"})
+        receipt = srv._prefill_admission_shed(
+            _flash_next_state(manager), prompt_ids=TEXT_PROMPT, session_bank=manager.bank, session_id="pi", vision_splice=None
+        )
+
+        assert bool(receipt.get("refused")) is not served
+        assert receipt["waited_for_memory_s"] == pytest.approx(min(closed_after, 0.5), abs=0.06)
+        assert (chat.token_ids in manager.bank._entries) is not served
+        assert (chat.token_ids in manager.bank.cold_tier.published) is served
+
 
 class TestStillReclaimable:
     def test_a_rewritten_history_is_released_before_a_refusal(self, monkeypatch):

@@ -29913,9 +29913,11 @@ class _PrefillSystemGuard:
         self._episode_growth_max: int | None = None
         self.last_read_s: float | None = None
         self.tripped: dict[str, Any] | None = None
-        # What the engine gave back before deciding to stop this request
-        # (at most once per request), and whether the request then went on.
+        # What the engine gave back last before deciding to stop this request, and
+        # whether the request then went on. Once, and again when somebody has ended.
         self.shed: dict[str, Any] | None = None
+        # Everybody seen under way since then: whoever has ended meanwhile can make room.
+        self._seen_under_way: set[str] = set()
         self.checks = 0
         caps = getattr(state, "metal_memory_caps", None)
         limit = caps.get("memory_limit_bytes") if isinstance(caps, dict) else None
@@ -29994,10 +29996,14 @@ class _PrefillSystemGuard:
         self.last_read_s = now_s
         self.checks += 1
         verdict = self._settled(self._evaluate())
-        if verdict["reason"] is not None and self.shed is None:
+        under_way = _in_flight_session_ids(self.state)
+        somebody_ended = bool(self._seen_under_way - under_way)
+        self._seen_under_way |= under_way
+        if verdict["reason"] is not None and (self.shed is None or somebody_ended):
             # The engine's own reusable memory goes back before a request is
             # refused, and the Mac is read again once it has left the
             # footprint.
+            self._seen_under_way = under_way
             self.shed = self._shed_reusable_memory(verdict)
             if self.shed.get("released_bytes") or self.shed.get("pool_bytes"):
                 verdict = self._settled(self._evaluate())
@@ -34261,8 +34267,19 @@ def _run_prefill_admission(
     if session_id:
         keep_ids.add(str(session_id))
     sessions = getattr(state, "sessions", None)
-    release_fn = getattr(sessions, "release_idle_sessions", None)
-    if chosen is _ADMISSION_NO_FIT and callable(release_fn) and deficit(now) > 0:
+    release_idle_fn = getattr(sessions, "release_idle_sessions", None)
+
+    def let_idle_chats_go(target: int | None, *, save: bool) -> dict[str, Any]:
+        return release_idle_fn(
+            target,
+            keep_session_ids=keep_ids,
+            protect_tokens=still_read(),
+            restore_identity=identity,
+            reason="prefill_admission_idle_release",
+            write_out_before_release=save,
+        )
+
+    if chosen is _ADMISSION_NO_FIT and callable(release_idle_fn) and deficit(now) > 0:
         rounds: list[dict[str, Any]] = []
         try:
             # First round sized to the deficit (the bank's own byte count);
@@ -34273,14 +34290,7 @@ def _run_prefill_admission(
                 if target is not None and target <= 0:
                     continue
                 rounds.append(
-                    release_fn(
-                        target,
-                        keep_session_ids=keep_ids,
-                        protect_tokens=still_read(),
-                        restore_identity=identity,
-                        reason="prefill_admission_idle_release",
-                        write_out_before_release=_should_write_out_before_release(reading=now["system"]),
-                    )
+                    let_idle_chats_go(target, save=_should_write_out_before_release(reading=now["system"]))
                 )
                 clear_pool()
                 now = measure()
@@ -34526,6 +34536,16 @@ def _run_prefill_admission(
 
         def missing() -> int:
             nonlocal now
+            ended = keep_ids - _in_flight_session_ids(state) - {str(session_id)}
+            if ended and callable(release_idle_fn):
+                # Their answers were under way when the idle chats went, and are over now.
+                keep_ids.difference_update(ended)
+                try:
+                    receipt["ended_meanwhile"] = let_idle_chats_go(None, save=True)
+                except Exception as exc:
+                    receipt["idle_release_error"] = repr(exc)
+                    step_errors.append(exc)
+                clear_pool()
             now = measure()
             return refusal_deficit(now, current)
 

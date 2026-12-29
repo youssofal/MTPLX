@@ -1477,6 +1477,35 @@ class TestReleasedMemoryLeavesTheFootprint:
         assert guard() is False
         assert guard.tripped is None and len(others) > 1
 
+    def test_an_agent_that_has_finished_meanwhile_makes_room_in_the_middle_of_a_prompt(self, monkeypatch):
+        """Idle chats went once a prompt. Whoever finished after that kept the memory, and the prompt was broken off."""
+        state, _ = self._mac(monkeypatch, [])
+        monkeypatch.setattr(srv, "_RELEASE_SETTLE_POLL_S", 0.01)
+        now, chats, under_way, others = play_clock(monkeypatch), {"idle": 2 * GIB, "agent": 2 * GIB}, {"reader", "agent"}, [0.0]
+
+        def reader():
+            available = 5 * GIB - sum(chats.values()) - int(others[0] * GIB)
+            return sm.SystemMemory(
+                available_bytes=available, total_bytes=self.RAM, level_percent=10, free_bytes=available,
+                file_backed_bytes=0, wired_bytes=18 * GIB, compressor_bytes=GIB, swap_used_bytes=0,
+                monotonic_s=now[0],
+            )
+
+        def release(target, *, keep_session_ids, **_how):
+            gone = {name: chats.pop(name) for name in list(chats) if name not in keep_session_ids}
+            return {"held_bytes": sum(gone.values()), "entries": len(gone), "sessions": [{"session_id": name} for name in gone]}
+
+        monkeypatch.setattr(sm, "_reader", reader)
+        monkeypatch.setattr(srv, "_in_flight_session_ids", lambda _state: set(under_way))
+        state.sessions = SimpleNamespace(release_idle_sessions=release)
+        guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=int(0.81 * GIB))
+        assert guard() is False and guard.shed["released_sessions"] == ["idle"]
+        under_way.discard("agent")
+        others[0] = 2.0  # other programs take what it had given back
+        assert guard() is False and guard.shed["released_sessions"] == ["agent"]
+        others[0] = 4.5
+        assert guard() is True  # nobody is left to go
+
     def test_nobody_waits_for_memory_that_does_not_come(self, monkeypatch):
         now = play_clock(monkeypatch)
         assert srv._while_memory_comes_back(lambda: 5 * GIB) == 5 * GIB
