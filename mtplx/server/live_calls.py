@@ -237,9 +237,10 @@ def _reader_for(schema: Any) -> _Text | _ListOrObject | None:
     if not isinstance(schema, Mapping) or schema.get("enum"):
         return None
     kinds = schema.get("type")
-    kinds = {kind for kind in ([kinds] if isinstance(kinds, str) else kinds or ()) if isinstance(kind, str)}
-    if not kinds:
+    kinds = [kinds] if isinstance(kinds, str) else kinds
+    if not kinds or not isinstance(kinds, list) or not all(isinstance(kind, str) for kind in kinds):
         return None
+    kinds = set(kinds)
     if kinds <= {"string", "null"}:
         return _Text()
     return _ListOrObject() if kinds <= {"array", "object", "null"} else None

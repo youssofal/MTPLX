@@ -15,6 +15,7 @@ from mtplx.models.inkling.protocol import Channels, completion_text
 from mtplx.server import openai as oa
 from mtplx.server.call_ids import arguments_as_written, begun_before_orders, id_with_first_arguments
 from mtplx.server.live_calls import ENOUGH_LETTERS, JsonText
+from mtplx.server.omlx_bridge.tool_calling import value_ends_itself
 from tests.test_server_openai import (
     _fake_streaming_generation,
     _fake_streaming_session_state,
@@ -59,9 +60,9 @@ def _json_call(name, *arguments, **how):
     return f'<tool_call>\n{{"name": "{name}", "arguments": {body}}}\n</tool_call>'
 
 
-def _read(text, live=True, step=5, **more):
+def _read(text, live=True, step=5, tools=TOOLS, **more):
     """(translator, pieces of each call's arguments, letters read when the first of them left, visible text)"""
-    reader = oa._ToolAwareContentStreamTranslator(tools=TOOLS, argument_chunk_chars=1, live_arguments=live, **more)
+    reader = oa._ToolAwareContentStreamTranslator(tools=tools, argument_chunk_chars=1, live_arguments=live, **more)
     pieces, shown, first = {}, "", None
     for at in range(0, len(text) + step, step):
         deltas = reader.feed("content", text[at : at + step]) if at < len(text) else reader.finish()
@@ -244,6 +245,30 @@ def test_texts_and_lists_leave_early_and_what_may_still_change_waits():
         _call("nobody_knows_it", ("content", long)),
     ]:
         assert _left_after(waits) > 0.9
+
+
+NO_SCHEMAS = [
+    None, True, 5, "text", [], {},
+    *({"type": kind} for kind in (5, None, "text", [], [5], ["string", 5], [["string"]], [{"a": 1}], {"a": 1})),
+    *({"type": "string", "enum": odd} for odd in (5, [], {"a": 1})),
+    *({way: odd} for way in ("anyOf", "oneOf") for odd in (5, True, "text", {"a": 1}, [], [5, None], [{"type": [["string"]]}], [{"anyOf": [{"type": "string"}]}])),
+    *({"$ref": odd} for odd in (5, "#/nowhere", None)),
+    *({"type": "string", way: []} for way in ("anyOf", "oneOf")),
+]
+
+
+@pytest.mark.parametrize("odd", NO_SCHEMAS, ids=json.dumps)
+def test_what_is_no_schema_breaks_no_call(odd):
+    """A client sends what it likes as a tool's schema. Its call arrives as it does when it is read whole."""
+    for parameters in ({"type": "object", "properties": {"path": TEXT, "content": odd}}, {"type": "object", "properties": odd}, odd):
+        tools = [{"type": "function", "function": {"name": "write", "parameters": parameters}}]
+        assert not value_ends_itself(tools, tool_name="write", parameter_name="content")
+        for value in (PAGE, [{"line": line} for line in PAGE.splitlines()], 12345):
+            arguments = ("write", ("path", "a.html"), ("content", value))
+            for call in (_call(*arguments), _call(*arguments).replace("\n</parameter>", "", 1), _nano_call(*arguments), _json_call(*arguments)):
+                for step in (3, 5000):
+                    live, whole = (_read(call, live=way, step=step, tools=tools) for way in (True, False))
+                    assert {k: "".join(p) for k, p in live[1].items()} == {k: "".join(p) for k, p in whole[1].items()} and live[3] == whole[3]
 
 
 def test_a_short_call_leaves_whole_with_the_order_of_all_its_arguments():

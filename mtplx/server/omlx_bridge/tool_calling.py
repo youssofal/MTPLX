@@ -473,11 +473,12 @@ def value_ends_itself(tools: list[dict[str, Any]] | None, *, tool_name: str, par
     """Whether a parameter can only be a list, an object, a number or a boolean: its text shows where it is over."""
 
     schema = _tool_parameter_schema(tools, tool_name=tool_name, parameter_name=parameter_name) or {}
-    kinds: set[str] = set()
-    for way in schema.get("anyOf") or schema.get("oneOf") or [schema]:  # Python's "a list or nothing"
+    ways = schema.get("anyOf") or schema.get("oneOf")  # Python's "a list or nothing"
+    kinds: list[Any] = []
+    for way in ways if ways and isinstance(ways, list) else [schema]:
         kind = way.get("type") if isinstance(way, dict) else None
-        kinds |= {kind} if isinstance(kind, str) else set(kind) if isinstance(kind, list) else {"anything"}
-    return kinds <= _TYPES_THAT_END
+        kinds += kind if kind and isinstance(kind, list) else [kind]
+    return all(isinstance(kind, str) and kind in _TYPES_THAT_END for kind in kinds)
 
 
 def end_of_unclosed_value(
