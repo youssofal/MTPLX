@@ -111,14 +111,19 @@ def test_watchdog_split_sdpa_matches_stock_and_syncs_each_slice(
     reason="with tensor units MLX has one kernel for the whole call (start the process as an older Mac)",
 )
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("keys, rows", [(9_003, 2048), (16_384, 2048), (20_011, 1500)])
-def test_the_slices_of_an_m3_or_m4_give_the_bits_of_the_single_call(dtype, keys, rows):
-    """At the 9B's widths, for histories that end anywhere."""
+@pytest.mark.parametrize("keys, rows, budget, kept", [
+    (9_003, 2048, "M3", 1 << 60), (16_384, 2048, "M3", 1 << 60), (20_011, 1500, "M3", 1 << 60),
+    (9_003, 2048, "M3", 0), (20_011, 1500, "M3", 0), (40_009, 256, "M1", 0)])
+def test_the_slices_of_an_m3_or_m4_give_the_bits_of_the_single_call(monkeypatch, dtype, keys, rows, budget, kept):
+    """At the 9B's widths, for histories that end anywhere: slices that read the keys they see, and slices that read them
+    all, there also in the 104 rows an M1 takes at 40,000 tokens."""
+
+    monkeypatch.setattr(attn_split, "_kept_for_reuse", lambda: kept)
 
     a, b, c = mx.random.split(mx.random.key(keys), 3)
     q = mx.random.normal((1, 16, rows, 256), key=a).astype(dtype)
     k, v = (mx.random.normal((1, 4, keys, 256), key=key).astype(dtype) for key in (b, c))
-    chunk = attn_split._PREFILL_WATCHDOG_BUDGET_M3_M4 // keys
+    chunk = {"M1": attn_split._PREFILL_WATCHDOG_BUDGET_M1_M2, "M3": attn_split._PREFILL_WATCHDOG_BUDGET_M3_M4}[budget] // keys
     assert chunk < rows
     got = attn_split.split_sdpa_output(
         queries=q, keys=k, values=v, scale=1 / 16, mask="causal", cache=None,
@@ -126,6 +131,56 @@ def test_the_slices_of_an_m3_or_m4_give_the_bits_of_the_single_call(dtype, keys,
     )  # fmt: skip
     want = mx.fast.scaled_dot_product_attention(q, k, v, scale=1 / 16, mask="causal")
     assert mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
+
+
+def _slices(monkeypatch, prefix, rows, chunk, kept):
+    """``(rows, keys, mask)`` of every slice of a causal call for one head in float32."""
+
+    from mlx_lm.models import base
+
+    seen = []
+
+    def spy(queries, keys, values, *, cache, scale, mask):
+        seen.append((queries.shape[2], keys.shape[2], mask))
+        return queries
+
+    monkeypatch.setattr(base, "scaled_dot_product_attention", spy)
+    monkeypatch.setattr(attn_split, "_kept_for_reuse", lambda: kept)
+    q, kv = mx.zeros((1, 1, rows, 1)), mx.zeros((1, 1, prefix + rows, 1))
+    out = attn_split.split_sdpa_output(queries=q, keys=kv, values=kv, scale=1.0, mask="causal", cache=None, chunk_size=chunk, cached_prefix_len=prefix)
+    assert out.shape == q.shape and len(seen) > 1
+    return seen
+
+
+@pytest.mark.parametrize("prefix, rows, chunk", [(75_000, 2048, 217), (1_000, 300, 97), (40, 41, 12)])
+def test_a_long_chats_slices_write_score_tables_of_one_size(monkeypatch, prefix, rows, chunk):
+    """MLX hands a freed buffer out again only for nearly the same size. Slices cut to the keys they see wrote a table of
+    their own each, and once those were more than MLX keeps, every slice waited for new memory (#768)."""
+
+    tables = 4 * rows * (prefix + rows)
+    seen = _slices(monkeypatch, prefix, rows, chunk, kept=4 * tables // 3 - 1)
+    assert {n * keys for n, keys, _mask in seen[:-1]} == {chunk * (prefix + rows)}, "score tables of several sizes"
+    assert seen[-1][1] == prefix + rows and seen[-1][0] < chunk + attn_split._KEY_STEP
+    assert [int(n) for *_, mask in seen for n in mask.sum(axis=1).tolist()] == list(range(prefix + 1, prefix + rows + 1))  # itself and what came before
+
+
+@pytest.mark.parametrize("prefix, rows, chunk", [(10_000, 2048, 1392), (0, 300, 97)])
+def test_a_short_chats_slices_read_only_the_keys_they_see(monkeypatch, prefix, rows, chunk):
+    """Scoring every key costs a fresh prompt's attention a tenth, for nothing while all tables are kept."""
+
+    seen, end = _slices(monkeypatch, prefix, rows, chunk, kept=6 * 2**30), prefix
+    for n, keys, mask in seen:
+        end += n
+        assert keys == end and mask == "causal"
+    assert end == prefix + rows
+
+
+def test_reading_what_mlx_keeps_does_not_change_it():
+    before = mx.set_cache_limit(123 << 20)
+    try:
+        assert [attn_split._kept_for_reuse() for _ in range(2)] == [123 << 20] * 2
+    finally:
+        assert mx.set_cache_limit(before) == 123 << 20
 
 
 def _widths(spans):
