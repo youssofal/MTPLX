@@ -892,7 +892,7 @@
 "MTPLX lost contact with the model server. Start it again." = "MTPLX hat die Verbindung zum Modellserver verloren. Starte es erneut.";
 "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX hat Terminal geöffnet, aber %@ ist nicht gestartet. Wenn Terminal meldet, dass es nicht installiert ist, installiere es und wähle es erneut.";
 "Opening %@…" = "%@ wird geöffnet …";
-"The model is ready. On a busy Mac a new window can take a while." = "Das Modell ist bereit. Auf einem ausgelasteten Mac kann ein neues Fenster etwas dauern.";
+"The model is ready. On a busy Mac a new window can take a while." = "Das Modell ist bereit. Auf einem ausgelasteten Mac kann es etwas dauern, bis ein neues Fenster aufgeht.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX hat Terminal geöffnet, aber es wurde kein Pi-Agentenprozess erkannt. Installiere Pi und wähle Pi dann erneut aus.";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLX-Paarbündel erkannt%@. Bereit zum Herunterladen.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX installiert seine app-verwaltete Runtime automatisch aus dem gebündelten Wheel neu.";
