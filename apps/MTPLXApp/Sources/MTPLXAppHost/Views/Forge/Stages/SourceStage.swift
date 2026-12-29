@@ -259,7 +259,7 @@ private struct ForgeSourceProbeRow: View {
 
     @ViewBuilder
     private var sourceFormatChipRow: some View {
-        HStack(spacing: 6) {
+        FlowLayout(spacing: 6) {
             chip(text: sourceFormatLabel)
             if probe.hasMtpWeights {
                 chip(text: tr("MTP weights"), systemImage: "rays")

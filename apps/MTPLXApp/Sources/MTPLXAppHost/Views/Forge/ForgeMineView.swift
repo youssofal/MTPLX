@@ -8,7 +8,8 @@ import MTPLXAppCore
 // Two-column layout in the same dashboard rhythm as Cache + Sessions:
 // list of cards on the left, detail panel on the right: a summary of
 // the model, then the full mtplx_runtime.json (RuntimeMetadataTable)
-// behind a disclosure.
+// behind a disclosure. A narrow window has one column: the details open
+// under the card they belong to.
 //
 // Per-entry actions: Use, Open in Finder, Publish to HF, Remove.
 
@@ -54,42 +55,47 @@ struct ForgeMineView: View {
 
     // MARK: - Layout
 
-    /// Below this width the list sits over the details instead of beside
-    /// them; side by side they pushed each other out of a narrow window.
+    /// Below this width there is one column: list and details side by side
+    /// pushed each other out of a narrow window.
     private static let twoColumnWidth: CGFloat = 720
 
     private var splitView: some View {
         GeometryReader { space in
             if space.size.width < Self.twoColumnWidth {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        entriesList
-                        Divider().overlay(Brand.separator)
-                        detailPanel
-                    }
+                ScrollViewReader { page in
+                    ScrollView { entriesList(withDetails: true) }
+                        // The details that close above the picked card pull
+                        // it up, out of sight in a long list.
+                        .onChange(of: selectedID) { _, picked in page.scrollTo(picked, anchor: .top) }
                 }
             } else {
                 HStack(alignment: .top, spacing: 0) {
-                    ScrollView { entriesList }
+                    ScrollView { entriesList(withDetails: false) }
                         .frame(width: 360)
                         .frame(maxHeight: .infinity, alignment: .top)
                     Divider().overlay(Brand.separator)
-                    ScrollView { detailPanel }
+                    ScrollView { detailPanel.padding(20) }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
         }
     }
 
-    private var entriesList: some View {
+    private func entriesList(withDetails: Bool) -> some View {
         VStack(spacing: 8) {
             ForEach(entries) { entry in
-                Button {
-                    selectedID = entry.id
-                } label: {
-                    entryRow(entry, selected: selectedID == entry.id)
+                VStack(spacing: 0) {
+                    Button {
+                        selectedID = entry.id
+                    } label: {
+                        entryRow(entry, selected: selectedID == entry.id)
+                    }
+                    .buttonStyle(.plain)
+                    if withDetails, selectedID == entry.id {
+                        detailPanel.padding(.horizontal, 4).padding(.vertical, 16)
+                    }
                 }
-                .buttonStyle(.plain)
+                .id(entry.id)
             }
         }
         .padding(16)
@@ -156,7 +162,6 @@ struct ForgeMineView: View {
                         .foregroundStyle(Brand.typeTertiary)
                 }
             }
-            .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }

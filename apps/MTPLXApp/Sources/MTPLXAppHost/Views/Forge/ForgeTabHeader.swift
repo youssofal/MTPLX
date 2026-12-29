@@ -31,7 +31,7 @@ struct ForgeTabHeader: View {
                 segmentedControl
                 Spacer(minLength: 0)
                 newCTA()
-                    .frame(width: 132, alignment: .trailing)
+                    .frame(minWidth: 132, alignment: .trailing)
             }
             HStack(alignment: .center, spacing: 10) {
                 segmentedControl

@@ -158,17 +158,32 @@ struct RegisteredStage: View {
 
     @ViewBuilder
     private var ctaRow: some View {
-        HStack(spacing: 12) {
-            ForgePrimaryButton(tr("Use it now"), icon: "play.fill", isEnabled: !isLaunching && orchestrator.state.hasSpeedWinningVerification) {
-                useItNow()
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                useButton
+                otherButtons
+                Spacer(minLength: 0)
             }
-            secondaryButton(tr("Publish to HF"), icon: "arrow.up.circle.fill") {
-                orchestrator.openPublishStage()
+            VStack(alignment: .leading, spacing: 10) {
+                useButton
+                FlowLayout(spacing: 10) { otherButtons }
             }
-            secondaryButton(tr("Build another"), icon: "plus") {
-                orchestrator.resetWizard()
-            }
-            Spacer(minLength: 0)
+        }
+    }
+
+    private var useButton: some View {
+        ForgePrimaryButton(tr("Use it now"), icon: "play.fill", isEnabled: !isLaunching && orchestrator.state.hasSpeedWinningVerification) {
+            useItNow()
+        }
+    }
+
+    @ViewBuilder
+    private var otherButtons: some View {
+        secondaryButton(tr("Publish to HF"), icon: "arrow.up.circle.fill") {
+            orchestrator.openPublishStage()
+        }
+        secondaryButton(tr("Build another"), icon: "plus") {
+            orchestrator.resetWizard()
         }
     }
 
