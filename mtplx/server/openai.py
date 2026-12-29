@@ -33586,6 +33586,10 @@ def _run_prefill_admission(
     copies = restore["copies"]
     miss_tokens = max(0, prompt_tokens - reused_tokens)
 
+    def still_read() -> Sequence[int] | None:
+        # The chats whose beginning this prompt takes from memory stay. A restore from the SSD takes nothing from them.
+        return None if restore["reused_mode"] == "ssd" else probe_ids
+
     def price() -> dict[Any, dict[str, Any]]:
         return {
             w: growth(
@@ -34172,7 +34176,7 @@ def _run_prefill_admission(
                         try:
                             chain_evicted, terminal_evicted = chain_fn(
                                 max(0, bank_bytes_now - remaining),
-                                protect_tokens=probe_ids,
+                                protect_tokens=still_read(),
                                 reason="prefill_admission_chain",
                                 protect_keys=set(restore["keys"]) | kept_keys,
                                 protect_session_ids=in_flight_ids,
@@ -34219,7 +34223,7 @@ def _run_prefill_admission(
                     release_fn(
                         target,
                         keep_session_ids=keep_ids,
-                        protect_tokens=probe_ids,
+                        protect_tokens=still_read(),
                         restore_identity=identity,
                         reason="prefill_admission_idle_release",
                         write_out_before_release=_should_write_out_before_release(reading=now["system"]),
@@ -34261,7 +34265,7 @@ def _run_prefill_admission(
             # No ownership hold: this request holds the session's slot.
             own_release_kwargs: dict[str, Any] = {
                 "only_session_ids": {str(session_id)},
-                "protect_tokens": probe_ids,
+                "protect_tokens": still_read(),
                 "restore_identity": identity,
                 "reason": "prefill_admission_own_session",
                 "write_out_before_release": _should_write_out_before_release(reading=now["system"]),
