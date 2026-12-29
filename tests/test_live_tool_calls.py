@@ -191,7 +191,7 @@ def test_inklings_calls_flow_through_its_channels(cut):
     assert reader.call_left_open == bool(cut) and ("".join(pieces) == want) == (not cut)
 
 
-@pytest.mark.parametrize("step", [1, 7, 5000])
+@pytest.mark.parametrize("step", [1, 7, 40, 100, 5000])
 @pytest.mark.parametrize(
     "call",
     [

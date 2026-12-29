@@ -16609,17 +16609,17 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
             return False
         close = self._PARAM_CLOSE_SEARCH_RE.search(self._buf)
         stop = len(self._buf) if close is None else close.start()
-        value = "".join(self._current_value_parts) + self._buf[:stop]
+        begun = "".join(self._current_value_parts)
         end = _end_of_unclosed_value(
-            value,
+            begun + self._buf[:stop],
             self._tools,
             tool_name=str(self._name or ""),
             parameter_name=str(self._current_key or ""),
         )
         if end is None:
             return False
-        self._current_value_parts = []
-        self._buf = f"{value[:end]}\n{self._PARAM_CLOSE}{value[end:]}{self._buf[stop:]}"
+        end -= len(begun)
+        self._buf = f"{self._buf[:end]}\n{self._PARAM_CLOSE}{self._buf[end:]}"
         return True
 
     @property
@@ -16869,6 +16869,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                         value_piece = value_piece[1:]
                 if value_piece:
                     self._current_value_parts.append(value_piece)
+                    if self._live is not None:
+                        self._live.add(value_piece)
                 key = str(self._current_key or "")
                 schema = _tool_parameter_schema(
                     self._tools,
