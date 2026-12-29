@@ -61817,9 +61817,10 @@ class _BackgroundWarmup:
     SAMPLERS = 4
     #: Copied words in one answer that tell a chat which writes files back.
     MANY_COPIED = 100
-    #: While macOS holds the Mac's clock down for its heat, each step is followed by a rest this many times as long. Not
-    #: before the first agents' step while nobody has come yet: with rests they found it ready after half a minute.
-    HOT_REST = 2.0
+    #: While macOS holds the Mac's clock down for its heat, each step is followed by a rest this many times as long, but not in
+    #: the first minute after a start. What the first answers meet is 40 s of work. With rests most of them came before it,
+    #: and their clock was no higher for it.
+    HOT_REST, RESTS_AFTER_S = 2.0, 60.0
     WAITING = "pending", "waiting_idle", "yielded"
     NO_ROOM = "the Mac has no room for a chat of this size now"
     NO_DRAFTS = "nothing drafts here now"
@@ -62038,8 +62039,7 @@ class _BackgroundWarmup:
                 rest = _thermal_pressure.DEFAULT_INTERVAL_S
             else:
                 index = min(needed)[1]
-                nobody_yet = self._foreground_quiet_for_s() == math.inf
-                if not (nobody_yet and any(self.steps[i]["kind"] == "lane" for _, i in needed)):
+                if time.time() - self._ready_at > self.RESTS_AFTER_S:
                     rest = self._rest_until - time.time()
         step = self.steps[index]
         kind = str(step.get("kind"))
