@@ -983,6 +983,46 @@ final class DaemonSupervisorTests: XCTestCase {
         XCTAssertNil(store.latest)
     }
 
+    /// Whoever quit Pi by hand still read "Pi running", with its old number,
+    /// until the engine stopped.
+    @MainActor
+    func testAPiThatWasQuitIsNotShownAsRunning() throws {
+        let store = MTPLXBackendStore(settingsStore: isolatedSettingsStore())
+        let handoffID = UUID()
+        func program(_ environment: [String: String]) throws -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            process.arguments = ["-c", "import time; time.sleep(30)"]
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+            try process.run()
+            return process
+        }
+        func opened(_ process: Process) {
+            store.recordLaunchedPiTerminalHandoffLease(MTPLXTerminalHandoffLease(
+                handoffID: handoffID,
+                processID: Int(process.processIdentifier),
+                cancellationMarkerURL: FileManager.default.temporaryDirectory.appendingPathComponent("not-cancelled")
+            ))
+        }
+        let pi = try program([MTPLXTerminalHandoffLease.environmentVariable: handoffID.uuidString.lowercased()])
+        let stranger = try program([:])
+        defer { for process in [pi, stranger] where process.isRunning { process.terminate() } }
+        opened(pi)
+        store.refreshPiTerminalAgentState()
+        XCTAssertTrue(store.piTerminalAgentRunning)
+        XCTAssertEqual(store.piTerminalAgentProcessIDs, [Int(pi.processIdentifier)])
+
+        pi.terminate()
+        pi.waitUntilExit()
+        store.refreshPiTerminalAgentState()
+        XCTAssertFalse(store.piTerminalAgentRunning)
+        XCTAssertEqual(store.piTerminalAgentProcessIDs, [])
+
+        opened(stranger)
+        store.refreshPiTerminalAgentState()
+        XCTAssertFalse(store.piTerminalAgentRunning, "another program has the number now")
+    }
+
     @MainActor
     func testCrashDuringPostStartHandoffCannotResurrectMetrics() async throws {
         let supervisor = DaemonSupervisor()

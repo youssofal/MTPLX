@@ -113,6 +113,10 @@ struct HermesPanel: View {
         .onChange(of: backend.daemonState.kind) { _, _ in
             hermes.refreshTerminalAgentState()
         }
+        // Back from the Terminal, where Hermes may have been quit.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            hermes.refreshTerminalAgentState()
+        }
         .onChange(of: hermes.activeReference) { _, reference in
             if let reference {
                 remember(reference)

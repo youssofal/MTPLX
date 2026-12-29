@@ -261,7 +261,8 @@ extension MTPLXTerminalHandoffLease {
     /// Darwin's KERN_PROCARGS2 stores argv and environment as distinct NUL
     /// strings. This is deliberately not parsed from `ps -E`, whose display
     /// column permits an argv token to look like an environment assignment.
-    private static func processHasExactHandoffID(
+    /// False for a process that has ended, and for one that got its number since.
+    static func processHasExactHandoffID(
         _ pid: pid_t,
         handoffID: UUID
     ) -> Bool {

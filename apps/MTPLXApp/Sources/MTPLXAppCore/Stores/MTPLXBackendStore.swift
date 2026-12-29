@@ -4698,6 +4698,21 @@ public final class MTPLXBackendStore: ObservableObject {
         piTerminalAgentProcessIDs = Array(launchedPiAgentPIDs).sorted()
     }
 
+    /// Quitting Pi by hand tells the app nothing, so whoever shows "Pi
+    /// running" asks here first: is the process still there, and still the one
+    /// MTPLX opened? One system call for each.
+    public func refreshPiTerminalAgentState() {
+        let alive = launchedPiAgentPIDs.filter { pid in
+            guard let lease = launchedPiHandoffLeases.values.first(where: { $0.processID == pid }) else {
+                return kill(pid_t(pid), 0) == 0
+            }
+            return MTPLXTerminalHandoffLease.processHasExactHandoffID(pid_t(pid), handoffID: lease.handoffID)
+        }.sorted()
+        guard alive != piTerminalAgentProcessIDs else { return }
+        piTerminalAgentProcessIDs = alive
+        piTerminalAgentRunning = !alive.isEmpty
+    }
+
     /// Registers the real ownership receipt and its presentation PID as one
     /// operation. Package tests use this narrow seam to exercise lifecycle
     /// cleanup without inventing a Terminal process discovery fixture.

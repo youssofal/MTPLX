@@ -214,6 +214,12 @@ struct ActivityTab: View {
                 }
             }
         }
+        .task {
+            while !Task.isCancelled {
+                backend.refreshPiTerminalAgentState()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
     }
 
     private func piHandoffStatusText() -> String {
