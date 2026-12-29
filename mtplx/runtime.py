@@ -746,6 +746,7 @@ class MTPLXRuntime:
     a3b_whole_moe_installed: bool = False
     qwen4_relaxed_draft_ties: bool = False
     qwen_row_owned_router_report: dict[str, Any] = field(default_factory=dict)
+    decensor_plan: Any = field(default=None, kw_only=True, repr=False)
     _a3b_whole_moe_request_preflights: dict[str, dict[str, Any]] = field(
         default_factory=dict,
         init=False,
@@ -1322,6 +1323,13 @@ def load(
     proj_requant: str | None = None,
     defer_draft_lm_head: bool = False,
     ple_pin_decision: PlePinDecision | None = None,
+    decensor: str | None = None,
+    decensor_dir: str | None = None,
+    decensor_repo: str | None = None,
+    decensor_strength: float = 1.0,
+    decensor_mode: str = "project",
+    decensor_layer_range: tuple[int, int] | None = None,
+    offline: bool = False,
 ) -> MTPLXRuntime:
     """Load an MLX model and optionally inject native MTP support.
 
@@ -1412,12 +1420,35 @@ def load(
         path = Path(gemma4_pair["target_model"])
     config = load_config(path)
     _export_derived_model_geometry(config)
+    from .decensor import DecensorParams, apply_decensor_to_runtime, is_offline_mode, parse_decensor_spec
+
+    raw_decensor_spec = os.environ.get("MTPLX_DECENSOR") if decensor is None else decensor
+    norm_decensor_spec = parse_decensor_spec(raw_decensor_spec)
+    decensor_params = (
+        DecensorParams(
+            spec=norm_decensor_spec,
+            cache_dir=decensor_dir or os.environ.get("MTPLX_DECENSOR_CACHE") or None,
+            hf_repo=decensor_repo or os.environ.get("MTPLX_DECENSOR_REPO") or None,
+            hf_token=os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None,
+            strength=decensor_strength,
+            mode=decensor_mode,
+            layer_range=decensor_layer_range,
+            offline=is_offline_mode(offline),
+        )
+        if norm_decensor_spec
+        else None
+    )
     if config.get("model_type") == "inkling2_loop":
         from .models.inkling.runtime import InklingRuntime
 
         if any((mtp_adapter, merge_mtp_adapter, proj_quant, proj_requant)):
             raise ValueError("Inkling uses its published target and DSpark precision")
-        return InklingRuntime(path, mtp=mtp, contract=contract)
+        return InklingRuntime(
+            path,
+            mtp=mtp,
+            contract=contract,
+            decensor_params=decensor_params,
+        )
     if _signature.is_nemochonk(config):
         if any((mtp_adapter, merge_mtp_adapter)):
             raise ValueError(
@@ -1431,6 +1462,7 @@ def load(
             contract=contract,
             proj_quant=proj_quant,
             proj_requant=proj_requant,
+            decensor_params=decensor_params,
         )
     from .a3b_whole_moe import validate_a3b_whole_moe_load_options
 
@@ -1898,6 +1930,10 @@ def load(
         qwen_row_owned_router_report=router_report,
     )
     runtime.dense_verify_refusal = dense_refusal
+    # Attach runtime decensoring BEFORE any native graph warmup or compilation
+    # so compiled decode runs and replayed Metal graphs include the projection.
+    if decensor_params is not None:
+        apply_decensor_to_runtime(runtime, decensor_params, config=config, model_path=path)
     if routed_moe_lane and vocabulary and not defer_draft_lm_head:
         from .draft_lm_head import _install_draft_lm_head, draft_lm_head_spec_from_runtime_contract
         from .profiles import get_profile
@@ -2443,6 +2479,7 @@ def _load_nemochonk_runtime(
     contract: MTPContract | None = None,
     proj_quant: str | None = None,
     proj_requant: str | None = None,
+    decensor_params: Any = None,
 ) -> MTPLXRuntime:
     """Load raw official or forged Mistral 5 Nano checkpoints via ``mtplx.models.nemochonk``.
 
@@ -2555,6 +2592,10 @@ def _load_nemochonk_runtime(
     )
     if slots:
         runtime.prefill_working_bytes = stream.prompt_working_bytes
+    if decensor_params is not None:
+        from .decensor import apply_decensor_to_runtime
+
+        apply_decensor_to_runtime(runtime, decensor_params, config=config, model_path=path)
     return runtime
 
 

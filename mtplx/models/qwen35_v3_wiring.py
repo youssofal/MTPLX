@@ -1469,6 +1469,9 @@ def v3_tree_verify_and_commit(
         tree_mask, node_depths = _build_ancestor_tree_mask_and_depths(parents)
 
     hidden = inner.embed_tokens(ids)
+    decensor_plan = getattr(inner, "_mtplx_decensor_plan", None) or getattr(
+        model, "_mtplx_decensor_plan", None
+    )
     gdn_payloads: list[tuple[int, Any, dict[str, Any]]] = []
     attn_payloads: list[tuple[int, V3PagedKvLayerState, dict[str, Any]]] = []
 
@@ -1503,6 +1506,8 @@ def v3_tree_verify_and_commit(
             r = layer.self_attn(normed, mask="causal" if W > 1 else None, cache=lcache)
         h = hidden + r
         hidden = h + layer.mlp(layer.post_attention_layernorm(h))
+        if decensor_plan is not None:
+            hidden = decensor_plan.apply_layer(hidden, idx)
 
     post_norm = inner.norm(hidden)
     args = getattr(text_model, "args", None)

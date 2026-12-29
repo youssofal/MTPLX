@@ -2521,6 +2521,11 @@ def forward_with_a3b_gdn_postconv_capture(
 
     attention_mask = create_attention_mask(hidden_states, cache[3])
     captures: dict[int, dict[str, mx.array]] = {}
+    decensor_plan = (
+        getattr(inner, "_mtplx_decensor_plan", None)
+        or getattr(text_model, "_mtplx_decensor_plan", None)
+        or getattr(model, "_mtplx_decensor_plan", None)
+    )
     implementation_iter = iter(postconv_implementations)
     for layer_idx, (layer, layer_cache, kind) in enumerate(
         zip(inner.layers, cache, _A3B_GDN_POSTCONV_LAYER_TYPES)
@@ -2539,6 +2544,8 @@ def forward_with_a3b_gdn_postconv_capture(
         h = hidden_states + r
         mlp_input = layer.post_attention_layernorm(h)
         hidden_states = h + layer.mlp(mlp_input)
+        if decensor_plan is not None:
+            hidden_states = decensor_plan.apply_layer(hidden_states, layer_idx)
 
     pre_norm = hidden_states
     post_norm = inner.norm(hidden_states)
@@ -2573,6 +2580,11 @@ def forward_with_a3b_gdn_postconv_capture_bound_projections(
 
     attention_mask = create_attention_mask(hidden_states, cache[3])
     captures: dict[int, dict[str, mx.array]] = {}
+    decensor_plan = (
+        getattr(inner, "_mtplx_decensor_plan", None)
+        or getattr(text_model, "_mtplx_decensor_plan", None)
+        or getattr(model, "_mtplx_decensor_plan", None)
+    )
     postconv_iter = iter(postconv_implementations)
     qkv_iter = iter(qkv_implementations)
     z_iter = iter(z_implementations)
@@ -2599,6 +2611,8 @@ def forward_with_a3b_gdn_postconv_capture_bound_projections(
         h = hidden_states + r
         mlp_input = layer.post_attention_layernorm(h)
         hidden_states = h + layer.mlp(mlp_input)
+        if decensor_plan is not None:
+            hidden_states = decensor_plan.apply_layer(hidden_states, layer_idx)
 
     pre_norm = hidden_states
     post_norm = inner.norm(hidden_states)
@@ -2712,6 +2726,11 @@ def verify_layer_steps(
     from .kernels import residual_norm
 
     diagnostic_norm = _env_enabled("MTPLX_FUSE_POST_NORM_RESIDUAL")
+    decensor_plan = (
+        getattr(inner, "_mtplx_decensor_plan", None)
+        or getattr(text_model, "_mtplx_decensor_plan", None)
+        or getattr(model, "_mtplx_decensor_plan", None)
+    )
     for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
         mask = ssm_mask if layer.is_linear else fa_mask
         normed = layer.input_layernorm(hidden_states)
@@ -2785,6 +2804,8 @@ def verify_layer_steps(
             hidden_states = dense.output(layer.mlp, h, mlp_input, attention_rows=dense_attention_rows)
         else:
             hidden_states = yield layer, h, mlp_input
+        if decensor_plan is not None:
+            hidden_states = decensor_plan.apply_layer(hidden_states, layer_idx)
         if taps is not None and layer_idx in taps:
             taps[layer_idx] = hidden_states
         if layer_eval_enabled and (layer_idx + 1) % layer_eval_every == 0:

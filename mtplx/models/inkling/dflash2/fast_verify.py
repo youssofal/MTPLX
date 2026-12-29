@@ -1960,6 +1960,7 @@ def _run_verify_body(
     captured: dict[int, mx.array] = {}
     deltas: list[TreeVisitDelta] = []
     stack = entry = entry_blocks = pass_reads = None
+    decensor_plan = getattr(model, "_mtplx_decensor_plan", None)
 
     for visit, index in enumerate(model.visit_order):
         if index == model.start:
@@ -2148,6 +2149,8 @@ def _run_verify_body(
             use_metal=metal_on,
             non_recordable=non_recordable,
         )
+        if decensor_plan is not None:
+            x = decensor_plan.apply_layer(x, index)
         deltas.append(TreeVisitDelta(k_rows, v_rows, (k_taps, v_taps, attn_taps, mlp_taps)))
 
     def _ref_final_hidden() -> mx.array:

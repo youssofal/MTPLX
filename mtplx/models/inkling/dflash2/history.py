@@ -136,6 +136,12 @@ def producer_identity(rt) -> str:
                 recipe = rt.model.proof_pack(str(mx.default_device()))[1]
                 fields = [pack, recipe, str(root), shards, status.get("quant_bits"),
                           bridge.capture_ids, str(bridge.drafter.cfg)]
+                plan = getattr(getattr(rt, "model", None), "_mtplx_decensor_plan", None) or getattr(
+                    rt, "decensor_plan", None
+                )
+                digest = str(getattr(plan, "digest", "") or "") if plan is not None and getattr(plan, "active", False) else ""
+                if digest:
+                    fields.append({"decensor": digest})
                 return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         except OSError:
             _LOG.warning("Inkling draft weights unavailable for checkpoint identity")

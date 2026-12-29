@@ -89,6 +89,9 @@ def weight_tables() -> list:
         for array in arrays:
             if array is not None:
                 tables.append(array)
+    from mtplx.decensor import decensor_weight_tables
+
+    tables.extend(decensor_weight_tables())
     return tables
 
 
@@ -238,13 +241,19 @@ def identity(rt: Any) -> tuple:
     the lane set it was recorded with and a report says which pack served.
     """
     replay = site(rt)
+    plan = getattr(getattr(rt, "model", None), "_mtplx_decensor_plan", None) or getattr(
+        rt, "decensor_plan", None
+    )
+    plan_digest = str(getattr(plan, "digest", "") or "") if plan is not None and getattr(plan, "active", False) else ""
     known = getattr(replay, "_inkling_identity", None)
-    if known is None:
+    if known is None or getattr(replay, "_inkling_identity_decensor", "") != plan_digest:
         weights = _weights(rt)
         dtypes = sorted({str(a.dtype) for a in weights})
-        known = (str(getattr(rt, "model_path", "")), len(weights), int(sum(a.nbytes for a in weights)),
-                 tuple(dtypes))
+        base = (str(getattr(rt, "model_path", "")), len(weights), int(sum(a.nbytes for a in weights)),
+                tuple(dtypes))
+        known = (*base, plan_digest) if plan_digest else base
         replay._inkling_identity = known
+        replay._inkling_identity_decensor = plan_digest
     return known
 
 

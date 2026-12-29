@@ -3284,6 +3284,12 @@ def _batch_verify_extra_tables() -> list[mx.array]:
             if array is not None and id(array) not in seen:
                 seen.add(id(array))
                 tables.append(array)
+    from mtplx.decensor import decensor_weight_tables
+
+    for array in decensor_weight_tables():
+        if array is not None and id(array) not in seen:
+            seen.add(id(array))
+            tables.append(array)
     return tables
 
 
@@ -3325,6 +3331,13 @@ def batch_verify_site(model: Any):
     return replay
 
 
+def _model_decensor_digest(model: Any) -> str:
+    plan = getattr(model, "_mtplx_decensor_plan", None)
+    if plan is not None and getattr(plan, "active", False):
+        return str(getattr(plan, "digest", "") or "")
+    return ""
+
+
 def batch_verify_program_key(
     batch_size: int,
     total_width: int,
@@ -3332,13 +3345,14 @@ def batch_verify_program_key(
     kv_caps: tuple[int, ...],
     nsplits_per_visit: tuple[int, ...],
     capture_ids: tuple[int, ...] = (),
+    decensor_digest: str = "",
 ) -> tuple[Any, ...]:
     """Stable ``ReplaySite`` geometry key for ``batch_verify_step``.
 
     Buckets attention splits strictly into the 5 fixed tiers ``(1, 4, 8, 16, 32)`` across
     0..200K context so program cache cardinality stays bounded.
     """
-    return (
+    base = (
         int(batch_size),
         int(total_width),
         str(stream_dtype),
@@ -3346,6 +3360,7 @@ def batch_verify_program_key(
         tuple(int(s) for s in nsplits_per_visit),
         tuple(int(c) for c in capture_ids),
     )
+    return (*base, str(decensor_digest)) if decensor_digest else base
 
 
 def prepare_batch_verify_inputs(
@@ -3426,11 +3441,20 @@ def prepare_batch_verify_inputs(
 
     kv_caps_tuple = tuple(kv_caps)
     nsplits_tuple = tuple(nsplits_list)
+    dec_digest = _model_decensor_digest(model)
     geometry = batch_verify_program_key(
-        B, W, stream_dtype, kv_caps_tuple, nsplits_tuple, capture_tuple
+        B, W, stream_dtype, kv_caps_tuple, nsplits_tuple, capture_tuple, dec_digest
     )
-    family = (B, W, str(stream_dtype), capture_tuple)
-    kin = (B, W, str(stream_dtype), nsplits_tuple, capture_tuple)
+    family = (
+        (B, W, str(stream_dtype), capture_tuple, dec_digest)
+        if dec_digest
+        else (B, W, str(stream_dtype), capture_tuple)
+    )
+    kin = (
+        (B, W, str(stream_dtype), nsplits_tuple, capture_tuple, dec_digest)
+        if dec_digest
+        else (B, W, str(stream_dtype), nsplits_tuple, capture_tuple)
+    )
     return BatchVerifyPrepared(
         flat_inputs=flat_inputs,
         geometry=geometry,
@@ -3537,6 +3561,7 @@ def _batch_verify_flat_forward(
     pending_k: list[mx.array] = []
     pending_v: list[mx.array] = []
     pending_taps: list[tuple[mx.array, mx.array, mx.array, mx.array]] = []
+    decensor_plan = getattr(model, "_mtplx_decensor_plan", None)
 
     for visit, index in enumerate(model.visit_order):
         if index == model.start:
@@ -3722,6 +3747,8 @@ def _batch_verify_flat_forward(
             layer, ffn_source_flat, residual_bxw, conv3, stream_dtype, gpu=gpu
         )
         x_flat = x_bxw.reshape(1, M, D)
+        if decensor_plan is not None:
+            x_flat = decensor_plan.apply_layer(x_flat, index)
 
         pending_k.append(k_rows)
         pending_v.append(v_rows)
@@ -4221,9 +4248,10 @@ def batch_tree_verify_program_key(
     kv_caps: tuple[int, ...],
     nsplits_per_visit: tuple[int, ...],
     capture_ids: tuple[int, ...] = (),
+    decensor_digest: str = "",
 ) -> tuple[Any, ...]:
     """Stable ``ReplaySite`` geometry key for ``batch_tree_verify_step``."""
-    return (
+    base = (
         "tree",
         int(batch_size),
         int(total_width),
@@ -4232,6 +4260,7 @@ def batch_tree_verify_program_key(
         tuple(int(s) for s in nsplits_per_visit),
         tuple(int(c) for c in capture_ids),
     )
+    return (*base, str(decensor_digest)) if decensor_digest else base
 
 
 def prepare_batch_tree_verify_inputs(
@@ -4317,11 +4346,16 @@ def prepare_batch_tree_verify_inputs(
 
     kv_caps_tuple = tuple(kv_caps)
     nsplits_tuple = tuple(nsplits_list)
+    dec_digest = _model_decensor_digest(model)
     geometry = batch_tree_verify_program_key(
-        B, W, stream_dtype, kv_caps_tuple, nsplits_tuple, capture_tuple
+        B, W, stream_dtype, kv_caps_tuple, nsplits_tuple, capture_tuple, dec_digest
     )
     # Chats join, leave and grow: the same step at other row counts and bank sizes (``family_spans_rows``).
-    family = ("tree", str(stream_dtype), capture_tuple)
+    family = (
+        ("tree", str(stream_dtype), capture_tuple, dec_digest)
+        if dec_digest
+        else ("tree", str(stream_dtype), capture_tuple)
+    )
     return BatchTreeVerifyPrepared(
         flat_inputs=flat_inputs,
         geometry=geometry,
@@ -4428,6 +4462,7 @@ def _batch_tree_verify_flat_forward(
     pending_k: list[mx.array] = []
     pending_v: list[mx.array] = []
     pending_taps: list[tuple[mx.array, mx.array, mx.array, mx.array]] = []
+    decensor_plan = getattr(model, "_mtplx_decensor_plan", None)
 
     for visit, index in enumerate(model.visit_order):
         if index == model.start:
@@ -4670,6 +4705,8 @@ def _batch_tree_verify_flat_forward(
             layer, ffn_source_flat, residual_bxw, conv3, hist_idx, stream_dtype, gpu=gpu
         )
         x_flat = x_bxw.reshape(1, M, D)
+        if decensor_plan is not None:
+            x_flat = decensor_plan.apply_layer(x_flat, index)
 
         pending_k.append(k_rows)
         pending_v.append(v_rows)

@@ -1086,6 +1086,8 @@ class Embedding(nn.Module):
 
 
 class Model(nn.Module):
+    _mtplx_supports_decensor = True
+
     def __init__(self, config, weights, quant_modes):
         super().__init__()
         self.args = self.config = config["text_config"]
@@ -1164,6 +1166,7 @@ class Model(nn.Module):
             # A prompt chunk hands its work to the GPU every few visits, so the GPU starts while Python builds the rest
             # (fast/prompt_route: same graph and kernels; M1/M2 flushes synchronously every 1-2 visits for #422).
             every, sync_handover = visit_handover_policy(x.shape[1]) if (tapes is None and tree is None) else (0, False)
+            decensor_plan = getattr(self, "_mtplx_decensor_plan", None)
             for visit, index in enumerate(self.visit_order):
                 if index == self.start:
                     if visit == self.start:
@@ -1186,6 +1189,8 @@ class Model(nn.Module):
                 x = self.layers[index](
                     x, closed, cache[2 * visit], cache[2 * visit + 1], message, tape, tree=tree
                 )
+                if decensor_plan is not None:
+                    x = decensor_plan.apply_or_capture(x, index)
                 if every and (visit + 1) % every == 0 and visit + 1 < len(self.visit_order):
                     if sync_handover:
                         mx.eval(x)

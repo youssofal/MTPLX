@@ -452,6 +452,7 @@ class InklingRuntime(MTPLXRuntime):
         contract=None,
         compute_mode: str | None = None,
         speculation_mode: str | None = None,
+        decensor_params: Any = None,
     ):
         model, vision, config = load_target(path)
         prompt_flash.set_model_dtype(model.embed_tokens.weight.dtype)   # the type the width rule's proof checks
@@ -502,9 +503,7 @@ class InklingRuntime(MTPLXRuntime):
             )
             if self.dflash2 is not None:
                 from .dflash2 import FastTreeVerifier
-                from .dflash2.history import producer_identity
 
-                self.dflash2.history_identity = producer_identity(self)
                 self.dflash2_bytes = int(self.dflash2.drafter.nbytes)
                 self.dflash2_verifier = FastTreeVerifier(self)
         self.trunk_entries = len(model.visit_order) * 2
@@ -515,6 +514,23 @@ class InklingRuntime(MTPLXRuntime):
         make_weights_resident(model, self.drafter)
         if self.dflash2 is not None:
             mx.eval(self.dflash2.drafter.parameters())
+        # Attach runtime decensoring BEFORE FastDecoder and native Metal warmup
+        # so step, round_program, and dflash2_verify capture the projection buffers.
+        if decensor_params is not None:
+            from mtplx.decensor import apply_decensor_to_runtime
+
+            apply_decensor_to_runtime(
+                self,
+                decensor_params,
+                config=config,
+                model_path=path,
+            )
+        # Compute DFlash2 persisted-history identity AFTER attaching any decensor plan
+        # so projected and unprojected histories can never collide on disk.
+        if self.dflash2 is not None:
+            from .dflash2.history import producer_identity
+
+            self.dflash2.history_identity = producer_identity(self)
         # Verify panels, commits and one-token forwards go through the fast step first.
         self.fast = FastDecoder(self)
         # Enable phase-scoped command-buffer size limit lifting for Inkling decode/verify/commit

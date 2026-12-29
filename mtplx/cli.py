@@ -992,6 +992,83 @@ def _add_v3_runtime_knob_args(
         default="ssd",
         help_text=ngram_full_help,
     )
+    _add_decensor_args(target, advanced=advanced_tuning)
+
+
+def _decensor_spec_cli_arg(value: str) -> str:
+    from .decensor import parse_decensor_spec
+
+    try:
+        parsed = parse_decensor_spec(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return parsed or "off"
+
+
+def _add_decensor_args(
+    target: argparse._ActionsContainer,
+    *,
+    advanced: bool = False,
+) -> None:
+    """Register opt-in runtime orthogonal-projection decensoring flags (default: off)."""
+    add_opt = (
+        (lambda *a, help_text, **kw: _add_advanced_argument(target, *a, advanced_help=help_text, **kw))
+        if advanced
+        else (lambda *a, help_text, **kw: target.add_argument(*a, help=help_text, **kw))
+    )
+    add_opt(
+        "--decensor",
+        "--auto-decensor",
+        dest="decensor",
+        nargs="?",
+        const="auto",
+        default=None,
+        type=_decensor_spec_cli_arg,
+        metavar="SPEC",
+        help_text=(
+            "Runtime orthogonal-projection decensoring: off (default), auto, "
+            "pull[:FAMILY], hf:REPO:FILE, or PATH.gguf (bare --decensor = auto; "
+            "env: MTPLX_DECENSOR)."
+        ),
+    )
+    add_opt(
+        "--decensor-dir",
+        dest="decensor_dir",
+        default=None,
+        metavar="DIR",
+        help_text="Cache directory for --decensor maps (env: MTPLX_DECENSOR_CACHE).",
+    )
+    add_opt(
+        "--decensor-repo",
+        dest="decensor_repo",
+        default=None,
+        metavar="REPO",
+        help_text="Hugging Face repo (owner/repo) for --decensor pull (env: MTPLX_DECENSOR_REPO).",
+    )
+    add_opt(
+        "--decensor-strength",
+        dest="decensor_strength",
+        type=float,
+        default=1.0,
+        metavar="SCALE",
+        help_text="Linear projection strength for --decensor (default: 1.0).",
+    )
+    add_opt(
+        "--decensor-mode",
+        dest="decensor_mode",
+        choices=("project", "project-pos"),
+        default="project",
+        help_text="Projection mode: project (symmetric, default) or project-pos (positive half-space).",
+    )
+    add_opt(
+        "--decensor-layer-range",
+        dest="decensor_layer_range",
+        type=int,
+        nargs=2,
+        default=None,
+        metavar=("START", "END"),
+        help_text="Optional 1-based inclusive layer range override for --decensor.",
+    )
 
 
 def _add_bridge_prompt_args(
@@ -2810,10 +2887,23 @@ def _cmd_bench_profile(args: argparse.Namespace) -> int:
     requested_seed = _benchmark_seed(
         args, runtime_profile="native_mtp_60_cold", harness="depth-sweep"
     )
+    from .decensor import is_offline_mode
+
+    _dec_lr = getattr(args, "decensor_layer_range", None)
+    _dec_kwargs = {
+        "decensor": getattr(args, "decensor", None),
+        "decensor_dir": getattr(args, "decensor_dir", None),
+        "decensor_repo": getattr(args, "decensor_repo", None),
+        "decensor_strength": float(getattr(args, "decensor_strength", 1.0)),
+        "decensor_mode": str(getattr(args, "decensor_mode", "project")),
+        "decensor_layer_range": ((int(_dec_lr[0]), int(_dec_lr[1])) if _dec_lr is not None else None),
+        "offline": is_offline_mode(bool(getattr(args, "offline", False))),
+    }
     result = run_mtp_depth_sweep(
         model_arg,
         prompts,
         on_load=on_load,
+        decensor_kwargs=_dec_kwargs,
         depths=requested_depths,
         temperature=args.temperature,
         top_p=args.top_p,
@@ -7522,6 +7612,9 @@ def main(argv: list[str] | None = None) -> int:
             json_output=_has_json_flag_token(raw_args[1:]),
         )
     raw_args = _normalize_s_mode_argv(raw_args)
+    from .decensor import normalize_decensor_argv
+
+    raw_args = normalize_decensor_argv(raw_args)
     with _json_parse_errors_context(_has_json_flag_token(raw_args)):
         args = parser.parse_args(raw_args)
     from .config import apply_user_config

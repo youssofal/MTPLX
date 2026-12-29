@@ -1133,7 +1133,22 @@ def run_prefill_ladder(args: Any) -> dict[str, Any]:
             max_session = None
 
     try:
-        rt = load(getattr(args, "model"), mtp=True)
+        from .decensor import is_offline_mode
+
+        raw_lr = getattr(args, "decensor_layer_range", None)
+        rt = load(
+            getattr(args, "model"),
+            mtp=True,
+            decensor=getattr(args, "decensor", None),
+            decensor_dir=getattr(args, "decensor_dir", None),
+            decensor_repo=getattr(args, "decensor_repo", None),
+            decensor_strength=float(getattr(args, "decensor_strength", 1.0)),
+            decensor_mode=str(getattr(args, "decensor_mode", "project")),
+            decensor_layer_range=(
+                (int(raw_lr[0]), int(raw_lr[1])) if raw_lr is not None else None
+            ),
+            offline=is_offline_mode(bool(getattr(args, "offline", False))),
+        )
         sampler = SamplerConfig(
             temperature=resolved_temp,
             top_p=resolved_top_p,
