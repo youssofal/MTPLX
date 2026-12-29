@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from mtplx.models.inkling.protocol import Channels
+from mtplx.models.inkling.protocol import Channels, completion_text
 from mtplx.server import openai as oa
 from mtplx.server.call_ids import arguments_as_written, begun_before_orders, id_with_first_arguments
 from mtplx.server.live_calls import ENOUGH_LETTERS, JsonText
@@ -319,13 +320,37 @@ class _Client:
             self.ids.append(call_id)
 
 
-def _served(monkeypatch, request, parts, *, ending="stop", needs=64, nano=False):
+class _InklingTokenizer(SyntheticQwen4Tokenizer):
+    """Its control tokens are ids of their own, as in the pack."""
+
+    inkling_protocol = True
+    NAMES = ("message_model", "content_text", "content_thinking", "content_invoke_tool_json", "content_invoke_tool_text", "end_message", "content_model_end_sampling")
+
+    def convert_tokens_to_ids(self, token):
+        return 9000 + self.NAMES.index(token[2:-2])
+
+    def encode(self, text, **more):
+        ids = []
+        for piece in re.split(r"(<\|\w+\|>)", text):
+            ids += [self.convert_tokens_to_ids(piece)] if piece[2:-2] in self.NAMES else super().encode(piece, **more)
+        return ids
+
+
+# reasoning parser, model type, tokenizer
+FAMILIES = {
+    "qwen4": ("qwen4", "qwen4_moe", SyntheticQwen4Tokenizer),
+    "nano": ("mistral_think", "mistral", SyntheticQwen4Tokenizer),
+    "gemma": ("gemma4", "gemma4", SyntheticQwen4Tokenizer),
+    "inkling": ("qwen3", "inkling2", _InklingTokenizer),
+}
+
+
+def _served(monkeypatch, request, parts, *, ending="stop", needs=64, family="qwen4"):
     """The answer in ``parts``; each is written only once the client has got ``needs`` letters of the part before it."""
     state = _fake_streaming_session_state()
     state.args.stream_interval = 1
-    state.args.reasoning_parser = "mistral_think" if nano else "qwen4"
-    state.runtime.model_type = "mistral" if nano else "qwen4_moe"
-    state.runtime.tokenizer = tokenizer = SyntheticQwen4Tokenizer()
+    state.args.reasoning_parser, state.runtime.model_type, tokenizer = FAMILIES[family]
+    state.runtime.tokenizer = tokenizer = tokenizer()
     client, arrived, heard = _Client(), Event(), []
     app = oa.create_app(state)
 
@@ -348,11 +373,14 @@ def _served(monkeypatch, request, parts, *, ending="stop", needs=64, nano=False)
             if number < len(parts) - 1:
                 heard.append(arrived.wait(timeout=5))
                 arrived.clear()
-        return _fake_streaming_generation("".join(parts), finish_reason=ending)(server, prompt, **kwargs)
+        text = "".join(parts)
+        if family == "inkling":
+            text = completion_text(tokenizer, tokenizer.encode(text))
+        return _fake_streaming_generation(text, finish_reason=ending)(server, prompt, **kwargs)
 
     monkeypatch.setattr(oa, "_run_generation", generate)
     monkeypatch.setattr(oa, "_record_qwen4_stored_reasoning", lambda *a, **k: None)
-    if nano:
+    if family != "qwen4":
         monkeypatch.setattr(oa, "_encode_messages", lambda *a, **k: [1, 2, 3])
     with state.generation_executor:
         response = TestClient(observe).post(request[0], headers={"x-mtplx-cache-mode": "bypass"}, json=request[1])
@@ -388,14 +416,24 @@ def test_a_client_reads_the_file_while_it_is_written(monkeypatch, way, later):
     assert client.done == ([client.pieces] if route == "responses" else [])
 
 
+def _as_the_family_writes(family, name, *arguments):
+    if family == "nano":
+        return "[THINK]I plan.[/THINK]" + _nano_call(name, *arguments)
+    if family == "gemma":  # our own prompt asks it for the XML form
+        return "<|channel>thought\nI plan.<channel|>" + _call(name, *arguments)
+    call = json.dumps({"name": name, "args": dict(arguments)}, ensure_ascii=False)
+    return f"<|content_thinking|>I plan.<|end_message|><|message_model|>{name}<|content_invoke_tool_json|>{call}<|end_message|>"
+
+
 @pytest.mark.parametrize("later", [False, True], ids=["first turn", "after a tool"])
 @pytest.mark.parametrize("way", WAYS[:3], ids=IDS[:3])
-def test_a_client_reads_the_file_that_nano_writes(monkeypatch, way, later):
+@pytest.mark.parametrize("family", ["nano", "gemma", "inkling"])
+def test_a_client_reads_the_file_that_other_families_write(monkeypatch, family, way, later):
     route, name, *arguments = way
-    text = "[THINK]I plan.[/THINK]" + _nano_call(name, *arguments)
+    text = _as_the_family_writes(family, name, *arguments)
     middle = text.index("line 9")
     request = _ask(route, name, _properties(arguments), later)
-    client, heard = _served(monkeypatch, request, [text[:middle], text[middle:]], nano=True)
+    client, heard = _served(monkeypatch, request, [text[:middle], text[middle:]], family=family)
     assert heard == [True] and client.names == [name] and client.text == ""
     assert client.pieces == oa._json_object_string(dict(arguments), context="")
     assert client.end in ("tool_calls", "tool_use", "response.completed")

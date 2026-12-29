@@ -16069,7 +16069,7 @@ class _ToolCallStreamParser:
     def _follow_json(self, name: str, call_id: str) -> JsonArguments | None:
         """Follows the JSON object of arguments of a call to ``name``."""
         known = _canonical_tool_name_for_model_output(name, self._tools)
-        if known is None or not _tool_arguments_exact():
+        if known is None:
             return None
         self._live = live_arguments_for(_tool_schema_for_name(self._tools, tool_name=known))
         if self._live is None:
@@ -16531,7 +16531,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         self._fallback_reason: str | None = None
         self._started = False
         self._name_delta_emitted = False
-        self._live_allowed = bool(live) and _tool_arguments_exact()
+        self._live_allowed = bool(live)
         self._json: JsonArguments | None = None
         self._json_from = 0  # where the arguments begin
         self._remaining_text = ""
@@ -17631,7 +17631,11 @@ class _ToolAwareContentStreamTranslator:
     def _make_tool_parser(self, pending: str) -> _ToolCallStreamParser:
         self._non_xml_close_scan_from = 0
         # In a code block it may be an example, which only its end tells.
-        live = self._live_arguments and not self._position.in_code
+        live = (
+            self._live_arguments
+            and not self._position.in_code
+            and _tool_arguments_exact()
+        )
         stripped = pending.lstrip()
         lowered = stripped.lower()
         if self._mistral_tool_codec and stripped.startswith(MISTRAL_TOOL_CALLS):
