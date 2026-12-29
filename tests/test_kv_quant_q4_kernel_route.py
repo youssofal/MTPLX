@@ -1,14 +1,9 @@
-"""q4 packed-quant kernel route: decision logic + head-major bank contract.
+"""q4 packed-quant kernel route: decision logic + direct paged contract.
 
-Phase 0.3 of the kv-quant zero-speed-loss package: q4 no longer runs the
-full-prefix-dequant-every-round path — requests whose geometry the
-packed-quant kernel (kernels/sdpa_gqa_packed_quant) supports latch the
-"kernel" route and read a persistent head-major QUANTIZED bank (payloads +
-fp32 row scales), extended tail-only per step under the dequant memo's
-lifecycle. These tests pin the route decision and the bank's exactness /
-lifecycle with pure mx ops; the Metal kernel itself is exercised by
-tests/test_sdpa_gqa_packed_quant.py (GPU lane) and is monkeypatched here
-wherever a dispatch would otherwise occur.
+q4 walks ``VllmMetalPagedKVCache``'s token-major quantized pages directly via
+``sdpa_gqa_packed_tail_quant(..., token_major=True)`` (no head-major twin
+buffer, no bf16 mirror). These tests pin the route decision, direct paged
+storage exactness, dispatch plumbing, and zero-working-copy memory invariants.
 """
 
 from __future__ import annotations
@@ -162,143 +157,84 @@ def test_packed_quant_safe_q_len_geometry_table():
 
 
 # ---------------------------------------------------------------------------
-# Head-major quant bank: exactness + lifecycle (pure mx ops)
+# Direct token-major quantized pages + zero duplicate working copy
 # ---------------------------------------------------------------------------
 
 
-def _assert_bank_matches_pages(cache: VllmMetalPagedKVCache) -> None:
-    """The bank prefix must hold byte-identical payloads/scales to the pages."""
-    offset = int(cache.offset)
-    bank = cache._quant_bank
-    assert bank is not None
-    assert int(bank["tokens"]) == offset
-    heads = int(cache.key_cache.shape[2])
-    for name, source in (
-        ("k", cache.key_cache),
-        ("v", cache.value_cache),
-        ("ks", cache.key_scale_cache),
-        ("vs", cache.value_scale_cache),
+def test_q4_pages_match_direct_quantization_across_trim_grow_reload(monkeypatch):
+    monkeypatch.setenv("MTPLX_DYNAMIC_PAGED_KV", "1")
+    cache = _build_cache("q4", block_size=4, num_blocks=16)
+    k0, v0 = _rows(50, seed=61)
+    with attention_phase("prefill"):
+        cache.update_without_fetch(k0, v0)
+    cache.trim(10)
+    k_rep, v_rep = _rows(10, seed=62)
+    k_grow, v_grow = _rows(30, seed=63)
+    with attention_phase("decode_verify"):
+        cache.update_without_fetch(k_rep, v_rep)
+        cache.update_without_fetch(k_grow, v_grow)
+    assert cache.grow_events >= 1
+    k_all = mx.concatenate([k0[:, :, :40, :], k_rep, k_grow], axis=2)
+    v_all = mx.concatenate([v0[:, :, :40, :], v_rep, v_grow], axis=2)
+    dk, dks = quantize_symmetric(k_all, bits=4)
+    dv, dvs = quantize_symmetric(v_all, bits=4)
+    offset, heads = int(cache.offset), int(cache.key_cache.shape[2])
+    for pages, expect, is_scale in (
+        (cache.key_cache, dk, False),
+        (cache.value_cache, dv, False),
+        (cache.key_scale_cache, dks, True),
+        (cache.value_scale_cache, dvs, True),
     ):
-        expect = (
-            source.reshape(-1, heads, int(source.shape[3]))[:offset]
-            .transpose(1, 0, 2)[None, ...]
-        )
-        got = bank[name][:, :, :offset, :]
-        mx.eval(expect, got)
-        if name in ("ks", "vs"):
-            assert (
-                float(mx.abs(got - expect.astype(mx.float32)).max().item())
-                == 0.0
-            )
+        got = pages.reshape(-1, heads, int(pages.shape[3]))[:offset].transpose(1, 0, 2)[None]
+        mx.eval(got, expect)
+        if is_scale:
+            assert pages.dtype == mx.float32 and float(mx.abs(got - expect).max().item()) == 0.0
         else:
             assert int((got != expect).sum().item()) == 0
+    assert cache.kv_quant_working_rows() == 0 and cache.kv_quant_bank_rebuilds == 0
 
 
-def test_quant_bank_matches_pages_and_direct_quantization():
-    cache = _build_cache("q4")
-    keys, values = _rows(75, seed=61)
+def test_q4_live_decode_keeps_active_memory_at_single_copy_ratio(monkeypatch):
+    if not mx.metal.is_available():
+        pytest.skip("Metal is unavailable")
+    monkeypatch.setenv("MTPLX_KV_QUANT_2PASS_KERNEL", "1")
+    monkeypatch.setenv("MTPLX_KV_QUANT_Q4_KERNEL", "1")
+    monkeypatch.setenv("MTPLX_VLLM_METAL_PAGED_ATTN_2PASS_THRESHOLD", "64")
+
+    dim, kv_heads, q_heads, tokens = 256, 4, 24, 2048
+    mx.random.seed(2026)
+    cache = VllmMetalPagedKVCache(
+        block_size=16, num_blocks=tokens // 16 + 4, kv_quant_config=PagedKVQuantConfig("q4")
+    )
+    k = 0.5 * mx.random.normal((1, kv_heads, tokens, dim), dtype=mx.bfloat16)
+    v = 0.5 * mx.random.normal((1, kv_heads, tokens, dim), dtype=mx.bfloat16)
     with attention_phase("prefill"):
-        cache.update_without_fetch(keys, values)
+        cache.update_without_fetch(k, v)
+    del k, v
+    mx.eval(cache.key_cache, cache.value_cache, cache.key_scale_cache, cache.value_scale_cache)
 
-    bank_k, bank_v, bank_ks, bank_vs = cache._quant_bank_arrays()
-    _assert_bank_matches_pages(cache)
-
-    # Transpose commutes with the rowwise quantizer: the bank must hold the
-    # SAME integers/scales as quantizing the head-major inputs directly —
-    # the layout the packed-quant kernel's own exactness tests feed it.
-    direct_k, direct_ks = quantize_symmetric(keys, bits=4)
-    direct_v, direct_vs = quantize_symmetric(values, bits=4)
-    offset = int(cache.offset)
-    mx.eval(bank_k, bank_ks, bank_v, bank_vs, direct_k, direct_ks, direct_v, direct_vs)
-    assert int((bank_k[:, :, :offset, :] != direct_k).sum().item()) == 0
-    assert int((bank_v[:, :, :offset, :] != direct_v).sum().item()) == 0
-    assert (
-        float(mx.abs(bank_ks[:, :, :offset, :] - direct_ks).max().item()) == 0.0
-    )
-    assert (
-        float(mx.abs(bank_vs[:, :, :offset, :] - direct_vs).max().item()) == 0.0
-    )
-    assert bank_ks.dtype == mx.float32 and bank_vs.dtype == mx.float32
-
-
-def test_quant_bank_extends_tail_only():
-    cache = _build_cache("q4")
-    _prefill(cache, 60, seed=71)
-    cache._quant_bank_arrays()
-    assert cache.kv_quant_bank_rebuilds == 1
-    extended_after_build = int(cache.kv_quant_bank_extended_tokens)
-    assert extended_after_build == 60
-
-    tail_k, tail_v = _rows(3, seed=72)
-    with attention_phase("decode_verify"):
-        cache.update_without_fetch(tail_k, tail_v)
-    cache._quant_bank_arrays()
-    assert cache.kv_quant_bank_rebuilds == 1  # no rebuild
-    assert int(cache.kv_quant_bank_extended_tokens) == extended_after_build + 3
-    _assert_bank_matches_pages(cache)
-
-    # A second call at the same offset extends nothing.
-    cache._quant_bank_arrays()
-    assert int(cache.kv_quant_bank_extended_tokens) == extended_after_build + 3
-
-
-def test_quant_bank_is_offset_sized_not_capacity_sized():
-    cache = _build_cache("q4", block_size=4, num_blocks=64)  # capacity 256
-    _prefill(cache, 24, seed=81)
-    bank_k, _bank_v, _ks, _vs = cache._quant_bank_arrays()
-    assert int(bank_k.shape[2]) < cache.capacity
-    assert int(bank_k.shape[2]) >= 24
-
-
-def test_quant_bank_survives_trim_and_rewrite():
-    cache = _build_cache("q4")
-    _prefill(cache, 50, seed=91)
-    cache._quant_bank_arrays()
-
-    cache.trim(10)
-    assert int(cache._quant_bank["tokens"]) == 40
-
-    replacement_k, replacement_v = _rows(10, seed=92)
-    with attention_phase("decode_verify"):
-        cache.update_without_fetch(replacement_k, replacement_v)
-    cache._quant_bank_arrays()
-    _assert_bank_matches_pages(cache)
-
-
-def test_quant_bank_survives_page_growth(monkeypatch):
-    monkeypatch.setenv("MTPLX_DYNAMIC_PAGED_KV", "1")
-    cache = _build_cache("q4", block_size=4, num_blocks=8)  # capacity 32
-    _prefill(cache, 30, seed=93)
-    cache._quant_bank_arrays()
-
-    tail_k, tail_v = _rows(20, seed=94)
-    with attention_phase("decode_verify"):
-        cache.update_without_fetch(tail_k, tail_v)  # grows the pages
-    assert cache.grow_events >= 1
-    cache._quant_bank_arrays()
-    _assert_bank_matches_pages(cache)
-
-
-def test_quant_bank_dropped_on_buffer_reload():
-    cache = _build_cache("q4")
-    _prefill(cache, 40, seed=95)
-    cache._quant_bank_arrays()
-    assert cache._quant_bank is not None
-
-    keys, values = _rows(16, seed=96)
-    cache.state = (keys, values)
-    assert cache._quant_bank is None
-
-
-def test_nbytes_counts_live_quant_bank():
-    cache = _build_cache("q4")
-    _prefill(cache, 64, seed=97)
-    before = int(cache.nbytes)
-    cache._quant_bank_arrays()
-    after = int(cache.nbytes)
-    bank = cache._quant_bank
-    bank_bytes = sum(int(bank[name].nbytes) for name in ("k", "v", "ks", "vs"))
-    assert after == before + bank_bytes
+    nbytes_before = int(cache.nbytes)
+    assert nbytes_before / (cache.capacity * kv_heads * dim * 4) < 0.30
+    mx.synchronize()
+    mx.clear_cache()
+    active_before = mx.get_active_memory()
+    for _ in range(4):
+        tk = 0.5 * mx.random.normal((1, kv_heads, 1, dim), dtype=mx.bfloat16)
+        tv = 0.5 * mx.random.normal((1, kv_heads, 1, dim), dtype=mx.bfloat16)
+        q = 0.3 * mx.random.normal((1, q_heads, 1, dim), dtype=mx.bfloat16)
+        with attention_phase("ar_decode"):
+            cache.update_without_fetch(tk, tv)
+            out = cache.paged_attention(q, scale=dim**-0.5, mask="causal")
+        assert out is not None
+        mx.eval(out)
+        del tk, tv, q, out
+    mx.eval(cache.key_cache, cache.value_cache, cache.key_scale_cache, cache.value_scale_cache)
+    mx.synchronize()
+    mx.clear_cache()
+    assert cache.kv_quant_kernel_calls == 4
+    assert cache.kv_quant_working_rows() == 0
+    assert int(cache.nbytes) == nbytes_before
+    assert mx.get_active_memory() - active_before < nbytes_before // 4
 
 
 # ---------------------------------------------------------------------------
@@ -306,12 +242,13 @@ def test_nbytes_counts_live_quant_bank():
 # ---------------------------------------------------------------------------
 
 
-def test_q4_kernel_dispatch_passes_bank_and_bits(monkeypatch):
+def test_q4_kernel_dispatch_passes_pages_directly(monkeypatch):
     monkeypatch.setenv("MTPLX_KV_QUANT_2PASS_KERNEL", "1")
     monkeypatch.setenv("MTPLX_VLLM_METAL_PAGED_ATTN_2PASS_THRESHOLD", "64")
 
     cache = _build_cache("q4")
     _prefill(cache, 100, seed=98)
+    nbytes_before = int(cache.nbytes)
 
     calls: list[dict] = []
     sentinel = mx.zeros((1, Q_HEADS, 1, DIM), dtype=mx.float16)
@@ -339,15 +276,18 @@ def test_q4_kernel_dispatch_passes_bank_and_bits(monkeypatch):
     assert kwargs["bits"] == 4
     assert kwargs["offset"] == 100
     assert kwargs["max_q_len"] == 8
-    bank = cache._quant_bank
-    assert kwargs["k_q"] is bank["k"]
-    assert kwargs["v_q"] is bank["v"]
-    assert kwargs["k_scale"] is bank["ks"]
-    assert kwargs["v_scale"] is bank["vs"]
+    assert kwargs["max_offset"] == 100
+    assert kwargs["token_major"] is True
+    assert kwargs["k_q"] is cache.key_cache
+    assert kwargs["v_q"] is cache.value_cache
+    assert kwargs["k_scale"] is cache.key_scale_cache
+    assert kwargs["v_scale"] is cache.value_scale_cache
+    assert int(cache.nbytes) == nbytes_before
+    assert cache.kv_quant_working_rows() == 0
 
 
-def test_q4_kernel_dispatch_bails_before_bank_on_wide_q(monkeypatch):
-    """Prefill-width bursts must not build the bank they cannot consume."""
+def test_q4_kernel_dispatch_bails_on_wide_q_with_no_working_copy(monkeypatch):
+    """Prefill-width bursts decline the kernel and allocate no working copy."""
     monkeypatch.setenv("MTPLX_KV_QUANT_2PASS_KERNEL", "1")
 
     cache = _build_cache("q4")
@@ -360,7 +300,7 @@ def test_q4_kernel_dispatch_bails_before_bank_on_wide_q(monkeypatch):
         q_len=16,
     )
     assert out is None
-    assert cache._quant_bank is None
+    assert cache.kv_quant_working_rows() == 0
 
 
 def test_q4_kernel_route_bail_lands_on_bounded_split_lane(monkeypatch):
