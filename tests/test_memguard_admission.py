@@ -32,6 +32,7 @@ import mtplx.server.openai as srv
 import mtplx.system_memory as sm
 from mtplx.engine_session import EngineSessionManager, per_session_play_ceiling_bytes
 from mtplx.session_bank import SessionBank
+from tests.played_mac import play_mac
 
 GIB = 1024**3
 
@@ -96,9 +97,7 @@ def _served_profile(monkeypatch):
     monkeypatch.delenv("MTPLX_VLLM_METAL_PAGED_KV_QUANT", raising=False)
     monkeypatch.delenv("MTPLX_HOST_MEMORY_ALLOWANCE_BYTES", raising=False)
     # The sparse prefill lane serves Flash-Next on an M5 (tensor units).
-    import mtplx.models.qwen4_exp as qwen4
-
-    monkeypatch.setattr(qwen4, "_qsa_prefill_enabled", lambda: True)
+    play_mac(monkeypatch, "M5")
     monkeypatch.setattr(srv, "_record_guard_event", lambda state, payload: None)
 
 

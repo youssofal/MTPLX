@@ -11,10 +11,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from mtplx import generation, nax_detect
-from mtplx.kernels import launch_cuts, prefill_dense_rows, prompt_attention, prompt_seen, qsa_nax_half2, qsa_prefill_direct, qsa_prefill_flash
+from mtplx import generation
+from mtplx.kernels import prefill_dense_rows, prompt_attention, prompt_seen
 from mtplx.models import qwen4_exp
 from mtplx.server import openai as server
+from tests.played_mac import play_mac
 
 GIB = 1 << 30
 SHAPE = {"heads": 16, "kv_heads": 2, "head_dim": 256}
@@ -35,26 +36,17 @@ def _pack(heads: int):
 
 @pytest.fixture
 def mac(monkeypatch):
-    """This process reads as the Mac named: which kernels there are is played, what they take is their own answer."""
-
     for name in ("MTPLX_QWEN4_PREFILL_WIDE_BILL", "MTPLX_QWEN4_PREFILL_MIDLOOP_EVAL", "MTPLX_QSA_PREFILL_MIN_CONTEXT", "MTPLX_QSA_PREFILL_FLASH_MIN_CONTEXT",
                  "MTPLX_QSA_PREFILL_DIRECT_MIN_CONTEXT", "MTPLX_QSA_PREFILL_GATHER", "MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE", *WIDE):  # fmt: skip
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(prefill_dense_rows, "memory_left", lambda: 20 * GIB)
-    monkeypatch.setattr(launch_cuts, "on_gpu", lambda: True)
-    monkeypatch.setattr(qwen4_exp, "_qsa_prefill_enabled", lambda: True)
 
     def play(chip: str):
-        m5 = chip == "M5"
-        monkeypatch.setattr(nax_detect, "nax_available", lambda: m5)
-        monkeypatch.setattr(qsa_nax_half2, "qsa_nax_half2_supported", lambda *a, **k: m5)
-        monkeypatch.setattr(qsa_prefill_flash, "qsa_prefill_flash_supported", lambda *a, **k: m5)
-        monkeypatch.setattr(qsa_prefill_direct, "_lane_unavailable_reason", lambda: "tensor units serve" if m5 else None)
-        monkeypatch.setattr(qsa_prefill_direct, "_on_metal_device", lambda: True)
-        monkeypatch.setattr(prompt_attention, "_PROVEN", {})
-        monkeypatch.setattr(prompt_seen, "_PROVEN", {(8, generation.mx.bfloat16): True, (12, generation.mx.bfloat16): True} if m5 else {})
+        play_mac(monkeypatch, chip)
+        if chip == "M5":
+            monkeypatch.setattr(prompt_seen, "_PROVEN", {(8, generation.mx.bfloat16): True, (12, generation.mx.bfloat16): True})
         for name, value in WIDE.items():
-            monkeypatch.setenv(name, value if m5 else "0")
+            monkeypatch.setenv(name, value if chip == "M5" else "0")
 
     return play
 
