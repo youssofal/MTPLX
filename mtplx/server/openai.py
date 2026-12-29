@@ -314,7 +314,9 @@ from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
     PYTHONIC_TOOL_CALL_START,
     ToolCallExtraction,
+    close_unclosed_values as _close_unclosed_values,
     decode_escaped_tool_text as _decode_escaped_tool_text,
+    end_of_unclosed_value as _end_of_unclosed_value,
     order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
     tool_arguments_exact as _tool_arguments_exact,
 )
@@ -14822,6 +14824,7 @@ def _parse_xml_tool_call(
     block: str,
     *,
     allow_unclosed_function: bool = False,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, Any] | None:
     match = _TOOL_FUNCTION_BLOCK_RE.match(block)
     if match is None:
@@ -14835,6 +14838,10 @@ def _parse_xml_tool_call(
     if allow_unclosed_function:
         body = re.sub(r"\s*</function>\s*$", "", body, flags=re.IGNORECASE)
         body = re.sub(r"\s*</tool_call\s*$", "", body, flags=re.IGNORECASE)
+    if tools:
+        body = _close_unclosed_values(
+            body, tools, tool_name=_canonical_tool_name_for_model_output(name, tools) or name
+        )
     arguments: dict[str, Any] = {}
     consumed: list[tuple[int, int]] = []
     for param_match in _TOOL_PARAMETER_BLOCK_RE.finditer(body):
@@ -15226,6 +15233,7 @@ def _parse_tool_call_payload(
     block: str,
     *,
     allow_unclosed_function: bool = False,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, Any] | None:
     parsed = _parse_json_tool_call(block)
     if parsed is not None:
@@ -15233,6 +15241,7 @@ def _parse_tool_call_payload(
     parsed = _parse_xml_tool_call(
         block,
         allow_unclosed_function=allow_unclosed_function,
+        tools=tools,
     )
     if parsed is not None:
         return parsed
@@ -15613,6 +15622,7 @@ def _parse_generated_tool_calls(
             parsed = _parse_tool_call_payload(
                 block,
                 allow_unclosed_function=True,
+                tools=tools,
             )
         if parsed is None:
             raise _tool_protocol_error("unsupported tool_call payload format")
@@ -16280,6 +16290,26 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
             search_from = close + len(self._FUNCTION_CLOSE)
             self._json_close_search_from = search_from
 
+    def _put_back_left_out_close(self) -> bool:
+        """Close a list, an object, a number or a boolean the model did not close (#818).
+
+        Known once the next ``</parameter>`` has come: it closes the parameter behind this one."""
+        close = self._PARAM_CLOSE_SEARCH_RE.search(self._buf)
+        if close is None:
+            return False
+        value = "".join(self._current_value_parts) + self._buf[: close.start()]
+        end = _end_of_unclosed_value(
+            value,
+            self._tools,
+            tool_name=str(self._name or ""),
+            parameter_name=str(self._current_key or ""),
+        )
+        if end is None:
+            return False
+        self._current_value_parts = []
+        self._buf = f"{value[:end]}\n{self._PARAM_CLOSE}{value[end:]}{self._buf[close.start():]}"
+        return True
+
     @property
     def remaining_text(self) -> str:
         return self._remaining_text
@@ -16443,6 +16473,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 continue
 
             if self._stage == "in_parameter":
+                if self._put_back_left_out_close():
+                    continue
                 # The template writes "<parameter=k>\n{value}\n</parameter>":
                 # exactly one formatting newline comes off each side and every
                 # other character is the value (#691: a written file keeps its

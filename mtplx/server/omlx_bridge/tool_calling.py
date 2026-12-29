@@ -279,8 +279,9 @@ def _parse_xml_tool_calls(
                 r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>",
                 r'<parameter\s+name="([^"]+)">\n?(.*?)\n?</parameter>',
             )
+            written = close_unclosed_values(func_match.group(2), tools, tool_name=name)
             for pattern in param_patterns:
-                for param in re.finditer(pattern, func_match.group(2), re.DOTALL):
+                for param in re.finditer(pattern, written, re.DOTALL):
                     key = param.group(1)
                     params[key] = _decode_xml_parameter_value(
                         param.group(2),
@@ -453,6 +454,56 @@ def _tool_parameter_schema(
         )
         return schema if isinstance(schema, dict) else None
     return None
+
+
+_PARAMETER_BLOCK_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.IGNORECASE | re.DOTALL)
+_NEXT_PARAMETER_RE = re.compile(r"\n<parameter=([^>\s]+)>", re.IGNORECASE)
+_TYPES_THAT_END = {"array", "boolean", "integer", "null", "number", "object"}
+
+
+def end_of_unclosed_value(
+    value: str,
+    tools: list[dict[str, Any]] | None,
+    *,
+    tool_name: str,
+    parameter_name: str,
+) -> int | None:
+    """Where a parameter's value ends when the model left out its ``</parameter>``, or None (#818).
+
+    ``value`` is the text up to the next ``</parameter>``, so it holds the parameter behind it too. A list, an object,
+    a number or a boolean is over once it is complete JSON and a line opens another parameter of the tool. Text can
+    hold such a line itself: a value that may be a string, or has no declared type, is never cut.
+    """
+
+    def declared(name: str) -> dict[str, Any] | None:
+        return _tool_parameter_schema(tools, tool_name=tool_name, parameter_name=name)
+
+    kind = (declared(parameter_name) or {}).get("type")
+    kinds = {kind} if isinstance(kind, str) else set(kind) if isinstance(kind, list) else set()
+    if not kinds or not kinds <= _TYPES_THAT_END:
+        return None
+    for line in _NEXT_PARAMETER_RE.finditer(value):
+        if line[1] != parameter_name and declared(line[1]) is not None:
+            try:
+                json.loads(value[: line.start()])
+            except ValueError:
+                continue
+            return line.start()
+    return None
+
+
+def close_unclosed_values(body: str, tools: list[dict[str, Any]] | None, *, tool_name: str) -> str:
+    """A call's parameters with every ``</parameter>`` that ``end_of_unclosed_value`` finds missing."""
+
+    at = 0
+    while (block := _PARAMETER_BLOCK_RE.search(body, at)) is not None:
+        end = end_of_unclosed_value(block[2], tools, tool_name=tool_name, parameter_name=block[1])
+        at = block.end()
+        if end is not None:
+            cut = block.start(2) + end
+            body = f"{body[:cut]}\n</parameter>{body[cut:]}"
+            at = cut + len("\n</parameter>")
+    return body
 
 
 def _decode_suffixed_argument(
