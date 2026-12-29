@@ -140,7 +140,7 @@ class ChatSave:
         try:
             reply = in_host_memory(question(*self._now()))
         except Exception as error:  # noqa: BLE001 - it ends the save, not the round that comes next
-            reply = error
+            reply = error.with_traceback(None)
         with self._turn:
             self._reply = reply
             self._turn.notify_all()
@@ -231,7 +231,12 @@ class ChatSave:
                 self._turn.wait(0.25)
             reply, self._reply = self._reply, None
         if isinstance(reply, Exception):
-            raise reply
+            try:
+                raise reply
+            finally:
+                # An error holds the calls it went through and they hold the chat: a circle through this name kept a
+                # chat that had long left in memory until Python's collector came by.
+                del reply
         return reply
 
     def _stopped(self) -> bool:
