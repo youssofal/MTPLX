@@ -9510,6 +9510,12 @@ _VISION_EMBED_CACHE: (
 ) = OrderedDict()
 _PIXTRAL_PLACEHOLDER_CACHE: dict[tuple[str, int], tuple[int, ...]] = {}
 _VISION_EMBED_CACHE_MAX_ROWS = 32768
+# Row count and grid of the images whose rows made room for others. That is all
+# a later turn needs of them: its saved chat holds the rows. Eight agents that
+# had each looked at two previews were past the budget, and every request, and
+# the save after every answer, ran the image model on all their old pictures.
+_VISION_MADE_ROOM: "OrderedDict[tuple[str, int], tuple[int, tuple[int, int, int]]]" = OrderedDict()
+_VISION_MADE_ROOM_MAX = 4096
 # The cache is read on the request path and on the model-owner thread's
 # generation-final commit; mutations of the OrderedDict are serialized here.
 # The tower forward itself never runs under this lock.
@@ -9544,6 +9550,10 @@ def _vision_embed_cache_evict_locked(pinned: frozenset[tuple[str, int]]) -> None
         evicted = _VISION_EMBED_CACHE.pop(key)
         _PIXTRAL_PLACEHOLDER_CACHE.pop(key, None)
         cached_rows -= evicted[1]
+        _VISION_MADE_ROOM[key] = evicted[1:]
+        _VISION_MADE_ROOM.move_to_end(key)
+        if len(_VISION_MADE_ROOM) > _VISION_MADE_ROOM_MAX:
+            _VISION_MADE_ROOM.popitem(last=False)
 
 
 def _clear_vision_embed_cache() -> int:
@@ -9552,7 +9562,17 @@ def _clear_vision_embed_cache() -> int:
         count = len(_VISION_EMBED_CACHE)
         _VISION_EMBED_CACHE.clear()
         _PIXTRAL_PLACEHOLDER_CACHE.clear()
+        _VISION_MADE_ROOM.clear()
         return count
+
+
+def _vision_rows_made_room(model_dir: Any, digest: int) -> tuple[None, int, tuple[int, int, int]] | None:
+    """An image that was encoded before and whose rows are gone: no rows, their count, its grid."""
+
+    key = (str(model_dir), int(digest))
+    with _VISION_EMBED_CACHE_LOCK:
+        shape = None if key in _VISION_EMBED_CACHE else _VISION_MADE_ROOM.get(key)
+    return None if shape is None else (None, *shape)
 
 
 def _vision_embed_cache_enabled() -> bool:
@@ -10048,7 +10068,7 @@ def _materialize_vision_splice(
     import json as _json
     from pathlib import Path as _Path
 
-    from mtplx.vision.splice import VisionSplice, vision_bank_key_tuple
+    from mtplx.vision.splice import ImageRows, VisionSplice, vision_bank_key_tuple
 
     spec = _server_vision_spec(state)
     if spec is None:
@@ -10072,17 +10092,21 @@ def _materialize_vision_splice(
     row_blocks: list[Any] = []
     pad_counts: list[int] = []
     grids: list[tuple[int, int, int]] = []
-    for raw, digest in zip(images, digests):
-        rows, pad_count, grid = _vision_rows_for_image(
+
+    def encode(index: int) -> tuple[Any, int, tuple[int, int, int]]:
+        return _vision_rows_for_image(
             state,
             model_dir,
             preprocessor_config,
-            raw,
-            digest,
+            images[index],
+            digests[index],
             pinned=pinned,
             timing=timing,
             blank=blank,
         )
+
+    for index, digest in enumerate(digests):
+        rows, pad_count, grid = _vision_rows_made_room(model_dir, digest) or encode(index)
         row_blocks.append(rows)
         pad_counts.append(pad_count)
         grids.append(grid)
@@ -10135,12 +10159,15 @@ def _materialize_vision_splice(
         )
     import mlx.core as _mx
 
-    embeddings = (
-        row_blocks[0] if len(row_blocks) == 1 else _mx.concatenate(row_blocks, axis=0)
-    )
-    # Materialize before handing off: the generation worker runs on a
-    # different thread, and a pending lazy graph must not cross it.
-    _mx.eval(embeddings)
+    if any(rows is None for rows in row_blocks):
+        embeddings = ImageRows(row_blocks, pad_counts, lambda index: encode(index)[0])
+    else:
+        embeddings = (
+            row_blocks[0] if len(row_blocks) == 1 else _mx.concatenate(row_blocks, axis=0)
+        )
+        # Materialize before handing off: the generation worker runs on a
+        # different thread, and a pending lazy graph must not cross it.
+        _mx.eval(embeddings)
 
     numbers = token_numbers(expanded_ids)
     mrope_table, mrope_delta, dense_mrope = _vision_positions(
