@@ -28599,6 +28599,19 @@ def _prefill_admission_refusal(
         for part in (_admission_released_text(receipt), _admission_kept_text(receipt))
         if part
     )
+    wait_receipt = receipt.get("admission_wait")
+    wait_note = ""
+    if isinstance(wait_receipt, Mapping) and not wait_receipt.get("aborted"):
+        waited_s = float(wait_receipt.get("waited_s") or 0.0)
+        if waited_s >= 0.05:
+            wait_note = (
+                f"The engine waited {waited_s:.1f} s for the missing memory"
+                + (
+                    ": it came back, but the full admission still refuses this prompt."
+                    if wait_receipt.get("cleared")
+                    else "; it is still short."
+                )
+            )
     if receipt.get("refusal_reason") == "system_memory_short_after_reclamation":
         available = receipt.get("system_available_bytes_after")
         if available is None:
@@ -28621,6 +28634,7 @@ def _prefill_admission_refusal(
                 holders,
                 retry
                 or "Close some apps and try again, or shorten the prompt.",
+                wait_note,
                 "The request was refused before prefill instead of pushing the "
                 "Mac into swap, which can freeze the whole desktop; "
                 "--allow-swap admits it anyway.",
@@ -28641,6 +28655,7 @@ def _prefill_admission_refusal(
                 retry
                 or "Reduce the prompt, start a new conversation, close other "
                 "apps, or use q8 KV quantization.",
+                wait_note,
                 "The engine stays up and keeps its in-flight sessions; this "
                 "request was refused before prefill instead of pushing the Mac "
                 "into swap; --allow-swap admits it anyway.",
@@ -28669,6 +28684,7 @@ def _prefill_admission_refusal(
             "kept_session_entries",
             "kept_session_entries_resident_after",
             "kept_session_entries_moved_to_ssd",
+            "admission_wait",
         )
         if receipt.get(key) is not None
     }
@@ -31742,6 +31758,127 @@ def _admission_retry_verdict(
     if queued > 0 and later >= short > 0:
         return True, "after_background_work_finishes"
     return True, "after_other_apps_free_memory"
+
+
+#: The bounded wait a retryable admission refusal runs before it refuses: the
+#: client retries the moment a 507 lands, and the wait the engine owes it
+#: (in-flight work finishing, queued SSD writes draining, the Mac's free
+#: memory coming back) is exactly what the refusal says a retry needs.
+#: ``MTPLX_ADMISSION_WAIT_S`` overrides; 0 refuses at once, as always.
+_ADMISSION_WAIT_DEFAULT_S = 20.0
+_ADMISSION_WAIT_POLL_S = 0.5
+
+
+def _admission_wait_deadline_s() -> float:
+    """The bounded wait budget (seconds) a retryable admission refusal runs."""
+
+    raw = os.environ.get("MTPLX_ADMISSION_WAIT_S")
+    if raw is None or not str(raw).strip():
+        return _ADMISSION_WAIT_DEFAULT_S
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return _ADMISSION_WAIT_DEFAULT_S
+
+
+def _admission_memory_back(state: "ServerState", receipt: Mapping[str, Any]) -> bool:
+    """Whether the memory this refusal lacked has come back — fresh readings,
+    no side effects.
+
+    The refusal's own growth and the Mac's floors are the line. What the other
+    open streams may still grow is the only reserve priced: the refused
+    request's own answer growth is not (the receipt does not carry it), so
+    this gate errs toward running the re-price soon — the re-price is the
+    verdict, this is only when to run it. An unreadable Mac is never "memory
+    came back".
+    """
+
+    limit = int(receipt.get("limit_bytes") or 0)
+    growth = int(receipt.get("growth_bytes_after") or 0)
+    if limit <= 0:
+        return True
+    try:
+        stats = _mlx_memory_stats_live()
+        if _allocator_reading_failure(stats) is not None:
+            return False
+        active = int(stats.get("active_memory_bytes") or 0)
+        cache = int(stats.get("cache_memory_bytes") or 0)
+        live, _fields = _footprint_floor(state, limit=limit, allocator_bytes=active + cache)
+        if int(live) + _stream_reserved_bytes(state) - cache + growth > limit:
+            return False
+        return (
+            _system_admission_shortfall_bytes(
+                _read_system_memory(), growth_bytes=growth, floor="abort"
+            )
+            <= 0
+        )
+    except Exception:  # noqa: BLE001 - an unreadable Mac is not "memory came back"
+        return False
+
+
+def _admission_wait_and_reprice(
+    state: "ServerState",
+    receipt: dict[str, Any],
+    *,
+    reprice: Callable[[], Any],
+    abort_check: Callable[[], bool] | None = None,
+    observability: dict[str, Any] | None = None,
+) -> Any:
+    """Wait for the memory a retryable refusal lacked, then re-price once.
+
+    The refusal's own verdict said a retry can succeed (in-flight work
+    finishing, queued SSD writes draining, the Mac's free memory coming
+    back), and the client retries the moment a 507 lands — so the engine
+    waits here instead: cheap readings of the Mac are polled until they clear
+    the refusal's line or ``MTPLX_ADMISSION_WAIT_S`` runs out, then the
+    admission is re-priced once with the same arguments. If it fits, the
+    fresh receipt goes back and the request proceeds; else the fresh refusal
+    goes back — its own current numbers, with what was waited attached, so
+    the 507 tells that story too. A refusal that cannot
+    succeed later, a zero deadline, an abort, or a critical pressure never
+    waits. Never raises: the wait must never cost a request.
+    """
+
+    if not receipt.get("retry_can_succeed"):
+        return receipt
+    deadline_s = _admission_wait_deadline_s()
+    if deadline_s <= 0.0:
+        return receipt
+    started = time.monotonic()
+    polls = 0
+    aborted = False
+    cleared = False
+    try:
+        while True:
+            polls += 1
+            if abort_check is not None and abort_check():
+                aborted = True
+                break
+            if _pressure_abort_requested(state):
+                aborted = True
+                break
+            if _admission_memory_back(state, receipt):
+                cleared = True
+                break
+            if time.monotonic() - started >= deadline_s:
+                break
+            time.sleep(_ADMISSION_WAIT_POLL_S)
+    except Exception:  # noqa: BLE001 - the wait must never cost a request
+        pass
+    waited = {
+        "waited_s": round(time.monotonic() - started, 3),
+        "polls": polls,
+        "cleared": cleared,
+        "aborted": aborted,
+    }
+    if observability is not None:
+        observability["prefill_admission_wait"] = dict(waited)
+    if aborted:
+        return receipt  # the client is gone; do not spend a re-price on it
+    fresh = reprice()
+    if isinstance(fresh, dict):
+        fresh["admission_wait"] = waited
+    return fresh  # refused or not, and None when the re-price found it fits
 
 
 def _admission_kept_rows(
@@ -55980,8 +56117,28 @@ def _native_cohort_prefill(state, lane, job, kwargs, prompt, *, abort_check, vis
     if shed is not None:
         job.request_observability["prefill_admission_shed"] = shed
         if shed.get("refused"):
-            raise _prefill_admission_refusal(state, shed)
-        chunk = shed.get("prefill_chunk_tokens") or chunk
+            # The same bounded wait as the stream body's admission
+            # (_admission_wait_and_reprice): a retryable refusal waits for
+            # the memory it lacked instead of refusing at once. The lane's
+            # abort check ends the wait when the client is gone.
+            shed = _admission_wait_and_reprice(
+                state,
+                shed,
+                reprice=lambda: _prefill_admission_shed(
+                    state, prompt_ids=prompt, session_bank=bank, session_id=job.session_id,
+                    vision_splice=vision_splice, max_new_tokens=job.max_tokens,
+                    mtp_depth=lane.geometry.speculative_depth,
+                    prefill_chunk_tokens=chunk, restore_mode=restore_mode,
+                    restore_identity=identity, pricing=pricing,
+                    commit_prompt_prefix=bool(kwargs.get("commit_prompt_prefix_to_bank", True)),
+                ),
+                abort_check=abort_check,
+                observability=job.request_observability,
+            )
+            job.request_observability["prefill_admission_shed"] = shed
+            if shed is not None and shed.get("refused"):
+                raise _prefill_admission_refusal(state, shed)
+        chunk = (shed or {}).get("prefill_chunk_tokens") or chunk
 
     def shed_own_session(reason):
         return _release_own_unusable_entries(
@@ -57564,18 +57721,41 @@ def _group_admission_refusal(
 
     detail: dict[str, Any] = {"error": "v3_scheduler_admission_refused", "message": str(refusal)}
     reason = str(getattr(refusal, "reason", "") or "zero_admission_budget")
+    told = getattr(refusal, "refusal", None)
+    numbers = getattr(refusal, "detail", None) or (told.to_dict() if told is not None else {})
+    need = int(numbers.get("required_bytes") or 0)
+    room = int(numbers.get("remaining_budget_bytes") or 0)
+    busy = bool(numbers.get("machine_busy"))
     when = _GROUP_REFUSAL_RETRY.get(reason)
+    if reason == "live_memory_pressure" and busy:
+        # Work in flight holds the memory: naming other apps would send the
+        # client to close windows that hold none of it.
+        when = "after_in_flight_requests_finish"
     if when is not None:  # not a shutdown
-        told = getattr(refusal, "refusal", None)
-        numbers = getattr(refusal, "detail", None) or (told.to_dict() if told is not None else {})
-        need = int(numbers.get("required_bytes") or 0)
-        room = int(numbers.get("remaining_budget_bytes") or 0)
         detail["code"] = "insufficient_memory"
-        detail["message"] = (
-            f"insufficient memory: this conversation ({prompt_tokens} tokens) needs "
-            f"{_gib_text(need)} beside the model, and there is room for {_gib_text(room)}. "
-            f"{_RETRY_SENTENCES[when]}"
-        )
+        if reason == "live_memory_pressure":
+            # The budget is not what refused: the room shown is the
+            # scheduler's remaining budget, and a live-pressure refusal can
+            # land with the need under it. What refuses is the memory the
+            # machine actually has, held by work in flight or short on the
+            # Mac. The old "and there is room for X" told the client the
+            # refusal contradicted itself.
+            held_by = (
+                "work in flight holds the memory right now"
+                if busy
+                else "the Mac's free memory is short right now"
+            )
+            detail["message"] = (
+                f"insufficient memory: this conversation ({prompt_tokens} tokens) needs "
+                f"{_gib_text(need)} beside the model, but {held_by}; the admission "
+                f"budget still has {_gib_text(room)}. {_RETRY_SENTENCES[when]}"
+            )
+        else:
+            detail["message"] = (
+                f"insufficient memory: this conversation ({prompt_tokens} tokens) needs "
+                f"{_gib_text(need)} beside the model, and there is room for {_gib_text(room)}. "
+                f"{_RETRY_SENTENCES[when]}"
+            )
         detail["memory"] = {
             "refusal_reason": reason,
             "retry_when": when,
@@ -57584,7 +57764,11 @@ def _group_admission_refusal(
             "prompt_tokens_that_fit": _prompt_tokens_that_fit(state, prompt_tokens, need - room),
             "projected_bytes_after": need,
             "limit_bytes": room,
+            "machine_busy": busy,
         }
+        for key in ("pressure_wait_s", "pressure_wait_attempts"):
+            if numbers.get(key) is not None:
+                detail["memory"][key] = numbers[key]
     return HTTPException(status_code=507, detail=detail)
 
 
@@ -59093,7 +59277,40 @@ def _run_generation_steps(
             if admission_shed is not None and admission_shed.get("refused"):
                 if stream_mode and _stream_has_company(state, admission_shed):
                     raise _stream_admission_wait(admission_shed)
-                raise _prefill_admission_refusal(state, admission_shed)
+                # A retryable refusal waits for the memory it lacked instead of
+                # refusing at once: the client retries the moment a 507 lands,
+                # and the wait it would run client-side is the engine's own
+                # (queued SSD writes draining, in-flight work finishing, the
+                # Mac's free memory coming back). With company the stream hub
+                # already holds the request at the head of its queue; this is
+                # the alone case, where the shortfall is the Mac's line.
+                admission_shed = _admission_wait_and_reprice(
+                    state,
+                    admission_shed,
+                    reprice=lambda: _prefill_admission_shed(
+                        state,
+                        prompt_ids=prompt_ids,
+                        session_bank=session_bank,
+                        session_id=session_id,
+                        vision_splice=vision_splice,
+                        max_new_tokens=response_max,
+                        mtp_depth=effective_depth,
+                        prefill_chunk_tokens=prefill_chunk_tokens,
+                        restore_mode=_session_bank_restore_mode(session_restore_mode),
+                        # Both lanes commit the prompt before decoding into it, so the
+                        # admission prices the commit for both.
+                        commit_prompt_prefix=bool(commit_prompt_prefix_to_bank),
+                        restore_identity=admission_restore_identity,
+                        pricing=admission_pricing,
+                        wide_prefill_rungs=wide_prefill_rungs,
+                        include_block_draft_ring=_admission_block_draft_active,
+                    ),
+                    observability=request_observability,
+                )
+                if request_observability is not None:
+                    request_observability["prefill_admission_shed"] = admission_shed
+                if admission_shed is not None and admission_shed.get("refused"):
+                    raise _prefill_admission_refusal(state, admission_shed)
             if wide_prefill_rungs:
                 # The width the admission settled on after reclamation (or,
                 # when it priced nothing, the live-memory gate's answer).

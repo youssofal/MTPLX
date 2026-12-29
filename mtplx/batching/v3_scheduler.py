@@ -3384,6 +3384,10 @@ class V3ContinuousScheduler:
         )
         detail = slot.refusal.to_dict()
         detail["denial_kind"] = AdmissionDenialKind.HARD.value
+        # What was holding the machine when this slot refused: work in flight
+        # (the refusal's retry advice is then "wait for the requests in
+        # flight"), or an empty machine with a short Mac (other apps).
+        detail["machine_busy"] = bool(self._active or self._serial_peer)
         if pressure and not impossible:
             self.stats.pressure_admission_refusals += 1
             if wait_rec is not None:
@@ -6087,6 +6091,20 @@ class V3ServerSchedulerAdapter:
             ple_pinned_metadata_bytes=ple_pinned_metadata_bytes,
             **planner_kwargs,
         )
+        # The bounded admission wait the prefill admission's refusal runs
+        # (MTPLX_ADMISSION_WAIT_S) also sets the empty-machine pressure
+        # window: a waiting request holds its place that long before a
+        # live_memory_pressure refusal instead of refusing after 1.0 s.
+        import os
+
+        _wait_raw = (os.environ.get("MTPLX_ADMISSION_WAIT_S") or "").strip()
+        if _wait_raw:
+            try:
+                cfg = replace(
+                    cfg, pressure_handoff_timeout_s=max(0.0, float(_wait_raw))
+                )
+            except (TypeError, ValueError):
+                pass
         return cls(
             config=cfg,
             hooks=hooks,
