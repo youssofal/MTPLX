@@ -326,6 +326,8 @@ from mtplx.server.omlx_bridge.tool_calling import (
     close_unclosed_values as _close_unclosed_values,
     decode_escaped_tool_text as _decode_escaped_tool_text,
     end_of_unclosed_value as _end_of_unclosed_value,
+    value_ends_itself as _value_ends_itself,
+    NEXT_PARAMETER_RE as _NEXT_PARAMETER_RE,
     order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
     tool_arguments_exact as _tool_arguments_exact,
 )
@@ -16503,6 +16505,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     _JSON_CALL_END_RE = re.compile(r"\s*\}\s*</tool_call>", re.IGNORECASE)
     # The end of a value that may be the line break and the tag that close it.
     _PARAM_CLOSE_SO_FAR_RE = re.compile(r"\n?(?:<(?:/[a-z]{0,9})?)?\Z", re.IGNORECASE)
+    # The same for a value that shows itself where it is over: the line that opens the next parameter may end it too.
+    _NEXT_LINE_SO_FAR_RE = re.compile(r"\n(?:<(?:/?[a-z]{0,9}(?:=[^>\s]*)?)?)?\Z", re.IGNORECASE)
 
     def __init__(
         self,
@@ -16523,6 +16527,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         self._name: str | None = None
         self._current_key: str | None = None
         self._current_value_parts: list[str] = []
+        self._value_ends_itself = False
         self._value_lead_newline_pending = False
         self._json_close_search_from = 0
         self._params: dict[str, Any] = {}
@@ -16598,11 +16603,13 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     def _put_back_left_out_close(self) -> bool:
         """Close a list, an object, a number or a boolean the model did not close (#818).
 
-        Known once the next ``</parameter>`` has come: it closes the parameter behind this one."""
-        close = self._PARAM_CLOSE_SEARCH_RE.search(self._buf)
-        if close is None:
+        Decided as soon as the line that opens the next parameter is complete. Until then that line is held, so what
+        comes behind a finished value is never read, or sent, as a part of it."""
+        if not self._value_ends_itself or _NEXT_PARAMETER_RE.search(self._buf) is None:
             return False
-        value = "".join(self._current_value_parts) + self._buf[: close.start()]
+        close = self._PARAM_CLOSE_SEARCH_RE.search(self._buf)
+        stop = len(self._buf) if close is None else close.start()
+        value = "".join(self._current_value_parts) + self._buf[:stop]
         end = _end_of_unclosed_value(
             value,
             self._tools,
@@ -16612,7 +16619,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         if end is None:
             return False
         self._current_value_parts = []
-        self._buf = f"{value[:end]}\n{self._PARAM_CLOSE}{value[end:]}{self._buf[close.start():]}"
+        self._buf = f"{value[:end]}\n{self._PARAM_CLOSE}{value[end:]}{self._buf[stop:]}"
         return True
 
     @property
@@ -16818,6 +16825,9 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 self._value_lead_newline_pending = True
                 self._buf = self._buf[param_end + 1 :]
                 self._stage = "in_parameter"
+                self._value_ends_itself = _value_ends_itself(
+                    self._tools, tool_name=str(self._name or ""), parameter_name=key
+                )
                 if self._live is not None:
                     self._live.begin(key)
                 continue
@@ -16838,6 +16848,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     hold = self._PARAM_CLOSE_SO_FAR_RE.search(
                         self._buf, max(0, len(self._buf) - len(self._PARAM_CLOSE))
                     ).start()
+                    if self._value_ends_itself and (line := self._NEXT_LINE_SO_FAR_RE.search(self._buf)):
+                        hold = line.start()
                     value_piece, self._buf = self._buf[:hold], self._buf[hold:]
                     if value_piece and self._value_lead_newline_pending:
                         self._value_lead_newline_pending = False

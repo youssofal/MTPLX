@@ -465,8 +465,17 @@ def _tool_parameter_schema(
 
 
 _PARAMETER_BLOCK_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.IGNORECASE | re.DOTALL)
-_NEXT_PARAMETER_RE = re.compile(r"\n<parameter=([^>\s]+)>", re.IGNORECASE)
+NEXT_PARAMETER_RE = re.compile(r"\n<parameter=([^>\s]+)>", re.IGNORECASE)
 _TYPES_THAT_END = {"array", "boolean", "integer", "null", "number", "object"}
+
+
+def value_ends_itself(tools: list[dict[str, Any]] | None, *, tool_name: str, parameter_name: str) -> bool:
+    """Whether a parameter can only be a list, an object, a number or a boolean: its text shows where it is over."""
+
+    schema = _tool_parameter_schema(tools, tool_name=tool_name, parameter_name=parameter_name) or {}
+    kind = schema.get("type")
+    kinds = {kind} if isinstance(kind, str) else set(kind) if isinstance(kind, list) else set()
+    return bool(kinds) and kinds <= _TYPES_THAT_END
 
 
 def end_of_unclosed_value(
@@ -483,15 +492,10 @@ def end_of_unclosed_value(
     hold such a line itself: a value that may be a string, or has no declared type, is never cut.
     """
 
-    def declared(name: str) -> dict[str, Any] | None:
-        return _tool_parameter_schema(tools, tool_name=tool_name, parameter_name=name)
-
-    kind = (declared(parameter_name) or {}).get("type")
-    kinds = {kind} if isinstance(kind, str) else set(kind) if isinstance(kind, list) else set()
-    if not kinds or not kinds <= _TYPES_THAT_END:
+    if not value_ends_itself(tools, tool_name=tool_name, parameter_name=parameter_name):
         return None
-    for line in _NEXT_PARAMETER_RE.finditer(value):
-        if line[1] != parameter_name and declared(line[1]) is not None:
+    for line in NEXT_PARAMETER_RE.finditer(value):
+        if line[1] != parameter_name and _tool_parameter_schema(tools, tool_name=tool_name, parameter_name=line[1]) is not None:
             try:
                 json.loads(value[: line.start()])
             except ValueError:

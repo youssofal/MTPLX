@@ -29,9 +29,10 @@ def _final(text: str) -> dict:
     return json.loads(oa._parse_generated_tool_calls(text, tools=TOOLS)[0]["function"]["arguments"])
 
 
-def _stream(chunk: int):
+def _stream(chunk: int, live: bool = False):
     def read(text: str) -> dict:
-        translator = oa._ToolAwareContentStreamTranslator(tools=TOOLS, argument_chunk_chars=64, tokenizer=None)
+        translator = oa._ToolAwareContentStreamTranslator(
+            tools=TOOLS, argument_chunk_chars=64, tokenizer=None, live_arguments=live)
         deltas = [d for at in range(0, len(text), chunk) for d in translator.feed("content", text[at: at + chunk])]
         deltas += translator.finish()
         assert translator.has_tool_calls, translator.fallback_reason
@@ -41,7 +42,9 @@ def _stream(chunk: int):
     return read
 
 
-READERS = {"bridge": _bridge, "final": _final, **{f"stream-{n}": _stream(n) for n in (1, 2, 3, 7, 12, 13, 64, 10_000)}}
+SIZES = (1, 2, 3, 7, 12, 13, 64, 10_000)
+READERS = {"bridge": _bridge, "final": _final, **{f"stream-{n}": _stream(n) for n in SIZES},
+           **{f"live-{n}": _stream(n, live=True) for n in SIZES}}
 
 
 @pytest.fixture(params=READERS)
@@ -88,3 +91,12 @@ def test_a_line_inside_a_list_is_the_lists_own(read):
     edits = [{"old": "a", "new": "x\n<parameter=path>\ny"}]
     text = _call(f"<parameter=edits>\n{json.dumps(edits)}\n</parameter>\n<parameter=path>\na.py\n</parameter>")
     assert read(text) == {"edits": edits, "path": "a.py"}
+
+
+@pytest.mark.parametrize("old", ["line {}", "a &lt; b &amp;&amp; {}"])
+def test_a_long_list_is_over_before_the_next_line(read, old):
+    """Long enough to leave while it is written; an entity in it waits for the end of the value (#818)."""
+    written = json.dumps([{"old": old.format(n), "new": f"another line {n}"} for n in range(9)])
+    text = _call(f"<parameter=edits>\n{written}\n<parameter=content>\n{'x = 1' * 30}\n</parameter>")
+    plain = written.replace("&lt;", "<").replace("&amp;", "&")
+    assert read(text) == {"edits": json.loads(plain), "content": "x = 1" * 30}
