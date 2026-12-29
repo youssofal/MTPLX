@@ -238,6 +238,10 @@ RUNTIME_TRANSIENTS_BYTES = 3 * GIB
 # reserve plus the 1 GiB bank floor falsely refused 14.1 GiB 3-bit MoE packs
 # on 24 GB Macs (issue #611: 14.14 + 3.0 + 1.0 + 0.08 = 18.22 > 18.0 GiB).
 AR_ONLY_RUNTIME_TRANSIENTS_BYTES = 2 * GIB
+# What Qwen4-35B takes beside its weights, its drafter and the chat on a 36 GB Mac, which keeps 512 MiB of spare
+# buffers: 1.3 GiB at most on an M5's path and 1.9 on an M4's (a new prompt of 60,000 tokens, 29 December 2026).
+# A larger Mac keeps more spare buffers; a smaller one was not measured.
+QWEN4_35B_36GB_TRANSIENTS_BYTES = 5 * GIB // 2
 # Cap on the observed-spike reserve (transient_reserve_bytes): one
 # pathological turn must not shrink the bank to its floor forever.
 TRANSIENT_RESERVE_CAP_BYTES = 16 * GIB
@@ -1397,6 +1401,18 @@ def qsa_prefill_transient_bytes_per_token_from_config(
         * max(1, int(chunk_size))
         * QSA_TRANSIENT_LIVE_LAYERS
     )
+
+
+def measured_runtime_transients_bytes(
+    config: dict | None, total_ram_bytes: int | None, memory_budget_bytes: int | None = None, kv_mode: str | None = "lossless"
+) -> int | None:
+    """What was measured in place of the flat ``RUNTIME_TRANSIENTS_BYTES``: Qwen4-35B on a 36 GB Mac, not in S mode.
+    Else None."""
+
+    kind = str((config or {}).get("model_type") or "").strip().lower()
+    ram = min(int(total_ram_bytes or 0), int(memory_budget_bytes or total_ram_bytes or 0))
+    measured = kind in ("qwen4_moe", "qwen4_moe_text") and 32 * GIB < ram <= 36 * GIB and kv_mode == "lossless"
+    return QWEN4_35B_36GB_TRANSIENTS_BYTES if measured else None
 
 
 def ar_only_runtime_transients_bytes(config: dict | None) -> int | None:

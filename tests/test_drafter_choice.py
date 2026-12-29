@@ -47,7 +47,7 @@ CONFIGS = {
 }
 # family: (Default mode uses the block drafter from this many GB, S-Mode uses it, head drafts).
 EXPECTED = {
-    "qwen4_moe": (48, True, 2),
+    "qwen4_moe": (36, True, 2),
     "inkling2_loop": (32, True, 3),
     "nemochonk": (None, False, 2),
     "qwen3_8": (None, True, 3),

@@ -92,6 +92,8 @@ def plan_on(pack: dict[str, Any], config: dict[str, Any], gib: int, *, drafts: b
         server._family_reserve_inputs(runtime, inputs, mp.plan_memory)
     if not drafts and not block and inputs["aux_bytes_per_token"] == 0:
         inputs["runtime_transients_bytes"] = mp.ar_only_runtime_transients_bytes(config)
+    if "runtime_transients_bytes" not in inputs:
+        inputs["runtime_transients_bytes"] = mp.measured_runtime_transients_bytes(config, ram)
     plan = mp.plan_memory(**inputs)
     # A Mac below the floor does not load the pack at all (``_apply_metal_memory_caps``).
     if floor and floor + mp.system_reserve_bytes(ram) > ram:

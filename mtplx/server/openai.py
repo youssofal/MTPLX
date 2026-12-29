@@ -6981,6 +6981,17 @@ class ServerState:
             _ar_transients = _plan_ar_only_transients(_plan_model_config)
             if _ar_transients is not None:
                 _plan_inputs["runtime_transients_bytes"] = _ar_transients
+        if "runtime_transients_bytes" not in _plan_inputs:
+            from mtplx.memory_plan import (
+                measured_runtime_transients_bytes as _plan_measured_transients,
+            )
+
+            _plan_inputs["runtime_transients_bytes"] = _plan_measured_transients(
+                _plan_model_config,
+                _plan_inputs["total_ram_bytes"],
+                _plan_inputs["memory_budget_bytes"],
+                _plan_kv_mode,
+            )
         _fit_plan = _plan_memory(**_plan_inputs)
         self.block_drafter_max_fit_tokens = None
         _mtp_fallback_plan_inputs: dict[str, Any] | None = None

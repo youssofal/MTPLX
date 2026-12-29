@@ -325,18 +325,18 @@ def test_lossless_dflash2_default_on_m5_48gb_zero_smode_import_and_fallbacks(
             first_token_logprobs_top_k=None,
         )
 
-        # 1. Eligible Apple Silicon (>=48 GB) qwen4_moe in Lossless auto -> engages DFlash2 with ZERO mtplx.smode import!
+        # 1. Eligible Apple Silicon (>=36 GB) qwen4_moe in Lossless auto -> engages DFlash2 with ZERO mtplx.smode import!
         out = gen._maybe_generate_block_draft(rt_qwen4, [1, 2, 3, 4], smode_session=None, **common)
         assert out is not None
         assert calls == ["resolve"]
         assert not any(k == "mtplx.smode" or k.startswith("mtplx.smode.") for k in sys.modules)
 
-        # 1b. M1-M4 (nax_available=False) at 48 GB also engages DFlash2 in Lossless auto.
+        # 1b. M1-M4 (nax_available=False) at 36 GB also engages DFlash2 in Lossless auto.
         calls.clear()
         monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-        monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "48G")
-        out_m4_48 = gen._maybe_generate_block_draft(rt_qwen4, [1, 2, 3, 4], smode_session=None, **common)
-        assert out_m4_48 is not None
+        monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+        out_m4_36 = gen._maybe_generate_block_draft(rt_qwen4, [1, 2, 3, 4], smode_session=None, **common)
+        assert out_m4_36 is not None
         assert calls == ["resolve"]
 
         # 2. Explicit --speculation mtp overrides back to native MTP.
@@ -349,12 +349,12 @@ def test_lossless_dflash2_default_on_m5_48gb_zero_smode_import_and_fallbacks(
         )
         assert calls == []
 
-        # 3. 36 GB Mac (below 48 GB qwen4_moe floor) drafts with the pack's own heads in Lossless auto.
-        monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+        # 3. 32 GB Mac (below 36 GB qwen4_moe floor) falls back seamlessly to native MTP in Lossless auto.
+        monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
         assert gen._maybe_generate_block_draft(rt_qwen4, [1, 2, 3, 4], smode_session=None, **common) is None
         assert calls == []
 
-        # 4. Explicit --speculation block-drafter still works on 36 GB / non-NAX Macs.
+        # 4. Explicit --speculation block-drafter still works on 32 GB / non-NAX Macs.
         monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
         out_explicit = gen._maybe_generate_block_draft(
             rt_qwen4, [1, 2, 3, 4], smode_session=None, speculation_mode="block-drafter", **common
@@ -716,7 +716,7 @@ def test_b3_drafter_memory_exclusion_resident_pricing_planner_replay_and_gating(
         assert p27_36.model_fits is True
         assert p27_36.context_window_fit == 36_864
 
-    # 4. Auto-fetch is gated by family RAM floors (all Apple Silicon M1-M5+ >=48 GB for qwen4_moe).
+    # 4. Auto-fetch is gated by family RAM floors (all Apple Silicon M1-M5+ >=36 GB for qwen4_moe).
     q4_pack = tmp_path / "Youssofal--Qwen4-35B-A3B-MTPLX-Bare-Speed"
     q4_pack.mkdir()
     (q4_pack / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
@@ -742,19 +742,19 @@ def test_b3_drafter_memory_exclusion_resident_pricing_planner_replay_and_gating(
         "install_optional_drafter",
         lambda target, **_kw: (install_calls.append(target), {"drafter_repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2"})[1],
     )
-    # 36 GB Mac (below 48 GB qwen4_moe floor) -> skipped
+    # 32 GB Mac (below 36 GB qwen4_moe floor) -> skipped
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
-    res_36 = public_cmd._maybe_auto_fetch_optional_drafter(q4_pack, emit_stderr_note=False)
-    assert res_36 is not None and res_36["attempted"] is False and "48 GB" in res_36["skipped_reason"]
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
+    res_32 = public_cmd._maybe_auto_fetch_optional_drafter(q4_pack, emit_stderr_note=False)
+    assert res_32 is not None and res_32["attempted"] is False and "36 GB" in res_32["skipped_reason"]
     assert install_calls == []
-    # M1-M4 (nax_available=False) at 48 GB -> fetches
+    # M1-M4 (nax_available=False) at 36 GB -> fetches
     monkeypatch.setattr(nax_detect, "nax_available", lambda: False)
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "48G")
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
     res_m4 = public_cmd._maybe_auto_fetch_optional_drafter(q4_pack, emit_stderr_note=False)
     assert res_m4 is not None and res_m4.get("installed") is True
     assert len(install_calls) == 1
-    # M5 >= 48 GB -> fetches
+    # M5 >= 36 GB -> fetches
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
     res_m5 = public_cmd._maybe_auto_fetch_optional_drafter(q4_pack, emit_stderr_note=False)
