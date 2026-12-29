@@ -332,7 +332,7 @@ class Server:
         import mtplx.os_memory as own
         import mtplx.system_memory as whole
         import uvicorn
-        from mtplx import checkpoint_anchors, demotions, rehearsal
+        from mtplx import checkpoint_anchors, demotions, rehearsal, session_bank
         from mtplx.backends import fences
         from mtplx.batching.v3_scheduler import device_work_profile_for_chip
         from mtplx.block_draft.runtime import FastBlockDrafterRuntime
@@ -402,6 +402,8 @@ class Server:
             swap(module, "phys_footprint_bytes", lambda _: lambda *_a: int(mx.get_active_memory() + mx.get_cache_memory()))
         state.metal_memory_caps = {"applied": True, "memory_limit_bytes": 1 << 45}
         swap(oa, "_shutdown_flush_timeout_s", lambda _: lambda: 0.0)  # stopped, its folder is thrown away
+        # A chat of 12 MB has one second to reach the SSD before it must go. A crowded Mac took longer and lost it.
+        swap(session_bank, "_release_write_out_max_s", lambda _: lambda _entry: PATIENCE)
 
         self.tier = SessionBankColdTier(base_dir=folder, mode="on")
         self.bank = bank = SessionBank(max_entries=256, max_bytes=8 << 30, per_session_max_bytes=4 << 30, cold_tier=self.tier)
@@ -485,6 +487,8 @@ class Server:
         swap(oa._Qwen4BatchedExecutionDriver, "prefill_fn", until_all_are_here)
         swap(oa._Qwen4BatchedExecutionDriver, "prefill_packed_fn", until_all_are_here)
         swap(oa, "_maybe_yield_serial_to_v3_step", between_two_pieces)  # the lane of a single chat
+        # Whoever comes alone would be priced like the real model, gigabytes for any prompt. Here it needs what its rows take.
+        swap(oa, "_prefill_forward_bill", lambda real: lambda *a, **k: {**real(*a, **k), "scratch": int(k["new_tokens"] * getattr(self, "_token", 0))})
         for name, waits in (  # a request that its own chat holds back is not on its way: this read may be what the chat waits for
             ("wait_for_running_turn", lambda s: not s._no_turn_runs.is_set()), ("wait_for_response_tail", lambda s: s._response_tail is not None),
             ("wait_for_pending_postcommit", lambda s: s._pending_postcommit is not None), ("wait_for_cancelled_holder", lambda s: s.in_flight),

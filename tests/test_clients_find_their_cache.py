@@ -124,11 +124,12 @@ def test_helpers_of_a_long_chat_do_not_copy_it(server, helpers, most):
     assert took < most
 
 
-def test_a_long_chat_that_makes_room_for_others_is_not_read_again(server):
+@pytest.mark.parametrize("helpers", [1, 3])  # one alone goes through the lane of a single chat, three as a group
+def test_a_long_chat_that_makes_room_for_others_is_not_read_again(server, helpers):
     """They start a second after its answer, when it is in memory only, on a Mac that has no room for one of them. It goes
     to the SSD before it leaves: 60,026 tokens. Helpers that begin like the chat do not show it, the engine keeps the
     chat they take their beginning from."""
-    _took, rows = _chat_with_helpers(server, 60_000, 3, room=10_000, strangers=True)
+    _took, rows = _chat_with_helpers(server, 60_000, helpers, room=10_000, strangers=True)
     assert lost(rows) < 100, report(rows)
 
 
