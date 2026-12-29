@@ -79774,6 +79774,23 @@ def _expert_stream_report(state: Any) -> dict[str, Any] | None:
     return stream.report() if stream is not None else None
 
 
+def _stop_when_the_window_closes() -> None:
+    """A closed Terminal window is a stop like any other, and the chats only memory has are saved. macOS sends SIGHUP then,
+    which ended the process on the spot."""
+
+    import signal
+
+    def closed(*_: Any) -> None:
+        # Nobody reads what is printed from here on, and a print to a closed window raises: it ended the saving.
+        sink = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(sink, 1)
+        os.dup2(sink, 2)
+        signal.raise_signal(signal.SIGTERM)
+
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # under nohup it stays ignored
+        signal.signal(signal.SIGHUP, closed)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     validate_server_security_args(args)
@@ -79978,6 +79995,7 @@ def main(argv: list[str] | None = None) -> None:
     # every few seconds of writing, and everybody who wrote stood still for 200 ms.
     gc.collect()
     gc.freeze()
+    _stop_when_the_window_closes()
     # Graceful-with-deadline shutdown (#124): a browser tab holding an
     # infinite SSE stream (chat, dashboard, /metrics) otherwise makes
     # uvicorn wait forever on Ctrl-C. The deadline lets in-flight requests
