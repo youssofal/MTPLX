@@ -892,6 +892,8 @@
 "MTPLX lost contact with live metrics. Start it again." = "O MTPLX perdeu o contato com as métricas em tempo real. Inicie-o novamente.";
 "MTPLX lost contact with the model server. Start it again." = "O MTPLX perdeu o contato com o servidor do modelo. Inicie-o novamente.";
 "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "O MTPLX abriu o Terminal, mas o %@ não iniciou. Se o Terminal disser que ele não está instalado, instale-o e escolha-o de novo.";
+"Opening %@…" = "Abrindo %@…";
+"The model is ready. On a busy Mac a new window can take a while." = "O modelo está pronto. Em um Mac ocupado, uma janela nova pode demorar um pouco para abrir.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "O MTPLX abriu o Terminal, mas nenhum processo do agente Pi foi detectado. Instale o Pi e escolha o Pi novamente.";
 "MTPLX pair bundle detected%@. Ready to download." = "Pacote de par do MTPLX detectado%@. Pronto para baixar.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "O MTPLX reinstala seu runtime gerenciado pelo app automaticamente a partir do wheel empacotado.";

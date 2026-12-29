@@ -247,6 +247,8 @@ public final class HermesAgentStore: ObservableObject {
     @Published public private(set) var gatewayRepairInFlight: Bool = false
     @Published public private(set) var gatewayRepairMessage: String?
     @Published public private(set) var terminalAgentRunning: Bool = false
+    /// A Terminal window was asked for and has not reported yet.
+    @Published public private(set) var terminalIsOpening = false
     /// Start opens Hermes in its Desktop app, not a Terminal window.
     @Published public private(set) var opensInDesktop: Bool = false
 
@@ -306,6 +308,7 @@ public final class HermesAgentStore: ObservableObject {
     public func openTerminal(configuration: MTPLXAppConfiguration) {
         invalidateManualTerminalHandoff()
         let generation = terminalHandoffGeneration
+        terminalIsOpening = true
         terminalHandoffTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.integration.launchInTerminal(
@@ -323,6 +326,7 @@ public final class HermesAgentStore: ObservableObject {
             }
             self.terminalHandoffLease = result.terminalHandoffLease
             self.terminalAgentRunning = result.action == .launched
+            self.terminalIsOpening = false
             self.terminalHandoffTask = nil
         }
     }
@@ -564,6 +568,7 @@ public final class HermesAgentStore: ObservableObject {
         terminalHandoffGeneration &+= 1
         terminalHandoffTask?.cancel()
         terminalHandoffTask = nil
+        terminalIsOpening = false
         if let lease = terminalHandoffLease {
             _ = integration.cancelTerminalHandoff(lease)
         }

@@ -90,6 +90,12 @@ final class SubprocessWatchdog: @unchecked Sendable {
         return true
     }
 
+    /// `wait` away from the caller's thread. On the main actor a blocking wait
+    /// freezes the window for as long as the child runs.
+    func exit(of process: Process, timeout: TimeInterval) async -> Bool {
+        wait(for: process, timeout: timeout)
+    }
+
     /// Escalating cancel for user-cancelled unbounded workers (forge
     /// build, HF publish, tune): SIGINT first so the child can clean
     /// up partial artifacts, then terminate, then SIGKILL if it

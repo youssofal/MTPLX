@@ -165,6 +165,59 @@ final class TerminalHandoffLeaseTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
     }
 
+    /// A Mac that had just loaded a model needed longer to open a Terminal than
+    /// the five seconds it was given, and the client was called off.
+    @MainActor
+    func testAClientThatReportsAfterTwelveSecondsHasStarted() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let receipt = directory.appendingPathComponent("open-pi.pid")
+        let marker = directory.appendingPathComponent("open-pi.cancelled")
+        let handoffID = UUID()
+        let client = try launchShell("""
+        sleep 12
+        if [[ -e \(shellQuote(marker.path)) ]]; then exit 0; fi
+        print -r -- "$$" > \(shellQuote(receipt.path + ".tmp"))
+        mv -f \(shellQuote(receipt.path + ".tmp")) \(shellQuote(receipt.path))
+        exec /bin/sleep 30
+        """, handoffID: handoffID)
+        defer { stop(client) }
+
+        let result = await MTPLXTerminalHandoffLease.awaitReceipt(
+            handoffID: handoffID,
+            receiptURL: receipt,
+            cancellationMarkerURL: marker,
+            isCurrent: { true }
+        )
+
+        XCTAssertEqual(result.lease?.processID, Int(client.processIdentifier))
+        XCTAssertFalse(result.cancellationRequested)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertTrue(client.isRunning)
+    }
+
+    /// The app's window draws on while macOS opens the Terminal.
+    @MainActor
+    func testWaitingForOpenDoesNotHoldUpTheWindow() async throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["1"]
+        let watchdog = SubprocessWatchdog(child)
+        try child.run()
+        let window = Task { @MainActor in
+            var drawn = 0
+            while child.isRunning {
+                drawn += 1
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            return drawn
+        }
+        let ended = await watchdog.exit(of: child, timeout: 30)
+        let drawn = await window.value
+        XCTAssertTrue(ended)
+        XCTAssertGreaterThan(drawn, 5)
+    }
+
     @MainActor
     func testMarkerAfterFinalCheckCollectsReceiptAndReapsExactLease() async throws {
         let directory = try temporaryDirectory()

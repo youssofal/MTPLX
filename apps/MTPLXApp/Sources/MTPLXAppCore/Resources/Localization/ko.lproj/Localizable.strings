@@ -892,6 +892,8 @@
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX 실시간 메트릭 연결이 끊어졌습니다. 다시 시작하십시오.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX 모델 서버 연결이 끊어졌습니다. 다시 시작하십시오.";
 "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX가 터미널을 열었지만 %@이(가) 시작되지 않았습니다. 터미널에 설치되어 있지 않다고 표시되면 설치한 후 다시 선택하세요.";
+"Opening %@…" = "%@ 여는 중…";
+"The model is ready. On a busy Mac a new window can take a while." = "모델이 준비되었습니다. Mac이 바쁘면 새 창이 열리는 데 시간이 조금 걸릴 수 있습니다.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX가 Terminal을 열었으나 Pi 에이전트 프로세스가 감지되지 않았습니다. Pi를 설치한 후 다시 선택하십시오.";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLX 페어 번들 감지됨%@. 다운로드 준비 완료.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX가 번들된 wheel 파일에서 앱 관리 런타임을 자동으로 다시 설치합니다.";

@@ -2190,7 +2190,7 @@ public struct OpenCodeIntegration: Sendable {
         } catch {
             return result(.unavailable, tr("could not open OpenCode automatically: %@", String(describing: error)))
         }
-        guard watchdog.wait(for: process, timeout: 30), process.terminationStatus == 0 else {
+        guard await watchdog.exit(of: process, timeout: 30), process.terminationStatus == 0 else {
             return result(.unavailable, tr("could not open OpenCode automatically: %@", "open exited \(process.terminationStatus)"))
         }
         return result(.opened, tr("opened OpenCode in %@", opening.terminalName))

@@ -149,12 +149,11 @@ struct ActivityTab: View {
 
     @ViewBuilder
     private func clientHandoffCard(_ notice: ClientHandoffNotice) -> some View {
-        let tint: Color = notice.isWarning ? .mtplxWarning : .mtplxSuccess
         Card(tr("External Client"), subtitle: tr("%@ handoff from MTPLX.", notice.target.title)) {
             PillBadge(
                 text: notice.status,
                 systemImage: notice.target.systemImage,
-                tint: tint,
+                tint: notice.tint,
                 emphasized: true
             )
         } content: {
@@ -163,13 +162,13 @@ struct ActivityTab: View {
                     tr("Target"),
                     notice.target.title,
                     systemImage: notice.target.systemImage,
-                    tint: tint
+                    tint: notice.tint
                 )
                 truthRow(
                     tr("Status"),
                     notice.detail,
-                    systemImage: notice.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
-                    tint: tint
+                    systemImage: notice.symbol,
+                    tint: notice.tint
                 )
             }
         }

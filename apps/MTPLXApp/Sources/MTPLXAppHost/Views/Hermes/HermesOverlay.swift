@@ -696,7 +696,9 @@ struct HermesPanel: View {
             }
             .frame(width: 72, height: 72)
 
-            Text(hermes.terminalAgentRunning ? tr("Hermes is in your Terminal") : tr("Start Hermes"))
+            Text(hermes.terminalIsOpening
+                ? tr("Opening %@…", "Hermes")
+                : hermes.terminalAgentRunning ? tr("Hermes is in your Terminal") : tr("Start Hermes"))
                 .font(.system(.title3, design: .rounded).weight(.semibold))
                 .foregroundStyle(Brand.typeBody)
 
@@ -723,6 +725,7 @@ struct HermesPanel: View {
                 }
             }
             .buttonStyle(.mtplxPrimary)
+            .disabled(hermes.terminalIsOpening)
             .padding(.top, 2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)

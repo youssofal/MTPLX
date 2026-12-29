@@ -163,6 +163,18 @@ public struct ClientHandoffNotice: Equatable, Sendable {
     public let status: String
     public let detail: String
     public let isWarning: Bool
+    /// The client's window is on its way, and nothing has gone wrong.
+    public var isOpening = false
+
+    public static func opening(_ target: LaunchTarget) -> ClientHandoffNotice {
+        ClientHandoffNotice(
+            target: target,
+            status: tr("Opening %@…", target.title),
+            detail: tr("The model is ready. On a busy Mac a new window can take a while."),
+            isWarning: false,
+            isOpening: true
+        )
+    }
 
     public static func openCode(result: OpenCodeDesktopResult) -> ClientHandoffNotice {
         let status: String
@@ -6420,6 +6432,18 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         await syncClientWindowWithDaemon(target: target, configuration: configuration)
         guard isCurrent() else { return false }
+        // What the last start said is over, and a client that takes its time is
+        // announced: it has not failed, and nobody has forgotten it.
+        clientHandoffNotice = nil
+        let announcement = Task { @MainActor in
+            try await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let target, isCurrent() else { return }
+            clientHandoffNotice = .opening(target)
+        }
+        defer {
+            announcement.cancel()
+            if clientHandoffNotice?.isOpening == true { clientHandoffNotice = nil }
+        }
         if target == .hermes {
             let handoffID = UUID()
             guard await launchHermesTerminalHandoff(
@@ -6935,6 +6959,9 @@ public final class MTPLXBackendStore: ObservableObject {
         }
 
         guard isCurrent() else { return false }
+        // The last Pi's card reads "Pi not detected" while the new one opens.
+        piTerminalLaunchCommand = nil
+        piTerminalLaunchDetail = nil
         await beforeClientHandoffLaunch(.pi)
         guard isCurrent() else { return false }
         let launch = await piIntegration.launchInTerminal(

@@ -1236,6 +1236,50 @@ final class DaemonSupervisorTests: XCTestCase {
         XCTAssertNil(store.clientHandoffNotice)
     }
 
+    /// While a client's window is on its way the page says so. It does not call
+    /// the client failed, and the note goes when the wait is over.
+    @MainActor
+    func testAClientThatTakesItsTimeIsAnnouncedAndNotCalledFailed() async throws {
+        let supervisor = DaemonSupervisor()
+        _ = try await supervisor.start(
+            command: DaemonCommand(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "trap 'exit 0' TERM; while :; do sleep 1; done"]
+            ),
+            healthBaseURL: URL(string: "http://127.0.0.1:9")!,
+            probeHealth: false
+        )
+        let handoffGate = BeforeRunGate()
+        await handoffGate.arm()
+        let store = MTPLXBackendStore(
+            settingsStore: isolatedSettingsStore(),
+            supervisor: supervisor,
+            beforeClientHandoffLaunch: { _ in await handoffGate.waitIfArmed() }
+        )
+        let handoff = Task { @MainActor in
+            await store.finishReadyDaemon(
+                target: .pi,
+                configuration: store.configuration,
+                replaceExistingClient: false,
+                launchID: nil,
+                lifecycleEpoch: supervisor.supervisionSnapshot().lifecycleEpoch
+            )
+        }
+        await handoffGate.waitUntilEntered()
+        XCTAssertNil(store.clientHandoffNotice, "a quick start needs no note")
+        for _ in 0..<100 where store.clientHandoffNotice == nil {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(store.clientHandoffNotice, .opening(.pi))
+        XCTAssertEqual(store.clientHandoffNotice?.status, "Opening Pi…")
+        XCTAssertEqual(store.clientHandoffNotice?.isWarning, false)
+
+        await supervisor.stop(graceSeconds: 0)
+        await handoffGate.release()
+        await handoff.value
+        XCTAssertNil(store.clientHandoffNotice)
+    }
+
     @MainActor
     func testOlderTerminalLifecycleCannotClearNewerRunningSession() async throws {
         let supervisor = DaemonSupervisor()

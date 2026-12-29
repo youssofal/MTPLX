@@ -378,7 +378,7 @@ public struct AgentCLIIntegration: Sendable {
             )
         }
         lines.append(
-            "if [[ -z \"$_mtplx_bin\" ]]; then print -r -- \(shellQuote(plan.client.installHint)); exit 127; fi"
+            "if [[ -z \"$_mtplx_bin\" ]]; then print -r -- \(shellQuote(plan.client.installHint)); print 0 > \"$_mtplx_handoff_receipt\"; exit 127; fi"
         )
         lines.append(contentsOf: [
             "if [[ -e \"$_mtplx_handoff_cancel\" ]]; then",
@@ -521,7 +521,7 @@ public struct AgentCLIIntegration: Sendable {
         let opened: Bool
         do {
             try process.run()
-            opened = watchdog.wait(for: process, timeout: 30) && process.terminationStatus == 0
+            opened = await watchdog.exit(of: process, timeout: 30) && process.terminationStatus == 0
         } catch {
             await cancelPendingTerminalHandoff(
                 handoffID: handoffID,

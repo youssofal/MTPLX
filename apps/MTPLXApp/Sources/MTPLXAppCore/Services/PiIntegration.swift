@@ -152,7 +152,7 @@ public struct PiIntegration: Sendable {
                 return staleHandoffResult(command: command)
             }
             try process.run()
-            guard watchdog.wait(for: process, timeout: 30) else {
+            guard await watchdog.exit(of: process, timeout: 30) else {
                 await cancelPendingTerminalHandoff(handoff)
                 return PiLaunchResult(
                     action: .unavailable,
@@ -188,8 +188,8 @@ public struct PiIntegration: Sendable {
                     action: .unavailable,
                     command: command,
                     detail: stale
-                        ? "Pi handoff cancelled because the daemon lifecycle changed."
-                        : "Pi Terminal did not report its launch receipt."
+                        ? tr("Pi handoff cancelled because the daemon lifecycle changed.")
+                        : tr("Pi Terminal did not report its launch receipt.")
                 )
             }
             guard let lease = receipt.lease else {
