@@ -829,8 +829,11 @@ def test_a_hot_mac_proves_what_the_next_answer_can_meet_and_rests_after_each(day
     plan = [day.name(s) for s in day.warming.steps]
     day.later(600)
     assert [step for _, step, _ in day.ran] == plan[: -len(CAN_WAIT)]
-    began = [at for at, *_ in day.ran]
-    assert {b - a for a, b in zip(began, began[1:])} == {3.0}  # a second of work, two of rest
+    # Four agents came 9 s after a start: two sizes were ready, the third step rested, their own was behind it.
+    assert [(at, *step[:2]) for at, step, _ in day.ran[:4]] == [
+        (1000.0, "rehearsal", 2048), (1001.0, "rehearsal", 16384), (1002.0, "rehearsal", 32768), (1003.0, "a first group", None)]
+    began = [at for at, *_ in day.ran[3:]]
+    assert {b - a for a, b in zip(began, began[1:])} == {3.0}  # from then on a second of work, two of rest
     assert day.warming.state_label == "running" and day.warming.snapshot()["held_by_heat"]
     day.level = "moderate"
     day.later(60)
@@ -838,16 +841,23 @@ def test_a_hot_mac_proves_what_the_next_answer_can_meet_and_rests_after_each(day
     assert not day.warming.snapshot()["held_by_heat"]
 
 
+def test_a_hot_mac_rests_after_the_first_steps_too_once_somebody_has_asked_something(day):
+    day.warming.state.last_request_at, day.level = day.now - 60.0, "heavy"
+    day.later(600)
+    began = [at for at, *_ in day.ran]
+    assert len(began) == len(day.warming.steps) - len(CAN_WAIT) and {b - a for a, b in zip(began, began[1:])} == {3.0}
+
+
 def test_on_a_hot_mac_a_chat_that_is_here_comes_first(day):
     day.level = "heavy"
-    day.later(4)
-    assert [step[1] for _, step, _ in day.ran] == [2048, 16384]
+    day.later(7)
+    assert [step[1] for _, step, _ in day.ran] == [2048, 16384, 32768, None, 8192]
     day.warming.follow(40_000)
     day.later(12)
     here = [("rehearsal", 49152, False, None), ("rehearsal", 65536, False, None), ("rehearsal", 49152, True, None), ("rehearsal", 65536, True, None)]
-    assert [step for _, step, _ in day.ran[2:6]] == here
+    assert [step for _, step, _ in day.ran[5:9]] == here
     day.later(600)
-    assert [step[1] for _, step, _ in day.ran[6:8]] == [32768, None]  # and on with the plan
+    assert [step[:2] for _, step, _ in day.ran[9:11]] == [("rehearsal", 4096), ("picture", 2048)]  # and on with the plan
     assert ("several agents", None, False, None) not in [step for _, step, _ in day.ran]
     # Its next size, once it has grown into it, does not wait for a cooler Mac either.
     ran = len(day.ran)
@@ -927,11 +937,11 @@ def test_no_step_is_lost_or_run_twice_whatever_the_heat_and_the_chats_do(day):
                 sampler = dice.choice((None, None, (0.0, 0.95, 20)))
                 warming.follow(dice.choice((500, 3_000, 12_000, 30_000, 33_000, 60_000, 90_000, 200_000)), sampler=sampler, copied=dice.choice((0, 500)))
             hot = day.level in ("heavy", "trapping")
-            before = len(day.ran)
+            before, rests = len(day.ran), "a first group" in [step[0] for _, step, _ in day.ran]
             day.later(dice.choice((0, 2, 5)))
             began = [at for at, *_ in day.ran[before:]]
             assert not hot or all(needed for *_, needed in day.ran[before:]), seed
-            assert not hot or all(b - a >= 3.0 for a, b in zip(began, began[1:])), seed
+            assert not (hot and rests) or all(b - a >= 3.0 for a, b in zip(began, began[1:])), seed
         day.level = "nominal"
         day.later(10_000)
         ran = [step for _, step, _ in day.ran]

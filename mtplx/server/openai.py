@@ -61580,7 +61580,8 @@ class _BackgroundWarmup:
     SAMPLERS = 4
     #: Copied words in one answer that tell a chat which writes files back.
     MANY_COPIED = 100
-    #: While macOS holds the Mac's clock down for its heat, each step is followed by a rest this many times as long.
+    #: While macOS holds the Mac's clock down for its heat, each step is followed by a rest this many times as long. Not
+    #: before the first agents' step while nobody has come yet: with rests they found it ready after half a minute.
     HOT_REST = 2.0
     WAITING = "pending", "waiting_idle", "yielded"
     NO_ROOM = "the Mac has no room for a chat of this size now"
@@ -61796,7 +61797,13 @@ class _BackgroundWarmup:
             # a chat that is here needs first of all, and a rest after each. The remainder waits until macOS lets go.
             needed = [(-step["needed"], i) for i, step in enumerate(self.steps) if step.get("needed") and step["state"] in self.WAITING]
             self._held_by_heat = not needed
-            index, rest = (min(needed)[1], self._rest_until - time.time()) if needed else (index, _thermal_pressure.DEFAULT_INTERVAL_S)
+            if not needed:
+                rest = _thermal_pressure.DEFAULT_INTERVAL_S
+            else:
+                index = min(needed)[1]
+                nobody_yet = self._foreground_quiet_for_s() == math.inf
+                if not (nobody_yet and any(self.steps[i]["kind"] == "lane" for _, i in needed)):
+                    rest = self._rest_until - time.time()
         step = self.steps[index]
         kind = str(step.get("kind"))
         grace = self._idle_grace_s(kind)
