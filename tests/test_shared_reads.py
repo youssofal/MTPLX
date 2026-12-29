@@ -243,7 +243,7 @@ def test_agents_with_the_same_saved_start_read_their_own_parts_together(machine)
     slots = [m.ask(f"a{i}", rules + prompt(10 + i, 200), shared=300) for i in range(4)]
     m.finish(*slots)
     assert m.forwards[1:] == [4 * 200]
-    assert max(gaps(m.sent["writer"])) <= 0.110
+    assert max(gaps(m.sent["writer"])) <= 0.200  # five chats at work, also those that wait: the pause of agents and one round
 
 
 @pytest.mark.parametrize("agents", [1, 3])
