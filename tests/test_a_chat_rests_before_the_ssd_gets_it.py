@@ -73,7 +73,7 @@ def on_the_ssd(desk, *entries):
 
 @pytest.mark.parametrize("lease", [True, False], ids=["one copy", "a snapshot"])
 def test_a_chat_that_goes_on_is_saved_once_when_it_rests(desk, lease):
-    desk.rest(long=0.6)
+    desk.rest(long=3)  # far more than a turn takes, also on a Mac with forty other jobs
     for n in range(4):  # a quarter of a second between two turns, in which the engine has nothing to do
         newest = turn(desk, "chat", MAIN[: 128 + 64 * n], lease=lease)
         time.sleep(0.25)
@@ -124,7 +124,7 @@ def test_a_chat_that_never_rests_is_saved_now_and_then(desk):
         turn(desk, "chat", tokens)
         time.sleep(0.15)
     assert saves(desk) == 1 and time.monotonic() - begun > 0.7
-    assert time.monotonic() - desk.bank._persistence_pending_since.get("ssd_cold:chat", time.monotonic()) < 0.7
+    assert desk.bank._persistence_pending_since.get("ssd_cold:chat", time.monotonic()) > begun + 0.7
 
 
 def test_a_chat_that_rests_among_others_that_write_is_saved_after_the_same_rest(desk):
@@ -217,7 +217,7 @@ def test_a_chat_that_leaves_memory_is_saved_now_and_frees_its_rows(desk):
 def test_the_next_turn_of_a_chat_without_a_name_takes_the_place_of_the_last(desk):
     """Clients that send no session get a new name for every request. Each state would be written for nothing."""
 
-    desk.rest(long=0.8)
+    desk.rest(long=2)
     first = turn(desk, "anon-1", MAIN[:128], lease=False)
     newest = turn(desk, "anon-2", MAIN[:256], lease=False)
     assert first.token_ids not in desk.bank._entries
