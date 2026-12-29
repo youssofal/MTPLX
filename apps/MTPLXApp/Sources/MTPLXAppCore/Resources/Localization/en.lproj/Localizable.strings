@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "All of this model fits in memory.";
 "rest on the SSD" = "rest on the SSD";
 "On the SSD" = "On the SSD";
+"Written to the SSD since the start" = "Written to the SSD since the start";
 "Needs a Mac with %lld GB of memory or more." = "Needs a Mac with %lld GB of memory or more.";
 "Faster drafter" = "Faster drafter";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again.";

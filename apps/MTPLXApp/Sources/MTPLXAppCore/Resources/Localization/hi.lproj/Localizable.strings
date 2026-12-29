@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "यह पूरा मॉडल मेमोरी में आ जाता है।";
 "rest on the SSD" = "बाकी SSD पर";
 "On the SSD" = "SSD पर";
+"Written to the SSD since the start" = "शुरू होने के बाद से SSD पर लिखा गया";
 "Needs a Mac with %lld GB of memory or more." = "%lld GB या अधिक मेमोरी वाला Mac चाहिए।";
 "Faster drafter" = "तेज़ ड्राफ़्टर";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "एक वैकल्पिक ऐड-ऑन जो इसे देने वाले मॉडलों पर पूरे ब्लॉक ड्राफ़्ट करता है। केवल ड्राफ़्टर डाउनलोड होता है; मॉडल दोबारा डाउनलोड नहीं होता।";

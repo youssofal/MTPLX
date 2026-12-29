@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "整个模型都能放进内存。";
 "rest on the SSD" = "其余在 SSD 上";
 "On the SSD" = "在 SSD 上";
+"Written to the SSD since the start" = "启动以来写入 SSD 的数据量";
 "Needs a Mac with %lld GB of memory or more." = "需要内存为 %lld GB 或更大的 Mac。";
 "Faster drafter" = "更快的起草器";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "一个可选的附加组件，可在提供它的模型上成块起草。仅下载起草器；模型本身不会重新下载。";

@@ -1006,6 +1006,7 @@ public struct SessionBankColdTier: Codable, Equatable, Sendable {
     public var writesEnqueued: Int?
     public var writesCompleted: Int?
     public var writeFailures: Int?
+    public var writtenBytesSinceStart: Int?
     public var dedupedBlobHits: Int?
     public var entriesEvicted: Int?
     public var restoreHits: Int?
@@ -1048,6 +1049,7 @@ public struct SessionBankColdTier: Codable, Equatable, Sendable {
         case writesEnqueued = "writes_enqueued"
         case writesCompleted = "writes_completed"
         case writeFailures = "write_failures"
+        case writtenBytesSinceStart = "written_bytes_since_start"
         case dedupedBlobHits = "deduped_blob_hits"
         case entriesEvicted = "entries_evicted"
         case restoreHits = "restore_hits"

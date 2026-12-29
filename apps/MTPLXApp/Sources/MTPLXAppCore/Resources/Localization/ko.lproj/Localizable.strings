@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "이 모델 전체가 메모리에 들어갑니다.";
 "rest on the SSD" = "나머지는 SSD에";
 "On the SSD" = "SSD에 있음";
+"Written to the SSD since the start" = "시작 후 SSD에 쓴 용량";
 "Needs a Mac with %lld GB of memory or more." = "메모리가 %lld GB 이상인 Mac이 필요합니다.";
 "Faster drafter" = "더 빠른 드래프터";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "제공하는 모델에서 블록 전체를 드래프트하는 선택형 추가 기능입니다. 드래프터만 다운로드하며 모델 자체는 다시 다운로드하지 않습니다.";

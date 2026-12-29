@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "Модель целиком помещается в памяти.";
 "rest on the SSD" = "остальное на SSD";
 "On the SSD" = "На SSD";
+"Written to the SSD since the start" = "Записано на SSD с момента запуска";
 "Needs a Mac with %lld GB of memory or more." = "Нужен Mac с %lld ГБ памяти или больше.";
 "Faster drafter" = "Ускоренный драфтер";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Необязательное дополнение, которое набрасывает целые блоки на моделях, где оно есть. Загружается только драфтер; сама модель повторно не загружается.";

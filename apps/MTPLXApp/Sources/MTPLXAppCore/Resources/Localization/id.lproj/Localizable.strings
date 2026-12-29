@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "Seluruh model ini muat di memori.";
 "rest on the SSD" = "sisanya di SSD";
 "On the SSD" = "Di SSD";
+"Written to the SSD since the start" = "Ditulis ke SSD sejak dimulai";
 "Needs a Mac with %lld GB of memory or more." = "Membutuhkan Mac dengan memori %lld GB atau lebih.";
 "Faster drafter" = "Drafter lebih cepat";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Add-on opsional yang membuat draf blok utuh pada model yang menyediakannya. Hanya mengunduh drafter; modelnya sendiri tidak diunduh lagi.";

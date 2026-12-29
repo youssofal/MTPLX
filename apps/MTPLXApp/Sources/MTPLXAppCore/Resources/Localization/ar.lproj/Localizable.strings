@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "يتسع هذا النموذج بالكامل في الذاكرة.";
 "rest on the SSD" = "الباقي على قرص SSD";
 "On the SSD" = "على قرص SSD";
+"Written to the SSD since the start" = "المكتوب على قرص SSD منذ بدء التشغيل";
 "Needs a Mac with %lld GB of memory or more." = "يحتاج إلى جهاز Mac بذاكرة %lld GB أو أكثر.";
 "Faster drafter" = "مُصيغ أسرع";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "إضافة اختيارية تصوغ كتلاً كاملة في النماذج التي توفرها. يُنزَّل المُصيغ فقط؛ ولا يُعاد تنزيل النموذج نفسه.";

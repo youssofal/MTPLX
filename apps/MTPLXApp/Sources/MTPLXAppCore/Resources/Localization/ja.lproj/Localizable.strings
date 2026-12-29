@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "モデル全体がメモリに収まります。";
 "rest on the SSD" = "残りはSSD上";
 "On the SSD" = "SSD上";
+"Written to the SSD since the start" = "起動後にSSDへ書き込んだ量";
 "Needs a Mac with %lld GB of memory or more." = "%lld GB以上のメモリを搭載したMacが必要です。";
 "Faster drafter" = "高速ドラフター";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "対応モデルでブロック単位にドラフトするオプションのアドオンです。ドラフターのみをダウンロードし、モデル本体は再ダウンロードされません。";

@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "Bu modelin tamamı belleğe sığar.";
 "rest on the SSD" = "kalanı SSD'de";
 "On the SSD" = "SSD'de";
+"Written to the SSD since the start" = "Başlangıçtan beri SSD'ye yazılan";
 "Needs a Mac with %lld GB of memory or more." = "%lld GB veya daha fazla belleği olan bir Mac gerekir.";
 "Faster drafter" = "Daha hızlı taslakçı";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Sunan modellerde tüm blokların taslağını çıkaran isteğe bağlı bir eklenti. Yalnızca taslakçıyı indirir; modelin kendisi yeniden indirilmez.";

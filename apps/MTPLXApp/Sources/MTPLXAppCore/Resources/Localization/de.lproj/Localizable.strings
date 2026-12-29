@@ -2012,6 +2012,7 @@
 "All of this model fits in memory." = "Das ganze Modell passt in den Arbeitsspeicher.";
 "rest on the SSD" = "Rest auf der SSD";
 "On the SSD" = "Auf der SSD";
+"Written to the SSD since the start" = "Seit dem Start auf die SSD geschrieben";
 "Needs a Mac with %lld GB of memory or more." = "Braucht einen Mac mit %lld GB Arbeitsspeicher oder mehr.";
 "Faster drafter" = "Schnellerer Drafter";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Ein optionales Zusatzpaket, das bei Modellen, die eines anbieten, ganze Blöcke entwirft. Lädt nur den Drafter; das Modell selbst wird nicht erneut geladen.";
