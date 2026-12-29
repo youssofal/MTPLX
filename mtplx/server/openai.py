@@ -41056,8 +41056,9 @@ class _Qwen4BatchedExecutionDriver:
         rows += _live_cache_nbytes(self._slot_single_mtp_caches.get(sid) or ())
         pending = [cost for other, cost in self._pending_retries.items() if other != sid]
         pending += self._queued_final_checkpoints.values()
-        room = int(bank.effective_max_bytes()) - int(bank.total_nbytes) - rows
-        room -= sum(cost.entry_bytes for cost in pending if cost.bank is bank)
+        # What is on its way into the store lowers the store's limit as long as an answer holds it: it counts once.
+        coming = rows + sum(cost.entry_bytes for cost in pending if cost.bank is bank)
+        room = min(int(bank.max_bytes) - coming, int(bank.effective_max_bytes())) - int(bank.total_nbytes)
         if room < wanted and hasattr(bank, "room_a_next_state_makes"):
             room += bank.room_a_next_state_makes(self._v3_slot_session_id(slot), _in_flight_session_ids(self.state))
         cap = getattr(bank, "per_session_max_bytes", None)

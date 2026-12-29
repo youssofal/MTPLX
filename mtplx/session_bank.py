@@ -4779,9 +4779,12 @@ class SessionBank:
                 for r in lease_boundaries
             )
             if reason == "one_copy_lease" and len(lease_boundaries) > 1:
+                # What the answers at work hold lowers the store's limit, these very rows among it. They are the store's
+                # now, so they count once: counted twice, a chat on a tight Mac kept no point its client could go back to.
                 lease_budget = min(
                     int(self.per_session_max_bytes),
-                    int(self.effective_max_bytes()),
+                    int(self.max_bytes),
+                    int(self.effective_max_bytes()) + int(pinned_nbytes),
                 )
                 if (
                     pinned_nbytes
