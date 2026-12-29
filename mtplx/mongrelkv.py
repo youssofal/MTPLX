@@ -22,6 +22,7 @@ from __future__ import annotations
 import errno
 import importlib.util
 import json
+import math
 import os
 import stat
 import sys
@@ -440,9 +441,14 @@ def extract_mongrel_kv_request_params(request: Any) -> MongrelKVRequestParams | 
         raise MongrelKVValidationError("MongrelKV page path must be a non-empty string")
     if "\x00" in page_val:
         raise MongrelKVSecurityError("MongrelKV page path must not contain NUL bytes")
-    if isinstance(offset_val, bool) or not isinstance(offset_val, int) or offset_val < 0:
+    if (
+        isinstance(offset_val, bool)
+        or not isinstance(offset_val, int)
+        or offset_val < 0
+        or offset_val > 0xFFFF_FFFF
+    ):
         raise MongrelKVValidationError(
-            f"MongrelKV pos_offset must be an integer >= 0, got {offset_val!r}"
+            f"MongrelKV pos_offset must be an integer in 0..=4294967295, got {offset_val!r}"
         )
     return MongrelKVRequestParams(page=page_val.strip(), pos_offset=int(offset_val))
 
@@ -762,21 +768,41 @@ def _resolve_rope_config_from_model_cfg(cfg: Mapping[str, Any]) -> dict[str, Any
     partial_factor = rope_entry.get("partial_rotary_factor")
     if partial_factor is None:
         partial_factor = cfg.get("partial_rotary_factor")
+    def _parse_opt_float(val: Any, name: str) -> float | None:
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            raise MongrelKVCompatibilityError(
+                f"Invalid boolean RoPE parameter {name}={val!r}"
+            )
+        try:
+            parsed = float(val)
+        except (TypeError, ValueError) as exc:
+            raise MongrelKVCompatibilityError(
+                f"Invalid non-numeric RoPE parameter {name}={val!r}"
+            ) from exc
+        if not math.isfinite(parsed):
+            raise MongrelKVCompatibilityError(
+                f"Invalid non-finite RoPE parameter {name}={val!r}"
+            )
+        return parsed
+
+    ext_factor_val = _parse_opt_float(rope_entry.get("ext_factor"), "ext_factor")
+    mscale_val = _parse_opt_float(rope_entry.get("mscale"), "mscale")
+    mscale_all_dim_val = _parse_opt_float(
+        rope_entry.get("mscale_all_dim"), "mscale_all_dim"
+    )
     return {
         "rope_type": rope_type,
-        "rope_theta": float(rope_theta) if rope_theta is not None else None,
-        "factor": float(factor) if factor is not None else None,
-        "partial_rotary_factor": (
-            float(partial_factor) if partial_factor is not None else None
+        "rope_theta": _parse_opt_float(rope_theta, "rope_theta"),
+        "factor": _parse_opt_float(factor, "factor"),
+        "partial_rotary_factor": _parse_opt_float(
+            partial_factor, "partial_rotary_factor"
         ),
         "k_norm_after_rope": bool(cfg.get("k_norm_after_rope", False)),
-        "ext_factor": float(rope_entry.get("ext_factor", 0.0) or 0.0),
-        "mscale": float(rope_entry.get("mscale", 1.0) if rope_entry.get("mscale") is not None else 1.0),
-        "mscale_all_dim": float(
-            rope_entry.get("mscale_all_dim", 1.0)
-            if rope_entry.get("mscale_all_dim") is not None
-            else 1.0
-        ),
+        "ext_factor": 0.0 if ext_factor_val is None else ext_factor_val,
+        "mscale": 1.0 if mscale_val is None else mscale_val,
+        "mscale_all_dim": 1.0 if mscale_all_dim_val is None else mscale_all_dim_val,
         "has_yarn_betas": (
             rope_entry.get("beta_fast") is not None or rope_entry.get("beta_slow") is not None
         ),
@@ -923,7 +949,9 @@ def validate_mtplx_mongrelkv_compatibility(
                 raise MongrelKVCompatibilityError(
                     f"Unsupported default RoPE factor {factor!r} != 1.0 for non-zero rebasing"
                 )
-            if rtype == "linear" and (factor is None or factor <= 0.0):
+            if rtype == "linear" and (
+                factor is None or not math.isfinite(factor) or factor <= 0.0
+            ):
                 raise MongrelKVCompatibilityError(
                     f"Linear RoPE scaling requires finite factor > 0, got {factor!r}"
                 )
@@ -986,11 +1014,11 @@ def validate_mtplx_mongrelkv_compatibility(
             pattern = cfg.get("hybrid_override_pattern")
             if isinstance(pattern, str) and pattern:
                 m_count = pattern.count("M")
-                a_count = pattern.count("*")
+                a_count = pattern.count("*") + pattern.count("A")
                 if m_count != int(inner.header.n_mamba) or a_count != int(inner.header.n_attn):
                     raise MongrelKVCompatibilityError(
                         f"CHSP layer counts (mamba={inner.header.n_mamba}, attn={inner.header.n_attn}) "
-                        f"do not match model hybrid_override_pattern (M={m_count}, *={a_count})"
+                        f"do not match model hybrid_override_pattern (M={m_count}, A/*={a_count})"
                     )
         return rope_overrides
 
@@ -1101,9 +1129,11 @@ def prepare_route_mongrel_kv(
     )
 
     manifest = getattr(loaded, "manifest", None)
-    if _manifest_get(manifest, "enable_thinking") is True:
+    manifest_et = _manifest_get(manifest, "enable_thinking")
+    if manifest_et is not None and (not isinstance(manifest_et, bool) or manifest_et is not False):
         raise MongrelKVCompatibilityError(
-            "MongrelKV manifest declares enable_thinking=true; serving requires enable_thinking=false"
+            f"MongrelKV manifest declares enable_thinking={manifest_et!r}; "
+            "serving requires enable_thinking=false"
         )
 
     manifest_sys_sha = _manifest_get(manifest, "system_prompt_sha256")

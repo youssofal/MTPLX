@@ -294,6 +294,23 @@ struct ScopedMkBuf {
     ScopedMkBuf& operator=(const ScopedMkBuf&) = delete;
 };
 
+struct ScopedMkConfinedBundle {
+    mk_confined_bundle_t value{};
+    bool active = false;
+    ~ScopedMkConfinedBundle() {
+        if (active) {
+            mk_confined_bundle_free(&value);
+        }
+    }
+    ScopedMkConfinedBundle() = default;
+    ScopedMkConfinedBundle(const ScopedMkConfinedBundle&) = delete;
+    ScopedMkConfinedBundle& operator=(const ScopedMkConfinedBundle&) = delete;
+};
+
+bool contains_nul(std::string_view s) noexcept {
+    return s.find('\0') != std::string_view::npos;
+}
+
 struct ScopedMkManifest {
     mk_manifest_t value{};
     bool active = false;
@@ -378,26 +395,184 @@ Status load_and_verify_confined(
         err = "allowed_dir and page_path are required";
         return Status::SecurityError;
     }
-
-    const size_t page_cap = policy.max_bytes > 0 ? policy.max_bytes : MK_MAX_PAGE_BYTES;
-    ScopedMkBuf page_buf;
-    mk_status_t st = mk_read_file_confined(
-        policy.allowed_dir.c_str(),
-        policy.page_path.c_str(),
-        page_cap,
-        &page_buf.ptr,
-        &page_buf.len);
-    if (st != MK_OK) {
-        err = std::string("confined page read failed: ") + mk_status_str(st);
-        return map_mk_status(st);
+    if (contains_nul(policy.allowed_dir) || contains_nul(policy.page_path) ||
+        contains_nul(policy.manifest_path) || contains_nul(policy.raw_path) ||
+        contains_nul(policy.expected_system_prompt_sha256) ||
+        contains_nul(policy.expected_vo_basis_sha256) ||
+        contains_nul(policy.expected_model_fingerprint) ||
+        contains_nul(policy.expected_tokenizer_fingerprint) ||
+        contains_nul(policy.expected_adapter_fingerprint) ||
+        contains_nul(policy.expected_prefix_token_sha256) ||
+        contains_nul(policy.tenant_id)) {
+        err = "embedded NUL byte rejected in MongrelKV BundlePolicy string field";
+        return Status::SecurityError;
+    }
+    if (policy.max_bytes > MK_MAX_PAGE_BYTES) {
+        err = "policy.max_bytes exceeds canonical MK_MAX_PAGE_BYTES ceiling";
+        return Status::ValidationError;
     }
 
-    const mk_format_t detected = mk_detect_format(page_buf.ptr, page_buf.len);
+    const size_t page_cap = policy.max_bytes > 0 ? policy.max_bytes : MK_MAX_PAGE_BYTES;
+    ScopedMkConfinedBundle pinned_bundle;
+    ScopedMkBuf page_buf;
+    ScopedMkBuf manifest_buf;
+    ScopedMkBuf raw_buf;
+    const uint8_t* page_ptr = nullptr;
+    size_t page_len = 0;
+    const uint8_t* manifest_ptr = nullptr;
+    size_t manifest_len = 0;
+    bool has_manifest_file = false;
+    const uint8_t* raw_ptr = nullptr;
+    size_t raw_len = 0;
+    bool has_raw_file = false;
+    mk_status_t st = MK_OK;
+
+    // When using default sidecars, read page + .manifest.json + .raw from the
+    // SAME pinned parent dirfd via canonical mk_read_confined_bundle (TOCTOU-free).
+    if (policy.manifest_path.empty() && policy.raw_path.empty()) {
+        st = mk_read_confined_bundle(
+            policy.allowed_dir.c_str(),
+            policy.page_path.c_str(),
+            page_cap,
+            &pinned_bundle.value);
+        if (st != MK_OK) {
+            err = std::string("confined bundle read failed: ") + mk_status_str(st);
+            return map_mk_status(st);
+        }
+        pinned_bundle.active = true;
+        page_ptr = pinned_bundle.value.page_bytes;
+        page_len = pinned_bundle.value.page_len;
+        if (pinned_bundle.value.has_manifest != 0) {
+            has_manifest_file = true;
+            manifest_ptr = pinned_bundle.value.manifest_json;
+            manifest_len = pinned_bundle.value.manifest_len;
+        }
+        if (pinned_bundle.value.has_raw != 0) {
+            has_raw_file = true;
+            raw_ptr = pinned_bundle.value.raw_bytes;
+            raw_len = pinned_bundle.value.raw_len;
+        } else {
+            // Also accept <page_path>.raw fallback when <stem>.raw is absent.
+            const std::string fallback_raw = policy.page_path + ".raw";
+            mk_status_t r = mk_read_file_confined(
+                policy.allowed_dir.c_str(),
+                fallback_raw.c_str(),
+                page_cap,
+                &raw_buf.ptr,
+                &raw_buf.len);
+            if (r == MK_OK) {
+                has_raw_file = true;
+                raw_ptr = raw_buf.ptr;
+                raw_len = raw_buf.len;
+            } else if (r != MK_ERR_IO) {
+                err = std::string("confined .raw sidecar read rejected: ") + mk_status_str(r);
+                return map_mk_status(r);
+            }
+        }
+        if (!has_manifest_file &&
+            (policy.require_manifest || !policy.hmac_key.empty())) {
+            err = "required manifest sidecar unreadable";
+            return Status::SecurityError;
+        }
+    } else {
+        st = mk_read_file_confined(
+            policy.allowed_dir.c_str(),
+            policy.page_path.c_str(),
+            page_cap,
+            &page_buf.ptr,
+            &page_buf.len);
+        if (st != MK_OK) {
+            err = std::string("confined page read failed: ") + mk_status_str(st);
+            return map_mk_status(st);
+        }
+        page_ptr = page_buf.ptr;
+        page_len = page_buf.len;
+
+        auto strip_page_ext = [](const std::string& p) -> std::string {
+            for (const std::string_view ext : {".mkkv", ".mhsp", ".chsp"}) {
+                if (p.size() > ext.size() &&
+                    p.compare(p.size() - ext.size(), ext.size(), ext.data(), ext.size()) == 0) {
+                    return p.substr(0, p.size() - ext.size());
+                }
+            }
+            return {};
+        };
+        auto read_sidecar = [&](const std::string& explicit_rel,
+                                const char* suffix,
+                                size_t cap,
+                                ScopedMkBuf& buf,
+                                bool& found) -> mk_status_t {
+            found = false;
+            if (!explicit_rel.empty()) {
+                mk_status_t r = mk_read_file_confined(
+                    policy.allowed_dir.c_str(), explicit_rel.c_str(), cap, &buf.ptr, &buf.len);
+                if (r == MK_OK) {
+                    found = true;
+                }
+                return r;
+            }
+            const std::string stem = strip_page_ext(policy.page_path);
+            if (!stem.empty()) {
+                const std::string cand = stem + suffix;
+                mk_status_t r = mk_read_file_confined(
+                    policy.allowed_dir.c_str(), cand.c_str(), cap, &buf.ptr, &buf.len);
+                if (r == MK_OK) {
+                    found = true;
+                    return MK_OK;
+                }
+                if (r != MK_ERR_IO) {
+                    return r;
+                }
+            }
+            const std::string fallback = policy.page_path + suffix;
+            mk_status_t r = mk_read_file_confined(
+                policy.allowed_dir.c_str(), fallback.c_str(), cap, &buf.ptr, &buf.len);
+            if (r == MK_OK) {
+                found = true;
+            }
+            return r;
+        };
+
+        st = read_sidecar(
+            policy.manifest_path,
+            ".manifest.json",
+            MK_MAX_MANIFEST_BYTES,
+            manifest_buf,
+            has_manifest_file);
+        if (st != MK_OK && st != MK_ERR_IO) {
+            err = std::string("confined manifest read rejected: ") + mk_status_str(st);
+            return map_mk_status(st);
+        } else if (!has_manifest_file &&
+                   (policy.require_manifest || !policy.hmac_key.empty() ||
+                    !policy.manifest_path.empty())) {
+            err = std::string("required manifest sidecar unreadable: ") + mk_status_str(st);
+            return Status::SecurityError;
+        }
+        if (has_manifest_file) {
+            manifest_ptr = manifest_buf.ptr;
+            manifest_len = manifest_buf.len;
+        }
+
+        st = read_sidecar(policy.raw_path, ".raw", page_cap, raw_buf, has_raw_file);
+        if (st != MK_OK && st != MK_ERR_IO) {
+            err = std::string("confined .raw sidecar read rejected: ") + mk_status_str(st);
+            return map_mk_status(st);
+        } else if (!has_raw_file && !policy.raw_path.empty()) {
+            err = std::string("explicit .raw sidecar unreadable: ") + mk_status_str(st);
+            return Status::SecurityError;
+        }
+        if (has_raw_file) {
+            raw_ptr = raw_buf.ptr;
+            raw_len = raw_buf.len;
+        }
+    }
+
+    const mk_format_t detected = mk_detect_format(page_ptr, page_len);
     if (detected == MK_FORMAT_UNKNOWN) {
         err = "unrecognized MongrelKV page magic";
         return Status::ValidationError;
     }
-    if (page_buf.len > MK_MAX_PAGE_BYTES) {
+    if (page_len > MK_MAX_PAGE_BYTES) {
         err = "page exceeds canonical size ceiling";
         return Status::ValidationError;
     }
@@ -406,78 +581,6 @@ Status load_and_verify_confined(
     if (is_hybrid && policy.pos_offset != 0) {
         err = "non-zero pos_offset is unsupported for hybrid MHSP/CHSP pages";
         return Status::CompatibilityError;
-    }
-
-    auto strip_page_ext = [](const std::string& p) -> std::string {
-        for (const std::string_view ext : {".mkkv", ".mhsp", ".chsp"}) {
-            if (p.size() > ext.size() &&
-                p.compare(p.size() - ext.size(), ext.size(), ext.data(), ext.size()) == 0) {
-                return p.substr(0, p.size() - ext.size());
-            }
-        }
-        return {};
-    };
-    auto read_sidecar = [&](const std::string& explicit_rel,
-                            const char* suffix,
-                            size_t cap,
-                            ScopedMkBuf& buf,
-                            bool& found) -> mk_status_t {
-        found = false;
-        if (!explicit_rel.empty()) {
-            mk_status_t r = mk_read_file_confined(
-                policy.allowed_dir.c_str(), explicit_rel.c_str(), cap, &buf.ptr, &buf.len);
-            if (r == MK_OK) {
-                found = true;
-            }
-            return r;
-        }
-        const std::string stem = strip_page_ext(policy.page_path);
-        if (!stem.empty()) {
-            const std::string cand = stem + suffix;
-            mk_status_t r = mk_read_file_confined(
-                policy.allowed_dir.c_str(), cand.c_str(), cap, &buf.ptr, &buf.len);
-            if (r == MK_OK) {
-                found = true;
-                return MK_OK;
-            }
-            if (r == MK_ERR_SECURITY) {
-                return r;
-            }
-        }
-        const std::string fallback = policy.page_path + suffix;
-        mk_status_t r = mk_read_file_confined(
-            policy.allowed_dir.c_str(), fallback.c_str(), cap, &buf.ptr, &buf.len);
-        if (r == MK_OK) {
-            found = true;
-        }
-        return r;
-    };
-
-    // Read manifest sidecar (confined inside allowed_dir).
-    ScopedMkBuf manifest_buf;
-    bool has_manifest_file = false;
-    st = read_sidecar(
-        policy.manifest_path, ".manifest.json", MK_MAX_MANIFEST_BYTES, manifest_buf, has_manifest_file);
-    if (st == MK_ERR_SECURITY) {
-        err = std::string("confined manifest read rejected: ") + mk_status_str(st);
-        return Status::SecurityError;
-    } else if (!has_manifest_file &&
-               (policy.require_manifest || !policy.hmac_key.empty() ||
-                !policy.manifest_path.empty())) {
-        err = std::string("required manifest sidecar unreadable: ") + mk_status_str(st);
-        return Status::SecurityError;
-    }
-
-    // Read .raw sidecar when present (or reject security violation immediately).
-    ScopedMkBuf raw_buf;
-    bool has_raw_file = false;
-    st = read_sidecar(policy.raw_path, ".raw", page_cap, raw_buf, has_raw_file);
-    if (st == MK_ERR_SECURITY) {
-        err = std::string("confined .raw sidecar read rejected: ") + mk_status_str(st);
-        return Status::SecurityError;
-    } else if (!has_raw_file && !policy.raw_path.empty()) {
-        err = std::string("explicit .raw sidecar unreadable: ") + mk_status_str(st);
-        return Status::SecurityError;
     }
 
     // Verify authenticated manifest bundle through canonical C codec.
@@ -529,12 +632,12 @@ Status load_and_verify_confined(
 
     ScopedMkManifest manifest;
     st = mk_verify_manifest_bundle(
-        page_buf.ptr,
-        page_buf.len,
-        has_manifest_file ? manifest_buf.ptr : nullptr,
-        has_manifest_file ? manifest_buf.len : 0,
-        has_raw_file ? raw_buf.ptr : nullptr,
-        has_raw_file ? raw_buf.len : 0,
+        page_ptr,
+        page_len,
+        has_manifest_file ? manifest_ptr : nullptr,
+        has_manifest_file ? manifest_len : 0,
+        has_raw_file ? raw_ptr : nullptr,
+        has_raw_file ? raw_len : 0,
         has_raw_file ? 1 : 0,
         &c_pol,
         has_manifest_file ? &manifest.value : nullptr);
@@ -559,7 +662,7 @@ Status load_and_verify_confined(
     // Format-specific structural & serving-contract verification.
     if (detected == MK_FORMAT_MKKV) {
         ScopedMkkvPage parsed;
-        st = mk_mkkv_parse(page_buf.ptr, page_buf.len, 0, &parsed.value);
+        st = mk_mkkv_parse(page_ptr, page_len, 0, &parsed.value);
         if (st != MK_OK) {
             err = std::string("MKKV parse failed: ") + mk_status_str(st);
             return map_mk_status(st);
@@ -571,7 +674,7 @@ Status load_and_verify_confined(
         }
     } else if (detected == MK_FORMAT_MHSP || detected == MK_FORMAT_CHSP) {
         mk_hybrid_envelope_t env{};
-        st = mk_hybrid_envelope_decode(page_buf.ptr, page_buf.len, &env);
+        st = mk_hybrid_envelope_decode(page_ptr, page_len, &env);
         if (st != MK_OK) {
             err = std::string("hybrid envelope decode failed: ") + mk_status_str(st);
             return map_mk_status(st);
@@ -608,7 +711,7 @@ Status load_and_verify_confined(
         }
         if (detected == MK_FORMAT_MHSP) {
             ScopedMhspPage mhsp;
-            st = mk_mhsp_decode(page_buf.ptr, page_buf.len, &mhsp.value);
+            st = mk_mhsp_decode(page_ptr, page_len, &mhsp.value);
             if (st != MK_OK) {
                 err = std::string("MHSP decode failed: ") + mk_status_str(st);
                 return map_mk_status(st);
@@ -620,7 +723,7 @@ Status load_and_verify_confined(
             }
         } else {
             ScopedChspPage chsp;
-            st = mk_chsp_decode(page_buf.ptr, page_buf.len, &chsp.value);
+            st = mk_chsp_decode(page_ptr, page_len, &chsp.value);
             if (st != MK_OK) {
                 err = std::string("CHSP decode failed: ") + mk_status_str(st);
                 return map_mk_status(st);
@@ -630,7 +733,7 @@ Status load_and_verify_confined(
     }
 
     uint8_t page_digest[MK_SHA256_BYTES]{};
-    mk_sha256(page_buf.ptr, page_buf.len, page_digest);
+    mk_sha256(page_ptr, page_len, page_digest);
     char page_hex[MK_SHA256_HEX_LEN + 1]{};
     mk_hex_encode(page_digest, MK_SHA256_BYTES, page_hex);
 
@@ -667,7 +770,7 @@ Status load_and_verify_confined(
     out.format = detected == MK_FORMAT_MKKV
                      ? Format::Mkkv
                      : (detected == MK_FORMAT_MHSP ? Format::Mhsp : Format::Chsp);
-    out.page_bytes.assign(page_buf.ptr, page_buf.ptr + page_buf.len);
+    out.page_bytes.assign(page_ptr, page_ptr + page_len);
     out.page_sha256 = page_hex;
     out.cache_salt = salt_buf;
     out.has_manifest = manifest.active;
@@ -693,6 +796,10 @@ Status escape_standard_cache_salt(
     std::string_view raw_salt,
     std::string& out,
     std::string& err) {
+    if (contains_nul(raw_salt)) {
+        err = "cache salt must not contain embedded NUL bytes";
+        return Status::SecurityError;
+    }
     std::string input(raw_salt);
     std::vector<char> buf(input.size() + 32u, '\0');
     size_t out_len = 0;

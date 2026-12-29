@@ -491,6 +491,19 @@ void test_security_confinement_and_bundle(const fs::path& conf_dir) {
     CHECK(escape_standard_cache_salt("plain-user-salt", escaped, err) == Status::Ok,
           "escape_standard_cache_salt succeeds on plain salt");
     CHECK(escaped == "plain-user-salt", "plain salt preserved");
+    CHECK(escape_standard_cache_salt(std::string_view("bad\0salt", 8), escaped, err) ==
+              Status::SecurityError,
+          "embedded NUL byte in cache salt rejected");
+
+    // Embedded NUL in policy.tenant_id and oversized max_bytes must fail closed.
+    BundlePolicy nul_pol = pol;
+    nul_pol.tenant_id = std::string("tenant\0evil", 11);
+    CHECK(load_and_verify_confined(nul_pol, verified, err) == Status::SecurityError,
+          "embedded NUL in policy.tenant_id rejected");
+    BundlePolicy cap_pol = pol;
+    cap_pol.max_bytes = (256u * 1024u * 1024u) + 1u;
+    CHECK(load_and_verify_confined(cap_pol, verified, err) == Status::ValidationError,
+          "max_bytes above 256 MiB rejected");
 
     // 2) Isolated temp dir tests: traversal, symlink, FIFO, missing .raw, local-layer pos_offset.
     const fs::path tmp_root =

@@ -69796,8 +69796,10 @@ def create_app(state: ServerState) -> FastAPI:
         sampler_frequency_penalty = policy.sampler_frequency_penalty
         sampler_client_controls = policy.sampler_client_controls
         request_draft_sampler = policy.request_draft_sampler
-        defer_mtp_batch_mlx_finalize = _use_live_mtp_batch(
-            state, effective_mode=request_generation_mode
+        defer_mtp_batch_mlx_finalize = (
+            False
+            if prepared_mongrel_kv is not None
+            else _use_live_mtp_batch(state, effective_mode=request_generation_mode)
         )
         mtp_batch_finalize_ownership = MTPBatchFinalizeOwnership()
         try:

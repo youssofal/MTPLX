@@ -1748,6 +1748,10 @@ def test_cli_serve_and_openai_parser_flags(tmp_path: Path):
         extract_mongrel_kv_request_params({"mongrel_kv": {"page": "a.mkkv", "extra": 1}})
     with pytest.raises(MongrelKVValidationError, match="pos_offset"):
         extract_mongrel_kv_request_params({"mongrel_kv": {"page": "a.mkkv", "pos_offset": True}})
+    with pytest.raises(MongrelKVValidationError, match="pos_offset"):
+        extract_mongrel_kv_request_params(
+            {"mongrel_kv": {"page": "a.mkkv", "pos_offset": 0x1_0000_0000}}
+        )
 
     # Server-level chat_template_args enabling thinking rejected.
     with pytest.raises(MongrelKVCompatibilityError, match="thinking"):
@@ -1755,3 +1759,65 @@ def test_cli_serve_and_openai_parser_flags(tmp_path: Path):
             {},
             server_args=SimpleNamespace(chat_template_args='{"enable_thinking": true}'),
         )
+
+    # Regression checks: CHSP hybrid_override_pattern 'A' attention char & non-finite RoPE factor.
+    from mtplx.mongrelkv import validate_mtplx_mongrelkv_compatibility
+
+    conf_dir = _find_conformance_dir()
+    if conf_dir is not None:
+        chsp_loaded = mk.load_mongrelkv_page(
+            "chsp_v2_int8_g32.chsp",
+            allowed_dir=str(conf_dir / "positive"),
+        )
+        chsp_hdr = chsp_loaded.page.header
+        pat_a = ("M" * int(chsp_hdr.n_mamba)) + ("A" * int(chsp_hdr.n_attn))
+        state_a = SimpleNamespace(
+            args=SimpleNamespace(paged_kv_quantization="off"),
+            compute_mode=SimpleNamespace(wire_name="lossless"),
+            smode_runtime_context=None,
+            runtime=SimpleNamespace(
+                config={
+                    "num_key_value_heads": int(chsp_hdr.n_kv_heads),
+                    "hybrid_override_pattern": pat_a,
+                }
+            ),
+        )
+        validate_mtplx_mongrelkv_compatibility(
+            state_a, chsp_loaded, pos_offset=0, captured_token_origin=0
+        )
+        state_a_bad = SimpleNamespace(
+            args=SimpleNamespace(paged_kv_quantization="off"),
+            compute_mode=SimpleNamespace(wire_name="lossless"),
+            smode_runtime_context=None,
+            runtime=SimpleNamespace(
+                config={
+                    "num_key_value_heads": int(chsp_hdr.n_kv_heads),
+                    "hybrid_override_pattern": pat_a + "A",
+                }
+            ),
+        )
+        with pytest.raises(MongrelKVCompatibilityError, match="hybrid_override_pattern"):
+            validate_mtplx_mongrelkv_compatibility(
+                state_a_bad, chsp_loaded, pos_offset=0, captured_token_origin=0
+            )
+
+        mkkv_loaded = mk.load_mongrelkv_page(
+            "mkkv_v1_int4_g32.mkkv",
+            allowed_dir=str(conf_dir / "positive"),
+        )
+        state_nan_rope = SimpleNamespace(
+            args=SimpleNamespace(paged_kv_quantization="off"),
+            compute_mode=SimpleNamespace(wire_name="lossless"),
+            smode_runtime_context=None,
+            runtime=SimpleNamespace(
+                config={
+                    "num_hidden_layers": 24,
+                    "num_key_value_heads": int(mkkv_loaded.page.n_kv_heads),
+                    "rope_scaling": {"rope_type": "linear", "factor": float("nan")},
+                }
+            ),
+        )
+        with pytest.raises(MongrelKVCompatibilityError, match="non-finite"):
+            validate_mtplx_mongrelkv_compatibility(
+                state_nan_rope, mkkv_loaded, pos_offset=16, captured_token_origin=0
+            )
