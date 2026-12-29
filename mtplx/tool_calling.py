@@ -179,10 +179,25 @@ def parse_mistral_tool_calls(text: str) -> MistralToolParseResult:
                 name = str(fn.get("name") or "").strip()
                 if not name:
                     continue
+                # Omitted legacy arguments denote an empty object; an explicit
+                # non-object (including null) must not silently become one.
+                arguments = fn.get("arguments", {})
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except ValueError:
+                        arguments = None
+                if not isinstance(arguments, Mapping):
+                    return MistralToolParseResult(
+                        content=prefix_content,
+                        tool_calls=tool_calls or None,
+                        status="malformed",
+                        malformed_reason="Mistral arguments must be a JSON object",
+                    )
                 tool_calls.append(
                     _build_tool_call_dict(
                         name,
-                        fn.get("arguments", {}),
+                        arguments,
                         call_id=item.get("id"),
                     )
                 )
@@ -232,6 +247,14 @@ def parse_mistral_tool_calls(text: str) -> MistralToolParseResult:
                 tool_calls=tool_calls or None,
                 status="malformed",
                 malformed_reason=f"invalid JSON arguments for {name!r}: {exc}",
+            )
+
+        if not isinstance(args_obj, Mapping):
+            return MistralToolParseResult(
+                content=prefix_content,
+                tool_calls=tool_calls or None,
+                status="malformed",
+                malformed_reason="Mistral arguments must be a JSON object",
             )
 
         pos = _skip_ws(raw, pos)
