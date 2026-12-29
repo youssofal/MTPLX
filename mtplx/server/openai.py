@@ -35462,12 +35462,13 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
         except BaseException:
             return 0
 
-    def _persistence_pending() -> int:
+    def _unsaved() -> int:
+        # The one under way included.
         save_all = getattr(getattr(sessions, "bank", None), "save_all", None)
-        if not callable(save_all):
-            save_all = getattr(scheduler, "persistence_pending", None)
         try:
-            return int(save_all()) if callable(save_all) else 0
+            if callable(save_all):
+                return int(save_all())
+            return int(scheduler.persistence_pending()) + _persistence_active()
         except BaseException:
             return 0
 
@@ -35487,12 +35488,9 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
 
     started = time.monotonic()
     deadline = started + budget_s
-    pending = _persistence_pending() + _writer_outstanding()
-    if pending <= 0 and not _persistence_active():
+    pending = _unsaved() + _writer_outstanding()
+    if pending <= 0:
         return outcome
-    if _persistence_active():
-        # The running encode is real outstanding work too.
-        pending += 1
     outcome["pending_before"] = pending
     print(
         f"[mtplx] shutdown: flushing {pending} pending SSD session-cache "
@@ -35502,9 +35500,7 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
     # Drain the un-run encodes first: each needs an owner-thread slot, and
     # during shutdown the only possible idle-band occupants are background
     # chains — exactly what the pump bridges.
-    while (
-        _persistence_pending() > 0 or _persistence_active()
-    ) and time.monotonic() < deadline:
+    while _unsaved() > 0 and time.monotonic() < deadline:
         try:
             if scheduler is not None and hasattr(scheduler, "pump_persistence"):
                 scheduler.pump_persistence(budget=4)
@@ -35521,7 +35517,7 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
             cold_tier.flush(timeout_s=remaining_s)
     except BaseException:
         pass
-    remained = _persistence_pending() + _writer_outstanding() + _persistence_active()
+    remained = _unsaved() + _writer_outstanding()
     outcome["remained"] = remained
     outcome["flushed"] = max(0, pending - remained)
     outcome["elapsed_s"] = round(time.monotonic() - started, 2)

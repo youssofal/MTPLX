@@ -8,6 +8,9 @@ the server stops. The real scheduler with the server's own wiring, the real stor
 
 from __future__ import annotations
 
+import fcntl
+import struct
+import sys
 import time
 
 import mlx.core as mx
@@ -15,10 +18,12 @@ import pytest
 
 import mtplx.server.openai as srv
 import mtplx.session_bank as bank_file
+from mtplx.cache_bank import cold_tier
 from mtplx.session_bank import cold_persistence_key
 from tests.test_a_main_chat_waits_for_its_agents import IDENTITY, MAIN, Evening, _ToyKV
 
 NEVER = 3600.0
+F_LOG2PHYS_EXT = 65  # <sys/fcntl.h>
 
 
 @pytest.fixture
@@ -42,11 +47,11 @@ def desk(tmp_path, monkeypatch):
     one.tier.close()
 
 
-def turn(desk, session, tokens, *, lease=True):
+def turn(desk, session, tokens, *, lease=True, dim=8):
     put = lambda: desk.bank.put(  # noqa: E731
         runtime=desk.runtime,
         token_ids=tokens,
-        cache=[_ToyKV(len(tokens), seed=tokens[0], one_copy=lease)],
+        cache=[_ToyKV(len(tokens), dim=dim, seed=tokens[0], one_copy=lease)],
         logits=mx.ones((1, 8), dtype=mx.float16),
         hidden=mx.ones((1, 1, 8), dtype=mx.float16),
         keep_live_ref=lease,
@@ -123,9 +128,51 @@ def test_when_the_server_stops_every_chat_is_saved(desk, capsys):
     desk.scheduler.hurry_idle_persistence(coalesce_key="ssd_cold:gone")
     outcome = srv._shutdown_flush_cold_writes(desk.state)
     assert on_the_ssd(desk, *chats, gone) == [True] * 4
-    assert outcome["pending_before"] == outcome["flushed"] >= 3 and outcome["remained"] == 0
+    assert outcome["pending_before"] == outcome["flushed"] in (3, 4) and outcome["remained"] == 0  # the fourth may be faster
     assert "remained" not in capsys.readouterr().out
     assert srv._shutdown_flush_cold_writes(desk.state)["pending_before"] == 0
+
+
+def test_health_says_what_was_written(desk, monkeypatch):
+    written, write = [], cold_tier.write_file
+    monkeypatch.setattr(cold_tier, "write_file", lambda path, raw, **k: (written.append((path.suffix, len(raw))), write(path, raw, **k)))
+    turn(desk, "a", MAIN), turn(desk, "b", MAIN + [7] * 64)
+    assert srv._shutdown_flush_cold_writes(desk.state)["flushed"] == 2
+    assert desk.tier.stats()["written_bytes_since_start"] == sum(size for kind, size in written if kind != ".json") > 0
+
+
+def on_the_drive(path):
+    """Whether every byte of a file has its place on the drive. One that is only in the Mac's memory has none."""
+
+    size, at = path.stat().st_size, 0
+    with open(path, "rb") as file:
+        while at < size:
+            try:
+                answer = fcntl.fcntl(file, F_LOG2PHYS_EXT, struct.pack("=Iqq", 0, size - at, at))
+            except OSError:
+                return False
+            at += struct.unpack("=Iqq", answer)[1]
+    return True
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="asks the Mac's file system")
+def test_a_chat_counts_as_saved_only_when_the_drive_has_it(desk, monkeypatch):
+    """A power cut takes what the Mac or the drive still has in memory. Then the list of saved chats named a chat whose
+    files were empty."""
+
+    order, control, write, row = [], fcntl.fcntl, cold_tier.write_file, desk.tier._insert_manifest
+
+    def install(meta):
+        rows = [path for path in (desk.tier.base_dir / "blobs").rglob("*.bin") if path.stat().st_size > 1 << 16]
+        order.append(("row", len(rows) >= 16 and all(map(on_the_drive, rows))))
+        return row(meta)
+
+    monkeypatch.setattr(fcntl, "fcntl", lambda fd, what, *more: (order.append("flush") if what == fcntl.F_FULLFSYNC else None, control(fd, what, *more))[1])
+    monkeypatch.setattr(cold_tier, "write_file", lambda path, raw, **k: (order.append("file"), write(path, raw, **k)))
+    monkeypatch.setattr(desk.tier, "_insert_manifest", install)
+    turn(desk, "a", MAIN, dim=512)
+    srv._shutdown_flush_cold_writes(desk.state)
+    assert order[-3:] == ["file", "flush", ("row", True)] and set(order[:-3]) == {"file"}
 
 
 def test_a_chat_no_disk_can_take_does_not_hold_up_the_stop(desk, monkeypatch):

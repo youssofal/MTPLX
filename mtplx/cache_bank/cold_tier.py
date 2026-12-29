@@ -1597,6 +1597,8 @@ class SessionBankColdTier:
             "block_size": self.block_size,
             "writes_enqueued": 0,
             "writes_completed": 0,
+            # What really went to the drive: files that were there already cost nothing.
+            "written_bytes_since_start": 0,
             "write_failures": 0,
             "write_only_skips": 0,
             "skipped_too_short": 0,
@@ -4853,6 +4855,7 @@ class SessionBankColdTier:
             except OSError:
                 pass
             raise
+        self._inc("written_bytes_since_start", len(raw))
         return True
 
     def _evict_until_room(
@@ -5112,7 +5115,8 @@ class SessionBankColdTier:
             temp_dir = Path(
                 tempfile.mkdtemp(prefix=f".{entry_id}.tmp-", dir=temp_parent)
             )
-            (temp_dir / "payload.json").write_text(payload_text, encoding="utf-8")
+            # The chat counts as saved from its row on: until then the drive has every file of it.
+            write_file(temp_dir / "payload.json", payload_text.encode("utf-8"), flush_drive=True)
             if on_yield is not None:
                 on_yield()
         except ColdEncodeInterrupted:

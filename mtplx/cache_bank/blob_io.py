@@ -148,12 +148,14 @@ class StagingBuffer:
             self._buffer = None
 
 
-def write_file(path: Path, raw: bytes | bytearray | memoryview) -> None:
+def write_file(path: Path, raw: bytes | bytearray | memoryview, *, flush_drive: bool = False) -> None:
     """``path.write_bytes(raw)``, past the page cache where enabled.
 
     Raises what ``write_bytes`` raises (FileNotFoundError for a missing
     parent, OSError for a full disk); a partial file is the caller's to
-    remove, as before.
+    remove, as before. ``flush_drive``: returns once a power cut can take
+    neither this file nor any that was written and closed before it (10 to
+    15 ms; a file has its place on the drive when it is closed).
     """
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
     try:
@@ -162,8 +164,24 @@ def write_file(path: Path, raw: bytes | bytearray | memoryview) -> None:
         while view:
             written = os.write(fd, view)
             view = view[written:]
+        if flush_drive:
+            _flush_drive(fd)
     finally:
         os.close(fd)
+
+
+def _flush_drive(fd: int) -> None:
+    """fsync hands a file to the drive, which keeps it in a memory of its own for a while; on a Mac F_FULLFSYNC empties
+    that too. A volume that does not know it (some network shares) gets the fsync."""
+    if sys.platform == "darwin":
+        import fcntl
+
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
 
 
 def _read_range(path: Path, view: memoryview, offset: int, file_nbytes: int) -> None:
