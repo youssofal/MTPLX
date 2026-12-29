@@ -67,11 +67,19 @@ enum ChatWindow {
         func cost(_ turn: [ChatMessage]) -> Double { Double(bytes(turn, thinking: true)) * perByte }
         guard let newest = turns(now).last.map(cost) else { return false }
         let earlier = Array(turns(now).dropLast().reversed())
-        let withFiles = earlier.filter { !$0[0].attachments.isEmpty }
+        // A long text pasted into the question itself is a document like a
+        // file, while it leaves the answer some room. Only once it was
+        // answered: one the engine refused goes first, not the talk before it.
+        func isDocument(_ turn: [ChatMessage]) -> Bool {
+            let pasted = Double(turn[0].visibleContent.utf8.count) * perByte
+            return !turn[0].attachments.isEmpty
+                || turn.count > 1 && pasted > Double(window) / 4 && newest + pasted + 4_096 < Double(window)
+        }
+        let documents = earlier.filter(isDocument)
 
         // The answer needs room too: a quarter of the window, or half of what
         // a long document or question leaves of it.
-        let fixed = newest + (withFiles.first.map(cost) ?? 0)
+        let fixed = newest + (documents.first.map(cost) ?? 0)
         let room = max(Double(window - min(window / 4, 32_768)), (fixed + Double(window)) / 2)
         guard refused || Double(size) > room else { return false }
 
@@ -79,7 +87,7 @@ enum ChatWindow {
         // the newest in any case, older ones up to half of the room.
         var kept = Set<UUID>()
         var files = 0.0
-        for turn in withFiles where kept.isEmpty || files + cost(turn) <= (room - newest) / 2 {
+        for turn in documents where kept.isEmpty || files + cost(turn) <= (room - newest) / 2 {
             files += cost(turn)
             kept.insert(turn[0].id)
         }
@@ -88,7 +96,7 @@ enum ChatWindow {
         // question the engine refused, is passed over.
         let half = (room - newest - files) / 2
         var others = 0.0
-        for turn in earlier where turn[0].attachments.isEmpty && cost(turn) <= half {
+        for turn in earlier where !isDocument(turn) && cost(turn) <= half {
             others += cost(turn)
             guard others <= half else { break }
             kept.insert(turn[0].id)
