@@ -241,6 +241,10 @@ final class ModelDriveNotConnectedTests: XCTestCase {
         XCTAssertNil(store.modelFolderGoneMessage(for: known), "Hugging Face has this one")
         known.model = "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"
         XCTAssertNil(store.modelFolderGoneMessage(for: known))
+
+        known.model = models.appendingPathComponent("models--somebody--their-27b/snapshots/0123456789abcdef").path
+        let cached = try XCTUnwrap(store.modelFolderGoneMessage(for: known))
+        XCTAssertTrue(cached.hasPrefix("their-27b "), "not the letters of a hash: \(cached)")
     }
 
     /// #573's shape through the shared folders: a pack the user keeps in a

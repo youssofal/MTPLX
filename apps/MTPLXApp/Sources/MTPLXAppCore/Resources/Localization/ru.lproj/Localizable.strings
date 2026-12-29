@@ -52,7 +52,7 @@
 "%@ handoff from MTPLX." = "Передача в %@ из MTPLX.";
 "%@ hit" = "попадания: %@";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ находится на диске %@, который не подключён. Подключите его и запустите снова или выберите другую модель.";
-"%@ is no longer in %@. Put it back and start again, or pick another model." = "Модели %@ больше нет в папке %@. Верните её на место и запустите снова или выберите другую модель.";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "Папка модели %@ перемещена, переименована или удалена. Верните её на место и запустите снова или выберите другую модель. Она была в %@.";
 "%@ is ready" = "Модель %@ готова";
 "%@ is ready." = "Модель %@ готова.";
 "%@ model ready from this folder." = "Модель %@ из этой папки готова.";

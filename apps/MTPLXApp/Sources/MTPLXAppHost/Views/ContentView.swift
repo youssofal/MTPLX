@@ -519,6 +519,58 @@ private extension View {
     }
 }
 
+/// What every top-of-window notice is made of: a symbol, its words, and
+/// buttons beside them. A narrow window gives the words the whole width and
+/// up to eight lines, with the buttons below: at 420 points two lines ended
+/// before the part that says what to do.
+struct WindowNotice<Buttons: View>: View {
+    let symbol: String
+    let words: String
+    let tint: Color
+    var lines = 2
+    var cut = Text.TruncationMode.tail
+    @ViewBuilder let buttons: Buttons
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                icon
+                text
+                    .lineLimit(lines)
+                    .truncationMode(cut)
+                    .help(words)
+                    .frame(idealWidth: 420, alignment: .leading)
+                Spacer(minLength: 8)
+                buttons
+            }
+            VStack(alignment: .trailing, spacing: 6) {
+                HStack(alignment: .top, spacing: 10) {
+                    icon
+                    text
+                        .lineLimit(8)
+                        .help(words)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(spacing: 10) { buttons }
+            }
+        }
+        .windowNoticeSurface(tint)
+    }
+
+    private var icon: some View {
+        Image(systemName: symbol)
+            .font(.callout)
+            .foregroundStyle(tint)
+    }
+
+    private var text: some View {
+        Text(words)
+            .font(.system(.callout, design: .monospaced))
+            .foregroundStyle(Brand.textHighlight)
+    }
+}
+
 /// Above every page, the chat included, once per start: Max is saved and
 /// the running engine does not hold the fans. One button puts the fan
 /// helper back. Dismiss puts the notice away until the next start; the
@@ -531,24 +583,13 @@ private struct FanNoticeBanner: View {
 
     var body: some View {
         if !dismissed {
-            HStack(spacing: 10) {
-                Image(systemName: "fan")
-                    .font(.callout)
-                    .foregroundStyle(Brand.warning)
-                Text(message)
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(Brand.textHighlight)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .help(message)
-                Spacer(minLength: 8)
+            WindowNotice(symbol: "fan", words: message, tint: Brand.warning) {
                 FanControlSetupButton(running: settingUp, action: onSetUp)
                     .buttonStyle(.bordered)
                 Button(tr("Dismiss")) { dismissed = true }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
             }
-            .windowNoticeSurface(Brand.warning)
         }
     }
 }
@@ -564,17 +605,7 @@ private struct SettingsRecoveryBanner: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "doc.badge.exclamationmark")
-                .font(.callout)
-                .foregroundStyle(Brand.warning)
-            Text(message)
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(Brand.textHighlight)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(message)
-            Spacer(minLength: 8)
+        WindowNotice(symbol: "doc.badge.exclamationmark", words: message, tint: Brand.warning, lines: 1, cut: .middle) {
             Button(tr("Reveal in Finder")) {
                 NSWorkspace.shared.activateFileViewerSelecting([notice.fileURL])
             }
@@ -584,7 +615,6 @@ private struct SettingsRecoveryBanner: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
         }
-        .windowNoticeSurface(Brand.warning)
     }
 
     private var message: String {
@@ -603,7 +633,7 @@ private struct SettingsRecoveryBanner: View {
     }
 }
 
-/// One-line, dismissable notice: a configuration change failed before its
+/// Dismissable notice: a configuration change failed before its
 /// restart reached the running daemon, which keeps serving the previous
 /// configuration (#528). The engine badge stays about the engine; this
 /// says what happened to the change.
@@ -612,22 +642,11 @@ private struct ConfigurationChangeFailureBanner: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.callout)
-                .foregroundStyle(Brand.warning)
-            Text(message)
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(Brand.textHighlight)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .help(message)
-            Spacer(minLength: 8)
+        WindowNotice(symbol: "exclamationmark.triangle", words: message, tint: Brand.warning) {
             Button(tr("Dismiss"), action: onDismiss)
                 .buttonStyle(.borderless)
                 .controlSize(.small)
         }
-        .windowNoticeSurface(Brand.warning)
     }
 
     private var message: String {
@@ -644,17 +663,7 @@ private struct StartupFailureBanner: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.callout)
-                .foregroundStyle(Brand.danger)
-            Text(reason)
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(Brand.textHighlight)
-                .lineLimit(2)
-                .truncationMode(.tail)
-                .help(reason)
-            Spacer(minLength: 8)
+        WindowNotice(symbol: "exclamationmark.triangle.fill", words: reason, tint: Brand.danger) {
             Button(tr("View Logs"), action: onViewLogs)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -662,7 +671,6 @@ private struct StartupFailureBanner: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
         }
-        .windowNoticeSurface(Brand.danger)
     }
 }
 

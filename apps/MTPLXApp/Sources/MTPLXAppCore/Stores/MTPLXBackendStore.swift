@@ -5409,8 +5409,8 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         let folder = selected as NSString
         return tr(
-            "%@ is no longer in %@. Put it back and start again, or pick another model.",
-            folder.lastPathComponent,
+            "%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@.",
+            MTPLXModelOption.localFolderModel(path: selected)?.displayName ?? folder.lastPathComponent,
             (folder.deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
         )
     }

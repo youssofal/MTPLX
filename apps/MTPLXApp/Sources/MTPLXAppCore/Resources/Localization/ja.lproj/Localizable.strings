@@ -52,7 +52,7 @@
 "%@ handoff from MTPLX." = "MTPLXから%@へのハンドオフ。";
 "%@ hit" = "%@ヒット";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ は未接続のドライブ %@ にあります。接続してからもう一度開始するか、別のモデルを選んでください。";
-"%@ is no longer in %@. Put it back and start again, or pick another model." = "%@ は %@ にもうありません。元の場所に戻してからもう一度開始するか、別のモデルを選んでください。";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "%@ は移動、名前の変更、または削除されました。元に戻してからもう一度開始するか、別のモデルを選んでください。元の場所: %@";
 "%@ is ready" = "%@の準備ができました";
 "%@ is ready." = "%@の準備ができました。";
 "%@ model ready from this folder." = "このフォルダから%@モデルを使用できます。";

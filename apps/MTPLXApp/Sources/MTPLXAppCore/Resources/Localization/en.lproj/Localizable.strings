@@ -52,7 +52,7 @@
 "%@ handoff from MTPLX." = "%@ handoff from MTPLX.";
 "%@ hit" = "%@ hit";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model.";
-"%@ is no longer in %@. Put it back and start again, or pick another model." = "%@ is no longer in %@. Put it back and start again, or pick another model.";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@.";
 "%@ is ready" = "%@ is ready";
 "%@ is ready." = "%@ is ready.";
 "%@ model ready from this folder." = "%@ model ready from this folder.";

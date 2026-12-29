@@ -52,7 +52,7 @@
 "%@ handoff from MTPLX." = "%@ تسليم من MTPLX.";
 "%@ hit" = "%@ إصابة";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ موجود على محرك الأقراص %@، وهو غير متصل. وصّله وابدأ من جديد، أو اختر نموذجًا آخر.";
-"%@ is no longer in %@. Put it back and start again, or pick another model." = "لم يعد %@ موجودًا في %@. أعده إلى مكانه وابدأ من جديد، أو اختر نموذجًا آخر.";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "تم نقل %@ أو إعادة تسميته أو حذفه. أعده إلى مكانه وابدأ من جديد، أو اختر نموذجًا آخر. كان في %@.";
 "%@ is ready" = "%@ جاهز";
 "%@ is ready." = "%@ جاهز.";
 "%@ model ready from this folder." = "%@: النموذج جاهز من هذا المجلد.";

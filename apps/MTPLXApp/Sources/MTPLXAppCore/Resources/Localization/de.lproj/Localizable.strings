@@ -52,7 +52,7 @@
 "%@ handoff from MTPLX." = "%@-Übergabe von MTPLX.";
 "%@ hit" = "%@ Treffer";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ liegt auf dem Laufwerk %@, das nicht verbunden ist. Schließe es an und starte erneut, oder wähle ein anderes Modell.";
-"%@ is no longer in %@. Put it back and start again, or pick another model." = "%@ liegt nicht mehr in %@. Lege es zurück und starte erneut, oder wähle ein anderes Modell.";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "%@ wurde verschoben, umbenannt oder gelöscht. Lege es zurück und starte erneut, oder wähle ein anderes Modell. Es lag in %@.";
 "%@ is ready" = "%@ ist bereit";
 "%@ is ready." = "%@ ist bereit.";
 "%@ model ready from this folder." = "%@-Modell aus diesem Ordner bereit.";
