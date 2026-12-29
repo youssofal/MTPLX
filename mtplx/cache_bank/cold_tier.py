@@ -600,23 +600,40 @@ _ROW_TOKENS_MEMO_MAX_TOKENS = 32_000_000
 _PREFIX_BOUNDARY_ROWS_TRIED = 4
 
 
+#: Of two recurrent states of a chat that lie so close together the SSD gets the first.
+CLOSE_STATES_TOKENS = 16
+
+
+def _states_to_write(entry: Any) -> tuple[tuple[int, CacheSnapshot, Any], ...]:
+    """The recurrent states of a chat that go to the SSD, as (position, state, hidden). In memory there are two at the end
+    of every prompt, before and behind the words that open the answer ("assistant", a line break, "<think>"): 64 MB each
+    on the 35B. The first serves whoever could go on from the second, for those few tokens read again. The state at the
+    chat's end and those that are pinned stay."""
+
+    aux = getattr(entry, "boundary_aux_state", None) or {}
+    stay = {len(getattr(entry, "token_ids", ()))}
+    for name in ("pinned_boundary_positions", "rotatable_pinned_positions"):
+        stay.update(map(int, getattr(entry, name, None) or ()))
+    states: list[tuple[int, CacheSnapshot, Any]] = []
+    for record in getattr(entry, "gdn_boundaries", None) or ():
+        at, state, hidden = int(record[0]), record[1], record[2] if len(record) > 2 else None
+        first = states[-1] if states else None
+        if (
+            first is not None
+            and 0 < at - first[0] <= CLOSE_STATES_TOKENS
+            and at not in stay
+            and (hidden is None or first[2] is not None)
+            and (not aux.get(at) or aux.get(first[0]))
+        ):
+            continue
+        states.append((at, state, hidden))
+    return tuple(states)
+
+
 def _extract_gdn_boundary_positions_from_entry(entry: Any) -> tuple[list[int], list[int]]:
     """Extract sorted unique positive GDN boundary positions and hidden-carrying subset."""
-    all_pos: set[int] = set()
-    hidden_pos: set[int] = set()
-    for record in (getattr(entry, "gdn_boundaries", None) or ()):
-        if not record:
-            continue
-        try:
-            pos = int(record[0])
-        except (IndexError, TypeError, ValueError):
-            continue
-        if pos <= 0:
-            continue
-        all_pos.add(pos)
-        if len(record) > 2 and record[2] is not None:
-            hidden_pos.add(pos)
-    return sorted(all_pos), sorted(hidden_pos)
+    states = [(at, hidden) for at, _state, hidden in _states_to_write(entry) if at > 0]
+    return sorted({at for at, _ in states}), sorted({at for at, hidden in states if hidden is not None})
 
 
 def _extract_gdn_boundary_positions_from_payload_spec(
@@ -1724,10 +1741,7 @@ class SessionBankColdTier:
         estimated_nbytes = max(0, int(getattr(entry, "nbytes", 0) or 0))
         if not self._admit_write(estimated_nbytes):
             return False
-        boundaries = tuple(
-            (int(r[0]), r[1], r[2] if len(r) > 2 else None)
-            for r in (getattr(entry, "gdn_boundaries", None) or [])
-        )
+        boundaries = _states_to_write(entry)
         pinned_positions = getattr(entry, "pinned_boundary_positions", None)
         rotatable_positions = getattr(entry, "rotatable_pinned_positions", None)
         pinned_preamble = bool(getattr(entry, "pinned_preamble", False))
@@ -2195,10 +2209,7 @@ class SessionBankColdTier:
 
         cache_snapshot = getattr(entry, "cache_snapshot")
         mtp_history_snapshot = getattr(entry, "mtp_history_snapshot", None)
-        boundaries = tuple(
-            (int(r[0]), r[1], r[2] if len(r) > 2 else None)
-            for r in (getattr(entry, "gdn_boundaries", None) or [])
-        )
+        boundaries = _states_to_write(entry)
         checkpoint_key = (
             entry_id,
             getattr(entry, "created_at_s", None),
