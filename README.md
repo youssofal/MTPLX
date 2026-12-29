@@ -77,7 +77,7 @@ The app reads your chip and memory and shows only what fits. M1 and M2 get build
 - **Claude Code** no longer makes MTPLX read a long chat twice.
 - **M1 to M4** read long prompts faster, and two faults that could get parts of a prompt wrong are gone.
 
-**3.2.1** gives a 36 GB Mac room for whole chats with Qwen 4 35B-A3B. 3.2.0 left it only 4,096 tokens there: [notes for 3.2.1](docs/releases/v3.2.1.md).
+**3.2.1** repairs what people ran into in 3.2.0. Long chats with Qwen 4 35B-A3B fit on 36 and 48 GB Macs again, a list the model forgets to close no longer costs a tool call its next argument, files appear while your agent writes them, and Mistral 5 Nano keeps its thread in long answers: [notes for 3.2.1](docs/releases/v3.2.1.md), [every change](docs/releases/v3.2.1-full.md).
 
 All of it, in plain words: [release notes for 3.2.0](docs/releases/v3.2.0.md). Before that: [3.1.0](docs/releases/v3.1.0.md) and [3.0.0](https://github.com/youssofal/MTPLX/releases/tag/v3.0.0).
 
@@ -111,7 +111,7 @@ How MTPLX compares with other Apple Silicon local inference engines, with a vers
 
 ## Qwen 4 35B-A3B on a Mac
 
-Qwen 4 35B-A3B is MTPLX 3.0's flagship coding and vision model for Macs with 36 GB or more. On 36 GB it has room for 65,536 tokens. With 32 GB Bare Speed starts, but has room for only about 4,000 tokens, too few for a coding agent; take [Inkling 2 Mini](#inkling-2-mini-on-a-mac) there. Every official pack keeps the full-precision 333-tensor vision tower intact, uses Hadamard-rotated 4-bit weights, GPTQ and 8-bit sensitive layers depending on tier, and streams its 12.8 GB n-gram table from SSD by default so only the active model weights stay resident in RAM. Lossless DFlash2 block drafting runs by default across M1 through M5 Macs from 48 GB up; on 36 GB the model drafts with its own heads, which leaves more room for the chat.
+Qwen 4 35B-A3B is MTPLX 3.0's flagship coding and vision model for Macs with 36 GB or more. On 36 GB it has room for 65,536 tokens. With 32 GB Bare Speed starts, but has room for only about 4,000 tokens, too few for a coding agent; take [Inkling 2 Mini](#inkling-2-mini-on-a-mac) there. Every official pack keeps the full-precision 333-tensor vision tower intact, uses Hadamard-rotated 4-bit weights, GPTQ and 8-bit sensitive layers depending on tier, and streams its 12.8 GB n-gram table from SSD by default so only the active model weights stay resident in RAM. Lossless DFlash2 block drafting runs by default across M1 through M5 Macs (36 GB and up).
 
 | Pack (`Youssofal/...`) | 12K KL vs BF16 (Lossless / S-Mode) | Top-1 Match (12K) | Resident / Download | Fits |
 |---|---:|---:|---:|---|
@@ -239,7 +239,7 @@ The catalog lists MTPLX packs under [Youssofal](https://huggingface.co/Youssofal
 
 | Model (`Youssofal/...`) | Fits | What it is for | Preset |
 |---|---|---|---|
-| `Qwen4-35B-A3B-MTPLX-Bare-Speed` | 36 GB and up (32 GB: room for about 4,000 tokens only), peaks at 36.0 GiB (~24 GiB SSD-streamed) | Hadamard-rotated 4-bit Qwen 4 35B with full vision. Quickest Qwen 4 speeds (up to 274 tok/s M5 Ultra, 203.4 tok/s M5 Max lossless). | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+); with 36 GB the model's own heads |
+| `Qwen4-35B-A3B-MTPLX-Bare-Speed` | 36 GB and up (32 GB: room for about 4,000 tokens only), peaks at 36.0 GiB (~24 GiB SSD-streamed) | Hadamard-rotated 4-bit Qwen 4 35B with full vision. Quickest Qwen 4 speeds (up to 274 tok/s M5 Ultra, 203.4 tok/s M5 Max lossless). | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-Optimized-Speed` | 48 to 64 GB lead, peaks at 48.0 GiB (~26 GiB SSD-streamed) | Hadamard-rotated 4-bit GPTQ with 8-bit sensitive layers and full vision (0.0339 12K KL). Balanced V3 coding lead. | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-Optimized-Quality` | 96 GB and up (tight fit on 64 GB), peaks at 64.0 GiB (~43 GiB SSD-streamed) | 8-bit dynamic quant with full vision (0.0213 12K KL, 0.009 KL on 40 real coding chats). Closest to BF16. | Lossless DFlash2 (M=4 on M1-M4, Adaptive 4-8 on M5+) |
 | `Qwen4-35B-A3B-MTPLX-{Bare-Speed,Optimized-Speed,Optimized-Quality}-FP16` | 36 / 48 / 64 GB and up on M1 and M2 | Matching FP16 siblings for M1 and M2 Macs, selected automatically. | Lossless DFlash2 (M=4) |
