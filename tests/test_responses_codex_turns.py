@@ -246,6 +246,42 @@ def test_only_a_threads_own_compaction_shows_its_tools(monkeypatch):
     assert codex.ask(SUMMARY, kind="compaction", tools=())[0].startswith("[]")  # sixty-four threads are remembered
 
 
+ASK_USER = {
+    "type": "namespace",
+    "name": "message_user",
+    "description": "Speak with the user.",
+    "tools": [
+        {"type": "function", "name": "request_user_input", "parameters": {"type": "object", "properties": {"question": {"type": "string"}}}},
+        {"type": "custom", "name": "note"},
+    ],
+}
+ASKED = [
+    _user("Plan the change."),
+    {"type": "function_call", "call_id": "c1", "namespace": "message_user", "name": "request_user_input", "arguments": '{"question":"Go on?"}'},
+    _output("c1", "Yes"),
+    {"type": "custom_tool_call", "call_id": "c2", "namespace": "message_user", "name": "note", "input": "Going on."},
+    {"type": "custom_tool_call_output", "call_id": "c2", "output": "noted"},
+]
+
+
+def test_codex_compacts_a_chat_that_used_a_tool_of_a_namespace(monkeypatch):
+    codex = Codex(monkeypatch)
+    chat, _ = codex.ask(ASKED, tools=(EXEC_COMMAND, ASK_USER))
+    summary = [*ASKED, _assistant("Planned."), _user("Write a summary for the one who goes on.")]
+    prompt, _ = codex.ask(summary, kind="compaction", tools=())
+    assert prompt.startswith(chat.removesuffix("<assistant>"))
+
+
+def test_a_call_keeps_its_name_when_its_tool_is_no_longer_declared(monkeypatch):
+    codex = Codex(monkeypatch)
+    history = lambda prompt: prompt[prompt.index("<user>") :]
+    declared, _ = codex.ask(ASKED, tools=(EXEC_COMMAND, ASK_USER))
+    gone, _ = codex.ask(ASKED, thread="its tool server is gone")
+    no_tools, _ = codex.ask(ASKED, thread="a server that did not see the chat", kind="compaction", tools=())
+    assert history(declared) == history(gone) == history(no_tools)
+    assert "request_user_input" not in gone[: gone.index("<user>")]  # still not offered
+
+
 def test_a_model_without_a_word_for_a_tool_call_leaves_the_compaction_as_it_is(monkeypatch):
     monkeypatch.setattr(TemplateTokenizer, "convert_tokens_to_ids", lambda self, word: None)
     codex = Codex(monkeypatch)

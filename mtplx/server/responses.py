@@ -609,12 +609,13 @@ def _input_to_chat_messages(
             namespace = str(item.get("namespace") or "").strip()
             chat_name = name
             if namespace:
-                chat_name = namespace_flat_names.get((namespace, name), "")
-                if not chat_name:
-                    raise unsupported(
-                        f"input[{index}] references undeclared namespace function "
-                        f"{namespace}.{name}"
-                    )
+                # A tool in the history need not be declared any more: Codex
+                # compacts with no tools at all, and a tool server can be gone.
+                # The call keeps the name it had while it was declared, so the
+                # prompt still begins as the chat in memory does (#824).
+                chat_name = namespace_flat_names.get(
+                    (namespace, name)
+                ) or _namespace_chat_name(namespace, name, set())
             arguments = (
                 json.dumps(
                     {
