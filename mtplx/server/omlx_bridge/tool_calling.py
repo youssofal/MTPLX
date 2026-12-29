@@ -210,6 +210,18 @@ def _parse_bare_tool_payload(content: str) -> dict[str, Any] | None:
     return _tool_call(name, arguments)
 
 
+def boolean_literal(text: str, schema_types: set[str]) -> bool | None:
+    """``True`` or ``False`` for a parameter that can only be a boolean, else None.
+
+    JSON spells them in lower case. Qwen chat templates write an earlier call's boolean with Jinja's ``string``
+    filter, so as Python does, and a model can go on in the spelling it was shown. A parameter that may also be text
+    keeps the word."""
+
+    if "boolean" not in schema_types or not schema_types <= {"boolean", "null"}:
+        return None
+    return {"True": True, "False": False}.get(text)
+
+
 def _decode_xml_parameter_value(value: str, schema: dict[str, Any] | None) -> Any:
     """A ``<parameter=k>`` value as the model wrote it (#691).
 
@@ -240,6 +252,9 @@ def _decode_xml_parameter_value(value: str, schema: dict[str, Any] | None) -> An
     text = value.strip()
     if not text:
         return "" if schema_types else value
+    literal = boolean_literal(text, schema_types)
+    if literal is not None:
+        return literal
     try:
         return json.loads(decode_escaped_tool_text(text))
     except (TypeError, ValueError):

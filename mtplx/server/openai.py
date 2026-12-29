@@ -324,6 +324,7 @@ from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
     PYTHONIC_TOOL_CALL_START,
     ToolCallExtraction,
+    boolean_literal as _boolean_literal,
     close_unclosed_values as _close_unclosed_values,
     decode_escaped_tool_text as _decode_escaped_tool_text,
     end_of_unclosed_value as _end_of_unclosed_value,
@@ -14786,6 +14787,9 @@ def _decode_tool_parameter_value(value: str, schema: Any | None = None) -> Any:
             return text
     if string_only:
         return _decode_escaped_tool_text(value)
+    literal = _boolean_literal(text, schema_types)
+    if literal is not None:
+        return literal
     try:
         return json.loads(_decode_escaped_tool_text(text))
     except json.JSONDecodeError:
