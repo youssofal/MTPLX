@@ -198,16 +198,16 @@ The app and `mtplx start` read your chip and memory and offer only the packs tha
 | 8 GB, M3, M4 or M5 | None fits. Qwen 3.5 4B Optimized Speed uses less memory. V2 is a tight fit. |  |  |
 | 16 GB to 18 GB, M3, M4 or M5 | None fits. MTPLX recommends MiMo V2.6 Qwen 9B Optimized Speed. |  |  |
 | 24 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | none | 28,672 tokens |
-| 32 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 143,360 tokens |
-| 36 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 221,184 tokens |
-| 48 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 413,696 tokens |
-| 64 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 729,088 tokens |
+| 32 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 163,840 tokens |
+| 36 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 245,760 tokens |
+| 48 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 438,272 tokens |
+| 64 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 753,664 tokens |
 | 96 GB to 512 GB, M3, M4 or M5 | Inkling 2 Mini Bare Speed | Optimized Speed, Optimized Quality | 1,048,576 tokens |
 | 8 GB, M1 or M2 | None fits. |  |  |
 | 16 GB, M1 or M2 | None fits. MTPLX recommends Qwen 3.5 9B Optimized Speed FP16. |  |  |
 | 24 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | none | 28,672 tokens |
-| 32 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 143,360 tokens |
-| 64 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 729,088 tokens |
+| 32 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 163,840 tokens |
+| 64 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 753,664 tokens |
 | 96 GB to 192 GB, M1 or M2 | Inkling 2 Mini Bare Speed FP16 | Optimized Speed FP16, Optimized Quality FP16 | 1,048,576 tokens |
 
 Three packs, each with an FP16 build for M1 and M2 Macs that the app and the CLI pick automatically:
