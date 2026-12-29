@@ -35,7 +35,7 @@
     // F query heads of one key head by 32 lit keys, for 8 rows.  Past the last row, the last key or the last lit block a
     // lane repeats it: the same operands give the same score, so every store is right and none needs a branch.
     constexpr int C = 4, EACH = 8 / B;
-    const int S = q_shape[2], T = k_shape[2], BLOCKS = (T + B - 1) / B, WIDE = (T + 7) / 8 * 8;
+    const int S = q_shape[2], T = k_shape[2], BLOCKS = (T + B - 1) / B, WIDE = wide;
     const int r = int(threadgroup_position_in_grid.y);
     const int first = int(threadgroup_position_in_grid.x) * C;
     const int lit = count[r], full = (lit + EACH - 1) / EACH;

@@ -361,7 +361,7 @@ class TestOwnPublishedStateGoesBeforeTheWidth:
         monkeypatch.setattr(
             srv,
             "_admission_scratch_bytes",
-            lambda state, *, rows, prompt_tokens, geometry: (
+            lambda state, *, rows, prompt_tokens, geometry, start=0: (
                 5 * GIB if rows > 2048 else 3 * GIB,
                 "qsa_itemized",
             ),

@@ -55,7 +55,7 @@ def _mid_rung_offered(monkeypatch):
     monkeypatch.setenv("MTPLX_QWEN4_PREFILL_MID_RUNG", "1")
 
 
-def _scratch(state, *, rows, prompt_tokens, geometry):
+def _scratch(state, *, rows, prompt_tokens, geometry, start=0):
     return _WIDE_PREFILL_FIXED_BYTES + _WIDE_PREFILL_FORWARD_BYTES_PER_ROW * int(rows), "qsa_itemized"
 
 

@@ -40,7 +40,7 @@ TOL = srv._NARROW_CHUNK_MIN_SAVING_BYTES
 MIB = 1024**2
 
 
-def _sparse_bill(state, *, rows, prompt_tokens, geometry):
+def _sparse_bill(state, *, rows, prompt_tokens, geometry, start=0):
     """The itemized bill of a sparse Flash-Next forward: 512 KiB a row of
     forward intermediates plus a fixed GiB (generation._qwen4_wide_prefill_need
     past the crossover, mid-loop evals on)."""

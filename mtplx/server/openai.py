@@ -30125,7 +30125,7 @@ def _admission_chunk_bytes(geometry: "_AdmissionGeometry", rows: int, scratch: i
 
 
 def _prefill_last_chunk_rows(new_tokens: int, width: int | None) -> int:
-    """The rows of the last chunk when it is narrower than the others, else 0.
+    """The rows of the last chunk when it is narrower than ``width``, else 0.
 
     The chunked loops forward every new token but the last (the logits
     forward reads that one alone) in ``width``-row spans, so the last span
@@ -30133,9 +30133,7 @@ def _prefill_last_chunk_rows(new_tokens: int, width: int | None) -> int:
 
     if width is None:
         return 0
-    body = max(0, int(new_tokens) - 1)
-    width = max(1, int(width))
-    return body % width if body > width else 0
+    return max(0, int(new_tokens) - 1) % max(1, int(width))
 
 
 def _prefill_forward_bill(
@@ -30160,9 +30158,9 @@ def _prefill_forward_bill(
     priced too."""
     from mtplx.generation import prefill_max_coalesced_chunk_rows
 
-    def priced(rows: int) -> dict[str, Any]:
+    def priced(rows: int, start: int) -> dict[str, Any]:
         scratch, source = _admission_scratch_bytes(
-            state, rows=rows, prompt_tokens=max(1, int(prompt_tokens)), geometry=geometry
+            state, rows=rows, prompt_tokens=max(1, int(prompt_tokens)), geometry=geometry, start=start
         )
         if (
             source.startswith("geometry_measured")
@@ -30181,11 +30179,11 @@ def _prefill_forward_bill(
         new_tokens, width, explicit_cap=explicit_cap
     )
     effective_full = max(full, coalesced)
-    bill = priced(effective_full)
+    bill = priced(effective_full, prompt_tokens - new_tokens)
     if coalesced <= full:
         last = _prefill_last_chunk_rows(new_tokens, width)
         if last:
-            narrower = priced(last)
+            narrower = priced(last, prompt_tokens - 1 - last)
             if narrower["chunk_bytes"] > bill["chunk_bytes"]:
                 bill = narrower
     bill["full_rows"] = effective_full
@@ -31201,9 +31199,10 @@ def _forward_row_bytes(args: Any) -> int | None:
 
 
 def _admission_scratch_bytes(
-    state: Any, *, rows: int, prompt_tokens: int, geometry: _AdmissionGeometry
+    state: Any, *, rows: int, prompt_tokens: int, geometry: _AdmissionGeometry, start: int = 0
 ) -> tuple[int, str]:
     """The prefill's working memory beyond the KV it writes; never zero.
+    ``start``: the tokens before the first of its forwards.
 
     QSA hybrids (Flash-Next) are charged the bill the wide-chunk gate uses
     (``generation._qwen4_wide_prefill_need``): forward intermediates, the
@@ -31242,6 +31241,7 @@ def _admission_scratch_bytes(
             rows=rows,
             prompt_tokens=max(1, int(prompt_tokens)),
             per_token=geometry.live_bytes_per_token,
+            start=start,
         )
         source = "qsa_itemized" if "forward_bytes" in bill else "qsa_flat_bill"
         return max(1, int(bill["transient_bytes"])), source

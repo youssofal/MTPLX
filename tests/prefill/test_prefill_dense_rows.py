@@ -18,7 +18,6 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mtplx import generation
 from mtplx.kernels import prefill_dense_rows as pdr
 from mtplx.kernels.qsa_dense_band_sdpa import dense_band_eligible, dense_band_sdpa
 
@@ -86,12 +85,12 @@ def test_unset_it_is_off_on_a_mac_with_memory_to_spare(monkeypatch):
 
 def test_unset_it_is_on_where_memory_is_short_and_zero_turns_it_off(monkeypatch):
     """A 128 GB Mac holding this model has about 47 GiB beside it: the slices
-    are on and the bill charges two of them.  The switch at 0 is the A/B arm."""
+    are on and the bill charges one of them.  The switch at 0 is the A/B arm."""
 
     monkeypatch.delenv(ENV, raising=False)
     monkeypatch.setattr(pdr, "memory_left", lambda: pdr.AUTO_MEMORY_LEFT_BYTES - 1)
     assert pdr.slice_rows() == pdr.AUTO_SLICE_ROWS == 1024
-    assert pdr.billed_rows(4096) == 2048
+    assert pdr.billed_rows(4096) == 1024
     monkeypatch.setenv(ENV, "0")
     assert pdr.slice_rows() == 0
     assert pdr.billed_rows(4096) == 4096
@@ -99,8 +98,13 @@ def test_unset_it_is_on_where_memory_is_short_and_zero_turns_it_off(monkeypatch)
     assert pdr.slice_rows() == 2048
 
 
-@pytest.mark.parametrize("tables", [1, 2], ids=["tensor units", "M1 to M4"])
-def test_over_a_long_history_no_slice_holds_more_than_half_a_gib(monkeypatch, tables):
+#: What one row of a prompt over ``keys`` keys takes: on an M5 its scores, on an M1 to M4 both of its tables and its mask.
+M5 = lambda heads, keys: pdr.score_plane_bytes(heads, 1, keys)  # noqa: E731
+OLDER = lambda heads, keys: 4 * heads * min(keys, 16_416) + 3 * keys  # noqa: E731
+
+
+@pytest.mark.parametrize("row", [M5, OLDER], ids=["tensor units", "M1 to M4"])
+def test_over_a_long_history_no_slice_holds_more_than_half_a_gib(monkeypatch, row):
     """The 35B (16 heads) reads every length this way on an M1 to M4, a prompt
     in full pieces and new text on a long chat in a piece of any size.  In
     3.2.0 a piece under 2,048 rows was never cut: 2,000 rows at 65,536 keys
@@ -108,47 +112,44 @@ def test_over_a_long_history_no_slice_holds_more_than_half_a_gib(monkeypatch, ta
 
     monkeypatch.delenv(ENV, raising=False)
     monkeypatch.setattr(pdr, "memory_left", lambda: 10 << 30)
-    monkeypatch.setattr(pdr, "tables", lambda: tables)
     for heads in (16, 24):
-        for keys in (*range(8704, 262_145, 1536), 262_144):
-            one_row = tables * pdr.score_plane_bytes(heads, 1, keys)
+        for keys in (*range(8704, 262_145, 1536), 262_144, 1_048_576):
+            one = row(heads, keys)
             for rows in (*range(40, 2048, 97), 300, 1000, 2000, 2048, 3072, 4096):
-                height = pdr.slice_rows(heads, rows, keys)
+                height = pdr.slice_rows(rows, one)
                 alive = max(b - a for a, b in pdr.slice_bounds(rows, height)) if rows >= 2 * height else rows
                 assert height % pdr.ROW_STEP == 0 and pdr.LEAST_ROWS <= height <= pdr.AUTO_SLICE_ROWS
                 most = pdr.AUTO_TABLE_BYTES * (2 if height == pdr.AUTO_SLICE_ROWS else 1)  # those are cut from 2,048 rows on
-                assert alive * one_row <= most or alive < 2 * pdr.LEAST_ROWS, (rows, keys)
-                assert pdr.billed_bytes(heads, rows, keys) >= alive * one_row
-    assert [pdr.slice_rows(16, rows, 65_536) for rows in (300, 1000, 2000, 2048)] == {1: [144, 248, 200, 256], 2: [96, 88, 104, 128]}[tables]
+                assert alive * one <= most or alive < 2 * pdr.LEAST_ROWS, (rows, keys)
+                assert pdr.billed_rows(rows, one) == alive
 
 
-def test_up_to_the_sparse_lanes_the_35b_keeps_the_slices_it_had(monkeypatch):
-    """8,192 keys are all an M5 ever reads this way."""
+def test_a_chat_of_any_length_is_read_in_a_few_slices_on_an_older_mac(monkeypatch):
+    """2,048 rows of the 35B: 64 slices at 208,896 keys while the tables were as wide as the chat."""
 
     monkeypatch.delenv(ENV, raising=False)
     monkeypatch.setattr(pdr, "memory_left", lambda: 10 << 30)
-    for tables in (1, 2):
-        monkeypatch.setattr(pdr, "tables", lambda: tables)
-        assert {pdr.slice_rows(16, rows, keys) for rows in (300, 2048, 3000, 4096) for keys in range(256, 8193, 256)} == {1024}
-    monkeypatch.setattr(pdr, "tables", lambda: 1)  # Flash-Next on an M5
-    assert {pdr.slice_rows(24, rows, keys) for rows in (300, 2048, 3000, 4096) for keys in range(256, 8193, 256)} == {1024}
+    slices = {keys: len(pdr.slice_bounds(2048, pdr.slice_rows(2048, OLDER(16, keys)))) for keys in (45_000, 100_000, 208_896, 360_448)}
+    assert slices == {45_000: 5, 100_000: 6, 208_896: 7, 360_448: 10}
+
+
+def test_up_to_the_sparse_lanes_the_35b_keeps_the_slices_it_had(monkeypatch):
+    """An M5 reads no more than 4,096 keys this way."""
+
+    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setattr(pdr, "memory_left", lambda: 10 << 30)
+    for heads, row in ((16, M5), (16, OLDER), (24, M5)):
+        assert {pdr.slice_rows(rows, row(heads, keys)) for rows in (300, 2048, 3000, 4096) for keys in range(256, 7681, 256)} == {1024}
 
 
 def test_a_mac_with_memory_to_spare_cuts_only_what_passes_its_four_gib(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     monkeypatch.setattr(pdr, "memory_left", lambda: pdr.AUTO_MEMORY_LEFT_BYTES)
-    monkeypatch.setattr(pdr, "tables", lambda: 2)
-    assert pdr.slice_rows(24, 4096, 8192) == 0  # Flash-Next up to its sparse lane: the single call, as before
-    height = pdr.slice_rows(16, 4096, 200_000)  # the 35B on an M4 Max: 4,096 rows would hold 49 GiB
-    assert 2 * pdr.score_plane_bytes(16, height + 4096 % height, 200_000) <= pdr.AUTO_TABLE_BYTES_SPARE
-    assert height >= 256
-
-
-def test_a_mac_with_tensor_units_holds_one_table_a_slice(monkeypatch):
-    monkeypatch.setattr(pdr.nax_detect, "nax_available", lambda: True)
-    assert pdr.tables() == 1
-    monkeypatch.setattr(pdr.nax_detect, "nax_available", lambda: False)
-    assert pdr.tables() == 2
+    assert pdr.slice_rows(4096, OLDER(24, 8192)) == 0  # Flash-Next up to its sparse lane: the single call, as before
+    assert pdr.slice_rows(2048, OLDER(16, 200_000)) == 0  # 3.3 GiB
+    height = pdr.slice_rows(4096, OLDER(16, 200_000))  # the 35B on an M4 Max: 4,096 rows would hold 6.3 GiB
+    assert (height + 4096 % height) * OLDER(16, 200_000) <= pdr.AUTO_TABLE_BYTES_SPARE
+    assert height >= 1024
 
 
 def test_memory_left_is_ram_beside_what_mlx_holds():
@@ -307,55 +308,37 @@ def test_the_score_plane_alive_at_once_is_a_slice(sliced):
     single = peak_over_inputs(lambda: _stock(q, k, v, scale=SCALE, mask=mask))
     sliced(1024)
     cut = peak_over_inputs(lambda: pdr.sdpa(q, k, v, scale=SCALE, mask=mask, inner=_stock))
-    # Two slices of plane (what the bill charges) plus the output and its copy.
-    assert cut <= 2 * plane // 4 + 2**28, (single, cut)
+    # One slice of plane (what the bill charges) plus the output and its copy.
+    assert cut <= plane // 4 + 2**28, (single, cut)
     assert single > plane // 2, "the single call no longer materializes the plane on this MLX"
     assert cut < single // 2, (single, cut)
 
 
-def test_the_memory_bill_charges_two_slices(monkeypatch, sliced):
-    """The wide-chunk bill's dense term follows the slice height, so a prompt
-    that is refused 4,096 rows for its score matrix is granted them."""
+def test_the_mask_of_a_slice_can_be_made_for_that_slice_alone(sliced):
+    """The mask of a prompt piece over a long chat is as large as its tables: nobody asks for the whole one."""
 
-    class _Args:
-        layer_types = ["linear_attention"] * 36 + ["full_attention"] * 12
-        num_attention_heads = 24
-        linear_num_key_heads = 16
-        linear_key_head_dim = 128
-        linear_num_value_heads = 48
-        linear_value_head_dim = 128
-        hidden_size = 2560
-        hc_count = 4
-        ple_layer_ids = [2]
+    sliced(64)
+    q, k, v, mask = _case(300, 3000, seed=19, hq=4)
+    want = _bits(_stock(q, k, v, scale=SCALE, mask=mask))
+    asked = []
 
-    class _Text:
-        args = _Args()
+    def rows_of(start: int, stop: int) -> mx.array:
+        asked.append((start, stop))
+        return mask[:, :, start:stop]
 
-    class _Model:
-        language_model = _Text()
+    unread = mx.zeros(mask.shape, dtype=mx.bool_)
+    got = _bits(pdr.sdpa(q, k, v, scale=SCALE, mask=unread, mask_rows=rows_of, inner=_stock))
+    assert np.array_equal(got, want)
+    assert asked == [(0, 64), (64, 128), (128, 192), (192, 300)]
 
-    class _Runtime:
-        model = _Model()
-        mtp_enabled = False
 
-    monkeypatch.delenv("MTPLX_QWEN4_PREFILL_WIDE_BILL", raising=False)
-    monkeypatch.setattr(generation, "_qwen4_dense_attention_keys", lambda rows, prompt: 16384)
-    monkeypatch.setenv(ENV, "0")
-    whole = generation._qwen4_wide_prefill_need(
-        _Runtime(), rows=4096, prompt_tokens=16385, per_token=24576
-    )
-    assert whole["dense_attention_bytes"] == 4096 * 16384 * (2 * 24 + 7)
+def test_the_bill_charges_the_tallest_slice(sliced):
+    assert pdr.billed_rows(4096) in (1024, 4096)
     sliced(1024)
-    assert pdr.billed_rows(4096) == 2048
+    assert pdr.billed_rows(4096) == 1024
     assert pdr.billed_rows(1500) == 1500  # under two slices: the single call, billed whole
-    assert pdr.billed_rows(2500) == 2500  # one merged slice of 1,476 plus one more is the forward
-    assert pdr.billed_rows(4500) == 1428 + 1024  # the merged last slice, plus one
-    cut = generation._qwen4_wide_prefill_need(
-        _Runtime(), rows=4096, prompt_tokens=16385, per_token=24576
-    )
-    assert cut["dense_attention_bytes"] == 16384 * (2 * 24 * 2048 + 7 * 4096)
-    assert whole["dense_attention_bytes"] - cut["dense_attention_bytes"] == 2 * 24 * 2048 * 16384
-    assert cut["need_bytes"] < whole["need_bytes"]
+    assert pdr.billed_rows(2500) == 1476  # one slice, the tail merged into it
+    assert pdr.billed_rows(4500) == 1428
 
 
 def test_a_call_that_finds_the_slices_off_runs_the_single_call(monkeypatch):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from functools import partial
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -17,7 +18,7 @@ import pytest
 
 from mtplx import nax_detect, runtime
 from mtplx.attention_context import attention_phase
-from mtplx.kernels import launch_cuts, prefill_dense_rows, prefill_moe_tiles, prompt_attention, prompt_rows
+from mtplx.kernels import launch_cuts, prefill_dense_rows, prefill_moe_tiles, prompt_attention, prompt_rows, prompt_seen
 from mtplx.models import qwen4_exp
 
 older_mac = pytest.mark.skipif(
@@ -85,13 +86,15 @@ def test_a_slice_of_its_rows_has_the_same_bits(monkeypatch, heads, rows, keys, h
 
 @older_mac
 def test_a_long_history_does_not_make_its_tables_larger(monkeypatch):
-    """2,048 rows of the 35B over 24,576 keys: 3 GiB in one call, half a GiB in slices."""
+    """2,048 rows of the 35B over 24,576 keys: 3 GiB in 3.2.0's one call, half a GiB in slices of tables that are no wider
+    than eight rows can see."""
 
     monkeypatch.delenv(prefill_dense_rows._ENV, raising=False)
     monkeypatch.setattr(prefill_dense_rows, "memory_left", lambda: 0)
     q, k, v = _drawn(16, 2048, 24576, mx.bfloat16)
-    call = dict(scale=0.0625, mask=_masks(2048, 24576)["chosen blocks"][None, None])
+    call = dict(scale=0.0625, mask=prompt_seen.chosen(2048, 24576, mx.random.key(3)))
     mx.eval(q, k, v, call["mask"])
+    row = prompt_attention.table_bytes(16, 2, 24576, 513, mx.bfloat16) + 3 * 24576
 
     def peak(read) -> int:
         mx.synchronize()
@@ -103,8 +106,32 @@ def test_a_long_history_does_not_make_its_tables_larger(monkeypatch):
         return mx.get_peak_memory() - before
 
     whole = peak(lambda: prompt_attention.attend(q, k, v, **call))
-    cut = peak(lambda: prefill_dense_rows.sdpa(q, k, v, **call, inner=prompt_attention.attend))
-    assert whole > 3 << 30 and cut < prefill_dense_rows.billed_bytes(16, 2048, 24576) + (1 << 28), (whole, cut)
+    seen = partial(prompt_attention.attend, most_blocks=513)
+    cut = peak(lambda: prefill_dense_rows.sdpa(q, k, v, **call, inner=seen, row_bytes=row))
+    assert whole > 3 << 30 and cut < prefill_dense_rows.billed_rows(2048, row) * row + (1 << 27), (whole, cut)
+    assert launch_cuts.bits_equal(prefill_dense_rows.sdpa(q, k, v, **call, inner=seen, row_bytes=row), prompt_attention.attend(q, k, v, **call))
+
+
+@older_mac
+@pytest.mark.parametrize("block", [4, 8])
+@pytest.mark.parametrize("heads", [16, 24], ids=["35B", "flash_next"])
+@pytest.mark.parametrize("rows, keys, most", [(2048, 9216, 65), (300, 20001, 513), (64, 65536, 513)])
+def test_the_tables_are_as_wide_as_eight_rows_can_see(heads, rows, keys, most, block, monkeypatch):
+    """3.2.0 kept both tables as wide as the history: 12.5 GiB for one piece at 100,000 tokens."""
+
+    q, k, v = _drawn(heads, rows, keys, mx.bfloat16)
+    mask = prompt_seen.chosen(rows, keys, mx.random.key(3), budget=most - 1)
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask=mask)
+    find, score, chances, gather = prompt_attention._kernels()
+    tables = []
+
+    def kept(kernel):
+        return lambda **kw: tables.append(kw["output_shapes"][0]) or kernel(**kw)
+
+    monkeypatch.setattr(prompt_attention, "_kernels", lambda: (find, kept(score), kept(chances), gather))
+    got = prompt_attention.attend(q, k, v, scale=0.0625, mask=mask, block=block, most_blocks=most)
+    assert launch_cuts.bits_equal(got, want)
+    assert tables == [(1, heads, rows, min(-(-keys // 8) * 8, 8 * most * block))] * 2
 
 
 @older_mac
@@ -182,7 +209,7 @@ def test_a_mac_with_tensor_units_keeps_its_own_way():
 ARGUMENTS = {
     "_LIT": "const device bool* mask, const constant int* mask_shape, device ushort* blocks, device int* count, device ushort* place",
     "_SCORES": "const device T_* q, const constant int* q_shape, const device T_* k, const constant int* k_shape, "
-    "const device bool* mask, const device ushort* blocks, const device int* count, device T_* plane",
+    "const device bool* mask, const device ushort* blocks, const device int* count, const constant int& wide, device T_* plane",
     "_CHANCES": "const device T_* plane, const constant int* plane_shape, const device ushort* place, "
     "const constant int* place_shape, device T_* chances",
     "_VALUES": "const device T_* p, const constant int* p_shape, const device T_* v, const constant int* v_shape, "

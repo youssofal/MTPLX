@@ -16,6 +16,7 @@ import pytest
 
 from mtplx import generation
 from mtplx.attention_context import attention_phase
+from mtplx.kernels import prompt_attention, prompt_seen
 from mtplx.models import qwen4_exp
 from mtplx.server import openai as oa
 from tests.test_env_flag_parsing import (
@@ -410,6 +411,11 @@ def _itemized(monkeypatch, *, sparse_lane=True, wide="4096", crossover="16384"):
     monkeypatch.setenv("MTPLX_QWEN4_PREFILL_WIDE_CHUNK", wide)
     monkeypatch.setenv("MTPLX_QSA_PREFILL_WIDE_MIN_CONTEXT", crossover)
     monkeypatch.setattr(qwen4_exp, "_qsa_prefill_enabled", lambda: sparse_lane)
+    # As an M5 reads, on whatever Mac the test runs: its kernel takes the pack, and the library holds one table.
+    monkeypatch.setattr(qwen4_exp, "_qsa_flash_serves", lambda *a, **k: sparse_lane)
+    monkeypatch.setattr(prompt_attention, "table_bytes", lambda *a, **k: None)
+    monkeypatch.setattr(prompt_seen, "table_bytes", lambda *a, **k: None)
+    monkeypatch.setenv("MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE", "0")
     return _FlashNextRuntime()
 
 
@@ -417,6 +423,8 @@ def test_the_geometry_the_bill_is_made_of():
     geometry = generation._qwen4_prefill_geometry(_FlashNextRuntime())
     assert geometry == {
         "heads": 24,
+        "kv_heads": 2,
+        "head_dim": 256,
         "n_qsa": 12,
         "hidden": 2560,
         # 36 GDN layers of a 10,240-wide conv stream and one PLE layer's
@@ -437,14 +445,15 @@ def test_the_bill_names_each_term(monkeypatch):
     assert per_token == 35_904  # measured 33.7 KB a token on the 128K trace
     assert bill["kv_bytes"] == 131_039 * per_token
     assert bill["forward_bytes"] == 4096 * 512 * 1024
-    # A dense forward sees fewer than crossover + rows keys.
-    assert bill["dense_attention_keys"] == 16_384 + 4096
-    assert bill["dense_attention_bytes"] == 4096 * 20_480 * (2 * 24 + 7)
+    # The last dense forward ends where the first sparse one begins (Friday's
+    # trace: the peak was set in the 12K to 16K chunk).
+    assert bill["dense_attention_keys"] == 16_384
+    assert bill["dense_attention_bytes"] == 4096 * 16_384 * (2 * 24 + 7)
     assert bill["pinned_stream_bytes"] == 0
     # The larger of two moments, never their sum: the last dense forward
     # (short KV, the score matrix, half a forward) against the last forward
     # of the prompt (all the KV, one forward).
-    dense_moment = 20_480 * per_token + bill["dense_attention_bytes"] + bill["forward_bytes"] // 2
+    dense_moment = 16_384 * per_token + bill["dense_attention_bytes"] + bill["forward_bytes"] // 2
     last_moment = bill["kv_bytes"] + bill["forward_bytes"]
     assert bill["need_bytes"] == max(dense_moment, last_moment) + GIB
     assert bill["transient_bytes"] == bill["need_bytes"] - bill["kv_bytes"]
@@ -527,7 +536,7 @@ def test_a_lower_crossover_is_billed_less(monkeypatch):
     high = generation._qwen4_wide_prefill_need(
         rt, rows=4096, prompt_tokens=65_502, per_token=28_416
     )
-    assert low["dense_attention_keys"] == 8192 + 4096
+    assert low["dense_attention_keys"] == 8192 and high["dense_attention_keys"] == 16_384
     assert low["dense_attention_bytes"] < high["dense_attention_bytes"]
     assert low["need_bytes"] <= high["need_bytes"]
 
@@ -566,11 +575,11 @@ def test_the_bill_without_mid_loop_evals_covers_the_measured_peaks(monkeypatch):
             rt, rows=4096, prompt_tokens=prompt, per_token=28_416
         )
         assert measured < bill["need_bytes"] < measured + 2.5e9
-    # So tonight's two seats are refused 4,096 rows without them, as the peaks
-    # say: at 64K the 3,072 rung fits (89.9 + 8.19 = 98.1 GB against 99.99),
-    # at 128K neither does (90.8 + 9.72 = 100.5).
+    # As the peaks say, the 64K seat has room for 4,096 rows without them
+    # (89.9 + 9.5 GB against 99.99; measured 98.4), and the 128K seat for
+    # neither width (90.8 + 9.72 = 100.5).
     _memory(monkeypatch, limit=96 * GIB, live=int(89.9e9))
-    assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502) == 3072
+    assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=65_502) == 4096
     _memory(monkeypatch, limit=96 * GIB, live=int(90.8e9))
     assert generation.qwen4_wide_prefill_chunk_tokens(rt, prompt_tokens=131_039) is None
 
@@ -648,7 +657,7 @@ def test_a_rung_the_prompt_cannot_fill_is_not_tried(monkeypatch):
 def test_the_allocator_cache_is_released_once_across_the_rungs(monkeypatch):
     rt = _itemized(monkeypatch, wide="8192")
     calls = {"n": 0}
-    _memory(monkeypatch, limit=96 * GIB, live=int(99e9), released=int(12e9))
+    _memory(monkeypatch, limit=96 * GIB, live=int(101e9), released=int(12e9))
     release = generation._mlx_release_allocator_cache
 
     def counted():

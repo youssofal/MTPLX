@@ -52,7 +52,7 @@ COPY_STATE = tuple(range(7_000_000, 7_018_538))
 COPY_BYTES = 1_801_652_368  # its lease's held bytes in n4d1's eviction log
 
 
-def _scratch(state, *, rows, prompt_tokens, geometry):
+def _scratch(state, *, rows, prompt_tokens, geometry, start=0):
     # n4d1's itemized bill: 2 GiB at 2,048 rows and 3 GiB at 4,096, half a
     # GiB per 1,024 rows over a fixed GiB (so 2.5 GiB at 3,072).
     return GIB + int(rows) * (GIB // 2) // 1024, "qsa_itemized"

@@ -41,11 +41,14 @@ this model needs and a 192 GB one does not.
 
 Over a long history they are thinner.  The 35B has no sparse lane on an M1 to M4
 (the kernel there takes 24 query heads, it has 16), so its rows meet every key of
-a long chat, and ``prompt_attention`` holds two tables, scores and probabilities:
-at 60,000 keys 1,024 rows take 3.7 GiB, and a 36 GB Mac stopped such a prompt
-halfway (26 December 2026).  So the tables of a slice stay within half a GiB
-together, 4 GiB on a Mac with memory to spare, in steps of the eight rows that
-kernel reads at a time.
+a long chat.  What one row takes there (``row_bytes``): its scores and beside them
+its probabilities, both no wider than eight rows can see (``prompt_attention``),
+and its row of the mask, the one part that grows with the chat.  In slices of
+1,024 rows over tables as wide as the chat that came to 3.7 GiB at 60,000 keys,
+and a 36 GB Mac stopped such a prompt halfway (26 December 2026).  So a slice
+takes at most half a GiB, 4 GiB on a Mac with memory to spare, in steps of the
+eight rows that kernel reads at a time, and the mask is made slice by slice too
+(``mask_rows``), where the caller can.
 
 The switch set to a number is that slice height on any Mac; set to ``0`` it keeps
 the single call (the A/B arm).  The slices engage only for a boolean
@@ -66,8 +69,6 @@ from typing import Callable
 
 import mlx.core as mx
 
-from mtplx import nax_detect
-
 _ENV = "MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE"
 _ENV_MIN_MB = "MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE_MIN_MB"
 #: Slices shorter than this are not worth their launches and their waits.
@@ -81,8 +82,8 @@ _FUSED_MASKED_256_RELEASE = (0, 32, 3)
 #: what "short" means: bytes of RAM left beside what MLX holds.
 AUTO_SLICE_ROWS = 1024
 AUTO_MEMORY_LEFT_BYTES = 64 << 30
-#: What the tables of one slice may take together where memory is short, and on
-#: a Mac with memory to spare; a slice is thinner where they would take more.
+#: What one slice may take where memory is short, and on a Mac with memory to
+#: spare; a slice is thinner where it would take more.
 AUTO_TABLE_BYTES = 512 << 20
 AUTO_TABLE_BYTES_SPARE = 4 << 30
 #: ``prompt_attention`` finds its blocks for eight rows at a time: a slice that
@@ -143,18 +144,10 @@ def memory_left() -> int:
     return ram_bytes() - int(mx.get_active_memory())
 
 
-def tables() -> int:
-    """How many score planes one slice holds at once.  The library turns its
-    scores into probabilities in place; ``prompt_attention``, which reads for a
-    Mac without tensor units, writes them beside the scores."""
-
-    return 1 if nax_detect.nax_available() else 2
-
-
-def slice_rows(heads: int = 0, rows: int = 0, keys: int = 0) -> int:
+def slice_rows(rows: int = 0, row_bytes: int = 0) -> int:
     """The slice height in query rows; 0 means the single call.  Unset: 1,024
     where memory is short, 0 elsewhere, and thinner for a forward of ``rows``
-    rows over so many ``keys`` that its tables pass what a slice may take: the
+    rows that take ``row_bytes`` each and would pass what a slice may take: the
     tallest height at which the last slice, with the rows left over, stays
     within it.  A number is that height on any Mac; 0, or anything that is not
     a usable height, is off."""
@@ -167,8 +160,7 @@ def slice_rows(heads: int = 0, rows: int = 0, keys: int = 0) -> int:
             return 0
         return height if height >= MIN_SLICE_ROWS else 0
     rows, short = int(rows), memory_left() < AUTO_MEMORY_LEFT_BYTES
-    one_row = tables() * score_plane_bytes(heads, 1, keys)
-    fit = (AUTO_TABLE_BYTES if short else AUTO_TABLE_BYTES_SPARE) // max(1, one_row)
+    fit = (AUTO_TABLE_BYTES if short else AUTO_TABLE_BYTES_SPARE) // max(1, int(row_bytes))
     if rows <= fit or (short and fit >= AUTO_SLICE_ROWS):
         return AUTO_SLICE_ROWS if short else 0
     heights = range(min(fit, AUTO_SLICE_ROWS) // ROW_STEP * ROW_STEP, LEAST_ROWS, -ROW_STEP)
@@ -202,31 +194,24 @@ def slice_bounds(rows: int, height: int) -> list[tuple[int, int]]:
     return bounds
 
 
-def billed_rows(rows: int, heads: int = 0, keys: int = 0) -> int:
-    """The query rows whose score plane can be alive at once: what a memory
-    bill charges a dense forward of ``rows`` rows over ``keys`` keys.  ``rows``
+def billed_rows(rows: int, row_bytes: int = 0) -> int:
+    """The query rows that can be alive at once: what a memory bill charges a
+    dense forward of ``rows`` rows that take ``row_bytes`` each.  ``rows``
     itself while the lever is off, or where the slices would not engage for
     want of rows.
     When it is on: the tallest slice (a short tail merged into the last one
-    makes that slice taller), and for slices of 1,024 rows or more one slice
-    beside it, as they were always billed."""
+    makes that slice taller)."""
 
     rows = int(rows)
-    height = slice_rows(heads, rows, keys)
+    height = slice_rows(rows, row_bytes)
     if height <= 0 or rows < 2 * height:
         return rows
-    tallest = max(stop - start for start, stop in slice_bounds(rows, height))
-    return min(rows, tallest + (height if height >= AUTO_SLICE_ROWS else 0))
+    return max(stop - start for start, stop in slice_bounds(rows, height))
 
 
-def billed_bytes(heads: int, rows: int, keys: int) -> int:
-    """What that comes to in memory, with every table a slice holds."""
-
-    return tables() * score_plane_bytes(heads, billed_rows(rows, heads, keys), keys)
-
-
-def applies(q: mx.array, k: mx.array, mask) -> bool:
-    """Whether this dense attention call runs in query-row slices."""
+def applies(q: mx.array, k: mx.array, mask, row_bytes: int | None = None) -> bool:
+    """Whether this dense attention call runs in query-row slices.
+    ``row_bytes``: what one of its rows takes, unset its row of the score plane."""
 
     if not isinstance(mask, mx.array) or mask.dtype != mx.bool_:
         return False
@@ -234,12 +219,13 @@ def applies(q: mx.array, k: mx.array, mask) -> bool:
         return False
     batch, heads, rows, _ = (int(d) for d in q.shape)
     keys = int(k.shape[2])
-    height = slice_rows(heads, rows, keys)
+    plane = score_plane_bytes(heads, rows, keys, q.dtype.size)
+    height = slice_rows(rows, plane // max(1, rows) if row_bytes is None else row_bytes)
     if batch != 1 or height <= 0 or rows < 2 * height:
         return False
     if tuple(int(d) for d in mask.shape) != (1, 1, rows, keys):
         return False
-    if score_plane_bytes(heads, rows, keys, q.dtype.size) < _min_plane_bytes():
+    if plane < _min_plane_bytes():
         return False
     return one_implementation(q)
 
@@ -252,6 +238,8 @@ def sdpa(
     scale: float,
     mask: mx.array,
     inner: Callable[..., mx.array],
+    row_bytes: int | None = None,
+    mask_rows: Callable[[int, int], mx.array] | None = None,
 ) -> mx.array:
     """``inner(q, k, v, scale=scale, mask=mask)`` computed a slice of query
     rows at a time.  Callers check :func:`applies` first.
@@ -259,23 +247,26 @@ def sdpa(
     ``inner`` is the attention call the site would have made.  Every slice is
     evaluated before the next one is built (see the module docstring), so this
     must not be called while a graph is being traced for ``mx.compile``.
+    ``mask_rows(start, stop)`` makes the mask of these rows alone, so that
+    nobody ever holds the whole one; unset, they are cut from ``mask``.
     """
 
     rows = int(q.shape[2])
-    height = slice_rows(int(q.shape[1]), rows, int(k.shape[2]))
+    if row_bytes is None:
+        row_bytes = score_plane_bytes(int(q.shape[1]), 1, int(k.shape[2]), q.dtype.size)
+    height = slice_rows(rows, row_bytes)
     if height <= 0:
         # Unset, the answer follows the memory MLX holds, which moves while a
         # forward runs: a call admitted a moment ago may find the slices off.
         return inner(q, k, v, scale=scale, mask=mask)
     outs: list[mx.array] = []
     for start, stop in slice_bounds(rows, height):
-        out = inner(q[:, :, start:stop], k, v, scale=scale, mask=mask[:, :, start:stop])
+        seen = mask[:, :, start:stop] if mask_rows is None else mask_rows(start, stop)
+        out = inner(q[:, :, start:stop], k, v, scale=scale, mask=seen)
         mx.eval(out)
-        if height < AUTO_SLICE_ROWS:
-            # The numbers are there before the GPU hands the slice's buffers
-            # back: without this wait four to five thin slices were alive
-            # together.  It takes 0.3 ms, so the slices of 1,024 rows go without.
-            mx.synchronize()
+        # The numbers are there before the GPU hands the slice's buffers back:
+        # without this wait (0.3 ms) four to five thin slices were alive together.
+        mx.synchronize()
         outs.append(out)
     _STATS["calls"] += 1
     _STATS["slices"] += len(outs)

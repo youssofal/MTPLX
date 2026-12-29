@@ -1391,6 +1391,8 @@ def _qwen4_prefill_geometry(rt: Any) -> dict[str, int] | None:
         return None
     return {
         "heads": heads,
+        "kv_heads": int(getattr(args, "num_key_value_heads", 0) or 2),
+        "head_dim": int(getattr(args, "head_dim", 0) or 256),
         "n_qsa": n_qsa,
         "hidden": int(getattr(args, "hidden_size", 0) or 0),
         # bf16 bytes of pre-conv stream one row keeps alive across all the
@@ -1408,30 +1410,51 @@ def _qwen4_prefill_midloop_armed() -> bool:
         return False
 
 
-def _qwen4_dense_attention_keys(rows: int, prompt_tokens: int) -> int:
-    """The longest key length a DENSE forward of ``rows`` rows can see.
+def _qwen4_dense_attention_keys(rows: int, prompt_tokens: int, *, start: int, geometry: Mapping[str, int]) -> int:
+    """The longest key length a DENSE forward sees when a prompt is read in
+    ``rows``-row forwards, the first of which begins at ``start``.
 
-    The sparse lane serves a forward whose earliest query has the crossover's
-    worth of history, so a dense forward has less than that and sees fewer
-    than ``crossover + rows`` keys.  A Mac whose sparse lane is off stays dense
-    at every length.
+    A forward with the crossover's worth of history before it is read through
+    its chosen blocks alone, so the last dense one begins before the crossover;
+    none is dense where already the first begins past it.  The reader itself is
+    asked (``qwen4_exp.prompt_piece_crossover``): a Mac whose sparse lane is
+    off, or has no kernel for this pack, stays dense at every length.
     """
 
-    prompt_tokens = max(0, int(prompt_tokens))
-    try:
-        from mtplx.models.qwen4_exp import _qsa_prefill_enabled, _qsa_prefill_flash_floor
+    from mtplx.models.qwen4_exp import prompt_piece_crossover
 
-        if not _qsa_prefill_enabled():
-            return prompt_tokens
-        return min(prompt_tokens, int(_qsa_prefill_flash_floor(int(rows))) + int(rows))
-    except Exception:
+    crossover = prompt_piece_crossover(rows, **{name: geometry[name] for name in ("heads", "kv_heads", "head_dim")})
+    if crossover is None:
         return prompt_tokens
+    if start >= crossover:
+        return 0
+    return min(prompt_tokens, start - (start - crossover) // rows * rows)
+
+
+def _qwen4_dense_moments(rows: int, keys: int, geometry: Mapping[str, int]) -> dict[int, int]:
+    """What a dense forward of ``rows`` rows holds in one attention layer, for
+    the history lengths at which that can be the most, up to ``keys``.
+
+    Its tables and its mask are what the kernels that serve it here say
+    (``qwen4_exp.prompt_piece_bytes``).  Choosing its blocks takes more for
+    every row and key, up to the selector's own crossover: past that the blocks
+    are chosen in small tiles, and nothing but the chat itself grows.
+    """
+
+    from mtplx.models.qwen4_exp import prompt_piece_bytes, prompt_piece_selector_crossover
+
+    shape = {name: geometry[name] for name in ("heads", "kv_heads")}
+    tiles_from = prompt_piece_selector_crossover(rows)
+    scored = keys if tiles_from is None else min(keys, tiles_from + rows)
+    choosing = _WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY * rows * scored
+    return {keys: prompt_piece_bytes(rows, keys, **shape), scored: prompt_piece_bytes(rows, scored, **shape) + choosing}
 
 
 def _qwen4_wide_prefill_need(
-    rt: Any, *, rows: int, prompt_tokens: int, per_token: int
+    rt: Any, *, rows: int, prompt_tokens: int, per_token: int, start: int = 0
 ) -> dict[str, int]:
-    """The bill for prefilling ``prompt_tokens`` in ``rows``-row forwards.
+    """The bill for prefilling ``prompt_tokens`` in ``rows``-row forwards, the
+    first of which begins at ``start``.
 
     Friday's flat 8 GiB was three things, none of which grows with the prompt:
     the pre-conv streams the recurrent layers keep alive to the end of a
@@ -1453,7 +1476,7 @@ def _qwen4_wide_prefill_need(
     active memory, and did not rise again while the KV grew by 3.3 GB more.
     """
 
-    rows = int(rows)
+    rows = max(1, int(rows))
     prompt_tokens = max(0, int(prompt_tokens))
     geometry = None if _wide_prefill_flat_bill() else _qwen4_prefill_geometry(rt)
     per_token = max(0, int(per_token))
@@ -1469,18 +1492,10 @@ def _qwen4_wide_prefill_need(
         per_token += per_token // max(1, geometry["n_qsa"]) + 2 * geometry["hidden"]
     kv = prompt_tokens * per_token
     forward = _WIDE_PREFILL_FORWARD_BYTES_PER_ROW * rows
-    keys = _qwen4_dense_attention_keys(rows, prompt_tokens)
-    # The score matrix is as tall as the query rows alive at once: the whole
-    # forward, or the tallest slice plus one when the dense lane runs in
-    # query-row slices (mtplx.kernels.prefill_dense_rows; the forward's own
-    # rows with that lever off).
-    from mtplx.kernels.prefill_dense_rows import billed_rows as _dense_plane_rows
-
-    dense = keys * (
-        2 * geometry["heads"] * _dense_plane_rows(rows)
-        + _WIDE_PREFILL_DENSE_INDEXER_BYTES_PER_ROW_KEY * rows
-    )
-    at_last_dense_forward = keys * per_token + dense + forward // 2
+    keys = _qwen4_dense_attention_keys(rows, prompt_tokens, start=max(0, int(start)), geometry=geometry)
+    moments = _qwen4_dense_moments(rows, keys, geometry) if keys else {0: 0}
+    dense = max(moments.values())
+    at_last_dense_forward = max(history * per_token + held for history, held in moments.items()) + forward // 2
     at_last_forward = kv + forward
     # Naming the recurrent states in the chunk eval frees the pre-conv streams
     # BETWEEN chunks; inside a forward they all live to the end of the tape

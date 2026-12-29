@@ -62,7 +62,7 @@ def _kernels():
     make, header = mx.fast.metal_kernel, prompt_rows.header() + _HEADER
     return (
         make(name="mtplx_prompt_attention_lit", input_names=["mask"], output_names=["blocks", "count", "place"], header=_HEADER, source=_LIT),
-        make(name="mtplx_prompt_attention_scores", input_names=["q", "k", "mask", "blocks", "count"], output_names=["plane"], header=header, source=_SCORES),
+        make(name="mtplx_prompt_attention_scores", input_names=["q", "k", "mask", "blocks", "count", "wide"], output_names=["plane"], header=header, source=_SCORES),
         make(name="mtplx_prompt_attention_chances", input_names=["plane", "place"], output_names=["chances"], header=_HEADER, source=_CHANCES),
         make(name="mtplx_prompt_attention_values", input_names=["p", "v", "blocks", "count"], output_names=["y"], header=header, source=_VALUES),
     )  # fmt: skip
@@ -74,12 +74,24 @@ def _heads_together(repeat: int) -> int:
     return repeat if repeat <= 8 else repeat // 2
 
 
-def attend(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.array, block: int = 4) -> mx.array:
-    """``mx.fast.scaled_dot_product_attention`` for the calls ``fits`` accepts, bit for bit.  ``block``: see ``proven``."""
+def widest(keys: int, block: int, most_blocks: int | None) -> int:
+    """Columns of both tables: what eight rows light together when each sees at most ``most_blocks`` blocks."""
+
+    return -(-(keys if most_blocks is None else min(keys, 8 * most_blocks * block)) // 8) * 8
+
+
+def attend(
+    q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.array, block: int = 4, most_blocks: int | None = None
+) -> mx.array:
+    """``mx.fast.scaled_dot_product_attention`` for the calls ``fits`` accepts, bit for bit.  ``block``: see ``proven``.
+
+    ``most_blocks``: no row sees more blocks of 4 keys than that.  Eight rows then light at most eight times as many, and
+    both tables are that wide instead of as wide as the history: for the 35B 16,416 keys, however long the chat is."""
 
     heads, rows, keys, real = int(q.shape[1]), int(q.shape[2]), int(k.shape[2]), q.dtype
     repeat = heads // int(k.shape[1])
-    together, eights, blocks, wide = _heads_together(repeat), -(-rows // 8), -(-keys // block), -(-keys // 8) * 8
+    together, eights, blocks = _heads_together(repeat), -(-rows // 8), -(-keys // block)
+    wide = widest(keys, block, most_blocks)
     find, score, chances, gather = _kernels()
     seen = mx.contiguous(mask.reshape(rows, keys))
     lit, count, place = find(
@@ -91,8 +103,8 @@ def attend(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.arra
         threadgroup=(32, 1, 1), output_dtypes=[real],
     )  # fmt: skip
     (plane,) = score(
-        inputs=[mx.array(scale, dtype=real) * q, k, seen, lit, count],
-        grid=(32 * -(-keys // 32), eights, heads // together), output_shapes=[(1, heads, rows, wide)], **shape,
+        inputs=[mx.array(scale, dtype=real) * q, k, seen, lit, count, wide],
+        grid=(32 * -(-wide // 32), eights, heads // together), output_shapes=[(1, heads, rows, wide)], **shape,
     )  # fmt: skip
     threads = M1_MAX_THREADS if keys > _ONE_TURN else 32 * -(-keys // 128)
     (p,) = chances(
@@ -175,6 +187,16 @@ def block_for(repeat: int, dtype: mx.Dtype) -> int:
     return proven(repeat, dtype) if launch_cuts.requested(CUT) else 0
 
 
+def table_bytes(heads: int, shared: int, keys: int, most_blocks: int | None, dtype: mx.Dtype) -> int | None:
+    """What one row of a prompt holds in both tables on this Mac.  None: the library's turn, with one table as wide as the
+    history.  Asks what the load has proven and starts nothing: a memory bill reads this before a prompt."""
+
+    if nax_detect.nax_available() or not launch_cuts.on_gpu() or CUT in launch_cuts.CUTS and not launch_cuts.requested(CUT):
+        return None
+    block = _PROVEN.get((heads // shared, dtype), 4)
+    return 4 * heads * widest(keys, block, most_blocks) if block else None
+
+
 def prove_at_load(layers, dtype: mx.Dtype) -> None:
     """Build and prove what these layers will ask for, so that the first prompt does not wait for it."""
 
@@ -184,7 +206,7 @@ def prove_at_load(layers, dtype: mx.Dtype) -> None:
             block_for(one.n_heads // one.n_kv_heads, dtype)
 
 
-def prompt(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask) -> mx.array | None:
+def prompt(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask, most_blocks: int | None = None) -> mx.array | None:
     """``attend`` for a prompt on a Mac without tensor units, once its bits are proven there.  None: the library's turn."""
 
     if nax_detect.nax_available() or not fits(q, k, v, mask):
@@ -192,4 +214,4 @@ def prompt(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask) -> mx.a
     if not (block := block_for(int(q.shape[1]) // int(k.shape[1]), q.dtype)):
         return None
     launch_cuts.engaged(CUT)
-    return attend(q, k, v, scale=scale, mask=mask, block=block)
+    return attend(q, k, v, scale=scale, mask=mask, block=block, most_blocks=most_blocks)

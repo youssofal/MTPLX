@@ -90,11 +90,11 @@ def test_direct_branch_is_independent_of_the_mpp_branch():
     the MPP check is always False) would never reach it.
     """
 
-    source = _class_method_source("Attention", "_call_single_pre_o_proj")
-    start = source.index("qsa_prefill_direct_supported(")
-    branch = source[source.index("_qsa_prefill_direct_attention_enabled(") : start]
-    assert "qsa_prefill_flash_supported" not in branch
-    assert "qsa_indexer_select_nax_available" not in branch
+    serves = next(node for node in MODEL_TREE.body if isinstance(node, ast.FunctionDef) and node.name == "_qsa_direct_serves")
+    source = ast.get_source_segment(MODEL_TEXT, serves)
+    assert "_qsa_prefill_direct_attention_enabled(" in source and "qsa_prefill_direct_supported(" in source
+    assert "flash" not in source
+    assert "nax" not in source
 
 
 def test_direct_branch_passes_logical_cache_views_not_capacity_backing():
