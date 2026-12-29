@@ -35019,6 +35019,8 @@ async def _memory_pressure_loop(
             # freed bank buffers return to the allocator pool and get
             # reused by the growing KV, which is exactly the point.
             bank = getattr(getattr(state, "sessions", None), "bank", None)
+            if callable(hurry := getattr(bank, "hurry_saves", None)):
+                hurry(mac_is_short=level >= 2)
             if bank is not None and getattr(bank, "dynamic_ceiling_fn", None):
                 try:
                     # Re-stamp the activity pin for live requests first: the
@@ -35035,8 +35037,6 @@ async def _memory_pressure_loop(
                         state.model_scheduler.submit_foreground(
                             _let_finished_agents_go, state, batch_key="finished_agents"
                         )
-                    if callable(hurry := getattr(bank, "hurry_saves", None)):
-                        hurry()
                     ceiling = int(bank.effective_max_bytes())
                     if int(bank.total_nbytes) > ceiling + 256 * 1024**2:
                         # protect_active: the ceiling reads the working set

@@ -3503,6 +3503,7 @@ class SessionBank:
         # moment.
         self.cold_enqueue_hurry: Callable[..., None] | None = None
         self._server_stops = False
+        self._mac_is_short = False
         # Agents whose last answer called no tool: it was their report, and as a rule nobody goes on from there.
         self._reported: set[str] = set()
         # The beginnings agents share that the SSD has (``SessionBankEntry._pinned_prefix_digests``).
@@ -9233,7 +9234,7 @@ class SessionBank:
     def _has_room(self) -> bool:
         """Whether no chat has to leave memory soon."""
 
-        return self.total_nbytes <= SHORT_OF_ROOM * self.effective_max_bytes()
+        return not self._mac_is_short and self.total_nbytes <= SHORT_OF_ROOM * self.effective_max_bytes()
 
     def _rest_before_a_save(self, key: str, has_room: bool) -> float:
         """How long the chat under ``key`` rests before the SSD gets it, while nothing asks it to leave memory."""
@@ -9246,9 +9247,11 @@ class SessionBank:
         unsaved_s = now - self._persistence_pending_since.get(key, now)
         return min(LONG_REST_S, max(REST_S, LONGEST_UNSAVED_S - unsaved_s))
 
-    def hurry_saves(self) -> None:
-        """Have the chats saved that rest while room got short. Any thread may ask, now and then."""
+    def hurry_saves(self, *, mac_is_short: bool = False) -> None:
+        """Have the chats saved that rest while room got short, in the store or on the whole Mac: in the middle of a
+        prompt a chat goes without a save when other apps take the last memory. The memory guard asks every few seconds."""
 
+        self._mac_is_short = mac_is_short
         if self.cold_enqueue_hurry is not None and self._persistence_pending and not self._has_room():
             self.cold_enqueue_hurry(REST_S)
 

@@ -8,6 +8,7 @@ the server stops. The real scheduler with the server's own wiring, the real stor
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import struct
 import sys
@@ -94,6 +95,25 @@ def test_it_is_saved_as_soon_as_it_rests_when_room_gets_short(desk):
     other = turn(desk, "chat", MAIN + [7] * 64)  # and from now on without the guard
     desk.wait(lambda: desk.bank.entry_is_durable(other))
     assert on_the_ssd(desk, other) == [True]
+
+
+def test_it_is_saved_as_soon_as_it_rests_when_other_apps_take_the_memory(desk, monkeypatch):
+    """The guard's own loop, on a Mac that warns while an answer is under way. It trims nothing yet, but when the last
+    memory goes in the middle of a prompt, chats go without a save."""
+
+    chat = turn(desk, "chat", MAIN)
+    monkeypatch.setattr(srv, "_memory_pressure_level", lambda: 2)
+    monkeypatch.setattr(srv, "_engine_busy_signal", lambda _: True)
+
+    async def watch():
+        guard, end = asyncio.ensure_future(srv._memory_pressure_loop(desk.state, interval_s=0.01)), time.monotonic() + 5
+        while not desk.bank.entry_is_durable(chat) and time.monotonic() < end:
+            await asyncio.sleep(0.01)
+        guard.cancel()
+        await asyncio.wait([guard])
+
+    asyncio.run(watch())
+    assert on_the_ssd(desk, chat) == [True] and desk.bank._entries.get(chat.token_ids) is chat
 
 
 def test_a_chat_that_never_rests_long_is_saved_now_and_then(desk):
