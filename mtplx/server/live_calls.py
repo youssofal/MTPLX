@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from mtplx.server.omlx_bridge.tool_calling import _XML_ENTITY_RE
@@ -203,6 +203,11 @@ class _ListOrObject:
         return self._json.feed(self._as_written.feed(text))
 
 
+class _AsItIs:
+    def feed(self, text: str) -> str:
+        return text
+
+
 def _reader_for(schema: Any) -> _Text | _ListOrObject | None:
     """What follows a value of this type while it is written; None for one that is sent when written."""
     if not isinstance(schema, Mapping) or schema.get("enum"):
@@ -229,11 +234,12 @@ class LiveArguments:
         self._pieces: list[str] = []  # the arguments' JSON, as far as it is certain
         self._sent = 0  # pieces that have left
         self._value_at = 0  # the piece the open argument's value begins with
-        self._reader: _Text | _ListOrObject | None = None
+        self._reader: _Text | _ListOrObject | _AsItIs | None = None
         self._letters = 0  # of the longest argument
         self._waits = False  # nothing more is certain before the call is complete
 
-    def begin(self, name: str) -> None:
+    def begin(self, name: str, letter: str | None = None) -> None:
+        """``letter``: the first one of a value that the model writes as JSON itself (`JsonArguments`)."""
         self._waits = self._waits or name not in self.declared
         if self._waits:
             return
@@ -241,6 +247,10 @@ class LiveArguments:
         self._value_at = len(self._pieces)
         self.names.append(name)
         self._reader = _reader_for(self.declared[name])
+        if letter is not None and letter in "[{":
+            self._reader = _AsItIs()
+        elif letter is not None and not (letter == '"' and isinstance(self._reader, _Text)):
+            self._reader = None
 
     def add(self, text: str) -> None:
         if self._waits or self._reader is None:
@@ -282,6 +292,50 @@ class LiveArguments:
             return None
         # An argument written twice: every reader of JSON takes the later one, as the finished call does.
         return "".join(self._pieces[self._sent :]) + "}"
+
+
+class JsonArguments:
+    """Follows arguments that the model writes as one JSON object, for `LiveArguments`.
+
+    ``as_finished`` gives a text argument, by name, as the finished call will have it.
+    """
+
+    _NEXT_RE = re.compile(
+        r'\s*[{,]\s*("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})){0,200}")\s*:\s*(?=\S)'
+    )
+
+    def __init__(self, live: LiveArguments, as_finished: Callable[[str, str], Any]) -> None:
+        self._live = live
+        self._as_finished = as_finished
+        self._ahead = ""  # of the next argument
+        self._name = ""
+        self._value: JsonText | None = None
+        self._pieces: list[str] = []  # of the open value
+
+    def feed(self, text: str) -> None:
+        text, self._ahead = self._ahead + text, ""
+        while text:
+            if self._value is None:
+                name = self._NEXT_RE.match(text)
+                if name is None:  # not complete, or the object ends
+                    self._ahead = text
+                    return
+                self._name, text = json.loads(name[1]), text[name.end() :]
+                self._live.begin(self._name, text[0])
+                self._value, self._pieces = JsonText(), []
+            is_text = (self._pieces or text)[0][0] == '"'
+            piece = self._value.feed(text)
+            if piece:
+                self._pieces.append(piece)
+                if is_text:
+                    start, end = len(self._pieces) == 1, len(piece) - self._value.done
+                    piece = json.loads(f'"{piece[start:end]}"')
+                self._live.add(piece)
+            if not self._value.done:
+                return
+            value = json.loads("".join(self._pieces))
+            self._live.end(self._as_finished(self._name, value) if is_text else value)
+            text, self._value = self._value.rest, None
 
 
 def live_arguments_for(schema: Mapping[str, Any]) -> LiveArguments | None:

@@ -276,6 +276,7 @@ from mtplx.tool_calling import (
     MISTRAL_ARGS,
     MISTRAL_CALL_ID,
     MISTRAL_TOOL_CALLS,
+    generate_mistral_call_id,
     parse_mistral_tool_calls,
 )
 from mtplx.server.dashboard_state import TOGETHER, DashboardState, InFlightHandle
@@ -305,6 +306,7 @@ from mtplx.server import request_spans
 from mtplx.server import responses as responses_api
 from mtplx.server.live_calls import (
     ENOUGH_LETTERS as LIVE_CALL_LETTERS,
+    JsonArguments,
     LiveArguments,
     live_arguments_for,
 )
@@ -15358,6 +15360,7 @@ def _normalize_mistral_parsed_tool_calls(
     raw_calls: list[dict[str, Any]],
     *,
     tools: list[dict[str, Any]],
+    validate: bool = True,
 ) -> list[dict[str, Any]]:
     """Validate and schema-normalize Mistral 5 parsed tool calls to OpenAI format."""
     calls: list[dict[str, Any]] = []
@@ -15381,12 +15384,13 @@ def _normalize_mistral_parsed_tool_calls(
                 arguments=arguments_value,
                 tools=tools,
             )
-            _validate_tool_arguments_for_schema(
-                tool_name=canonical_name,
-                arguments=arguments_value,
-                tools=tools,
-                context=f"tool_call[{index}]",
-            )
+            if validate:
+                _validate_tool_arguments_for_schema(
+                    tool_name=canonical_name,
+                    arguments=arguments_value,
+                    tools=tools,
+                    context=f"tool_call[{index}]",
+                )
         call_id = str(raw_call.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:24]}"
         calls.append(
             {
@@ -16013,9 +16017,79 @@ def _tool_delta(
 
 
 class _ToolCallStreamParser:
-    """Protocol-shaped base for streaming tool-call parsers."""
+    """Protocol-shaped base for streaming tool-call parsers.
+
+    A parser with ``_live`` sends the arguments of a long call while the model
+    writes them (mtplx/server/live_calls.py). From then on the client has the
+    call, and what the stream does with a flaw in it is what the finished
+    answer does: words between the arguments are passed over, and arguments
+    that do not fit the tool are the client's to refuse.
+    """
 
     dialect = "unknown"
+    _tools: list[dict[str, Any]] = []
+    _live: LiveArguments | None = None
+    _name: str | None = None
+    _call_id = ""
+    _call_index = 0
+    _name_delta_emitted = False
+    _done = False
+
+    @property
+    def part_sent(self) -> bool:
+        """The client has the beginning of this call and not its end."""
+        return self._name_delta_emitted and not self._done
+
+    def _live_deltas(self) -> list[dict[str, Any]]:
+        """What of the call may leave now."""
+        text = self._live.take() if self._live is not None else ""
+        if not text:
+            return []
+        deltas = [_tool_delta(self._call_index, arguments=text)]
+        if not self._name_delta_emitted:
+            self._name_delta_emitted = True
+            self._call_id = id_with_first_arguments(
+                self._call_id, self._live.names, self._live.declared
+            )
+            deltas.insert(
+                0,
+                _tool_delta(
+                    self._call_index,
+                    call_id=self._call_id,
+                    name=str(self._name or ""),
+                    arguments="",
+                ),
+            )
+        return deltas
+
+    def _follow_json(self, name: str, call_id: str) -> JsonArguments | None:
+        """Follows the JSON object of arguments of a call to ``name``."""
+        known = _canonical_tool_name_for_model_output(name, self._tools)
+        if known is None or not _tool_arguments_exact():
+            return None
+        self._live = live_arguments_for(_tool_schema_for_name(self._tools, tool_name=known))
+        if self._live is None:
+            return None
+        self._name, self._call_id = known, call_id
+        return JsonArguments(
+            self._live,
+            lambda key, value: _decode_tool_parameter_value(
+                value,
+                schema=_tool_parameter_schema(
+                    self._tools, tool_name=known, parameter_name=key
+                ),
+            ),
+        )
+
+    def _end_of(self, call: dict[str, Any]) -> list[dict[str, Any]]:
+        """What the client still lacks of the finished ``call`` whose beginning
+        it has. Nothing if that was not its beginning: the call stays open."""
+        unsent = self._live.finish(call["function"]["arguments"])
+        if unsent is None:
+            return []
+        call["id"] = self._call_id
+        self._done = True
+        return [_tool_delta(self._call_index, arguments=unsent)]
 
     @property
     def tool_calls(self) -> list[dict[str, Any]] | None:
@@ -16247,21 +16321,22 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
 
     dialect = "mistral_v15"
     _JSON_DECODER = json.JSONDecoder()
+    _ARGUMENTS_RE = re.compile(
+        r"\s*\[TOOL_CALLS\]\s*([^\[\]\s]+)\s*(?:\[CALL_ID\]\s*([^\[\]\s]+)\s*)?\[ARGS\](?=\s*\{)"
+    )
 
     def __init__(
         self,
         *,
         tools: list[dict[str, Any]],
-        tokenizer: Any | None,
-        argument_chunk_chars: int,
         first_index: int = 0,
+        live: bool = False,
     ) -> None:
         self._tools = tools
-        self._tokenizer = tokenizer
-        self._argument_chunk_chars = max(1, int(argument_chunk_chars))
-        self._first_index = max(0, int(first_index))
+        self._call_index = max(0, int(first_index))
         self._raw = ""
-        self._done = False
+        self._live_allowed = bool(live)
+        self._json: JsonArguments | None = None
         self._tool_calls: list[dict[str, Any]] | None = None
         self._fallback_reason: str | None = None
         self._remaining_text = ""
@@ -16297,6 +16372,8 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
         # Emit an earlier call mid-stream only once a subsequent [TOOL_CALLS]
         # begins strictly AFTER a valid JSON payload closes (so literal
         # [TOOL_CALLS] inside JSON arguments or trailing [CALL_ID] never split).
+        if stripped.find(MISTRAL_TOOL_CALLS, len(MISTRAL_TOOL_CALLS)) < 0:
+            return None
         end = self.payload_end(stripped)
         if end is None:
             return None
@@ -16343,29 +16420,42 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
             normalized_calls = _normalize_mistral_parsed_tool_calls(
                 parsed.tool_calls,
                 tools=self._tools,
+                validate=not self.part_sent,
             )
         except HTTPException as exc:
             self._fallback_reason = _tool_protocol_reason(exc)
             return []
+        deltas: list[dict[str, Any]] = []
+        if self.part_sent:
+            deltas = self._end_of(normalized_calls[0])
+            if not deltas:
+                self._fallback_reason = f"tool '{self._name}' changed what had left of it"
+                return []
         self._tool_calls = normalized_calls
         self._remaining_text = remaining
         self._done = True
-        return list(
+        deltas.extend(
             _stream_tool_call_deltas(
-                normalized_calls,
-                argument_chunk_chars=self._argument_chunk_chars,
-                first_index=self._first_index,
+                normalized_calls[1:] if deltas else normalized_calls,
+                argument_chunk_chars=None,
+                first_index=self._call_index + bool(deltas),
             )
         )
+        return deltas
 
     def feed(self, text: str) -> list[dict[str, Any]]:
-        if self._done or self._fallback_reason:
-            self._raw += text
-            return []
         self._raw += text
+        if self._done or self._fallback_reason:
+            return []
+        if self._live_allowed and (begin := self._ARGUMENTS_RE.match(self._raw)):
+            self._live_allowed = False
+            self._json = self._follow_json(begin[1], begin[2] or generate_mistral_call_id())
+            text = self._raw[begin.end() :]
+        if self._json is not None:
+            self._json.feed(text)
         span = self._complete_first_call_span(final=False)
         if span is None:
-            return []
+            return self._live_deltas()
         return self._finish_complete(*span)
 
     def finish(self) -> list[dict[str, Any]]:
@@ -16385,12 +16475,6 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     It deliberately validates only the tool name early. Argument schema
     validation remains the client's job, but malformed XML never blocks the
     stream or gets treated as a successful tool call.
-
-    With ``live`` the arguments of a long call leave while the model writes
-    them (mtplx/server/live_calls.py). From then on the client has the call,
-    and what the stream does with a flaw in it is what the finished answer
-    does: words between the arguments are passed over, and arguments that do
-    not fit the tool are the client's to refuse.
     """
 
     dialect = "qwen_xml"
@@ -16437,7 +16521,6 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         self._started = False
         self._name_delta_emitted = False
         self._live_allowed = bool(live) and _tool_arguments_exact()
-        self._live: LiveArguments | None = None
         self._remaining_text = ""
         self._finishing = False
 
@@ -16521,28 +16604,6 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     @property
     def remaining_text(self) -> str:
         return self._remaining_text
-
-    @property
-    def part_sent(self) -> bool:
-        """The client has the beginning of this call and not its end."""
-        return self._name_delta_emitted and not self._done
-
-    def _live_deltas(self) -> list[dict[str, Any]]:
-        """What of the call may leave now."""
-        text = self._live.take() if self._live is not None else ""
-        if not text:
-            return []
-        name = None
-        if not self._name_delta_emitted:
-            self._name_delta_emitted = True
-            name = str(self._name or "")
-            self._call_id = id_with_first_arguments(
-                self._call_id, self._live.names, self._live.declared
-            )
-        begin = [] if name is None else [
-            _tool_delta(self._call_index, call_id=self._call_id, name=name, arguments="")
-        ]
-        return [*begin, _tool_delta(self._call_index, arguments=text)]
 
     @property
     def in_known_tool_parameter(self) -> bool:
@@ -17519,14 +17580,15 @@ class _ToolAwareContentStreamTranslator:
 
     def _make_tool_parser(self, pending: str) -> _ToolCallStreamParser:
         self._non_xml_close_scan_from = 0
+        # In a code block it may be an example, which only its end tells.
+        live = self._live_arguments and not self._position.in_code
         stripped = pending.lstrip()
         lowered = stripped.lower()
         if self._mistral_tool_codec and stripped.startswith(MISTRAL_TOOL_CALLS):
             return _MistralToolCallStreamParser(
                 tools=self._tools,
-                tokenizer=self._tokenizer,
-                argument_chunk_chars=self._argument_chunk_chars,
                 first_index=len(self.tool_calls or []),
+                live=live,
             )
         if stripped.startswith(PYTHONIC_TOOL_CALL_START):
             return _PythonicToolCallStreamParser(
@@ -17546,8 +17608,7 @@ class _ToolAwareContentStreamTranslator:
             tools=self._tools,
             call_index=len(self.tool_calls or []),
             repair_unclosed_complete=self._repair_unclosed_complete,
-            # In a code block it may be an example, which only its end tells.
-            live=self._live_arguments and not self._position.in_code,
+            live=live,
         )
 
     def _tool_deltas_if_complete(self, *, final: bool) -> list[dict[str, Any]]:
@@ -49883,6 +49944,10 @@ def _public_mtplx_stats(generated: dict[str, Any]) -> dict[str, Any]:
             **memory_stop,
             "message": _memory_stop_message(memory_stop),
         }
+    if stats.get("tool_call_left_open"):
+        # A "length" finish that is no token limit: a call began to leave and
+        # was never ended. Holds how the model itself finished.
+        public["tool_call_left_open"] = str(stats["tool_call_left_open"])
     # #414 telemetry: same quiet-envelope rule. finish_stop_origin is None
     # on every length/aborted finish, so it joins the envelope only when a
     # stop actually named its commit path; without this the origin exists
@@ -74821,10 +74886,12 @@ def create_app(state: ServerState) -> FastAPI:
                                 # model never ended. "length" is how the
                                 # protocol says so: no client runs such a call,
                                 # and the model is told to write it again.
-                                generated["finish_reason"] = "length"
                                 left_open_stats = generated.setdefault("stats", {})
+                                left_open_stats["tool_call_left_open"] = (
+                                    generated.get("finish_reason") or "stop"
+                                )
                                 left_open_stats["finish_reason"] = "length"
-                                left_open_stats["tool_call_left_open"] = True
+                                generated["finish_reason"] = "length"
                             if streamed_assistant_tool_calls:
                                 assistant_tool_calls = list(streamed_assistant_tool_calls)
                                 if (

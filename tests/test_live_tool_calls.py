@@ -47,6 +47,10 @@ def _call(name, *arguments):
     )
 
 
+def _nano_call(name, *arguments, **how):
+    return f"[TOOL_CALLS]{name}[CALL_ID]abcDEF123[ARGS]" + json.dumps(dict(arguments), **how)
+
+
 def _read(text, live=True, step=5, **more):
     """(translator, pieces of each call's arguments, letters read when the first of them left, visible text)"""
     reader = oa._ToolAwareContentStreamTranslator(tools=TOOLS, argument_chunk_chars=1, live_arguments=live, **more)
@@ -109,10 +113,41 @@ def test_random_calls_read_the_same_live_and_whole():
         assert "".join(pieces[0]) == whole.tool_calls[0]["function"]["arguments"]
 
 
-def _left_after(call):
+@pytest.mark.parametrize("step", [1, 7, 5000])
+@pytest.mark.parametrize("how", [{}, {"ensure_ascii": False, "indent": 2}, {"separators": (",", ":")}])
+@pytest.mark.parametrize(
+    "call",
+    [
+        ("write", ("path", "a.html"), ("content", PAGE)),
+        ("edit", ("path", "a"), ("edits", [{"oldText": PAGE, "n": [1, 2.0, None, {}]}] * 2)),
+        ("run", ("command", "echo [TOOL_CALLS]b[ARGS]{}; " * 9), ("timeout", 2.5), ("note", None)),
+        ("write", ("path", "a"), ("content", "a &amp; b <string>" + "x " * 80)),
+        ("pick", ("mode", "a"), ("free", [1, 2]), ("text", "x " * 80)),
+        ("run", ("command", "x " * 80), ("timeout", "3")),
+    ],
+)
+def test_the_pieces_of_a_nano_call_put_together_are_the_arguments(call, how, step):
+    text = "I do it." + _nano_call(*call, **how) + _nano_call("write", ("path", "b"), ("content", "second"))
+    whole, before, _, _ = _read(text, live=False, step=step, mistral_tool_codec=True)
+    reader, pieces, _, shown = _read(text, step=step, mistral_tool_codec=True)
+    assert len(whole.tool_calls) == 2 and before.keys() == pieces.keys() == {0, 1}
+    assert [c["function"] for c in reader.tool_calls] == [c["function"] for c in whole.tool_calls]
+    assert ["".join(pieces[i]) for i in (0, 1)] == [c["function"]["arguments"] for c in whole.tool_calls]
+    assert shown == "I do it." and not reader.call_left_open
+
+
+def _left_after(call, **more):
     """How much of a call was written when its first piece left, 0 to 1."""
-    _, _, first, _ = _read(call, step=1)
+    _, _, first, _ = _read(call, step=1, **more)
     return first / len(call)
+
+
+def test_a_nano_call_leaves_early_and_stays_open_when_it_breaks_off():
+    call = _nano_call("write", ("path", "a"), ("content", "plain words, " * 60))
+    assert _left_after(call, mistral_tool_codec=True) < 0.25
+    reader, pieces, _, shown = _read(call[:500], mistral_tool_codec=True)
+    assert reader.call_left_open and not reader.tool_calls and shown == ""
+    assert json.dumps({"path": "a", "content": "plain words, " * 60}, separators=(",", ":")).startswith("".join(pieces[0]))
 
 
 def test_texts_and_lists_leave_early_and_what_may_still_change_waits():
@@ -224,12 +259,12 @@ class _Client:
             self.ids.append(call_id)
 
 
-def _served(monkeypatch, request, parts, *, ending="stop", needs=64):
+def _served(monkeypatch, request, parts, *, ending="stop", needs=64, nano=False):
     """The answer in ``parts``; each is written only once the client has got ``needs`` letters of the part before it."""
     state = _fake_streaming_session_state()
     state.args.stream_interval = 1
-    state.args.reasoning_parser = "qwen4"
-    state.runtime.model_type = "qwen4_moe"
+    state.args.reasoning_parser = "mistral_think" if nano else "qwen4"
+    state.runtime.model_type = "mistral" if nano else "qwen4_moe"
     state.runtime.tokenizer = tokenizer = SyntheticQwen4Tokenizer()
     client, arrived, heard = _Client(), Event(), []
     app = oa.create_app(state)
@@ -257,6 +292,8 @@ def _served(monkeypatch, request, parts, *, ending="stop", needs=64):
 
     monkeypatch.setattr(oa, "_run_generation", generate)
     monkeypatch.setattr(oa, "_record_qwen4_stored_reasoning", lambda *a, **k: None)
+    if nano:
+        monkeypatch.setattr(oa, "_encode_messages", lambda *a, **k: [1, 2, 3])
     with state.generation_executor:
         response = TestClient(observe).post(request[0], headers={"x-mtplx-cache-mode": "bypass"}, json=request[1])
     assert response.status_code == 200, response.text
@@ -291,12 +328,27 @@ def test_a_client_reads_the_file_while_it_is_written(monkeypatch, way, later):
     assert client.done == ([client.pieces] if route == "responses" else [])
 
 
+@pytest.mark.parametrize("later", [False, True], ids=["first turn", "after a tool"])
+@pytest.mark.parametrize("way", WAYS[:3], ids=IDS[:3])
+def test_a_client_reads_the_file_that_nano_writes(monkeypatch, way, later):
+    route, name, *arguments = way
+    text = "[THINK]I plan.[/THINK]" + _nano_call(name, *arguments)
+    middle = text.index("line 9")
+    request = _ask(route, name, _properties(arguments), later)
+    client, heard = _served(monkeypatch, request, [text[:middle], text[middle:]], nano=True)
+    assert heard == [True] and client.names == [name] and client.text == ""
+    assert client.pieces == oa._json_object_string(dict(arguments), context="")
+    assert client.end in ("tool_calls", "tool_use", "response.completed")
+
+
 @pytest.mark.parametrize("ending", ["length", "stop"])
 @pytest.mark.parametrize("later", [False, True], ids=["first turn", "after a tool"])
 @pytest.mark.parametrize("way", WAYS, ids=IDS)
 def test_a_call_that_breaks_off_is_never_run(monkeypatch, way, later, ending):
     """Its pieces are the beginning of the arguments, the answer ends as one that was cut, and nothing of it is shown
-    as text. Pi, OpenCode, Codex and Claude Code run no call of an answer that ends so."""
+    as text. Pi, OpenCode and Claude Code run no call of an answer that ends so, and the model writes it again.
+    Codex ends its whole turn at such an answer. When the model itself stopped inside the call, Codex gets it as it is:
+    arguments that are no JSON, or a patch without its end, it refuses, and the model writes it again there too."""
     route, name, *arguments = way
     text = "I plan.\nThen I write.</think>\n" + _call(name, *arguments)
     middle, cut = text.index("line 9"), text.index("line 11")
@@ -305,8 +357,10 @@ def test_a_call_that_breaks_off_is_never_run(monkeypatch, way, later, ending):
     want = dict(arguments)
     want = want["input"] if name == "apply_patch" else oa._json_object_string(want, context="")
     assert ENOUGH_LETTERS < len(client.pieces) < len(want) and want.startswith(client.pieces)
-    assert client.end in ("length", "max_tokens", "response.incomplete")
-    assert client.names == [name] and client.text == "" and client.done == []
+    assert client.names == [name] and client.text == ""
+    refused_by_codex = route == "responses" and ending == "stop"
+    assert client.done == ([client.pieces] if refused_by_codex else [])
+    assert client.end == ("response.completed" if refused_by_codex else {"chat": "length", "messages": "max_tokens", "responses": "response.incomplete"}[route])
 
 
 def test_a_second_long_call_after_a_tool_goes_on_with_the_numbering(monkeypatch):

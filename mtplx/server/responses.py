@@ -1806,6 +1806,15 @@ async def stream_from_chat_sse(
             if isinstance(final_choice, Mapping)
             else None
         )
+        if (latest_stats or {}).get("tool_call_left_open") == "stop" and all(
+            not item["custom"] or item["chat_name"] == "apply_patch"
+            for item in tool_items.values()
+        ):
+            # The model stopped inside a call. At "incomplete" Codex ends the whole
+            # turn. Arguments that are no JSON, or a patch without its end, it
+            # refuses, and the model hears of it and writes the call again.
+            finish_reason = "tool_calls"
+            final_chat["choices"] = [{**final_choice, "finish_reason": finish_reason}]
         terminal_status = "incomplete" if finish_reason == "length" else "completed"
         if text_item is not None:
             output_index = output.index(text_item)
@@ -1851,7 +1860,11 @@ async def stream_from_chat_sse(
                     output_item["status"] = terminal_status
                 continue
             if item["custom"]:
-                custom_input = _custom_input(item["raw_arguments"])
+                custom_input = (
+                    _custom_input(item["raw_arguments"])
+                    if _is_json(item["raw_arguments"])
+                    else item["input"].sent
+                )
                 unsent = custom_input.removeprefix(item["input"].sent)
                 if unsent:
                     yield _sse(
