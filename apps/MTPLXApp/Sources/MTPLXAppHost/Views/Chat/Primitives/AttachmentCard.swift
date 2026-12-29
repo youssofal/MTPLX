@@ -42,34 +42,19 @@ struct AttachmentCard: View {
                         .foregroundStyle(Brand.typeHi)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    HStack(spacing: 6) {
-                        Text(fileExtension.uppercased())
-                            .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                            .tracking(1)
-                            .foregroundStyle(Brand.typeTertiary)
-                        if sizeBytes > 0 {
-                            Text(Self.formatBytes(sizeBytes))
-                                .font(.system(size: 10))
-                                .foregroundStyle(Brand.typeTertiary)
-                        }
-                        if let errorMessage {
-                            Text(errorMessage)
-                                .font(.system(size: 10))
-                                .foregroundStyle(Brand.warning)
-                                .lineLimit(1)
-                        } else if let statusMessage {
-                            Text(statusMessage)
-                                .font(.system(size: 10))
-                                .foregroundStyle(Brand.typeTertiary)
-                                .lineLimit(1)
-                        }
+                    // In a narrow column the kind of file is enough.
+                    ViewThatFits(in: .horizontal) {
+                        caption.frame(idealWidth: 100, maxWidth: .infinity, alignment: .leading)
+                        kind.lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .frame(width: 200, height: 56, alignment: .leading)
+            // 200 wide, and narrower only where its column is: a chat beside
+            // the list of chats in a narrow window.
+            .frame(minWidth: 0, idealWidth: 200, maxWidth: 200, minHeight: 56, maxHeight: 56, alignment: .leading)
             // The caption row is one line; the full reason or note is
             // a hover away.
             .help(errorMessage ?? statusMessage ?? filename)
@@ -105,6 +90,35 @@ struct AttachmentCard: View {
             }
         }
         .animation(.smooth(duration: 0.16), value: hovering)
+    }
+
+    private var kind: some View {
+        Text(fileExtension.uppercased())
+            .font(.system(size: 9, weight: .heavy, design: .monospaced))
+            .tracking(1)
+            .foregroundStyle(Brand.typeTertiary)
+    }
+
+    private var caption: some View {
+        HStack(spacing: 6) {
+            kind
+            if sizeBytes > 0 {
+                Text(Self.formatBytes(sizeBytes))
+                    .font(.system(size: 10))
+                    .foregroundStyle(Brand.typeTertiary)
+            }
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Brand.warning)
+                    .lineLimit(1)
+            } else if let statusMessage {
+                Text(statusMessage)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Brand.typeTertiary)
+                    .lineLimit(1)
+            }
+        }
     }
 
     @ViewBuilder

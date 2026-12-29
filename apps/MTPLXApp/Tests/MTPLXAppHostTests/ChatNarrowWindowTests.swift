@@ -36,4 +36,36 @@ final class ChatNarrowWindowTests: XCTestCase {
             XCTAssertLessThanOrEqual(host.sizeThatFits(in: CGSize(width: width, height: 700)).width, width)
         }
     }
+
+    /// A picture or files take no more room than their column. The card was 200
+    /// wide in one of about 100: the chat lay over the list beside it and was
+    /// cut off at the right.
+    func testAMessageWithAPictureOrFilesFitsItsColumn() {
+        for names in [["friend.png"], ["report.pdf", "a much longer name of a table.xlsx"]] {
+            let bubble = UserBubbleView(message: ChatMessage(
+                role: .user, visibleContent: "What is this?", attachments: names.map(file)
+            ))
+            // 162: the narrowest window without the list and the margins.
+            for width: CGFloat in [162, 372, 731] {
+                XCTAssertLessThanOrEqual(size(of: bubble, in: width).width, width, "\(names)")
+            }
+        }
+    }
+
+    /// Only a narrow column makes the card smaller.
+    func testACardIsTwoHundredWideWhereThereIsRoom() {
+        let strip = MessageAttachmentStrip(attachments: [file("friend.png")])
+        XCTAssertEqual(size(of: strip, in: 240), CGSize(width: 200, height: 56))
+        XCTAssertEqual(size(of: strip, in: 731), CGSize(width: 200, height: 56))
+        XCTAssertEqual(size(of: strip.fixedSize(), in: 50), CGSize(width: 200, height: 56))
+        XCTAssertEqual(size(of: strip, in: 102), CGSize(width: 102, height: 56))
+    }
+
+    private func file(_ name: String) -> ChatAttachment {
+        ChatAttachment(filename: name, mimeType: "", sizeBytes: 12_000, extractedText: "words")
+    }
+
+    private func size(of view: some View, in width: CGFloat) -> CGSize {
+        NSHostingController(rootView: view).sizeThatFits(in: CGSize(width: width, height: 700))
+    }
 }
