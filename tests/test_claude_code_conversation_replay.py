@@ -471,11 +471,13 @@ def test_a_turn_held_behind_other_work_opens_its_stream(served, monkeypatch):
 
 
 @pytest.mark.parametrize("opening", ["Write it.</think>I write the file.", "Write it.</think>", "</think>"])
-def test_a_long_file_is_not_written_in_silence(served, monkeypatch, opening):
-    """Whatever a tool call still waits for, Claude Code must hear something
+@pytest.mark.parametrize("line", ["total = total + 1\n", "a &lt;&lt; 1\n"], ids=["leaves", "waits"])
+def test_a_long_file_is_not_written_in_silence(served, monkeypatch, opening, line):
+    """A file leaves while it is written. One in escaped letters waits for its
+    end, which tells whether they are meant. Claude Code must hear something
     meanwhile, or it hangs up and asks for the file again."""
     client, *_ = served
-    file = "total = total + 1\n" * 120
+    file = line * 120
     calls = _call("Bash", command="ls", description="Look") + _call("Edit", file_path="/p/a.py", old_string="a", new_string=file)
     answer = _make_stub_generation([], lambda *_: opening + calls)
 
@@ -493,9 +495,10 @@ def test_a_long_file_is_not_written_in_silence(served, monkeypatch, opening):
     window.say("Write the file.")
     deltas = [event["delta"] for event in _events(window, client) if event["type"] == "content_block_delta"]
     ticks = [delta for delta in deltas if not (delta.get("text") or delta.get("thinking") or delta.get("partial_json"))]
-    assert len(ticks) >= 3, deltas[:5]
+    pieces = [delta for delta in deltas if delta.get("partial_json")]
+    assert len(ticks if "&" in line else pieces) >= 3, deltas[:5]
     written = window.turn()[-1]
-    assert (written["name"], written["input"]["new_string"]) == ("Edit", file)
+    assert (written["name"], written["input"]["new_string"]) == ("Edit", file.replace("&lt;", "<"))
 
 
 @pytest.mark.parametrize(

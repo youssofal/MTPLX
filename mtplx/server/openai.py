@@ -264,8 +264,10 @@ from mtplx.reasoning_codecs import (
     QWEN_STYLE_REASONING_OPEN_RE,
     QWEN_STYLE_REASONING_TAG_NAMES,
     STREAM_TAG_HOLDBACK,
+    hide_arguments,
     normalize_qwen_thinking_tags,
     normalize_reasoning_tags as normalize_backend_reasoning_tags,
+    show_arguments,
     split_reasoning_text,
     split_stripped_qwen_style_reasoning,
     strip_qwen_style_reasoning_control_markup,
@@ -62478,7 +62480,7 @@ def _build_timings(generated: dict[str, Any]) -> dict[str, Any]:
 def _strip_generated_chat_template_sentinels(text: str) -> str:
     if not text:
         return ""
-    return CHAT_TEMPLATE_SENTINEL_RE.sub("", text)
+    return show_arguments(CHAT_TEMPLATE_SENTINEL_RE.sub("", hide_arguments(text)))
 
 
 def _clean_generated_assistant_text(text: str) -> str:
@@ -62642,7 +62644,10 @@ def _tool_extraction_text_parts(
             part for field, part in pieces if field == "content"
         )
         return reasoning_text, content_text
-    return omlx_extract_thinking(text)
+    reasoning_text, content_text = omlx_extract_thinking(
+        hide_arguments(text, behind_thinking=thinking_enabled)
+    )
+    return show_arguments(reasoning_text), show_arguments(content_text)
 
 
 class _IncrementalTokenDecoder:
@@ -62808,6 +62813,14 @@ class _ThinkingContentStreamSplitter:
     # about the protocol) must not leave the thinking state (2.11.3 leak:
     # the rest of the think block streamed as visible chat text).
     _THINKING_EXIT_OPENERS = ("<tool_call", "<function=")
+    # In a call, everything between these two is the value of an argument, a
+    # file for instance. No tag in it is the model's own (see feed).
+    _ARGUMENT_OPEN_RE = re.compile(r"<parameter=[^<>\n]+>", re.IGNORECASE)
+    _ARGUMENT_CLOSE = "</parameter>"
+    _ARGUMENT_OF_A_CALL_RE = re.compile(
+        r"(?:<function=[^<>]+>|</parameter>)\s*<parameter=[^<>\n]+>\Z", re.IGNORECASE
+    )
+    _ARGUMENT_TAIL = 320
     # Lookahead bounds for deciding whether an opener is a real call.
     _CALL_LOOKAHEAD_WHITESPACE_MAX = 64
     _CALL_FUNCTION_NAME_MAX = 128
@@ -62884,6 +62897,10 @@ class _ThinkingContentStreamSplitter:
         self._inside_tool_call = False
         self._tool_call_tail = ""
         self._pending = ""
+        # Whether the text stands in the value of a call's argument, and the
+        # last of the text read before it, where that value was opened.
+        self._in_argument = False
+        self._read_tail = ""
         self._disabled_inside_reasoning = False
         self._disabled_visible_started = False
         # Interior of a disabled-thinking reasoning span is buffered, not
@@ -62935,13 +62952,52 @@ class _ThinkingContentStreamSplitter:
         return []
 
     def feed(self, text: str) -> list[tuple[str, str]]:
-        if not text:
-            return []
-        if not self._thinking_enabled:
-            self._pending += text
-            return self._trim_visible_edges(self._drain_disabled(final=False))
-        self._pending += text
-        return self._trim_visible_edges(self._drain(final=False))
+        """The text of one step, split. What the model writes into an argument
+        of a call passes as it is: a file may hold "<think>", "</think>" or
+        "<|im_end|>" of its own. Read as the model's, the first one swallowed
+        the whole call, and the others were cut out of the file."""
+        chunks: list[tuple[str, str]] = []
+        while text:
+            if self._in_argument:
+                text, self._pending = self._pending + text, ""
+                end = text.lower().find(self._ARGUMENT_CLOSE)
+                self._in_argument = end < 0
+                if end < 0:
+                    end = len(text) - self._partial_marker_tail_len(
+                        text, (self._ARGUMENT_CLOSE,)
+                    )
+                    self._pending = text[end:]
+                if end:
+                    chunks.append(("content", text[:end]))
+                if self._in_argument:
+                    break
+                text = text[end:]
+            # An opening tag may have begun in the text before.
+            tail = self._read_tail
+            begun = tail.rfind("<")
+            if begun < 0 or ">" in tail[begun:]:
+                begun = len(tail)
+            opened = self._ARGUMENT_OPEN_RE.search(tail + text, begun)
+            here = opened.end() - len(tail) if opened else len(text)
+            self._read_tail = (tail + text[:here])[-self._ARGUMENT_TAIL :]
+            self._pending += text[:here]
+            text = text[here:]
+            pieces = (
+                self._drain(final=False)
+                if self._thinking_enabled
+                else self._drain_disabled(final=False)
+            )
+            if (
+                opened
+                and not self._inside_thinking
+                and not self._disabled_inside_reasoning
+                and not self._no_tools_declared
+                and self._ARGUMENT_OF_A_CALL_RE.search(self._read_tail)
+            ):
+                self._append_chunk(pieces, "content", self._pending, visible=False)
+                self._pending, self._in_argument = "", True
+            chunks.extend(self._trim_visible_edges(pieces))
+        return chunks
 
     # A call opens at "<tool_call" and closes at "</tool_call" (whatever
     # follows the name: ">", "s>", ":name>").

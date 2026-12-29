@@ -363,6 +363,27 @@ def test_a_call_that_breaks_off_is_never_run(monkeypatch, way, later, ending):
     assert client.end == ("response.completed" if refused_by_codex else {"chat": "length", "messages": "max_tokens", "responses": "response.incomplete"}[route])
 
 
+@pytest.mark.parametrize("own", ["<think>", "</think>", "<think>\\nplan\\n</think>", "<|im_end|>", "<reasoning>", "<tool_call></tool_call>"])
+@pytest.mark.parametrize("way", WAYS, ids=IDS)
+def test_a_file_that_holds_the_models_own_tags_is_written_as_it_is(monkeypatch, way, own):
+    """Read as the model's own, "<think>" in a file swallowed the call, and the other tags were cut out of the file."""
+    route, name, (key, _), *more = way
+    file = "".join(f"line {i}\n" for i in range(9)) + f"tag = '{own}'\n" + "the end\n" * 9
+    arguments = [(key, file)] if not more else [(key, "a.py"), (more[0][0], file)]
+    text = "I plan.</think>\n" + _call(name, *arguments)
+    client, _ = _served(monkeypatch, _ask(route, name, _properties(arguments), False), [text])
+    assert client.pieces == (file if name == "apply_patch" else oa._json_object_string(dict(arguments), context=""))
+    assert client.names == [name] and client.text == "" and client.end in ("tool_calls", "tool_use", "response.completed")
+
+
+def test_a_call_written_down_in_the_thinking_ends_no_thinking():
+    """Only behind the thinking is an argument a file. One begun in it and never ended must not hide "</think>"."""
+    splitter = oa._ThinkingContentStreamSplitter(thinking_enabled=True, allow_midline_tool_call_exit=True)
+    text = "It looks like `<function=write>\n<parameter=content>` and so on.</think>Done: <b>.</b>"
+    pieces = [piece for at in range(0, len(text), 5) for piece in splitter.feed(text[at : at + 5])] + splitter.finish()
+    assert "".join(t for kind, t in pieces if kind == "content") == "Done: <b>.</b>"
+
+
 def test_a_second_long_call_after_a_tool_goes_on_with_the_numbering(monkeypatch):
     short, long = _call("write", ("path", "a"), ("content", "one")), _call("write", ("path", "b"), ("content", PAGE))
     text = "I plan.\nTwo files.</think>\n" + short + "\n" + long

@@ -82,6 +82,34 @@ STREAM_TAG_HOLDBACK = max(
 )
 
 
+# What stands in the argument of a call is what the model writes for its user, a
+# file for instance. A "<think>" or "<|im_end|>" in it is the file's. So whoever
+# looks for tags in a whole reply hides the arguments first: their "<" becomes a
+# code point that Unicode keeps free of characters, and is put back afterwards.
+_CALL_ARGUMENT_RE = re.compile(
+    r"((?:<function=[^<>]+>|</parameter>)\s*<parameter=[^<>\n]+>)(.*?)(?=</parameter>)",
+    re.IGNORECASE | re.DOTALL,
+)
+_HIDDEN_LESS_THAN = "\ufdd0"
+
+
+def hide_arguments(text: str, *, behind_thinking: bool = False) -> str:
+    """``text`` without a tag in its calls' arguments. With ``behind_thinking``
+    only behind the first closing tag, if there is one: a call that the thinking
+    quotes and never ends must not hide it."""
+    if "<parameter=" not in text.lower():
+        return text
+    close = QWEN_STYLE_REASONING_CLOSE_RE.search(text) if behind_thinking else None
+    start = close.end() if close else 0
+    return text[:start] + _CALL_ARGUMENT_RE.sub(
+        lambda found: found[1] + found[2].replace("<", _HIDDEN_LESS_THAN), text[start:]
+    )
+
+
+def show_arguments(text: str) -> str:
+    return text.replace(_HIDDEN_LESS_THAN, "<")
+
+
 @dataclass(frozen=True)
 class ReasoningTextParts:
     reasoning: str
@@ -188,7 +216,7 @@ def split_stripped_qwen_style_reasoning(text: str) -> ReasoningTextParts:
     ``truncated_inside_reasoning`` without exposing ``reasoning_content``.
     """
 
-    raw = str(text or "")
+    raw = hide_arguments(str(text or ""))
     stripped_parts: list[str] = []
 
     def _capture_block(match: re.Match[str]) -> str:
@@ -216,8 +244,8 @@ def split_stripped_qwen_style_reasoning(text: str) -> ReasoningTextParts:
             cleaned = after_last_close
     cleaned = strip_qwen_style_reasoning_control_markup(cleaned).strip()
     return ReasoningTextParts(
-        "\n".join(stripped_parts).strip(),
-        cleaned,
+        show_arguments("\n".join(stripped_parts).strip()),
+        show_arguments(cleaned),
     )
 
 

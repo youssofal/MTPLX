@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from mtplx.reasoning_codecs import hide_arguments, show_arguments
 from mtplx.server.call_ids import id_with_argument_order
 
 
@@ -844,7 +845,9 @@ def parse_tool_calls(
     tokenizer: Any | None,
     tools: list[dict[str, Any]] | None = None,
 ) -> ToolCallExtraction:
-    cleaned_text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
+    cleaned_text = show_arguments(
+        re.sub(r"<think>.*?</think>", "", hide_arguments(text or ""), flags=re.DOTALL)
+    )
     raw_markup = any(
         marker in (text or "")
         for marker in (
