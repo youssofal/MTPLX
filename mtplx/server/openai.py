@@ -30481,6 +30481,22 @@ def _admission_chunk_bytes(geometry: "_AdmissionGeometry", rows: int, scratch: i
     return max(0, int(rows)) * int(geometry.live_bytes_per_token) + max(0, int(scratch))
 
 
+def _return_points_beyond_one_bytes(state: Any, source: str) -> int:
+    """What the check before each piece leaves out of the bill. A prompt's growth is charged all its return points, eight at
+    most. Those already made stand in memory when the next piece is checked, and a piece adds one. All eight reserved again
+    before every piece broke off prompts that fit: 2.05 GiB, where a piece takes 1.11 at most on an M5, and on an M4 1.6
+    late in a long chat and once 1.71 (60,000 tokens, 8 GB of other programs, 29 December 2026). It is 1.63 now, above the
+    1.2 GiB that stay free in any case. Where that was measured: Qwen4-35B on a 36 GB Mac."""
+
+    runtime, plan = getattr(state, "runtime", None), getattr(state, "memory_plan", None)
+    rams = [int(getattr(plan, name, None) or 0) for name in ("total_ram_bytes", "memory_budget_bytes")]
+    if source != "qsa_itemized" or not _is_qwen4_35b(runtime) or not 0 < min(filter(None, rams), default=0) <= 36 * 1024**3:
+        return 0
+    from mtplx.checkpoint_anchors import default_checkpoint_count
+
+    return (default_checkpoint_count() - 1) * int(one_copy_anchor_nbytes(runtime) or 0)
+
+
 def _prefill_last_chunk_rows(new_tokens: int, width: int | None) -> int:
     """The rows of the last chunk when it is narrower than ``width``, else 0.
 
@@ -30528,7 +30544,7 @@ def _prefill_forward_bill(
             # row per token of context (_ADMISSION_NARROW_PREFILL_WIDTHS).
             scratch += max(1, int(prompt_tokens)) * int(geometry.live_bytes_per_token)
             source += "+context"
-        chunk = _admission_chunk_bytes(geometry, rows, scratch)
+        chunk = _admission_chunk_bytes(geometry, rows, scratch - _return_points_beyond_one_bytes(state, source))
         return {"rows": rows, "scratch": scratch, "source": source, "chunk_bytes": chunk}
 
     full = max(1, int(new_tokens) if width is None else min(int(new_tokens), int(width)))
@@ -31338,6 +31354,12 @@ def _runtime_has_qsa_indexer(runtime: Any) -> bool:
         return int(getattr(args, "indexer_n_heads", 0) or 0) > 0
     except (TypeError, ValueError):
         return False
+
+
+def _is_qwen4_35b(runtime: Any) -> bool:
+    from mtplx.generation import _default_lossless_block_drafter_family_name as family_name
+
+    return family_name(runtime) == "qwen4_moe"
 
 
 # Layers whose intermediates a chunk forward holds at once under lazy
@@ -33000,6 +33022,15 @@ def _admission_narrow_widths(runtime: Any, widths: Sequence[int | None]) -> list
     return [w for w in rungs if w < int(widths[-1])]
 
 
+def _admission_last_widths(runtime: Any, widths: Sequence[int | None]) -> list[int]:
+    """Shorter pieces for a prompt that would be refused once the saved chats have gone: Qwen4-35B, whose own piece is the
+    fastest. 1,024 tokens take half a GiB less than 2,048, and 512 another quarter."""
+
+    if not widths or widths[-1] is None or not (_is_qwen4_35b(runtime) and _runtime_has_qsa_indexer(runtime)):
+        return []
+    return [rows for rows in _ADMISSION_NARROW_PREFILL_WIDTHS if rows < int(widths[-1])]
+
+
 def _run_prefill_admission(
     state: "ServerState",
     *,
@@ -34326,6 +34357,16 @@ def _run_prefill_admission(
                 now = measure()
         if rounds:
             receipt["idle_release"] = _merge_release_receipts(rounds)
+
+    if chosen is _ADMISSION_NO_FIT and not prompt_scoring and refusal_deficit(now, current) > 0:
+        for rows in _admission_last_widths(runtime, widths):
+            widths.append(rows)
+            models = price()
+            narrow, current = rows, models[rows]
+            receipt["growth_by_chunk"][str(rows)] = int(current["growth_bytes"])
+            if refusal_deficit(now, current) <= 0:
+                steps.append("shorter_pieces")
+                break
 
     # 7. Before refusing: the incoming conversation's own entries other
     # than its restore sources (a sibling branch with a live cache, the

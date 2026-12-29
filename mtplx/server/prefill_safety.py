@@ -369,8 +369,8 @@ def settle_wide_prefill_chunk(
     pricing: Mapping[str, Any],
     receipt: dict[str, Any] | None = None,
 ) -> int | None:
-    """The family's wide prefill chunk this request runs, or None for the
-    profile's own plan.
+    """The family's wide prefill chunk this request runs, a chunk shorter than
+    the profile's own where only that fits, or None for the profile's own plan.
 
     The prefill admission prices the wide ``rungs`` with every other width
     after anything it reclaims and settles on the widest that fits: when it
@@ -382,7 +382,7 @@ def settle_wide_prefill_chunk(
     gate decides as it always did.
     """
 
-    from mtplx.generation import qwen4_wide_prefill_chunk_tokens
+    from mtplx.generation import _prefill_chunk_size, qwen4_wide_prefill_chunk_tokens
 
     settled = pricing.get("growth")
     if not isinstance(settled, Mapping) or "prefill_chunk_tokens" not in settled:
@@ -411,7 +411,7 @@ def settle_wide_prefill_chunk(
         streamed = getattr(getattr(runtime, "model", None), "expert_stream", None)
         lane = "expert_stream_wide_step_refused" if streamed else "qwen4_wide_prefill_chunk_refused"
         note(lane, _WIDE_CHUNK_ADMISSION_REFUSED_REASON)
-        return None
+        return int(width) if width is not None and int(width) < _prefill_chunk_size(prompt_tokens) else None
     return int(width)
 
 
