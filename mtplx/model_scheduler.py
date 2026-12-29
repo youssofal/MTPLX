@@ -534,10 +534,15 @@ class ModelWorkScheduler:
         return behind
 
     def persistence_pending(self) -> int:
-        """Queued (not running) durability items. Cheap: for the server's
-        idle pump tick, which must not build the full stats() dict."""
+        """Queued (not running) durability items whose rest is over. Cheap:
+        for the server's idle pump tick, which must not build the full
+        stats() dict."""
         with self._condition:
-            return len(self._persistence)
+            return self._persistence_due_locked()
+
+    def _persistence_due_locked(self) -> int:
+        by = time.monotonic() + self.idle_grace_s
+        return sum(1 for item in self._persistence if item.earliest_start_s <= by)
 
     def pump_persistence(self, *, budget: int = 1) -> bool:
         """Open up to ``budget`` persistence slots through a busy idle band.
@@ -570,13 +575,13 @@ class ModelWorkScheduler:
 
     def any_pending_or_active(self) -> bool:
         """True while the owner thread is executing or has queued work of any
-        kind (foreground or idle postcommit). Used as the model-activity
-        signal for the smart-fan stale-lease reconciler."""
+        kind (foreground or idle postcommit), but for saves that rest. Used as
+        the model-activity signal for the smart-fan stale-lease reconciler."""
         with self._condition:
             return (
                 bool(self._foreground)
                 or bool(self._idle)
-                or bool(self._persistence)
+                or self._persistence_due_locked() > 0
                 or self._active_kind is not None
             )
 
@@ -1046,11 +1051,17 @@ class ModelWorkScheduler:
         batch_key: str | None = None,
         coalesce_key: str | None = None,
         pinned_bytes: int | Callable[[], int] = 0,
+        rest_s: float = 0.0,
         **kwargs: Any,
     ) -> Future:
         """Durability work: strictly below idle_postcommit, quiet-grace
         gated from the most recent foreground/postcommit completion. Drains
         after a real quiet window; deliberately no age-based bypass.
+
+        ``rest_s``: the job waits that long first, and holds nothing up
+        meanwhile. A newer one under its key takes its place, so the save of
+        a chat that goes on is never made. ``hurry_idle_persistence`` ends
+        the wait.
 
         coalesce_key (optional): newest-wins bound on PENDING work. Each
         queued persistence closure can pin GB-scale state (an SSD encode
@@ -1070,12 +1081,28 @@ class ModelWorkScheduler:
             kwargs=kwargs,
             batch_key=batch_key,
             earliest_start_s=(
-                time.monotonic() if immediate else time.monotonic() + self.idle_grace_s
+                time.monotonic()
+                if immediate
+                else time.monotonic() + max(self.idle_grace_s, float(rest_s))
             ),
             coalesce_key=coalesce_key,
             pinned_bytes=pinned_bytes,
             bypass_quiet_grace=immediate,
         )
+
+    def hurry_idle_persistence(
+        self, rest_s: float = 0.0, *, coalesce_key: str | None = None
+    ) -> None:
+        """No queued job rests longer than ``rest_s`` from when it was filed
+        (only those under ``coalesce_key``, if given)."""
+
+        with self._condition:
+            for item in self._persistence:
+                if coalesce_key is None or item.coalesce_key == coalesce_key:
+                    item.earliest_start_s = min(
+                        item.earliest_start_s, item.queued_at_s + max(self.idle_grace_s, float(rest_s))
+                    )
+            self._condition.notify_all()
 
     def cancel_idle_persistence(self, coalesce_key: str) -> int:
         """Drop PENDING persistence work filed under ``coalesce_key``.
@@ -1115,6 +1142,7 @@ class ModelWorkScheduler:
     ) -> None:
         with self._condition:
             self._shutdown = True
+            self.hurry_idle_persistence()
             if park:
                 # Process is exiting: the owner thread must never
                 # pthread_exit (#303 — see _release_mlx_thread_state).
@@ -1418,6 +1446,14 @@ class ModelWorkScheduler:
             return None, item.earliest_start_s
         return None, None
 
+    def _pop_rested_persistence_locked(self, now: float) -> _WorkItem:
+        """Pop the oldest persistence item whose rest is over; the caller knows there is one."""
+
+        at = next(i for i, item in enumerate(self._persistence) if item.earliest_start_s <= now)
+        item = self._persistence[at]
+        del self._persistence[at]
+        return item
+
     def _take_next(self) -> _WorkItem | _KeepaliveTurn | None:
         with self._condition:
             while True:
@@ -1460,12 +1496,14 @@ class ModelWorkScheduler:
                     # self-chaining idle occupant (the 2.8.2 warm-ladder
                     # starvation). A READY idle item was already taken
                     # above; foreground submission zeroes the budget.
-                    # Peek as a subexpression: binding the head to a local
-                    # would keep a superseded item (and its snapshot
+                    # Peek as a subexpression: binding an item to a local
+                    # would keep a superseded one (and its snapshot
                     # closure) pinned by this parked frame until the next
                     # wake, making newest-wins release timing-dependent.
+                    # The oldest whose rest is over runs: a chat that rests
+                    # for minutes holds up nobody behind it.
                     ready_at = max(
-                        self._persistence[0].earliest_start_s,
+                        min(item.earliest_start_s for item in self._persistence),
                         self._last_quiet_anchor_s + self.persistence_quiet_grace_s,
                     )
                     if now >= ready_at:
@@ -1473,7 +1511,7 @@ class ModelWorkScheduler:
                             # Pump-bridged pop: consume one armed slot.
                             self._persistence_pump_budget -= 1
                             self._persistence_pumped += 1
-                        return self._persistence.popleft()
+                        return self._pop_rested_persistence_locked(now)
                     if wait_until is None:
                         wait_until = ready_at
                     else:

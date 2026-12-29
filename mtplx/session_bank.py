@@ -912,6 +912,17 @@ EVICT_LIVE_REF_CLEAR_CACHE_MIN_BYTES = 256 * 1024 * 1024
 # dropped, so none holds a request for half as long as reading the chat again.
 RELEASE_WRITE_OUT_BYTES_PER_S = 340_000_000
 
+# Every save writes the chat's newest recurrent states, 64 MB each on the 35B, and its next turn makes them old. 3.2.0
+# saved a chat after every turn that left the engine half a second: 9 GB in seven minutes with five agents, on a Mac that
+# had room for all of them. While the store has room a chat rests this long before the SSD gets it, which is what a crash
+# or a power cut can cost. When the server stops, or memory wants its place, it is saved at once.
+LONG_REST_S = 300.0
+# A chat that never rests so long is saved this often.
+LONGEST_UNSAVED_S = 1800.0
+# From this part of what it may hold on the store is short of room: a chat may have to leave any moment, and is saved as
+# soon as it rests (``REST_S``), so that it can go at once.
+SHORT_OF_ROOM = 0.75
+
 
 def _release_write_out_max_s(entry: "SessionBankEntry") -> float:
     return 1.0 + int(entry.held_nbytes or entry.nbytes) / RELEASE_WRITE_OUT_BYTES_PER_S
@@ -3488,6 +3499,10 @@ class SessionBank:
         # when it releases an idle session whose newest entry is not on disk
         # yet, because the queued job holds that entry's arrays until it runs.
         self.cold_enqueue_cancel: Callable[[str], int] | None = None
+        # Ends the rest of queued saves (``hurry_idle_persistence``). Without it none rests: each runs in the first quiet
+        # moment.
+        self.cold_enqueue_hurry: Callable[..., None] | None = None
+        self._server_stops = False
         # The entry each coalesce key's PENDING persistence job was filed
         # for (the dispatcher keeps only the newest job per key). A release
         # cancels a key only when this entry is among the ones it frees, so
@@ -3499,6 +3514,8 @@ class SessionBank:
         # keep ``pins=False`` live-ref jobs from blocking evicted payload release.
         self._persistence_pending_token: dict[str, object] = {}
         self._persistence_pending_pins: dict[str, bool] = {}
+        # Since when the chat under each key has had something the SSD does not have.
+        self._persistence_pending_since: dict[str, float] = {}
         # Guards every read-then-write of that map (a job starting, a
         # dispatch, a cancel, a job the dispatcher dropped): a leaf lock,
         # never held while calling out.
@@ -8649,6 +8666,7 @@ class SessionBank:
                     ),
                     key=key,
                     generation=gen,
+                    rest_s=self._rest_before_a_save(key, self._has_room()),
                 )
                 if cold is not None:
                     cold["deferred"] = True
@@ -8825,6 +8843,7 @@ class SessionBank:
                 key=key,
                 pins=False,
                 generation=gen,
+                rest_s=self._rest_before_a_save(key, self._has_room()),
             )
         except BaseException as exc:
             self.eviction_log.append(
@@ -9172,20 +9191,23 @@ class SessionBank:
         return (save := self._chat_save) is not None and not save.done
 
     def _next_to_save(self, busy: set[str]) -> SessionBankEntry | None:
-        """The chat the SSD should have next: of those that wait for that to leave memory the one used last, for the
-        Mac may stop waiting, else the one that has rested longest."""
+        return next(self._to_save(busy), None)
+
+    def _to_save(self, busy: set[str]) -> Iterator[SessionBankEntry]:
+        """The chats the SSD should have, in this order: those that wait for that to leave memory, the one used last
+        first, for the Mac may stop waiting. Then those that have rested, longest first. When the server stops all of
+        them have, and the one used last comes first."""
 
         tier = self.cold_tier
         if not getattr(tier, "enabled", False):
-            return None
-        rested = time.time() - REST_S
+            return
+        now, stops, has_room = time.time(), self._server_stops, self._has_room()
         waiting = [
             entry
             for entry in list(self._entries.values())
             if entry.leaves
             or (
-                entry.last_access_s <= rested
-                and entry.session_id
+                (stops or entry.session_id and now - entry.last_access_s >= REST_S)
                 and entry.session_id not in busy
                 and entry.cold_encode_completed_at is None
                 and not entry.save_refused
@@ -9193,8 +9215,46 @@ class SessionBank:
                 and (entry.cache_ref is not None or not entry.live_ref_only)
             )
         ]
-        waiting.sort(key=lambda entry: (not entry.leaves, -entry.last_access_s if entry.leaves else entry.last_access_s))
-        return next((entry for entry in waiting if entry.leaves or not self._has_a_newer_state(entry)), None)
+        waiting.sort(key=lambda e: (not e.leaves, -e.last_access_s if e.leaves or stops else e.last_access_s))
+        for entry in waiting:
+            if entry.leaves or (
+                now - entry.last_access_s >= self._rest_before_a_save(cold_persistence_key(entry), has_room)
+                and not self._has_a_newer_state(entry)
+            ):
+                yield entry
+
+    def _has_room(self) -> bool:
+        """Whether no chat has to leave memory soon."""
+
+        return self.total_nbytes <= SHORT_OF_ROOM * self.effective_max_bytes()
+
+    def _rest_before_a_save(self, key: str, has_room: bool) -> float:
+        """How long the chat under ``key`` rests before the SSD gets it, while nothing asks it to leave memory."""
+
+        if self.cold_enqueue_hurry is None or self._server_stops:
+            return 0.0
+        if not has_room:
+            return REST_S
+        now = time.monotonic()
+        unsaved_s = now - self._persistence_pending_since.get(key, now)
+        return min(LONG_REST_S, max(REST_S, LONGEST_UNSAVED_S - unsaved_s))
+
+    def hurry_saves(self) -> None:
+        """Have the chats saved that rest while room got short. Any thread may ask, now and then."""
+
+        if self.cold_enqueue_hurry is not None and self._persistence_pending and not self._has_room():
+            self.cold_enqueue_hurry(REST_S)
+
+    def save_all(self) -> int:
+        """The server stops: every chat is due now. Returns how many are left to write, with those that left memory and
+        whose save is queued; ask again until none is."""
+
+        self._server_stops = True
+        left = sum(1 for _entry in self._to_save(set()))
+        if left and not self.save_waits and not self.chat_on_its_way:
+            self._next_save_look = 0.0
+            self._wake_saver()
+        return left + len(self._queued_holders())
 
     def _start_save(self, entry: SessionBankEntry) -> bool:
         def states() -> tuple[CacheSnapshot, CacheSnapshot | None] | None:
@@ -9232,6 +9292,7 @@ class SessionBank:
 
         if stored:
             entry.cold_encode_completed_at = time.monotonic()
+            self._persistence_pending_since.pop(cold_persistence_key(entry), None)
         else:
             entry.save_refused = True
         if entry.leaves and self._entries.get(entry.token_ids) is entry:
@@ -10476,6 +10537,7 @@ class SessionBank:
                 entry,
                 reason="superseded_by_longer_prefix",
                 keep_logits=keep_logits,
+                cancel_queued_persistence=True,  # the longer one is saved, with all this one has
             )
 
     def _insert_entry(
@@ -12248,6 +12310,7 @@ class SessionBank:
         key: str | None = None,
         pins: bool = True,
         generation: int | None = None,
+        rest_s: float = 0.0,
     ) -> bool:
         """File one idle-lane job for ``entry`` (raises what the dispatcher
         raises): its SSD encode, keyed by ``cold_persistence_key``, or its
@@ -12258,7 +12321,8 @@ class SessionBank:
         spill carries token ids and an epoch); the others carry the entry's
         size as ``pinned_bytes`` for the dispatcher's pending-bytes budget.
         When ``generation`` is provided and no longer matches the key's
-        latest generation, the stale dispatch is skipped and returns False."""
+        latest generation, the stale dispatch is skipped and returns False.
+        The job stays queued for ``rest_s`` before it may run."""
 
         key = cold_persistence_key(entry) if key is None else str(key)
         if not self._persistence_generation_current(key, generation):
@@ -12291,6 +12355,7 @@ class SessionBank:
                     self._persistence_pending_token.pop(key, None)
                     self._persistence_pending_pins.pop(key, None)
                     self._persistence_pending.pop(key, None)
+                    self._persistence_pending_since.pop(key, None)
                 if target is None:
                     return False
                 target_id = id(target)
@@ -12363,6 +12428,7 @@ class SessionBank:
                         self._persistence_done_cv.notify_all()
 
         job.coalesce_key = key
+        job.rest_s = rest_s
         if pins:
             # Counted against the dispatcher's pending budget only once the
             # bank has let the entry go: while the bank holds it, the job
@@ -12389,6 +12455,7 @@ class SessionBank:
             self._persistence_pending[key] = entry_ref
             self._persistence_pending_token[key] = job_token
             self._persistence_pending_pins[key] = bool(pins)
+            self._persistence_pending_since.setdefault(key, time.monotonic())
         try:
             future = dispatch(job)
         except BaseException:
@@ -12442,6 +12509,7 @@ class SessionBank:
                 self._persistence_pending.pop(key, None)
                 self._persistence_pending_token.pop(key, None)
                 self._persistence_pending_pins.pop(key, None)
+                self._persistence_pending_since.pop(key, None)
             entry = entry_ref()
             if entry is not None:
                 entry_id = id(entry)
@@ -13243,6 +13311,10 @@ class SessionBank:
                 # The entry is out of RAM either way; its job is not.
                 persistence_cancelled = exc.cancelled
                 cancel_error = exc
+        elif self.cold_enqueue_hurry is not None:
+            key = cold_persistence_key(entry)
+            if (ref := self._persistence_pending.get(key)) is not None and ref() is entry:
+                self.cold_enqueue_hurry(coalesce_key=key)  # its save holds the rows until it has run
         if cancel_error is None:
             self._release_evicted_entry_payload(entry, keep_logits=keep_logits)
         entry.shared_nbytes = 0

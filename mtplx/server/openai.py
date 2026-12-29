@@ -5550,6 +5550,42 @@ def _arm_gpu_keepalive(state: "ServerState") -> dict[str, Any]:
     return receipt
 
 
+def _wire_saves_to_scheduler(bank: Any, scheduler: Any) -> None:
+    """Have the scheduler's idle lane save the bank's chats to the SSD.
+
+    The encode reads the immutable bank entry on the model owner thread, off
+    request and stream tails."""
+
+    if bank is None or not hasattr(bank, "cold_enqueue_dispatch"):
+        return
+    if not getattr(scheduler, "SUPPORTS_IDLE_PERSISTENCE", False):
+        bank.cold_enqueue_dispatch = lambda job: (
+            scheduler.submit_idle_postcommit(job, batch_key="ssd.cold_enqueue")
+        )
+        return
+    # Durability band: cold encodes must never displace the
+    # canonical postcommit whose entry anchors the next turn's
+    # restore (2026-08-06 causal probe: FIFO idle ordering cost
+    # 0.66-1.17s per warm agent turn). Explicit capability
+    # check; legacy schedulers keep the idle-postcommit lane.
+    bank.cold_enqueue_dispatch = lambda job: (
+        scheduler.submit_idle_persistence(
+            job,
+            batch_key="ssd.cold_enqueue",
+            coalesce_key=getattr(job, "coalesce_key", None),
+            # A count, or the bank's callable: what the job holds
+            # once the bank itself no longer holds the entry.
+            pinned_bytes=getattr(job, "pinned_bytes", 0) or 0,
+            rest_s=getattr(job, "rest_s", 0.0),
+        )
+    )
+    # The memory guard's idle-session release cancels a released
+    # session's queued encode by the same key the dispatch used,
+    # so the arrays that job pins are freed with the entries.
+    bank.cold_enqueue_cancel = getattr(scheduler, "cancel_idle_persistence", None)
+    bank.cold_enqueue_hurry = getattr(scheduler, "hurry_idle_persistence", None)
+
+
 def _wire_cold_tier_to_scheduler(cold_tier: Any, scheduler: Any) -> None:
     """Connect the SSD cold tier to the model-owner scheduler.
 
@@ -7108,33 +7144,7 @@ class ServerState:
                     _bank.compute_mode = _plan_compute_mode_wire
             except Exception:
                 pass
-        if _bank is not None and hasattr(_bank, "cold_enqueue_dispatch"):
-            _scheduler = self.model_scheduler
-            if getattr(_scheduler, "SUPPORTS_IDLE_PERSISTENCE", False):
-                # Durability band: cold encodes must never displace the
-                # canonical postcommit whose entry anchors the next turn's
-                # restore (2026-08-06 causal probe: FIFO idle ordering cost
-                # 0.66-1.17s per warm agent turn). Explicit capability
-                # check; legacy schedulers keep the idle-postcommit lane.
-                _bank.cold_enqueue_dispatch = lambda job: (
-                    _scheduler.submit_idle_persistence(
-                        job,
-                        batch_key="ssd.cold_enqueue",
-                        coalesce_key=getattr(job, "coalesce_key", None),
-                        # A count, or the bank's callable: what the job holds
-                        # once the bank itself no longer holds the entry.
-                        pinned_bytes=getattr(job, "pinned_bytes", 0) or 0,
-                    )
-                )
-                # The memory guard's idle-session release cancels a released
-                # session's queued encode by the same key the dispatch used,
-                # so the arrays that job pins are freed with the entries.
-                if callable(getattr(_scheduler, "cancel_idle_persistence", None)):
-                    _bank.cold_enqueue_cancel = _scheduler.cancel_idle_persistence
-            else:
-                _bank.cold_enqueue_dispatch = lambda job: (
-                    _scheduler.submit_idle_postcommit(job, batch_key="ssd.cold_enqueue")
-                )
+        _wire_saves_to_scheduler(_bank, self.model_scheduler)
         _wire_cold_tier_to_scheduler(
             self.session_bank_cold_tier, self.model_scheduler
         )
@@ -35023,6 +35033,8 @@ async def _memory_pressure_loop(
                         state.model_scheduler.submit_foreground(
                             _let_finished_agents_go, state, batch_key="finished_agents"
                         )
+                    if callable(hurry := getattr(bank, "hurry_saves", None)):
+                        hurry()
                     ceiling = int(bank.effective_max_bytes())
                     if int(bank.total_nbytes) > ceiling + 256 * 1024**2:
                         # protect_active: the ceiling reads the working set
@@ -35406,7 +35418,8 @@ def _shutdown_v3_scheduler(state: Any, *, timeout_s: float = 5.0) -> Any:
 
 
 def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
-    """Best-effort, bounded flush of pending SSD session-cache writes.
+    """Best-effort, bounded save of the chats only memory has
+    (``SessionBank.save_all``), and of the SSD writes under way.
 
     Issue #290 (secondary): lifespan shutdown used to go straight to
     ``scheduler.shutdown(cancel_futures=True)`` — queued persistence
@@ -35448,10 +35461,11 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
             return 0
 
     def _persistence_pending() -> int:
-        if scheduler is None or not hasattr(scheduler, "persistence_pending"):
-            return 0
+        save_all = getattr(getattr(sessions, "bank", None), "save_all", None)
+        if not callable(save_all):
+            save_all = getattr(scheduler, "persistence_pending", None)
         try:
-            return int(scheduler.persistence_pending())
+            return int(save_all()) if callable(save_all) else 0
         except BaseException:
             return 0
 
