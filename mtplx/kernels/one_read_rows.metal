@@ -152,6 +152,22 @@ inline void product(WP w, SP scales, SP biases, XP x, device T* y, uint block, u
     }
 }
 
+// How many rows share a walk: as many as an M1's registers hold. It adds BF16 numbers in integer steps, and with four
+// rows of 4-bit codes its compiler sent 55 values of every step out to memory and back.
+template <typename T, int BITS>
+constexpr int together() { return BITS == 4 && metal::is_same_v<T, bfloat> ? 3 : 4; }
+
+// The same for any number of rows, one walk after the other.
+template <typename T, int K, int N, int BITS, int G, int VPT, int ROWS,
+          typename WP, typename SP, typename XP>
+inline void product_rows(WP w, SP scales, SP biases, XP x, device T* y, uint block, uint sg, uint lane) {
+    constexpr int NOW = ROWS < together<T, BITS>() ? ROWS : together<T, BITS>();
+    product<T, K, N, BITS, G, VPT, NOW>(w, scales, biases, x, y, block, sg, lane);
+    if constexpr (ROWS > NOW) {
+        product_rows<T, K, N, BITS, G, VPT, ROWS - NOW>(w, scales, biases, x + NOW * K, y + NOW * N, block, sg, lane);
+    }
+}
+
 }  // namespace mtplx_one_read
 
 // END HEADER

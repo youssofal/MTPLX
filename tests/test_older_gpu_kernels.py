@@ -77,8 +77,13 @@ for bits, k in ((4, 2048), (6, 4096)):
     shapes = tuple(dense_product(l, name) for l, name in zip(pair, "ab"))
     forms, why = parallel_projections.prove(pair, shapes, 4, "compiled", names=("a", "b"), kind="t")
     text = products.every_row(forms[0], shapes[0], "A", ("w", "s", "b"), "x", "y", "block", 4) if forms else why
-    out["fused"] += [forms is not None and all(f != products.WIDE for f in forms), "mtplx_one_read::product" in str(text)]
+    out["fused"] += [forms is not None and all(f != products.WIDE for f in forms), "mtplx_one_read::product_rows" in str(text)]
 out["report"] = one.report()
+
+# Rows of a walk: what an M1's registers hold. Its compiler moved 55 values of every step of a 4-bit BF16 walk of four rows through memory.
+together = mx.fast.metal_kernel(name="rows_of_a_walk", input_names=["x"], output_names=["y"], header=one.HEADER, source="\n".join(
+    f"y[{i}] = x[0] * mtplx_one_read::together<{t}, {bits}>();" for i, (t, bits) in enumerate((t, b) for t in ("bfloat", "half") for b in (4, 6, 8))))
+out["together"] = together(inputs=[mx.ones((1,), mx.int32)], grid=(1, 1, 1), threadgroup=(1, 1, 1), output_shapes=[(6,)], output_dtypes=[mx.int32])[0].tolist()
 
 # The hyper-connection read with 16-bit mixers (off before M3 until now): three launches, every bit of the library's chain.
 # ``install`` proves its widths itself; the calls below are inputs it has not seen.
@@ -205,11 +210,16 @@ from test_moe_grouped_verify import _synthetic_layer
 lut.serves, out["plain_experts"] = (lambda rows: False), {}
 [b.cache_clear() for b in builders]
 flash = dict(hidden=2560, num_experts=128, top_k=10, inter=640, shared_inter=640)
-for name, packing, shape in (("quality", moe.OPTIMIZED_QUALITY, {"num_experts": 128}), ("speed", moe.OPTIMIZED_SPEED, {"num_experts": 128}),
-                             ("flash next speed", moe.OPTIMIZED_SPEED, flash), ("flash next bare", moe.BARE_SPEED, flash)):
-    layer, widths = _synthetic_layer(packing, 3, dtype=mx.float16, **shape), (1, 2, 3, 4, 5, 8, 12, 16)
+half, bf16 = mx.float16, mx.bfloat16  # Flash-Next ships in BF16 only
+for name, packing, shape, dtype in (("quality", moe.OPTIMIZED_QUALITY, {"num_experts": 128}, half), ("speed", moe.OPTIMIZED_SPEED, {"num_experts": 128}, half),
+                                    ("flash next speed", moe.OPTIMIZED_SPEED, flash, half), ("flash next bare", moe.BARE_SPEED, flash, half),
+                                    ("flash next speed, bf16", moe.OPTIMIZED_SPEED, flash, bf16), ("flash next bare, bf16", moe.BARE_SPEED, flash, bf16)):
+    layer, widths = _synthetic_layer(packing, 3, dtype=dtype, **shape), (1, 2, 3, 4, 5, 8, 12, 16)
+    moe._grouped_routed_glu_kernel.cache_clear()
     report = moe.install([layer], rows=widths)
-    out["plain_experts"][name] = [[rows for rows in widths if not moe.serves(layer.mlp, rows, mx.float16)], str(report.get("partial_rows_declined") or report["declined"])[:300]]
+    out["plain_experts"][name] = [[rows for rows in widths if not moe.serves(layer.mlp, rows, dtype)], str(report.get("partial_rows_declined") or report["declined"])[:300]]
+    # Four rows of an expert at once do not fit an M1's registers in BF16: there every pair of a row and an expert runs alone.
+    out.setdefault("grouped", {})[name] = moe._grouped_routed_glu_kernel.cache_info().currsize
 print("RESULT" + json.dumps(out))
 """
 
@@ -233,7 +243,9 @@ def test_m1_checks_read_the_weights_once_with_the_library_bits():
     for name, row in out["sharp_read"].items():
         assert min(row["shows"]) >= 5 and all(row["down"] + row["up"]), (name, row)
     assert len(out["sharp_read"]) == 4
-    assert len(out["plain_experts"]) == 4 and not any(refused for refused, _why in out["plain_experts"].values()), out["plain_experts"]
+    assert len(out["plain_experts"]) == 6 and not any(refused for refused, _why in out["plain_experts"].values()), out["plain_experts"]
+    assert all((launches == 0) is name.endswith("bf16") for name, launches in out["grouped"].items()), out["grouped"]
+    assert out["together"] == [3, 4, 4, 4, 4, 4]
     assert len(out["experts"]) == 8 and all(all(v) for v in out["experts"].values()), out["experts"]
 
 

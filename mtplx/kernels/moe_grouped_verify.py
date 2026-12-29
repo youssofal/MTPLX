@@ -83,6 +83,7 @@ from mtplx.engine import builder as _engine_builder
 from mtplx.kernels import launch_cuts, one_read_group, one_read_rows, rotated_rows
 from mtplx.kernels.first_use import loading, of_this_load
 from mtplx.kernels import moe_persistent_m27 as _m27
+from mtplx.kernels import qwen4_m4_routed_glu as _one_pair
 from mtplx.kernels import qwen4_m4_stage3 as _stage3_k
 from mtplx.kernels.qwen4_stream_dtype import (
     SUPPORTED_STREAM_DTYPES as SUPPORTED_DTYPES,
@@ -8167,6 +8168,12 @@ def forward(
     row_by_row = 1 < rows <= 16 and not packing.has_lut4 and one_read_rows.library_repeats_reads()
     if row_by_row:
         packing = packing._replace(has_shared=False)
+    # An M1 adds BF16 numbers in integer steps, and that leaves too few registers for four rows of an expert at once: with
+    # 4-bit weights the launch that groups the rows moved up to 128 values of every thread through memory. Most experts
+    # of a check have one row, so each pair of a row and an expert runs alone there, in the registers (#769).
+    alone = row_by_row and dtype == mx.bfloat16 and _one_pair.routed_glu_supported(
+        geom.hidden, geom.inter, geom.top_k, rows=rows, group_size=packing.routed_group, bits=packing.routed_bits
+    )
     has_shared = bool(packing.has_shared)
     has_unfused_shared = (not has_shared) and (getattr(block, "shared_expert", None) is not None)
     if has_shared:
@@ -8724,22 +8731,27 @@ def forward(
                 jobs, expert_ids = stream.place(groups.unique_experts, expert_ids, likely_next)
                 groups = groups._replace(unique_experts=jobs)
             # Launch 3: coalesced paired routed gate/up + SwiGLU + appended shared expert TGs.
-            routed_h, shared_h = grouped_routed_glu_shared(
-                flat_x,
-                rgu_pack,
-                groups,
-                sgu_pack,
-                top_k=geom.top_k,
-                routed_bits=packing.routed_bits,
-                routed_group=packing.routed_group,
-                routed_mode=packing.routed_mode,
-                routed_h32=packing.routed_h32,
-                routed_signs=rgu_signs,
-                shared_bits=packing.shared_bits,
-                shared_group=packing.shared_group,
-                silu_tbl=silu_tbl,
-                use_one_expert_view=False,  # already viewed via _cached_routed_views
-            )
+            if alone:
+                routed_h, shared_h = _one_pair.bind(
+                    packing.routed_group, rows=rows, top_k=geom.top_k, hidden=geom.hidden, intermediate=geom.inter
+                )(flat_x, *rgu_pack, expert_ids), None
+            else:
+                routed_h, shared_h = grouped_routed_glu_shared(
+                    flat_x,
+                    rgu_pack,
+                    groups,
+                    sgu_pack,
+                    top_k=geom.top_k,
+                    routed_bits=packing.routed_bits,
+                    routed_group=packing.routed_group,
+                    routed_mode=packing.routed_mode,
+                    routed_h32=packing.routed_h32,
+                    routed_signs=rgu_signs,
+                    shared_bits=packing.shared_bits,
+                    shared_group=packing.shared_group,
+                    silu_tbl=silu_tbl,
+                    use_one_expert_view=False,  # already viewed via _cached_routed_views
+                )
 
         if resolved == "fused":
             # Launch 3 (M <= 3) or Launch 4 (M >= 4): single-launch down + shared + combine + residual.

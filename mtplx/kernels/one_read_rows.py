@@ -19,7 +19,8 @@ warning, and ``/health`` and every request row name it.
 The kernel is written for these chips.  A code becomes a half by placing it
 under the exponent of 1024, two codes per integer step, because an M1 runs an
 integer-to-float conversion at a quarter of the rate of an add; inputs stay in
-16-bit registers; four output rows share each load of the inputs.
+16-bit registers; four output rows share each load of the inputs; no more rows
+share a walk than those registers hold (``together`` in the Metal file).
 
 Two callers:
 
@@ -55,8 +56,6 @@ SWITCH = "MTPLX_OLDER_GPU_KERNELS"
 #: Its name among the launch cuts.  ``install`` registers it, so a Mac from M3 on never lists it.
 CUT = "one_read_rows"
 _NAME = "mtplx_one_read_rows_"
-#: Rows that share one walk.  More rows run as walks of this many.
-CHUNK = 4
 #: The widest draft check served.  Many products leave the library's row by row loop before that (``_library_rows``).
 MAX_ROWS = 16
 #: Output rows a 64-thread group owns, four per simdgroup, as in the library's one-row product.
@@ -120,14 +119,8 @@ def walk(
 ) -> str:
     """The Metal statement that writes one threadgroup's eight output values of every row."""
 
-    out = []
-    for start in range(0, rows, CHUNK):
-        take = min(CHUNK, rows - start)
-        out.append(
-            f"mtplx_one_read::product<T, {k}, {n}, {bits}, {group}, {lane}, {take}>("
-            f"{', '.join(pack)}, {x} + {start * k}, {y} + {start * n}, {block}, sg, lane);"
-        )
-    return "{ " + " ".join(out) + " }"
+    sizes = f"T, {k}, {n}, {bits}, {group}, {lane}, {rows}"
+    return f"mtplx_one_read::product_rows<{sizes}>({', '.join(pack)}, {x}, {y}, {block}, sg, lane);"
 
 
 @lru_cache(maxsize=None)
@@ -174,7 +167,7 @@ def _differs(bits: int, group: int, fast: bool, dtype: mx.Dtype) -> str | None:
     from mtplx.kernels.expert_block import products  # it builds on this module
     from mtplx.kernels.expert_block.geometry import Packing, Product
 
-    k, n, rows = 1024, 64 if fast else 60, CHUNK + 1
+    k, n, rows = 1024, 64 if fast else 60, 13  # full walks, of three rows or of four, and a walk of one
     keys = mx.random.split(mx.random.key(97 * bits + group), 4)
     w = mx.random.randint(0, 2**32 - 1, (n, k * bits // 32), dtype=mx.uint32, key=keys[0])
     s = (mx.random.normal((n, k // group), key=keys[1]) * 0.01).astype(dtype)
