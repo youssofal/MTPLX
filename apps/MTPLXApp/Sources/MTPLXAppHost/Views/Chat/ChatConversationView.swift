@@ -475,8 +475,8 @@ struct ChatErrorNotice: View {
                 Text(error.errorDescription ?? tr("Something went wrong."))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Brand.typeHi)
-                    .lineLimit(4)
-                    .truncationMode(.tail)
+                    // Whole: what to do stands at the end of the engine's sentence.
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if case .daemonStopped = error {

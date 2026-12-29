@@ -32,6 +32,17 @@ final class AssistantBubbleFailureLabelTests: XCTestCase {
         )
     }
 
+    /// The notice under the chat stopped after four lines: in a narrow window
+    /// a refusal lost its end, where it says what to do.
+    @MainActor
+    func testTheNoticeDrawsARefusalToItsLastWord() {
+        let sentence = String(repeating: "close some apps and try again, or shorten the prompt. ", count: 16)
+        func height(_ words: String) -> CGFloat {
+            NSHostingView(rootView: ChatErrorNotice(error: .server(words), canRetry: true, onRetry: {}).frame(width: 420)).fittingSize.height
+        }
+        XCTAssertGreaterThan(height(sentence), 1.7 * height(String(sentence.prefix(sentence.count / 2))))
+    }
+
     func testFailedLabelIsLocalisedAroundTheVerbatimServerMessage() {
         L10n.activate(.german)
         let title = AssistantBubbleView.interruptedReplyTitle(
