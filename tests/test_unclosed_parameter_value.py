@@ -15,6 +15,7 @@ KINDS = {
     "path": {"type": "string"}, "content": {"type": "string"}, "anything": {}, "either": {"type": ["array", "string"]},
     "edits": {"type": "array", "items": {"type": "object"}}, "options": {"type": ["object", "null"]},
     "line": {"type": "integer"}, "share": {"type": "number"}, "all": {"type": "boolean"},
+    "maybe": {"anyOf": [{"type": "array", "items": {}}, {"type": "null"}]}, "some": {"anyOf": [{"type": "array"}, {"type": "string"}]},
 }
 TOOLS = [{"type": "function", "function": {"name": "apply_edits", "parameters": {"type": "object", "properties": KINDS}}}]
 EDITS = '[{"new": "bar", "old": "foo"}, {"new": "qux", "old": "baz"}]'
@@ -61,7 +62,7 @@ def test_the_reported_call_has_both_arguments(read):
     assert read(text) == {"edits": json.loads(EDITS), "path": "src/core.clj"}
 
 
-@pytest.mark.parametrize("name, value", [("options", '{"a": [1]}'), ("line", "42"), ("share", "0.5"), ("all", "false"), ("options", "null")])
+@pytest.mark.parametrize("name, value", [("options", '{"a": [1]}'), ("line", "42"), ("share", "0.5"), ("all", "false"), ("options", "null"), ("maybe", "[1, 2]")])
 def test_every_kind_that_ends_by_itself(read, name, value):
     text = _call(f"<parameter={name}>\n{value}\n<parameter=content>\nx = 1\n\n</parameter>")
     assert read(text) == {name: json.loads(value), "content": "x = 1\n"}
@@ -72,7 +73,7 @@ def test_several_in_a_row(read):
     assert read(text) == {"line": 3, "edits": json.loads(EDITS), "all": True, "path": "a.py"}
 
 
-@pytest.mark.parametrize("name", ["content", "anything", "either"])
+@pytest.mark.parametrize("name", ["content", "anything", "either", "some"])
 def test_text_may_hold_such_a_line(read, name):
     value = f"{EDITS}\n<parameter=path>\nsrc/core.clj"
     assert read(_call(f"<parameter={name}>\n{value}\n</parameter>")) == {name: value}
