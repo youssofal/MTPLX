@@ -70,6 +70,7 @@ DEFAULT_SET = {
     "moe_shared",
     "one_read_group",
     "packed_products",
+    "plain_mixers",
     "qsa_block_topk",
     "qsa_epilogue",
     "qsa_epilogue_row",
@@ -91,6 +92,8 @@ NAMED_ONLY = ("topk_select", "qsa_draft_rows")
 PROVEN_ON_A_MODEL = {"draft_expert_block", "moe_prefill_combine", "wide_experts", "wide_products"}
 #: Checked when a model loads, in the model's own number type, not on import.
 CHECKED_AT_LOAD = {kernel.CUT: kernel for kernel in (one_read_group, packed_products)}
+#: They run on the matrix units, which begin with M5. An older Mac does not ask for them.
+MATRIX_UNITS = {"plain_mixers"}
 
 
 APPROVED_ATTENTION = {"packed_verify_attention"}
@@ -1040,8 +1043,8 @@ def test_cuts_are_proven_on_the_gpu_path_an_m1_to_m4_takes():
     assert report["one_read_group"]["at_load"] == [[0, None], [0, None]]
     assert report["packed_products"]["at_load"] is None
     for name, entry in report.items():
-        if name in APPROVED_ATTENTION | APPROVED_DRAFT | PROVEN_ON_A_MODEL | set(CHECKED_AT_LOAD):
-            assert entry["proven"] is None  # no model or request in this process
+        if name in APPROVED_ATTENTION | APPROVED_DRAFT | PROVEN_ON_A_MODEL | set(CHECKED_AT_LOAD) | MATRIX_UNITS:
+            assert entry["proven"] is None  # no model or request in this process, or not for this Mac
             continue
         if entry["requested"] and entry["off_reason"] != "the rows kernel itself is off on this GPU":
             assert entry["proven"] is True, (name, entry["off_reason"])
