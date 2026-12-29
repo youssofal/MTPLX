@@ -104,6 +104,7 @@ def test_a_second_chats_steps_are_proved_before_the_server_is_ready(fake_engine,
     # Beside a chat that writes on its own the second one is a group of one.
     alone = driver.mtp_planner.choose_depth(1, 2, min_depth=1, mode_key="sampled")
     proved = [(64, 16_172, 1, alone)] * 3 + [(64, 300, 1, alone)] * 3
+    monkeypatch.setattr(gr, "BEFORE_READY_S", (600.0, 600.0))  # what it proves, however busy this Mac is
     gr.before_ready(state)
     assert fake_engine == proved and named == []  # macOS has the kernels from an earlier start
     fake_engine.clear()
