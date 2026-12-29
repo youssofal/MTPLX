@@ -9190,6 +9190,18 @@ def _server_vision_spec(state: Any) -> Any | None:
     return spec
 
 
+def _image_fetch_failure(url: str, exc: Exception) -> str:
+    """Why a web address gave no image. Names only its host: the rest can carry a key."""
+    import http.client
+    import urllib.error
+
+    if isinstance(exc, http.client.InvalidURL):
+        return "the image_url is not a valid address"
+    cause = exc if isinstance(exc, urllib.error.HTTPError) else getattr(exc, "reason", exc)
+    host = urllib.parse.urlsplit(url).hostname
+    return f"the image could not be loaded from {host}: {getattr(cause, 'strerror', None) or cause}"
+
+
 def _image_bytes_from_url(url: str) -> bytes:
     if url.startswith("data:"):
         header, _, payload = url.partition(",")
@@ -9199,12 +9211,16 @@ def _image_bytes_from_url(url: str) -> bytes:
     else:
         if not url.startswith(("http://", "https://")):
             raise ValueError("image_url must be a data: URL or an http(s) URL")
+        import http.client as _http_client
         import urllib.request as _urllib_request
 
-        with _urllib_request.urlopen(
-            url, timeout=_VISION_IMAGE_FETCH_TIMEOUT_S
-        ) as response:
-            raw = response.read(_VISION_IMAGE_MAX_BYTES + 1)
+        try:
+            with _urllib_request.urlopen(
+                url, timeout=_VISION_IMAGE_FETCH_TIMEOUT_S
+            ) as response:
+                raw = response.read(_VISION_IMAGE_MAX_BYTES + 1)
+        except (OSError, _http_client.HTTPException) as exc:
+            raise ValueError(_image_fetch_failure(url, exc)) from exc
     if len(raw) > _VISION_IMAGE_MAX_BYTES:
         raise ValueError("image exceeds the 50MB limit")
     return raw
