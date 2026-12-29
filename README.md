@@ -77,7 +77,7 @@ The app reads your chip and memory and shows only what fits. M1 and M2 get build
 - **Claude Code** no longer makes MTPLX read a long chat twice.
 - **M1 to M4** read long prompts faster, and two faults that could get parts of a prompt wrong are gone.
 
-**3.2.1** repairs what people ran into in 3.2.0. Long chats with Qwen 4 35B-A3B fit on 36 and 48 GB Macs again, a list the model forgets to close no longer costs a tool call its next argument, files appear while your agent writes them, and Mistral 5 Nano keeps its thread in long answers: [notes for 3.2.1](docs/releases/v3.2.1.md), [every change](docs/releases/v3.2.1-full.md).
+**3.2.1** repairs what people ran into in 3.2.0. Long chats with Qwen 4 35B-A3B fit on 36 and 48 GB Macs again, a list the model forgets to close no longer costs a tool call its next argument, files appear while your agent writes them, and Mistral 5 Nano's long answers no longer go wrong: [notes for 3.2.1](docs/releases/v3.2.1.md), [every change](docs/releases/v3.2.1-full.md).
 
 All of it, in plain words: [release notes for 3.2.0](docs/releases/v3.2.0.md). Before that: [3.1.0](docs/releases/v3.1.0.md) and [3.0.0](https://github.com/youssofal/MTPLX/releases/tag/v3.0.0).
 
