@@ -72,6 +72,7 @@ from mlx_lm.models.qwen3_next import (
 from mtplx import moe_sorted_gather, nax_detect
 from mtplx.backends import fences as _fences
 from mtplx.attention_context import attention_phase, current_attention_phase
+from mtplx.attention_context import exact_verify_required, row_stable_verify_required
 from mtplx.batching.layer_slices import LayerSlices, current_slices, run_to_end
 from mtplx.compile_state import compiled_step_body, in_compiled_step_body, in_wide_round, reads_like_a_prompt
 from mtplx.kernels import hc_verify_read
@@ -17802,6 +17803,9 @@ class Qwen4ExpTextModel(nn.Module):
             bool(defer_active),
             bool(has_pending_in),
             bool(defer_out),
+            # The first trace bakes its kernels in, and temperature 0 has kernels of its own.
+            exact_verify_required(),
+            row_stable_verify_required(),
         )
         fn = self._decode_run_fns.pop(key, None)
         if fn is not None:
