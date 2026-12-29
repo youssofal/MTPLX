@@ -1086,6 +1086,8 @@ class Embedding(nn.Module):
 
 
 class Model(nn.Module):
+    _mtplx_supports_decensor = True
+
     def __init__(self, config, weights, quant_modes):
         super().__init__()
         self.args = self.config = config["text_config"]

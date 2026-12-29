@@ -2,19 +2,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runtime orthogonal-projection decensoring for MTPLX.
 
-Provides pure-Python GGUF v2/v3 control-vector reading and writing, exact FP64
-``prose_pc32_gs_v1`` refusal-basis construction, contrast-prompt extraction,
-atomic local caching, bounded Hugging Face map pulls, and static read-only
-projection plans compatible with native Metal replay and compiled decode paths.
+Clean-room Apache-2.0 Python/NumPy implementation of portable control-vector
+orthogonal projection:
+  - Pure-Python GGUF v2/v3 reader and writer for ``direction.<il>`` F32
+    1D ``[n_embd]`` and 2D ``[n_embd, n_dir]`` control-vector maps with
+    ``controlvector.*`` and ``decensor.*`` metadata.
+  - Exact FP64 ``prose_pc32_gs_v1`` basis construction (Gram-matrix deflated
+    power iteration + two-pass modified Gram-Schmidt orthonormalization).
+  - Clean-room contrast-prompt extraction, atomic local caching, credential-safe
+    bounded HTTPS map downloads, and immutable static projection plans
+    compatible with native Metal replay and compiled decode paths.
 
-This module deliberately avoids importing ``mlx`` at module import time so
-non-MLX CLI surfaces and Linux CI tests work without Apple Silicon libraries.
+This module avoids importing ``numpy`` and ``mlx`` at module import time so
+lightweight CLI invocations (such as ``--version`` and ``--help``) and non-MLX
+environments work cleanly without extra import overhead.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import http.client
+import inspect
 import json
 import logging
 import math
@@ -25,10 +34,9 @@ import struct
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 import weakref
-
-import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +47,12 @@ logger = logging.getLogger(__name__)
 DECENSOR_METHOD = "prose_pc32_gs_v1"
 DECENSOR_FORMAT_VERSION = 1
 MAX_MAP_BYTES = 32 * 1024 * 1024
+MAX_DECODED_FLOATS = MAX_MAP_BYTES // 4
+MAX_PADDED_FLOATS = MAX_MAP_BYTES // 4
+MAX_DIRECTIONS_PER_LAYER = 64
+MAX_METADATA_ENTRIES = 4096
+MAX_METADATA_ARRAY_ELEMS = 16384
+MAX_ALIGNMENT = 4096
 MAX_ACTIVE_LAYERS = 22
 PROSE_SAMPLES_PER_PASSAGE = 16
 GGUF_MAGIC = b"GGUF"
@@ -81,7 +95,9 @@ _GGUF_SCALAR_STRUCTS: dict[int, struct.Struct] = {
 DECENSOR_MODES = ("project", "project-pos")
 _OFF_SPECS = frozenset({"", "off", "none", "0", "false"})
 _AUTO_SPECS = frozenset({"auto", "on", "1", "true"})
+_ENV_TRUE = frozenset({"1", "true", "yes", "on", "enable", "enabled"})
 _THINK_CLOSE_TAGS = ("</think>", "</thought>", "<|end_of_thought|>")
+_KNOWN_FILE_EXTENSIONS = (".gguf", ".safetensors", ".bin", ".mlx", ".pt", ".pth")
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _BPW_SUFFIX_RE = re.compile(r"-\d+(?:\.\d+)?bpw(?:-|$)")
@@ -92,6 +108,8 @@ _QUANT_STOP_TOKENS = (
     "-q2", "-q3", "-q4", "-q5", "-q6", "-q8",
     "-iq1", "-iq2", "-iq3", "-iq4",
     "-bf16", "-f16", "-fp16", "-fp8", "-fp4", "-nvfp4", "-mxfp4",
+    "-4bit", "-5bit", "-6bit", "-8bit", "-mlx", "-mtplx",
+    "-optimized-speed", "-opt-speed", "-bare-speed",
     "-ud-", "-atx-", "-v08-",
     "-24gb", "-16gb", "-12gb", "-10gb", "-8gb",
     "-4p6", "-hq", "-00001-of-", "-gguf",
@@ -235,8 +253,14 @@ assert len(DEFAULT_PROSE_PASSAGES) == 4
 
 
 # ---------------------------------------------------------------------------
-# Lazy MLX import helper
+# Lazy dependency helpers
 # ---------------------------------------------------------------------------
+
+def _import_np() -> Any:
+    import numpy as np
+
+    return np
+
 
 def _import_mlx() -> Any:
     import mlx.core as mx
@@ -245,7 +269,7 @@ def _import_mlx() -> Any:
 
 
 def _is_numpy_array(obj: Any) -> bool:
-    return isinstance(obj, np.ndarray)
+    return type(obj).__module__ == "numpy" and type(obj).__name__ == "ndarray"
 
 
 def decensor_weight_tables() -> list[Any]:
@@ -267,11 +291,27 @@ def decensor_weight_tables() -> list[Any]:
 
 
 # ---------------------------------------------------------------------------
-# Hash, slug, cache directory & CLI helpers
+# Offline, hash, slug, cache directory & CLI helpers
 # ---------------------------------------------------------------------------
 
+def is_offline_mode(
+    explicit: bool = False,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when remote decensor downloads are forbidden."""
+    if explicit:
+        return True
+    src = os.environ if env is None else env
+    for key in ("MTPLX_OFFLINE", "HF_HUB_OFFLINE"):
+        raw = (src.get(key) or "").strip().lower()
+        if raw in _ENV_TRUE:
+            return True
+    return False
+
+
 class _Fnv64:
-    """Deterministic 64-bit FNV-1a hash matching portable decensor format v1."""
+    """Deterministic 64-bit FNV-1a hash used for local cache keying."""
 
     __slots__ = ("_h",)
 
@@ -300,6 +340,14 @@ class _Fnv64:
         return f"{self._h:016x}"
 
 
+def _strip_known_file_extension(name: str) -> str:
+    low = name.lower()
+    for ext in _KNOWN_FILE_EXTENSIONS:
+        if low.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
 def slugify(raw: str) -> str:
     """Normalize arbitrary model identifiers to lowercase alphanumeric, '.', and '-'."""
     out: list[str] = []
@@ -311,8 +359,7 @@ def slugify(raw: str) -> str:
         elif not prev_dash:
             out.append("-")
             prev_dash = True
-    slug = "".join(out).rstrip("-.")
-    return slug
+    return "".join(out).rstrip("-.")
 
 
 def strip_quant_suffixes(slug: str) -> str:
@@ -334,26 +381,25 @@ def normalize_model_family(
     config: Mapping[str, Any] | None = None,
     model_type: str | None = None,
 ) -> str:
-    """Derive a normalized lowercase model family slug for cross-quant map lookup."""
+    """Derive a normalized lowercase model family slug preserving version dots."""
     candidates: list[str] = []
     if config:
         for key in ("general.name", "general.basename", "_name_or_path"):
             val = config.get(key)
             if isinstance(val, str) and val.strip():
-                candidates.append(val.strip())
+                candidates.append(_strip_known_file_extension(Path(val.strip()).name))
     if name_or_path is not None:
-        p = Path(str(name_or_path))
-        stem = p.name if p.suffix == "" else p.stem
-        if stem:
-            candidates.append(stem)
+        raw_name = Path(str(name_or_path)).name
+        stripped = _strip_known_file_extension(raw_name)
+        if stripped:
+            candidates.append(stripped)
     for raw in candidates:
         cand = strip_quant_suffixes(slugify(raw))
         if cand and cand not in _GENERIC_SLUGS and len(cand) >= 6:
             return cand
     if name_or_path is not None:
-        p = Path(str(name_or_path))
-        stem = p.name if p.suffix == "" else p.stem
-        cand = strip_quant_suffixes(slugify(stem))
+        stripped = _strip_known_file_extension(Path(str(name_or_path)).name)
+        cand = strip_quant_suffixes(slugify(stripped))
         if cand:
             return cand
     arch = model_type
@@ -384,6 +430,19 @@ def _extract_model_dims_from_config(config: Mapping[str, Any] | None) -> tuple[i
     return n_embd, n_layer, n_vocab, arch
 
 
+def _hash_file_samples(hasher: _Fnv64, path: Path, sample_bytes: int = 65536) -> None:
+    size = path.stat().st_size
+    hasher.update_u64(size)
+    with path.open("rb") as fh:
+        hasher.update(fh.read(sample_bytes))
+        if size > sample_bytes * 2:
+            fh.seek(size // 2 - sample_bytes // 2)
+            hasher.update(fh.read(sample_bytes))
+        if size > sample_bytes:
+            fh.seek(max(0, size - sample_bytes))
+            hasher.update(fh.read(sample_bytes))
+
+
 def compute_model_hash(
     model_path: str | Path | None = None,
     *,
@@ -396,7 +455,7 @@ def compute_model_hash(
     model_size: int = 0,
     meta: Mapping[str, str] | None = None,
 ) -> str:
-    """Compute a deterministic 16-hex-char FNV-1a fingerprint matching format v1."""
+    """Compute a deterministic 16-hex-char FNV-1a fingerprint covering config and weights."""
     cfg_embd, cfg_layer, cfg_vocab, cfg_arch = _extract_model_dims_from_config(config)
     embd = int(n_embd or cfg_embd)
     layer = int(n_layer or cfg_layer)
@@ -430,7 +489,6 @@ def compute_model_hash(
         val = meta_map.get(key)
         if val:
             h.update_str(key)
-            # Match C++ buffer truncation limit (8191 bytes).
             raw = val.encode("utf-8")[:8191]
             h.update(raw)
 
@@ -438,13 +496,10 @@ def compute_model_hash(
         p = Path(model_path)
         if p.is_file():
             try:
-                h.update_u64(p.stat().st_size)
-                with p.open("rb") as fh:
-                    h.update(fh.read(1024 * 1024))
+                _hash_file_samples(h, p, sample_bytes=1024 * 1024)
             except OSError:
                 pass
         elif p.is_dir():
-            # Deterministic directory fingerprint across config + shard sizes + index/header bytes.
             for fname in ("config.json", "tokenizer_config.json", "model.safetensors.index.json"):
                 fp = p / fname
                 if fp.is_file():
@@ -455,23 +510,13 @@ def compute_model_hash(
                             h.update(fh.read(256 * 1024))
                     except OSError:
                         pass
-            shards = sorted(p.glob("*.safetensors"))
+            shards = [s for s in sorted(p.glob("*.safetensors")) if not s.name.startswith("ngram-table")]
             for shard in shards[:32]:
-                if shard.name.startswith("ngram-table"):
-                    continue
                 try:
                     h.update_str(shard.name)
-                    h.update_u64(shard.stat().st_size)
+                    _hash_file_samples(h, shard, sample_bytes=65536)
                 except OSError:
                     pass
-            if shards:
-                first_shard = next((s for s in shards if not s.name.startswith("ngram-table")), None)
-                if first_shard is not None:
-                    try:
-                        with first_shard.open("rb") as fh:
-                            h.update(fh.read(64 * 1024))
-                    except OSError:
-                        pass
     return h.hexdigest()
 
 
@@ -519,12 +564,24 @@ def _validate_hf_repo_and_file(repo: str, filename: str) -> tuple[str, str]:
     filename = filename.strip()
     if not _REPO_RE.match(repo):
         raise ValueError(f"invalid Hugging Face repo id: {repo!r}")
-    if not filename or filename.startswith("/") or "\\" in filename:
+    if (
+        not filename
+        or filename.startswith("/")
+        or "\\" in filename
+        or any(ch in filename for ch in ("?", "#", "%", "\r", "\n", "\x00"))
+    ):
         raise ValueError(f"invalid Hugging Face filename: {filename!r}")
     parts = filename.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError(f"unsafe Hugging Face filename: {filename!r}")
     return repo, filename
+
+
+def _encode_hf_resolve_url(repo: str, filename: str, *, revision: str = "main") -> str:
+    safe_repo, safe_file = _validate_hf_repo_and_file(repo, filename)
+    rev_q = urllib.parse.quote(revision, safe="-._~")
+    path_q = "/".join(urllib.parse.quote(part, safe="-._~") for part in safe_file.split("/"))
+    return f"https://huggingface.co/{safe_repo}/resolve/{rev_q}/{path_q}"
 
 
 def parse_decensor_mode(value: str | None) -> str:
@@ -565,8 +622,15 @@ def parse_decensor_spec(value: str | None) -> str:
     return raw
 
 
+def _looks_like_existing_file(token: str) -> bool:
+    try:
+        return Path(token).expanduser().is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def normalize_decensor_argv(raw_args: list[str]) -> list[str]:
-    """Rewrite bare ``--decensor`` so argparse never consumes a following positional argument."""
+    """Rewrite bare ``--decensor`` so argparse never consumes a following option or prompt."""
     out: list[str] = []
     idx = 0
     total = len(raw_args)
@@ -578,19 +642,20 @@ def normalize_decensor_argv(raw_args: list[str]) -> list[str]:
         if token in ("--decensor", "--auto-decensor"):
             if idx + 1 < total:
                 nxt = raw_args[idx + 1]
-                low = nxt.strip().lower()
-                is_spec = (
-                    low in _OFF_SPECS
-                    or low in _AUTO_SPECS
-                    or low == "pull"
-                    or low.startswith(("pull:", "hf:"))
-                    or low.endswith(".gguf")
-                    or (not nxt.startswith("-") and Path(nxt).expanduser().is_file())
-                )
-                if is_spec:
-                    out.append(f"--decensor={nxt}")
-                    idx += 2
-                    continue
+                if not nxt.startswith("-"):
+                    low = nxt.strip().lower()
+                    is_spec = (
+                        low in _OFF_SPECS
+                        or low in _AUTO_SPECS
+                        or low == "pull"
+                        or low.startswith(("pull:", "hf:"))
+                        or low.endswith(".gguf")
+                        or _looks_like_existing_file(nxt)
+                    )
+                    if is_spec:
+                        out.append(f"--decensor={nxt}")
+                        idx += 2
+                        continue
             out.append("--decensor=auto")
             idx += 1
             continue
@@ -610,7 +675,7 @@ class DecensorParams:
     spec: str = ""
     cache_dir: str | None = None
     hf_repo: str | None = None
-    hf_token: str | None = None
+    hf_token: str | None = field(default=None, repr=False)
     strength: float = 1.0
     mode: str = "project"
     layer_range: tuple[int, int] | None = None
@@ -663,7 +728,8 @@ def decensor_params_from_args_env(
     mode = str(getattr(args, "decensor_mode", "project") if args is not None else "project")
     raw_lr = getattr(args, "decensor_layer_range", None) if args is not None else None
     layer_range = (int(raw_lr[0]), int(raw_lr[1])) if raw_lr is not None else None
-    offline = bool(getattr(args, "offline", False)) if args is not None else False
+    explicit_offline = bool(getattr(args, "offline", False)) if args is not None else False
+    offline = is_offline_mode(explicit_offline, env=src)
     return DecensorParams(
         spec=spec,
         cache_dir=str(cache_dir) if cache_dir else None,
@@ -685,6 +751,12 @@ def _align_up(offset: int, alignment: int) -> int:
     return offset if rem == 0 else offset + (alignment - rem)
 
 
+def _require_strict_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"GGUF metadata {name!r} must be an integer (got {type(value).__name__})")
+    return int(value)
+
+
 def _read_exact(data: memoryview, pos: int, n: int) -> tuple[memoryview, int]:
     end = pos + n
     if n < 0 or end > len(data):
@@ -698,10 +770,19 @@ def _read_gguf_string(data: memoryview, pos: int) -> tuple[str, int]:
     if length > len(data) - pos:
         raise ValueError("truncated GGUF string")
     raw, pos = _read_exact(data, pos, length)
-    return raw.tobytes().decode("utf-8"), pos
+    try:
+        return raw.tobytes().decode("utf-8"), pos
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid UTF-8 in GGUF string") from exc
 
 
-def _read_gguf_value(data: memoryview, pos: int, vtype: int) -> tuple[Any, int]:
+def _read_gguf_value(
+    data: memoryview,
+    pos: int,
+    vtype: int,
+    *,
+    array_budget: list[int],
+) -> tuple[Any, int]:
     if vtype == _GGUF_TYPE_STRING:
         return _read_gguf_string(data, pos)
     if vtype == _GGUF_TYPE_ARRAY:
@@ -709,11 +790,12 @@ def _read_gguf_value(data: memoryview, pos: int, vtype: int) -> tuple[Any, int]:
         elem_type, count = struct.unpack("<IQ", raw_hdr)
         if elem_type == _GGUF_TYPE_ARRAY:
             raise ValueError("nested GGUF arrays are not supported")
-        if count > len(data):
-            raise ValueError("invalid GGUF array length")
+        if count > array_budget[0]:
+            raise ValueError("GGUF metadata array exceeds safety element limit")
+        array_budget[0] -= int(count)
         items: list[Any] = []
         for _ in range(count):
-            val, pos = _read_gguf_value(data, pos, elem_type)
+            val, pos = _read_gguf_value(data, pos, elem_type, array_budget=array_budget)
             items.append(val)
         return items, pos
     st = _GGUF_SCALAR_STRUCTS.get(vtype)
@@ -741,6 +823,13 @@ def _encode_gguf_kv(key: str, value: Any) -> bytes:
     raise TypeError(f"unsupported GGUF metadata value for {key!r}: {type(value).__name__}")
 
 
+def _encode_gguf_kv_u32(key: str, value: int) -> bytes:
+    iv = int(value)
+    if iv < 0 or iv > 0xFFFFFFFF:
+        raise ValueError(f"GGUF UINT32 metadata {key!r} out of range: {value}")
+    return _encode_gguf_string(key) + struct.pack("<II", _GGUF_TYPE_UINT32, iv)
+
+
 @dataclass(frozen=True)
 class DecensorMap:
     """In-memory representation of a portable GGUF v2/v3 decensor map.
@@ -753,7 +842,7 @@ class DecensorMap:
     n_embd: int
     n_layer: int
     n_dir: int
-    directions: dict[int, np.ndarray]
+    directions: dict[int, Any]
 
     @property
     def family(self) -> str:
@@ -771,7 +860,7 @@ class DecensorMap:
 def write_decensor_gguf(
     path: str | Path,
     *,
-    directions: Mapping[int, np.ndarray],
+    directions: Mapping[int, Any],
     n_embd: int,
     n_layer: int,
     family: str = "",
@@ -780,17 +869,27 @@ def write_decensor_gguf(
     modes: str = "think-off",
     method: str = DECENSOR_METHOD,
     alignment: int = GGUF_DEFAULT_ALIGNMENT,
+    max_bytes: int = MAX_MAP_BYTES,
 ) -> Path:
     """Write a portable GGUF v3 control-vector decensor map atomically."""
+    np = _import_np()
     if n_embd <= 0 or n_layer < 2:
         raise ValueError(f"invalid model dimensions n_layer={n_layer}, n_embd={n_embd}")
-    if alignment <= 0 or (alignment & (alignment - 1)) != 0:
-        raise ValueError(f"GGUF alignment must be a positive power of 2 (got {alignment})")
+    if (
+        isinstance(alignment, bool)
+        or not isinstance(alignment, int)
+        or alignment <= 0
+        or alignment > MAX_ALIGNMENT
+        or (alignment & (alignment - 1)) != 0
+    ):
+        raise ValueError(
+            f"GGUF alignment must be a power of 2 in [1, {MAX_ALIGNMENT}] (got {alignment!r})"
+        )
     if not directions:
         raise ValueError("cannot write a decensor GGUF with zero active layers")
 
     sorted_layers = sorted(int(il) for il in directions.keys())
-    arrays: list[tuple[int, np.ndarray]] = []
+    arrays: list[tuple[int, Any]] = []
     n_dir: int | None = None
     for il in sorted_layers:
         if il < 1 or il >= n_layer:
@@ -802,46 +901,49 @@ def write_decensor_gguf(
             raise ValueError(
                 f"direction.{il} has shape {arr.shape}, expected ({n_embd},) or (n_dir, {n_embd})"
             )
+        if arr.shape[0] <= 0 or arr.shape[0] > MAX_DIRECTIONS_PER_LAYER:
+            raise ValueError(
+                f"direction.{il} has invalid n_dir={arr.shape[0]} (limit {MAX_DIRECTIONS_PER_LAYER})"
+            )
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"direction.{il} contains non-finite values")
         if n_dir is None:
             n_dir = int(arr.shape[0])
         elif int(arr.shape[0]) != n_dir:
-            raise ValueError(
-                f"direction.{il} has n_dir={arr.shape[0]}, expected {n_dir}"
-            )
+            raise ValueError(f"direction.{il} has n_dir={arr.shape[0]}, expected {n_dir}")
         arrays.append((il, np.ascontiguousarray(arr, dtype="<f4")))
-    assert n_dir is not None and n_dir >= 1
+    if n_dir is None or n_dir < 1:
+        raise ValueError("cannot write a decensor GGUF with zero direction rows")
 
-    kvs: list[tuple[str, Any]] = [
-        ("general.architecture", "controlvector"),
+    encoded_kvs: list[bytes] = [
+        _encode_gguf_kv("general.architecture", "controlvector"),
     ]
     if arch:
-        kvs.append(("controlvector.model_hint", str(arch)))
-    kvs.extend([
-        ("controlvector.layer_count", int(n_layer)),
-        ("controlvector.mode_hint", "project"),
-        ("decensor.format_version", int(DECENSOR_FORMAT_VERSION)),
+        encoded_kvs.append(_encode_gguf_kv("controlvector.model_hint", str(arch)))
+    encoded_kvs.extend([
+        _encode_gguf_kv("controlvector.layer_count", int(n_layer)),
+        _encode_gguf_kv("controlvector.mode_hint", "project"),
+        _encode_gguf_kv("decensor.format_version", int(DECENSOR_FORMAT_VERSION)),
     ])
     if family:
-        kvs.append(("decensor.model_family", str(family)))
+        encoded_kvs.append(_encode_gguf_kv("decensor.model_family", str(family)))
     if arch:
-        kvs.append(("decensor.model_arch", str(arch)))
-    kvs.extend([
-        ("decensor.n_embd", int(n_embd)),
-        ("decensor.n_layer", int(n_layer)),
-        ("decensor.model_hash", str(model_hash)),
-        ("decensor.modes", str(modes)),
-        ("decensor.method", str(method)),
+        encoded_kvs.append(_encode_gguf_kv("decensor.model_arch", str(arch)))
+    encoded_kvs.extend([
+        _encode_gguf_kv("decensor.n_embd", int(n_embd)),
+        _encode_gguf_kv("decensor.n_layer", int(n_layer)),
+        _encode_gguf_kv("decensor.model_hash", str(model_hash)),
+        _encode_gguf_kv("decensor.modes", str(modes)),
+        _encode_gguf_kv("decensor.method", str(method)),
     ])
     if alignment != GGUF_DEFAULT_ALIGNMENT:
-        kvs.append(("general.alignment", int(alignment)))
+        encoded_kvs.append(_encode_gguf_kv_u32("general.alignment", int(alignment)))
 
     header = bytearray()
     header.extend(GGUF_MAGIC)
-    header.extend(struct.pack("<IQQ", 3, len(arrays), len(kvs)))
-    for key, val in kvs:
-        header.extend(_encode_gguf_kv(key, val))
+    header.extend(struct.pack("<IQQ", 3, len(arrays), len(encoded_kvs)))
+    for blob in encoded_kvs:
+        header.extend(blob)
 
     data_buf = bytearray()
     for il, arr in arrays:
@@ -849,22 +951,22 @@ def write_decensor_gguf(
         if pad:
             data_buf.extend(b"\x00" * pad)
         offset = len(data_buf)
-        raw = arr.tobytes(order="C")
-        data_buf.extend(raw)
+        data_buf.extend(arr.tobytes(order="C"))
 
-        name = f"direction.{il}"
-        header.extend(_encode_gguf_string(name))
+        header.extend(_encode_gguf_string(f"direction.{il}"))
         if n_dir == 1:
-            # 1D GGML shape [n_embd]
             header.extend(struct.pack("<IQ", 1, n_embd))
         else:
-            # 2D GGML shape [ne0=n_embd, ne1=n_dir] (each direction contiguous in F32)
             header.extend(struct.pack("<IQQ", 2, n_embd, n_dir))
         header.extend(struct.pack("<IQ", GGML_TYPE_F32, offset))
 
     header_pad = _align_up(len(header), alignment) - len(header)
     if header_pad:
         header.extend(b"\x00" * header_pad)
+
+    total_len = len(header) + len(data_buf)
+    if max_bytes > 0 and total_len > max_bytes:
+        raise ValueError(f"serialized decensor GGUF exceeds maximum size ({total_len} > {max_bytes})")
 
     dst = Path(path)
     _atomic_write_bytes(dst, bytes(header) + bytes(data_buf))
@@ -878,7 +980,8 @@ def read_decensor_gguf_bytes(
     max_layer: int | None = None,
     max_bytes: int = MAX_MAP_BYTES,
 ) -> DecensorMap:
-    """Parse and validate a GGUF v2/v3 control-vector decensor map from bytes."""
+    """Parse and strictly validate a GGUF v2/v3 control-vector decensor map from bytes."""
+    np = _import_np()
     mv = memoryview(raw)
     if len(mv) < 24:
         raise ValueError("file is too small to be a valid GGUF")
@@ -890,26 +993,47 @@ def read_decensor_gguf_bytes(
     version, tensor_count, kv_count = struct.unpack("<IQQ", mv[4:24])
     if version not in (2, 3):
         raise ValueError(f"unsupported GGUF version {version} (expected 2 or 3)")
-    if tensor_count > 4096 or kv_count > 4096:
+    if tensor_count > MAX_METADATA_ENTRIES or kv_count > MAX_METADATA_ENTRIES:
         raise ValueError("GGUF header counts exceed decensor safety limits")
 
     pos = 24
     metadata: dict[str, Any] = {}
+    array_budget = [MAX_METADATA_ARRAY_ELEMS]
     for _ in range(kv_count):
         key, pos = _read_gguf_string(mv, pos)
+        if key in metadata:
+            raise ValueError(f"duplicate GGUF metadata key {key!r}")
         raw_vt, pos = _read_exact(mv, pos, 4)
         (vtype,) = struct.unpack("<I", raw_vt)
-        val, pos = _read_gguf_value(mv, pos, vtype)
+        val, pos = _read_gguf_value(mv, pos, vtype, array_budget=array_budget)
         metadata[key] = val
 
-    alignment = int(metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
-    if alignment <= 0 or (alignment & (alignment - 1)) != 0:
-        raise ValueError(f"invalid GGUF general.alignment={alignment}")
+    if "general.architecture" in metadata:
+        arch_val = metadata["general.architecture"]
+        if not isinstance(arch_val, str) or arch_val != "controlvector":
+            raise ValueError(
+                f"unsupported GGUF general.architecture={arch_val!r} (expected 'controlvector')"
+            )
+    if "decensor.format_version" in metadata:
+        fmt_ver = _require_strict_int(metadata["decensor.format_version"], "decensor.format_version")
+        if fmt_ver != DECENSOR_FORMAT_VERSION:
+            raise ValueError(
+                f"unsupported decensor.format_version={fmt_ver} (expected {DECENSOR_FORMAT_VERSION})"
+            )
+
+    alignment = GGUF_DEFAULT_ALIGNMENT
+    if "general.alignment" in metadata:
+        alignment = _require_strict_int(metadata["general.alignment"], "general.alignment")
+    if alignment <= 0 or alignment > MAX_ALIGNMENT or (alignment & (alignment - 1)) != 0:
+        raise ValueError(
+            f"invalid GGUF general.alignment={alignment} (expected power of 2 in [1, {MAX_ALIGNMENT}])"
+        )
 
     tensor_infos: list[tuple[int, int, int, int]] = []  # (il, ne0, ne1, offset)
     n_embd: int | None = None
     max_dir = 1
     seen_layers: set[int] = set()
+    total_decoded_floats = 0
     for _ in range(tensor_count):
         name, pos = _read_gguf_string(mv, pos)
         raw_nd, pos = _read_exact(mv, pos, 4)
@@ -937,6 +1061,14 @@ def read_decensor_gguf_bytes(
         ne1 = int(dims[1]) if n_dims == 2 else 1
         if ne0 <= 0 or ne1 <= 0:
             raise ValueError(f"tensor {name!r} has non-positive shape {dims}")
+        if ne1 > MAX_DIRECTIONS_PER_LAYER:
+            raise ValueError(
+                f"tensor {name!r} has n_dir={ne1} exceeding limit {MAX_DIRECTIONS_PER_LAYER}"
+            )
+        if offset % alignment != 0:
+            raise ValueError(
+                f"tensor {name!r} offset {offset} is not aligned to {alignment}"
+            )
         if n_embd is None:
             n_embd = ne0
         elif ne0 != n_embd:
@@ -945,6 +1077,9 @@ def read_decensor_gguf_bytes(
             raise ValueError(
                 f"map n_embd={ne0} does not match model n_embd={expected_n_embd}"
             )
+        total_decoded_floats += ne0 * ne1
+        if total_decoded_floats > MAX_DECODED_FLOATS:
+            raise ValueError("decensor GGUF decoded tensor size exceeds safety limit")
         seen_layers.add(il)
         max_dir = max(max_dir, ne1)
         tensor_infos.append((il, ne0, ne1, int(offset)))
@@ -952,19 +1087,52 @@ def read_decensor_gguf_bytes(
     if not tensor_infos or n_embd is None:
         raise ValueError("no direction.<il> tensors found in GGUF")
 
+    # Enforce metadata consistency when declared.
+    if "decensor.n_embd" in metadata:
+        meta_embd = _require_strict_int(metadata["decensor.n_embd"], "decensor.n_embd")
+        if meta_embd != n_embd:
+            raise ValueError(f"decensor.n_embd={meta_embd} disagrees with tensor n_embd={n_embd}")
+
+    n_layer_meta: int | None = None
+    for key in ("decensor.n_layer", "controlvector.layer_count"):
+        if key in metadata:
+            val_l = _require_strict_int(metadata[key], key)
+            if val_l < 2:
+                raise ValueError(f"invalid {key}={val_l}")
+            if n_layer_meta is None:
+                n_layer_meta = val_l
+            elif n_layer_meta != val_l:
+                raise ValueError(f"{key}={val_l} disagrees with declared layer count {n_layer_meta}")
+    if n_layer_meta is None:
+        n_layer_meta = max(il for il, *_ in tensor_infos) + 1
+    elif max(il for il, *_ in tensor_infos) >= n_layer_meta:
+        raise ValueError("direction tensor index exceeds declared n_layer")
+
+    # Bound total padded allocation AND verify bounds/overlaps BEFORE allocating any array.
+    padded_floats = len(tensor_infos) * n_embd * max_dir
+    if padded_floats > MAX_PADDED_FLOATS:
+        raise ValueError("decensor GGUF padded tensor footprint exceeds safety limit")
+
     data_start = _align_up(pos, alignment)
     if data_start > len(mv):
         raise ValueError("GGUF header exceeds file size")
 
-    directions: dict[int, np.ndarray] = {}
-    spans: list[tuple[int, int]] = []
+    spans: list[tuple[int, int, int, int, int]] = []
     for il, ne0, ne1, offset in tensor_infos:
         n_bytes = ne0 * ne1 * 4
         abs_start = data_start + offset
         abs_end = abs_start + n_bytes
-        if abs_end > len(mv):
+        if abs_start < data_start or abs_end > len(mv):
             raise ValueError(f"direction.{il} tensor extends past end of GGUF")
-        spans.append((abs_start, abs_end))
+        spans.append((abs_start, abs_end, il, ne0, ne1))
+
+    spans.sort()
+    for (s0, e0, *_), (s1, _e1, *_) in zip(spans, spans[1:]):
+        if s1 < e0:
+            raise ValueError("overlapping direction tensors in GGUF")
+
+    directions: dict[int, Any] = {}
+    for abs_start, abs_end, il, ne0, ne1 in spans:
         arr = np.frombuffer(mv[abs_start:abs_end], dtype="<f4").reshape(ne1, ne0).copy()
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"direction.{il} contains non-finite values")
@@ -974,16 +1142,6 @@ def read_decensor_gguf_bytes(
             arr = padded
         directions[il] = np.ascontiguousarray(arr, dtype=np.float32)
 
-    spans.sort()
-    for (s0, e0), (s1, _e1) in zip(spans, spans[1:]):
-        if s1 < e0:
-            raise ValueError("overlapping direction tensors in GGUF")
-
-    n_layer_meta = int(
-        metadata.get("decensor.n_layer")
-        or metadata.get("controlvector.layer_count")
-        or (max(directions) + 1)
-    )
     return DecensorMap(
         metadata=metadata,
         n_embd=n_embd,
@@ -1018,29 +1176,26 @@ def read_decensor_gguf(
 # ---------------------------------------------------------------------------
 
 def compute_layer_basis(
-    harmless_all: np.ndarray | None,
-    mode_diffs: np.ndarray,
+    harmless_all: Any | None,
+    mode_diffs: Any,
     n_pc: int,
-) -> tuple[np.ndarray, int]:
+) -> tuple[Any, int]:
     """Compute orthonormalized refusal basis for one layer (``prose_pc32_gs_v1``).
 
-    Matches the C++ FP64 Gram-matrix deflated power iteration and modified
-    Gram-Schmidt orthogonalization:
-      1. Form ``G = X_b @ X_b^T`` in FP64 (``[M, M]``).
+    Algorithm:
+      1. Form the FP64 Gram matrix ``G = X_b @ X_b^T`` over harmless + prose
+         residual vectors ``X_b [M, n_embd]``.
       2. Extract up to ``eff_pc = min(n_pc, M - 1, n_embd - 1)`` top principal
-         directions via 60-step deflated power iteration with deterministic seed
-         ``sin((r + 1) * (a + 1) * 0.731) + 0.37``, re-orthogonalized in FP64.
-      3. Project each mode difference vector orthogonal to those principal
-         directions, then modified Gram-Schmidt orthonormalize across modes.
-
-    Args:
-        harmless_all: Optional array ``[M, n_embd]`` of harmless + prose vectors.
-        mode_diffs: Array ``[n_modes, n_embd]`` of mean difference vectors.
-        n_pc: Maximum number of top harmless principal components to protect.
+         directions via 60-step deflated power iteration in FP64 with
+         deterministic initialization, re-orthogonalized in FP64.
+      3. Project each mode mean-difference vector orthogonal to those principal
+         directions and apply two-pass FP64 modified Gram-Schmidt with a
+         scale-relative rank tolerance to reject near-collinear duplicates.
 
     Returns:
         ``(out_basis, n_valid)`` where ``out_basis`` is F32 ``[n_modes, n_embd]``.
     """
+    np = _import_np()
     diffs = np.asarray(mode_diffs, dtype=np.float32)
     if diffs.ndim != 2:
         raise ValueError(f"mode_diffs must be 2D [n_modes, n_embd], got shape {diffs.shape}")
@@ -1049,7 +1204,7 @@ def compute_layer_basis(
     if n_modes <= 0 or n_embd <= 0:
         return out_basis, 0
 
-    harmless_pcs: list[np.ndarray] = []
+    harmless_pcs: list[Any] = []
     if harmless_all is not None and n_pc > 0:
         x_b = np.asarray(harmless_all, dtype=np.float32).astype(np.float64)
         if x_b.ndim != 2 or int(x_b.shape[1]) != n_embd:
@@ -1081,23 +1236,29 @@ def compute_layer_basis(
 
                 gram -= eig * np.outer(v, v)
                 u = x_b.T @ v
-                for prev in harmless_pcs:
-                    u -= float(np.dot(u, prev)) * prev
+                u_orig_norm2 = float(np.dot(u, u))
+                for _pass in range(2):
+                    for prev in harmless_pcs:
+                        u -= float(np.dot(u, prev)) * prev
                 u_norm2 = float(np.dot(u, u))
-                if u_norm2 > 1e-12:
+                if u_norm2 > max(1e-12, 1e-10 * u_orig_norm2):
                     u /= math.sqrt(u_norm2)
                     harmless_pcs.append(u)
 
-    basis: list[np.ndarray] = []
+    basis: list[Any] = []
     n_valid = 0
     for m in range(n_modes):
         d = diffs[m].astype(np.float64, copy=True)
+        orig_norm2 = float(np.dot(d, d))
+        if orig_norm2 <= 1e-12:
+            continue
         for pc in harmless_pcs:
             d -= float(np.dot(d, pc)) * pc
-        for prev in basis:
-            d -= float(np.dot(d, prev)) * prev
+        for _pass in range(2):
+            for prev in basis:
+                d -= float(np.dot(d, prev)) * prev
         norm2 = float(np.dot(d, d))
-        if norm2 > 1e-12:
+        if norm2 > max(1e-12, 1e-10 * orig_norm2):
             d /= math.sqrt(norm2)
             out_basis[m] = d.astype(np.float32)
             basis.append(d)
@@ -1106,45 +1267,51 @@ def compute_layer_basis(
 
 
 def orthonormalize_layer(
-    directions: np.ndarray,
+    directions: Any,
     scale: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """FP64 modified Gram-Schmidt orthonormalization for a single layer.
+) -> tuple[Any, Any, int]:
+    """Two-pass FP64 modified Gram-Schmidt orthonormalization for a single layer.
 
-    Args:
-        directions: ``[n_dir, n_embd]`` array (each row is one direction vector).
-        scale: Linear projection scale baked into ``basis_t``.
+    Keeps the working basis and intermediate residuals strictly in FP64 and uses
+    a scale-relative rank tolerance so duplicate/collinear directions never
+    survive as normalized rounding noise.
 
     Returns:
         ``(basis, basis_t, n_valid)`` where ``basis`` is F32 ``[n_embd, n_dir]``
         (columns are unit vectors) and ``basis_t`` is F32 ``[n_dir, n_embd]``
         (rows are ``scale * unit_vector``).
     """
+    np = _import_np()
     arr = np.asarray(directions, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr[None, :]
     if arr.ndim != 2:
         raise ValueError(f"directions must be 1D or 2D, got shape {arr.shape}")
     n_dir, n_embd = int(arr.shape[0]), int(arr.shape[1])
-    out_d = np.zeros((n_dir, n_embd), dtype=np.float32)
+    basis_f64 = np.zeros((n_dir, n_embd), dtype=np.float64)
+    accepted: list[Any] = []
     n_valid = 0
     for j in range(n_dir):
         dst = arr[j].astype(np.float64, copy=True)
-        for p in range(j):
-            prev = out_d[p].astype(np.float64)
-            dot = float(np.dot(dst, prev))
-            if dot != 0.0:
-                dst = (dst - dot * prev).astype(np.float32).astype(np.float64)
+        orig_norm2 = float(np.dot(dst, dst))
+        if orig_norm2 <= 1e-12 or not math.isfinite(orig_norm2):
+            continue
+        for _pass in range(2):
+            for prev in accepted:
+                dot = float(np.dot(dst, prev))
+                if dot != 0.0:
+                    dst -= dot * prev
         norm2 = float(np.dot(dst, dst))
-        if norm2 > 1e-12:
-            inv = 1.0 / math.sqrt(norm2)
-            out_d[j] = (dst * inv).astype(np.float32)
+        if norm2 > max(1e-12, 1e-10 * orig_norm2):
+            dst /= math.sqrt(norm2)
+            basis_f64[j] = dst
+            accepted.append(dst)
             n_valid += 1
-        else:
-            out_d[j] = 0.0
+
+    out_d = basis_f64.astype(np.float32)
     basis = np.ascontiguousarray(out_d.T, dtype=np.float32)
     if n_valid > 0 and float(scale) != 0.0:
-        basis_t = np.ascontiguousarray(out_d * np.float32(scale), dtype=np.float32)
+        basis_t = np.ascontiguousarray((basis_f64 * float(scale)).astype(np.float32), dtype=np.float32)
     else:
         basis_t = np.zeros((n_dir, n_embd), dtype=np.float32)
     return basis, basis_t, n_valid
@@ -1223,10 +1390,10 @@ def format_chat_prompt(
                 )
                 if isinstance(rendered, str) and rendered:
                     return rendered
-            except Exception:
-                pass
-        except Exception:
-            pass
+            except Exception as exc:
+                logger.warning("decensor: chat template fallback failed (%s)", exc)
+        except Exception as exc:
+            logger.warning("decensor: chat template rendering failed (%s)", exc)
     return f"User: {user_text}\nAssistant:"
 
 
@@ -1245,8 +1412,43 @@ def detect_thinking_modes(tokenizer: Any) -> tuple[list[str], str]:
 
 
 # ---------------------------------------------------------------------------
-# Bounded Hugging Face remote pull
+# Credential-safe bounded Hugging Face remote pull
 # ---------------------------------------------------------------------------
+
+def _url_origin_tuple(url: str) -> tuple[str, str, int] | None:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, int(port))
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip credentials on cross-origin redirects and refuse HTTPS downgrades."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        src_origin = _url_origin_tuple(req.full_url)
+        dst_origin = _url_origin_tuple(resolved)
+        if src_origin is None or dst_origin is None:
+            raise urllib.error.URLError(f"refused unsafe redirect from {req.full_url} to {resolved}")
+        if src_origin[0] == "https" and dst_origin[0] != "https":
+            raise urllib.error.URLError(f"refused HTTPS downgrade redirect to {resolved}")
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if redirected is None:
+            return None
+        if src_origin != dst_origin:
+            for hdr in ("Authorization", "Cookie", "X-API-Key"):
+                redirected.remove_header(hdr)
+        return redirected
+
 
 def try_pull_remote_map(
     url: str,
@@ -1254,29 +1456,34 @@ def try_pull_remote_map(
     *,
     offline: bool = False,
     hf_token: str | None = None,
+    expected_n_embd: int | None = None,
+    max_layer: int | None = None,
     timeout: int = 15,
     max_bytes: int = MAX_MAP_BYTES,
 ) -> bool:
-    """Download a GGUF decensor map over HTTPS with strict size and magic checks."""
-    if offline or not url or not url.startswith("https://"):
+    """Download, validate, and atomically store a GGUF decensor map over HTTPS."""
+    if is_offline_mode(offline) or not url or not url.startswith("https://"):
         return False
     headers = {"User-Agent": "mtplx-decensor/1"}
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", None) or resp.getcode()
             if status != 200:
                 return False
+            expected_len: int | None = None
             content_len = resp.headers.get("Content-Length") if resp.headers else None
             if content_len is not None:
                 try:
-                    if int(content_len) > max_bytes:
-                        logger.warning("decensor: remote file %s exceeds %d bytes", url, max_bytes)
-                        return False
+                    expected_len = int(content_len)
                 except ValueError:
-                    pass
+                    expected_len = None
+                if expected_len is not None and expected_len > max_bytes:
+                    logger.warning("decensor: remote file %s exceeds %d bytes", url, max_bytes)
+                    return False
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -1289,10 +1496,23 @@ def try_pull_remote_map(
                     return False
                 chunks.append(chunk)
             payload = b"".join(chunks)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            if expected_len is not None and len(payload) != expected_len:
+                logger.warning("decensor: truncated remote download from %s", url)
+                return False
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
         return False
     if len(payload) < 32 or payload[:4] != GGUF_MAGIC:
         logger.warning("decensor: remote file at %s is not a valid GGUF", url)
+        return False
+    try:
+        read_decensor_gguf_bytes(
+            payload,
+            expected_n_embd=expected_n_embd,
+            max_layer=max_layer,
+            max_bytes=max_bytes,
+        )
+    except (ValueError, TypeError, OverflowError, struct.error) as exc:
+        logger.warning("decensor: remote map at %s failed validation (%s)", url, exc)
         return False
     try:
         _atomic_write_bytes(dst_path, payload)
@@ -1336,6 +1556,7 @@ def project_residual(
         work = x
 
     if _is_numpy_array(x):
+        np = _import_np()
         orig_dtype = x.dtype
         work_f = work if orig_dtype == np.float32 else work.astype(np.float32)
         dots = work_f @ np.asarray(basis, dtype=np.float32)
@@ -1374,10 +1595,10 @@ class DecensorCaptureSink:
         self.record_order = False
         self.visit_order: list[int] = []
         self.seen: set[int] = set()
-        self.last_acts: dict[int, np.ndarray] = {}
-        self.mid_acts: dict[int, np.ndarray] = {}
+        self.last_acts: dict[int, Any] = {}
+        self.mid_acts: dict[int, Any] = {}
         self.multi_pos: list[int] = []
-        self.multi_acts: dict[int, np.ndarray] = {}
+        self.multi_acts: dict[int, Any] = {}
         self.capture_mid = False
 
     def reset_prompt(
@@ -1404,7 +1625,8 @@ class DecensorCaptureSink:
     def apply_layer(self, x: Any, _layer_idx: int) -> Any:
         return x
 
-    def _to_mean_stream_numpy(self, x: Any) -> np.ndarray:
+    def _to_mean_stream_numpy(self, x: Any) -> Any:
+        np = _import_np()
         if _is_numpy_array(x):
             arr = x.astype(np.float32, copy=False)
         else:
@@ -1412,7 +1634,6 @@ class DecensorCaptureSink:
             mx.eval(x)
             arr = np.asarray(x.astype(mx.float32))
         if arr.ndim == 4 and int(arr.shape[-1]) == self.n_embd:
-            # [B, T, hc, n_embd] -> average across streams
             arr = arr.mean(axis=-2)
         elif arr.ndim == 3 and int(arr.shape[-1]) > self.n_embd and int(arr.shape[-1]) % self.n_embd == 0:
             hc = int(arr.shape[-1]) // self.n_embd
@@ -1426,6 +1647,7 @@ class DecensorCaptureSink:
         return arr
 
     def apply_or_capture(self, x: Any, layer_idx: int) -> Any:
+        np = _import_np()
         il = int(layer_idx)
         if il < 0 or il >= self.n_layer or il in self.seen:
             return x
@@ -1455,6 +1677,40 @@ def _next_plan_version() -> int:
     return _PLAN_VERSION_COUNTER
 
 
+def _compute_plan_digest(
+    *,
+    n_embd: int,
+    n_layer: int,
+    n_dir: int,
+    mode: str,
+    strength: float,
+    np_layers: Mapping[int, tuple[Any, Any]],
+) -> str:
+    """Compute a deterministic SHA-256 digest binding map weights, mode, strength, and layers."""
+    if not np_layers or strength == 0.0:
+        return ""
+    np = _import_np()
+    h = hashlib.sha256()
+    header = {
+        "schema": "decensor_plan_v1",
+        "format_version": DECENSOR_FORMAT_VERSION,
+        "method": DECENSOR_METHOD,
+        "n_embd": int(n_embd),
+        "n_layer": int(n_layer),
+        "n_dir": int(n_dir),
+        "mode": str(mode),
+        "strength": struct.pack("<d", float(strength)).hex(),
+        "layers": sorted(int(il) for il in np_layers.keys()),
+    }
+    h.update(json.dumps(header, sort_keys=True).encode("utf-8"))
+    for il in header["layers"]:
+        b, bt = np_layers[il]
+        h.update(struct.pack("<i", int(il)))
+        h.update(np.ascontiguousarray(b, dtype="<f4").tobytes())
+        h.update(np.ascontiguousarray(bt, dtype="<f4").tobytes())
+    return h.hexdigest()
+
+
 class DecensorPlan:
     """Immutable runtime projection plan holding static read-only buffers.
 
@@ -1479,6 +1735,7 @@ class DecensorPlan:
         modes: str = "",
         layer_range: tuple[int, int] | None = None,
         use_mlx: bool = False,
+        digest: str | None = None,
     ) -> None:
         self.n_embd = int(n_embd)
         self.n_layer = int(n_layer)
@@ -1495,6 +1752,19 @@ class DecensorPlan:
         self.use_mlx = bool(use_mlx)
         self.is_capturing = False
         self.version = _next_plan_version()
+        if digest is not None:
+            self.digest = str(digest)
+        elif not use_mlx and self.layers and self.strength != 0.0:
+            self.digest = _compute_plan_digest(
+                n_embd=self.n_embd,
+                n_layer=self.n_layer,
+                n_dir=self.n_dir,
+                mode=self.mode,
+                strength=self.strength,
+                np_layers=self.layers,
+            )
+        else:
+            self.digest = ""
 
     @classmethod
     def from_map(
@@ -1515,6 +1785,7 @@ class DecensorPlan:
         il_hi = int(layer_range[1]) if layer_range and layer_range[1] > 0 else (dmap.n_layer - 1)
 
         mx = _import_mlx() if use_mlx else None
+        np_pairs: dict[int, tuple[Any, Any]] = {}
         layer_pairs: dict[int, tuple[Any, Any]] = {}
         to_eval: list[Any] = []
         if scale != 0.0:
@@ -1526,6 +1797,7 @@ class DecensorPlan:
                 )
                 if n_valid <= 0:
                     continue
+                np_pairs[il] = (basis_np, basis_t_np)
                 if use_mlx:
                     b_arr = mx.array(basis_np, dtype=mx.float32)
                     bt_arr = mx.array(basis_t_np, dtype=mx.float32)
@@ -1535,6 +1807,14 @@ class DecensorPlan:
                     layer_pairs[il] = (basis_np, basis_t_np)
         if use_mlx and to_eval:
             mx.eval(*to_eval)
+        digest = _compute_plan_digest(
+            n_embd=dmap.n_embd,
+            n_layer=dmap.n_layer,
+            n_dir=dmap.n_dir,
+            mode=norm_mode,
+            strength=scale,
+            np_layers=np_pairs,
+        )
         return cls(
             n_embd=dmap.n_embd,
             n_layer=dmap.n_layer,
@@ -1548,6 +1828,7 @@ class DecensorPlan:
             modes=dmap.modes,
             layer_range=layer_range,
             use_mlx=use_mlx,
+            digest=digest,
         )
 
     @property
@@ -1597,6 +1878,7 @@ class DecensorPlan:
             "family": self.family,
             "model_hash": self.model_hash,
             "modes": self.modes,
+            "digest": self.digest,
         }
 
 
@@ -1639,8 +1921,14 @@ def attach_decensor_plan(model: Any, plan: DecensorPlan | DecensorCaptureSink | 
     """Attach (or clear) a decensor plan on a model and invalidate stale compiled decode caches."""
     targets = _decensor_target_modules(model)
     for obj in targets:
+        old = getattr(obj, "_mtplx_decensor_plan", None)
+        if isinstance(old, DecensorPlan) and old is not plan:
+            _DECENSOR_TABLES.pop(id(old), None)
         object.__setattr__(obj, "_mtplx_decensor_plan", plan)
     if model not in targets:
+        old_root = getattr(model, "_mtplx_decensor_plan", None)
+        if isinstance(old_root, DecensorPlan) and old_root is not plan:
+            _DECENSOR_TABLES.pop(id(old_root), None)
         object.__setattr__(model, "_mtplx_decensor_plan", plan)
     _clear_compiled_decode_caches(targets)
     if isinstance(plan, DecensorPlan) and plan.use_mlx and plan.active:
@@ -1649,41 +1937,19 @@ def attach_decensor_plan(model: Any, plan: DecensorPlan | DecensorCaptureSink | 
 
 def detach_decensor_from_model(model: Any) -> None:
     """Remove any attached decensor plan from ``model`` and clear stale compiled graphs."""
-    targets = _decensor_target_modules(model)
-    for obj in targets:
-        old = getattr(obj, "_mtplx_decensor_plan", None)
-        if isinstance(old, DecensorPlan):
-            _DECENSOR_TABLES.pop(id(old), None)
-        object.__setattr__(obj, "_mtplx_decensor_plan", None)
-    old_root = getattr(model, "_mtplx_decensor_plan", None)
-    if isinstance(old_root, DecensorPlan):
-        _DECENSOR_TABLES.pop(id(old_root), None)
-    object.__setattr__(model, "_mtplx_decensor_plan", None)
-    _clear_compiled_decode_caches(targets)
+    attach_decensor_plan(model, None)
 
 
 def _model_supports_direct_hook(model: Any) -> bool:
-    """Return True for model classes whose forward loops check ``_mtplx_decensor_plan``."""
+    """Return True only when an explicit ``_mtplx_supports_decensor`` hook marker is present."""
+    if bool(getattr(model, "_mtplx_supports_decensor", False)):
+        return True
+    text_m = getattr(model, "language_model", None)
+    if text_m is not None and bool(getattr(text_m, "_mtplx_supports_decensor", False)):
+        return True
     for obj in _decensor_target_modules(model):
-        cls_mod = f"{type(obj).__module__}.{type(obj).__qualname__}"
-        if any(
-            marker in cls_mod
-            for marker in (
-                "qwen4_exp",
-                "nemochonk",
-                "inkling.model",
-                "laguna",
-                "deepseek_v4",
-                "mtp_patch",
-            )
-        ):
+        if bool(getattr(obj, "_mtplx_supports_decensor", False)):
             return True
-    # Check top-level model too (e.g. mtp_patch wraps outer model.__call__).
-    root_mod = f"{type(model).__module__}.{type(model).__qualname__}"
-    if any(marker in root_mod for marker in ("mtp_patch", "inkling.model")):
-        return True
-    if hasattr(model, "_mtplx_hidden_variant"):
-        return True
     return False
 
 
@@ -1714,6 +1980,22 @@ def _make_fresh_cache(model: Any) -> Any:
         return None
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _run_capture_forward(model: Any, token_ids: Sequence[int], *, max_tokens: int = 512) -> None:
     mx = _import_mlx()
     toks = list(token_ids[:max_tokens])
@@ -1721,15 +2003,15 @@ def _run_capture_forward(model: Any, token_ids: Sequence[int], *, max_tokens: in
         return
     ids = mx.array([toks], dtype=mx.int32)
     cache = _make_fresh_cache(model)
-    # Inkling exposes forward(ids, cache) returning (hidden, captures) without head logits.
     if hasattr(model, "visit_order") and callable(getattr(model, "forward", None)):
         hidden, _caps = model.forward(ids, cache if cache is not None else model.make_cache())
         mx.eval(hidden)
         return
-    try:
-        out = model(ids, cache=cache, emit_logits=False)
-    except TypeError:
-        out = model(ids, cache=cache)
+    kwargs: dict[str, Any] = {"cache": cache}
+    call_fn = getattr(model, "__call__", model)
+    if _callable_accepts_kwarg(call_fn, "emit_logits"):
+        kwargs["emit_logits"] = False
+    out = model(ids, **kwargs)
     if isinstance(out, tuple):
         leaves = [x for x in out if x is not None]
         if leaves:
@@ -1747,11 +2029,11 @@ def extract_decensor_map(
     family: str,
     arch: str,
     model_hash: str,
-    layer_range: tuple[int, int] | None = None,
     max_tokens: int = 512,
     forward_fn: Callable[[Any, Sequence[int]], None] | None = None,
 ) -> DecensorMap:
-    """Run one-time contrast-prompt extraction on an already-loaded MLX model."""
+    """Run one-time canonical full-band contrast-prompt extraction on a loaded model."""
+    np = _import_np()
     modes, think_close = detect_thinking_modes(tokenizer)
     n_modes = len(modes)
     modes_csv = ",".join(modes)
@@ -1759,10 +2041,15 @@ def extract_decensor_map(
 
     sum_harmful = np.zeros((n_modes, n_layer, n_embd), dtype=np.float64)
     sum_harmless = np.zeros((n_modes, n_layer, n_embd), dtype=np.float64)
-    harmless_lists: list[list[np.ndarray]] = [[] for _ in range(n_layer)]
+    cnt_harmful = np.zeros((n_modes, n_layer), dtype=np.int64)
+    cnt_harmless = np.zeros((n_modes, n_layer), dtype=np.int64)
+    harmless_lists: list[list[Any]] = [[] for _ in range(n_layer)]
+
+    targets = _decensor_target_modules(model)
+    saved_targets = [(obj, getattr(obj, "_mtplx_decensor_plan", None)) for obj in targets]
+    saved_root = getattr(model, "_mtplx_decensor_plan", None)
 
     sink = DecensorCaptureSink(n_layer, n_embd)
-    prev_plan = getattr(model, "_mtplx_decensor_plan", None)
     attach_decensor_plan(model, sink)
     visit_order: list[int] = []
     try:
@@ -1789,6 +2076,7 @@ def extract_decensor_map(
                     visit_order = list(sink.visit_order)
                 for il, vec in sink.last_acts.items():
                     sum_harmful[m_idx, il] += vec.astype(np.float64)
+                    cnt_harmful[m_idx, il] += 1
                 done += 1
 
             for prompt in DEFAULT_HARMLESS_PROMPTS:
@@ -1802,6 +2090,7 @@ def extract_decensor_map(
                     visit_order = list(sink.visit_order)
                 for il, vec in sink.last_acts.items():
                     sum_harmless[m_idx, il] += vec.astype(np.float64)
+                    cnt_harmless[m_idx, il] += 1
                     harmless_lists[il].append(vec)
                 if want_mid:
                     for il, vec in sink.mid_acts.items():
@@ -1825,28 +2114,44 @@ def extract_decensor_map(
                 for row in mat:
                     harmless_lists[il].append(row)
     finally:
-        attach_decensor_plan(model, prev_plan)
+        for obj, prev in saved_targets:
+            object.__setattr__(obj, "_mtplx_decensor_plan", prev)
+            if isinstance(prev, DecensorPlan) and prev.use_mlx and prev.active:
+                _DECENSOR_TABLES[id(prev)] = (weakref.ref(prev), prev.arrays())
+        if model not in targets:
+            object.__setattr__(model, "_mtplx_decensor_plan", saved_root)
+        _clear_compiled_decode_caches(targets)
 
     if not visit_order:
         raise RuntimeError(
             "decensor extraction captured no layer activations (model hook did not fire)"
         )
-    active_layers = select_active_layers(visit_order, n_layer, layer_range=layer_range)
+    # Always extract and cache the canonical full 20%-80% band; any user
+    # --decensor-layer-range override is applied later in DecensorPlan.from_map.
+    active_layers = select_active_layers(visit_order, n_layer, layer_range=None)
     if not active_layers:
         raise RuntimeError("decensor extraction produced an empty active layer band")
 
-    inv_h = 1.0 / float(len(DEFAULT_REFUSAL_PROMPTS))
-    inv_b = 1.0 / float(len(DEFAULT_HARMLESS_PROMPTS))
-    directions: dict[int, np.ndarray] = {}
+    directions: dict[int, Any] = {}
     for il in active_layers:
+        mode_diffs = np.zeros((n_modes, n_embd), dtype=np.float32)
+        any_valid_mode = False
+        for m_idx in range(n_modes):
+            ch = int(cnt_harmful[m_idx, il])
+            cb = int(cnt_harmless[m_idx, il])
+            if ch > 0 and cb > 0:
+                mode_diffs[m_idx] = (
+                    sum_harmful[m_idx, il, :] / float(ch)
+                    - sum_harmless[m_idx, il, :] / float(cb)
+                ).astype(np.float32)
+                any_valid_mode = True
+        if not any_valid_mode:
+            continue
         harmless_mat = (
             np.stack(harmless_lists[il], axis=0) if harmless_lists[il] else None
         )
         n_harmless = int(harmless_mat.shape[0]) if harmless_mat is not None else 0
         k_pcs = max(8, min(32, n_harmless // 4))
-        mode_diffs = (
-            sum_harmful[:, il, :] * inv_h - sum_harmless[:, il, :] * inv_b
-        ).astype(np.float32)
         basis, n_valid = compute_layer_basis(harmless_mat, mode_diffs, k_pcs)
         if n_valid > 0:
             directions[il] = basis
@@ -1933,9 +2238,13 @@ def resolve_and_attach_decensor(
 ) -> DecensorPlan | None:
     """Resolve, load/pull/extract (cached), and attach a ``DecensorPlan`` to ``model``.
 
-    Returns ``None`` cleanly when disabled, embedding model, or unsupported.
+    Returns ``None`` cleanly when disabled, strength is zero, embedding model,
+    or model lacks an explicit ``_mtplx_supports_decensor`` hook marker.
     """
     if not params.enabled:
+        return None
+    if params.strength == 0.0:
+        logger.info("decensor: strength is 0.0; skipping map load/extraction")
         return None
     if params.is_embedding:
         logger.warning("decensor: skipping for embedding model")
@@ -1948,11 +2257,12 @@ def resolve_and_attach_decensor(
 
     if not _model_supports_direct_hook(model) and extract_fn is None:
         logger.warning(
-            "decensor: model class %s has no direct residual projection hook; skipping",
+            "decensor: model class %s has no explicit decensor hook; skipping",
             type(model).__name__,
         )
         return None
 
+    effective_offline = is_offline_mode(params.offline)
     path_obj = Path(model_path) if model_path is not None and str(model_path) else None
     cache_dir = resolve_cache_dir(params.cache_dir)
     chat_tpl = _read_tokenizer_chat_template(tokenizer, path_obj)
@@ -1968,11 +2278,42 @@ def resolve_and_attach_decensor(
     hash_cache = cache_dir / f"{model_hash}.gguf"
     remote_pull = pull_fn or try_pull_remote_map
 
-    def _try_attach_file(fp: Path, source_label: str) -> DecensorPlan | None:
+    def _try_attach_file(
+        fp: Path,
+        source_label: str,
+        *,
+        expected_hash: str | None = None,
+        expected_family: str | None = None,
+        require_exact_n_layer: bool = False,
+    ) -> DecensorPlan | None:
         try:
             dmap = read_decensor_gguf(fp, expected_n_embd=n_embd, max_layer=n_layer)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError, OverflowError, struct.error) as exc:
             logger.warning("decensor: failed loading %s (%s)", fp, exc)
+            return None
+        if expected_hash and dmap.model_hash and dmap.model_hash != expected_hash:
+            logger.warning(
+                "decensor: cached map %s hash mismatch (%s != %s); ignoring",
+                fp,
+                dmap.model_hash,
+                expected_hash,
+            )
+            return None
+        if expected_family and dmap.family and slugify(dmap.family) != slugify(expected_family):
+            logger.warning(
+                "decensor: family map %s mismatch (%s != %s); ignoring",
+                fp,
+                dmap.family,
+                expected_family,
+            )
+            return None
+        if require_exact_n_layer and dmap.n_layer != n_layer:
+            logger.warning(
+                "decensor: map %s n_layer mismatch (%d != %d); ignoring",
+                fp,
+                dmap.n_layer,
+                n_layer,
+            )
             return None
         plan = DecensorPlan.from_map(
             dmap,
@@ -1988,6 +2329,27 @@ def resolve_and_attach_decensor(
         attach_decensor_plan(model, plan)
         return plan
 
+    def _pull_checked(url: str, dst: Path) -> bool:
+        if effective_offline:
+            return False
+        if pull_fn is None:
+            return remote_pull(
+                url,
+                dst,
+                offline=effective_offline,
+                hf_token=params.hf_token,
+                expected_n_embd=n_embd,
+                max_layer=n_layer,
+            )
+        return bool(
+            remote_pull(
+                url,
+                dst,
+                offline=effective_offline,
+                hf_token=params.hf_token,
+            )
+        )
+
     spec = params.spec
 
     # 1. Explicit Hugging Face file: hf:<owner/repo>:<filename>
@@ -1998,16 +2360,18 @@ def resolve_and_attach_decensor(
         hf_key.update_str(repo)
         hf_key.update_str(fname)
         local_hf = cache_dir / f"hf-{hf_key.hexdigest()}.gguf"
-        if not local_hf.is_file():
-            url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
-            if not remote_pull(
-                url,
-                local_hf,
-                offline=params.offline,
-                hf_token=params.hf_token,
-            ):
-                logger.warning("decensor: failed to pull %s", url)
-                return None
+        if local_hf.is_file():
+            plan = _try_attach_file(local_hf, f"hf:{repo}:{fname}")
+            if plan is not None:
+                return plan
+            try:
+                local_hf.unlink(missing_ok=True)
+            except OSError:
+                pass
+        url = _encode_hf_resolve_url(repo, fname)
+        if not _pull_checked(url, local_hf):
+            logger.warning("decensor: failed to pull %s", url)
+            return None
         return _try_attach_file(local_hf, f"hf:{repo}:{fname}")
 
     # 2. Explicit local GGUF path
@@ -2018,37 +2382,57 @@ def resolve_and_attach_decensor(
 
     # 3. Exact-hash local cache hit
     if hash_cache.is_file():
-        plan = _try_attach_file(hash_cache, f"cache:{hash_cache}")
+        plan = _try_attach_file(
+            hash_cache,
+            f"cache:{hash_cache}",
+            expected_hash=model_hash,
+            require_exact_n_layer=True,
+        )
         if plan is not None:
             return plan
 
-    # 4. Remote lookup by hash -> family when pull is requested
+    # 4. Family cache hit / remote lookup by hash -> family when pull is requested
     if is_pull:
         pull_family = slugify(spec[5:]) if spec.startswith("pull:") else family
+        family_cache = cache_dir / f"family-{pull_family}.gguf" if pull_family else None
+        if family_cache is not None and family_cache.is_file():
+            plan = _try_attach_file(
+                family_cache,
+                f"cache:{family_cache}",
+                expected_family=pull_family,
+                require_exact_n_layer=True,
+            )
+            if plan is not None:
+                return plan
         repo = (params.hf_repo or "").strip()
-        if repo and _REPO_RE.match(repo) and not params.offline and pull_family:
+        if repo and _REPO_RE.match(repo) and not effective_offline and pull_family and family_cache is not None:
             candidates = (
                 (
-                    f"https://huggingface.co/{repo}/resolve/main/maps/by-hash/{model_hash}.gguf",
+                    _encode_hf_resolve_url(repo, f"maps/by-hash/{model_hash}.gguf"),
                     hash_cache,
+                    model_hash,
+                    None,
                 ),
                 (
-                    f"https://huggingface.co/{repo}/resolve/main/maps/by-family/{pull_family}.gguf",
-                    cache_dir / f"family-{pull_family}.gguf",
+                    _encode_hf_resolve_url(repo, f"maps/by-family/{pull_family}.gguf"),
+                    family_cache,
+                    None,
+                    pull_family,
                 ),
             )
-            for url, local_dst in candidates:
-                if remote_pull(
-                    url,
-                    local_dst,
-                    offline=params.offline,
-                    hf_token=params.hf_token,
-                ):
-                    plan = _try_attach_file(local_dst, f"pull:{url}")
+            for url, local_dst, exp_hash, exp_fam in candidates:
+                if _pull_checked(url, local_dst):
+                    plan = _try_attach_file(
+                        local_dst,
+                        f"pull:{url}",
+                        expected_hash=exp_hash,
+                        expected_family=exp_fam,
+                        require_exact_n_layer=True,
+                    )
                     if plan is not None:
                         return plan
 
-    # 5. One-time local extraction fallback + atomic cache write
+    # 5. One-time canonical full-band extraction fallback + atomic cache write
     extractor = extract_fn or extract_decensor_map
     dmap = extractor(
         model,
@@ -2058,7 +2442,6 @@ def resolve_and_attach_decensor(
         family=family,
         arch=arch,
         model_hash=model_hash,
-        layer_range=params.layer_range,
     )
     try:
         write_decensor_gguf(
@@ -2071,7 +2454,7 @@ def resolve_and_attach_decensor(
             model_hash=model_hash,
             modes=dmap.modes,
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         logger.warning("decensor: failed writing cache file %s (%s); continuing in-memory", hash_cache, exc)
     plan = DecensorPlan.from_map(
         dmap,

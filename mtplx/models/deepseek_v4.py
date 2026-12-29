@@ -3383,6 +3383,7 @@ class DeepseekV4MTP(DeepseekV4DecoderLayer):
 
 
 class DeepseekV4Model(nn.Module):
+    _mtplx_supports_decensor = True
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

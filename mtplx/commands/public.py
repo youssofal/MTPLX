@@ -14271,33 +14271,6 @@ def _cmd_serve_public_impl(args: Any) -> int:
     ]
     if getattr(args, "precision", None):
         cmd.extend(["--precision", str(args.precision)])
-    from mtplx.decensor import decensor_params_from_args_env
-
-    decensor_params = decensor_params_from_args_env(args, env=child_env_base)
-    if getattr(args, "decensor", None) is not None or decensor_params is not None:
-        raw_decensor = getattr(args, "decensor", None)
-        if decensor_params is not None:
-            cmd.extend([f"--decensor={decensor_params.spec}"])
-            child_env_base["MTPLX_DECENSOR"] = decensor_params.spec
-            if decensor_params.cache_dir:
-                cmd.extend(["--decensor-dir", decensor_params.cache_dir])
-                child_env_base["MTPLX_DECENSOR_CACHE"] = decensor_params.cache_dir
-            if decensor_params.hf_repo:
-                cmd.extend(["--decensor-repo", decensor_params.hf_repo])
-                child_env_base["MTPLX_DECENSOR_REPO"] = decensor_params.hf_repo
-            if decensor_params.strength != 1.0:
-                cmd.extend(["--decensor-strength", str(decensor_params.strength)])
-            if decensor_params.mode != "project":
-                cmd.extend(["--decensor-mode", decensor_params.mode])
-            if decensor_params.layer_range is not None:
-                cmd.extend([
-                    "--decensor-layer-range",
-                    str(decensor_params.layer_range[0]),
-                    str(decensor_params.layer_range[1]),
-                ])
-        elif raw_decensor is not None:
-            cmd.append("--decensor=off")
-            child_env_base.pop("MTPLX_DECENSOR", None)
     for attr, flag in (
         ("max_active_requests", "--max-active-requests"),
         ("decode_batch_max", "--decode-batch-max"),
@@ -14663,6 +14636,35 @@ def _cmd_serve_public_impl(args: Any) -> int:
         child_env_base["MTPLX_SPECULATION_MODE"] = speculation_mode
     if bool(getattr(args, "no_drafter", False)) or bool(getattr(args, "offline", False)):
         child_env_base["MTPLX_AUTO_FETCH_DRAFTER"] = "0"
+    if bool(getattr(args, "offline", False)):
+        child_env_base["MTPLX_OFFLINE"] = "1"
+    from mtplx.decensor import decensor_params_from_args_env
+
+    decensor_params = decensor_params_from_args_env(args, env=child_env_base)
+    raw_decensor = getattr(args, "decensor", None)
+    if raw_decensor is not None or decensor_params is not None:
+        if decensor_params is not None:
+            cmd.append(f"--decensor={decensor_params.spec}")
+            child_env_base["MTPLX_DECENSOR"] = decensor_params.spec
+            if decensor_params.cache_dir:
+                cmd.extend(["--decensor-dir", decensor_params.cache_dir])
+                child_env_base["MTPLX_DECENSOR_CACHE"] = decensor_params.cache_dir
+            if decensor_params.hf_repo:
+                cmd.extend(["--decensor-repo", decensor_params.hf_repo])
+                child_env_base["MTPLX_DECENSOR_REPO"] = decensor_params.hf_repo
+            if decensor_params.strength != 1.0:
+                cmd.extend(["--decensor-strength", str(decensor_params.strength)])
+            if decensor_params.mode != "project":
+                cmd.extend(["--decensor-mode", decensor_params.mode])
+            if decensor_params.layer_range is not None:
+                cmd.extend([
+                    "--decensor-layer-range",
+                    str(decensor_params.layer_range[0]),
+                    str(decensor_params.layer_range[1]),
+                ])
+        else:
+            cmd.append("--decensor=off")
+            child_env_base.pop("MTPLX_DECENSOR", None)
     if speculation_mode == "block-drafter":
         child_env_base["MTPLX_SPECULATION_MODE_EXPLICIT"] = "1"
     else:
@@ -18857,6 +18859,12 @@ def _with_server_policy_args(
         ("offline", False),
         ("attention_quant", "auto"),
         ("ngram_table", "ssd"),
+        ("decensor", None),
+        ("decensor_dir", None),
+        ("decensor_repo", None),
+        ("decensor_strength", 1.0),
+        ("decensor_mode", "project"),
+        ("decensor_layer_range", None),
         # The dial (mtplx/precision.py); None: the server's default, Quality.
         ("precision", None),
         # Load-time opt-in compute mode (None -> lossless default; never enabled silently).

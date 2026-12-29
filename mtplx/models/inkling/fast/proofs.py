@@ -133,8 +133,15 @@ def identity_of(rt):
     engine = engine_identity()
     if engine is None:
         return None, "engine_unreadable"
-    return {"format": FORMAT, "pack_cache": base, "recipe": recipe, "macos": macos, "engine": engine,
-            "switches": switches()}, None
+    ident = {"format": FORMAT, "pack_cache": base, "recipe": recipe, "macos": macos, "engine": engine,
+             "switches": switches()}
+    plan = getattr(getattr(rt, "model", None), "_mtplx_decensor_plan", None) or getattr(
+        rt, "decensor_plan", None
+    )
+    digest = getattr(plan, "digest", "") if plan is not None and getattr(plan, "active", False) else ""
+    if digest:
+        ident["decensor"] = str(digest)
+    return ident, None
 
 
 def _step_key(entry):

@@ -378,6 +378,7 @@ def decode_streams(model, blocks, states, *, capture_ids=None, hand_over=True, i
     closed, captured, deltas = [], {}, []
     x = embed(model, ids.astype(mx.int32).reshape(1, rows))
     stack = entry = entry_blocks = pass_reads = None
+    decensor_plan = getattr(model, "_mtplx_decensor_plan", None)
     for visit, index in enumerate(model.visit_order):
         if index == model.start:
             if visit == model.start:
@@ -396,6 +397,8 @@ def decode_streams(model, blocks, states, *, capture_ids=None, hand_over=True, i
             if pass_reads is not None:
                 attach_message(message, pass_reads[index - model.start])
         x, delta = _visit(model.layers[index], x, closed, message, states, visit, segments, panel)
+        if decensor_plan is not None:
+            x = decensor_plan.apply_layer(x, index)
         deltas.append(delta)
         if hand_over and (visit + 1) % HAND_OVER_VISITS == 0 and visit + 1 < len(model.visit_order):
             # The GPU starts on the visits built so far while Python builds the rest (the same graph).

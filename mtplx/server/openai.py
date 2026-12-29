@@ -6232,6 +6232,8 @@ class ServerState:
         ):
             _load_extra_kw["ple_pin_decision"] = self.ple_pin_decision
         if _callable_accepts_keyword(load, "decensor"):
+            from mtplx.decensor import is_offline_mode
+
             raw_lr = getattr(args, "decensor_layer_range", None)
             _load_extra_kw.update(
                 decensor=getattr(args, "decensor", None),
@@ -6242,7 +6244,7 @@ class ServerState:
                 decensor_layer_range=(
                     (int(raw_lr[0]), int(raw_lr[1])) if raw_lr is not None else None
                 ),
-                offline=bool(getattr(args, "offline", False)),
+                offline=is_offline_mode(bool(getattr(args, "offline", False))),
             )
         try:
             self.runtime = self.model_scheduler.submit_foreground(
@@ -6393,6 +6395,14 @@ class ServerState:
             self.precision_fields = dict(self.precision_fields)
             self.precision_fields["lossless"] = False
             os.environ["MTPLX_COMPUTE_MODE"] = self.compute_mode.wire_name
+        _decensor_plan = getattr(self.runtime, "decensor_plan", None) or getattr(
+            getattr(self.runtime, "model", None), "_mtplx_decensor_plan", None
+        )
+        _decensor_digest = (
+            str(getattr(_decensor_plan, "digest", "") or "")
+            if _decensor_plan is not None and getattr(_decensor_plan, "active", False)
+            else ""
+        )
         self.execution_profile_digest = _compute_server_profile_digest(
             model_path=str(getattr(self.runtime, "model_path", None) or getattr(args, "model", "")),
             backend_id=str(getattr(self.runtime, "backend_id", "") or ""),
@@ -6402,6 +6412,7 @@ class ServerState:
             attention_quant=_effective_attention_quant(
                 args, runtime=self.runtime, include_group_size=True
             ),
+            decensor_digest=_decensor_digest,
         )
         _set_active_process_compute_profile(
             self.compute_mode, self.execution_profile_digest
@@ -7716,6 +7727,7 @@ _SERVER_LEVEL_POLICY_COMPONENTS: tuple[str, ...] = (
     "mtp_batch_numerics",
     "mtp_batch_route",
     "mtp_batch_config",
+    "decensor",
 )
 
 
@@ -35036,6 +35048,7 @@ def _compute_server_profile_digest(
     paged_kv_quantization: str = "off",
     precision: str = "quality",
     attention_quant: str | None = None,
+    decensor_digest: str = "",
 ) -> str:
     """Deterministic SHA-256 profile digest binding model + immutable compute mode."""
     from mtplx.engine.contracts import ABI_VERSION, BANK_SCHEMA_VERSION, ComputeMode, parse_compute_mode
@@ -35059,6 +35072,8 @@ def _compute_server_profile_digest(
         "paged_kv_quantization": str(paged_kv_quantization or "off"),
         "precision": str(precision or "quality"),
     }
+    if decensor_digest:
+        payload["decensor"] = str(decensor_digest)
     try:
         from mtplx import nax_detect
         from mtplx.backends.family_settings import (
@@ -50316,6 +50331,14 @@ def _trunk_kv_policy_fingerprint(
         f"attention_quant={_effective_attention_quant(getattr(state, 'args', None), runtime=getattr(state, 'runtime', None), include_group_size=True)}",
         "attention_quant_schema=v2",
     ]
+    _rt = getattr(state, "runtime", None)
+    _dec_plan = getattr(_rt, "decensor_plan", None) or getattr(
+        getattr(_rt, "model", None), "_mtplx_decensor_plan", None
+    )
+    if _dec_plan is not None and getattr(_dec_plan, "active", False):
+        _dec_digest = str(getattr(_dec_plan, "digest", "") or "")
+        if _dec_digest:
+            parts.append(f"decensor={_dec_digest}")
     normalized_cache_scope = str(cache_scope or "").strip()
     if _model_family_for_state(state) == "qwen4_exp":
         from mtplx.models.qwen4_exp import vision_qsa_enabled

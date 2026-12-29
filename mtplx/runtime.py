@@ -1420,7 +1420,7 @@ def load(
         path = Path(gemma4_pair["target_model"])
     config = load_config(path)
     _export_derived_model_geometry(config)
-    from .decensor import DecensorParams, apply_decensor_to_runtime, parse_decensor_spec
+    from .decensor import DecensorParams, apply_decensor_to_runtime, is_offline_mode, parse_decensor_spec
 
     raw_decensor_spec = os.environ.get("MTPLX_DECENSOR") if decensor is None else decensor
     norm_decensor_spec = parse_decensor_spec(raw_decensor_spec)
@@ -1433,7 +1433,7 @@ def load(
             strength=decensor_strength,
             mode=decensor_mode,
             layer_range=decensor_layer_range,
-            offline=offline,
+            offline=is_offline_mode(offline),
         )
         if norm_decensor_spec
         else None

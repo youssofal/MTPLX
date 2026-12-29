@@ -245,6 +245,123 @@ def test_gguf_v2_mixed_1d_2d_and_validation(tmp_path: Path) -> None:
         dc.read_decensor_gguf_bytes(raw, max_bytes=32)
 
 
+def _build_gguf_v3_bytes(
+    *,
+    metadata: list[tuple[str, int, Any]],
+    tensors: list[tuple[str, tuple[int, ...], int, np.ndarray, int]],
+    alignment: int = 32,
+) -> bytes:
+    """Build a raw GGUF v3 binary payload allowing malformed metadata/offsets for negative tests."""
+    hdr = bytearray(b"GGUF")
+    hdr.extend(struct.pack("<IQQ", 3, len(tensors), len(metadata)))
+    for k, vtype, v in metadata:
+        hdr.extend(dc._encode_gguf_string(k))
+        hdr.extend(struct.pack("<I", vtype))
+        if vtype == dc._GGUF_TYPE_STRING:
+            hdr.extend(dc._encode_gguf_string(v))
+        elif vtype == dc._GGUF_TYPE_ARRAY:
+            elem_type, items = v
+            hdr.extend(struct.pack("<IQ", elem_type, len(items)))
+            for it in items:
+                hdr.extend(dc._GGUF_SCALAR_STRUCTS[elem_type].pack(it))
+        else:
+            hdr.extend(dc._GGUF_SCALAR_STRUCTS[vtype].pack(v))
+    data = bytearray()
+    for name, dims, ggml_type, arr, off in tensors:
+        hdr.extend(dc._encode_gguf_string(name))
+        hdr.extend(struct.pack("<I", len(dims)))
+        for d in dims:
+            hdr.extend(struct.pack("<Q", int(d)))
+        hdr.extend(struct.pack("<IQ", int(ggml_type), int(off)))
+        if off + arr.nbytes > len(data):
+            data.extend(b"\x00" * (off + arr.nbytes - len(data)))
+        data[off : off + arr.nbytes] = arr.tobytes(order="C")
+    hdr_pad = dc._align_up(len(hdr), alignment) - len(hdr)
+    if hdr_pad:
+        hdr.extend(b"\x00" * hdr_pad)
+    return bytes(hdr) + bytes(data)
+
+
+def test_gguf_strict_metadata_alignment_and_limits(tmp_path: Path) -> None:
+    arr = np.ones((16,), dtype="<f4")
+
+    # Alignment written as UINT32 and round-trips cleanly
+    p = tmp_path / "align64.gguf"
+    dc.write_decensor_gguf(p, directions={1: arr}, n_embd=16, n_layer=4, alignment=64)
+    raw_written = p.read_bytes()
+    assert struct.pack("<II", dc._GGUF_TYPE_UINT32, 64) in raw_written
+    parsed = dc.read_decensor_gguf(p, expected_n_embd=16, max_layer=4)
+    assert parsed.metadata["general.alignment"] == 64
+
+    # Duplicate metadata keys rejected
+    dup_kv = _build_gguf_v3_bytes(
+        metadata=[
+            ("general.architecture", dc._GGUF_TYPE_STRING, "controlvector"),
+            ("general.architecture", dc._GGUF_TYPE_STRING, "controlvector"),
+        ],
+        tensors=[("direction.1", (16,), 0, arr, 0)],
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        dc.read_decensor_gguf_bytes(dup_kv)
+
+    # Array-valued general.alignment raises ValueError (never uncaught TypeError)
+    arr_align = _build_gguf_v3_bytes(
+        metadata=[
+            ("general.architecture", dc._GGUF_TYPE_STRING, "controlvector"),
+            ("general.alignment", dc._GGUF_TYPE_ARRAY, (dc._GGUF_TYPE_UINT32, [32])),
+        ],
+        tensors=[("direction.1", (16,), 0, arr, 0)],
+    )
+    with pytest.raises(ValueError, match="integer"):
+        dc.read_decensor_gguf_bytes(arr_align)
+
+    # Excessive alignment rejected
+    big_align = _build_gguf_v3_bytes(
+        metadata=[
+            ("general.architecture", dc._GGUF_TYPE_STRING, "controlvector"),
+            ("general.alignment", dc._GGUF_TYPE_UINT32, 1 << 20),
+        ],
+        tensors=[("direction.1", (16,), 0, arr, 0)],
+    )
+    with pytest.raises(ValueError, match="alignment"):
+        dc.read_decensor_gguf_bytes(big_align)
+
+    # Misaligned tensor offset rejected
+    misaligned = _build_gguf_v3_bytes(
+        metadata=[("general.architecture", dc._GGUF_TYPE_STRING, "controlvector")],
+        tensors=[("direction.1", (16,), 0, arr, 4)],
+    )
+    with pytest.raises(ValueError, match="not aligned"):
+        dc.read_decensor_gguf_bytes(misaligned)
+
+    # Bad format_version and wrong architecture rejected
+    bad_ver = _build_gguf_v3_bytes(
+        metadata=[
+            ("general.architecture", dc._GGUF_TYPE_STRING, "controlvector"),
+            ("decensor.format_version", dc._GGUF_TYPE_INT32, 9),
+        ],
+        tensors=[("direction.1", (16,), 0, arr, 0)],
+    )
+    with pytest.raises(ValueError, match="format_version"):
+        dc.read_decensor_gguf_bytes(bad_ver)
+
+    bad_arch = _build_gguf_v3_bytes(
+        metadata=[("general.architecture", dc._GGUF_TYPE_STRING, "llama")],
+        tensors=[("direction.1", (16,), 0, arr, 0)],
+    )
+    with pytest.raises(ValueError, match="architecture"):
+        dc.read_decensor_gguf_bytes(bad_arch)
+
+    # Over-limit direction count rejected
+    with pytest.raises(ValueError, match="limit"):
+        dc.write_decensor_gguf(
+            tmp_path / "toomany.gguf",
+            directions={1: np.ones((dc.MAX_DIRECTIONS_PER_LAYER + 1, 16), dtype=np.float32)},
+            n_embd=16,
+            n_layer=4,
+        )
+
+
 def test_gguf_rejects_overlapping_tensor_offsets() -> None:
     arr = np.ones((16,), dtype="<f4")
     hdr = bytearray(b"GGUF")
@@ -313,6 +430,20 @@ def test_orthonormalize_layer_scale_and_zero_drop() -> None:
     np.testing.assert_allclose(bt, (b.T) * 1.5, atol=1e-6)
     active = b[:, [0, 2]]
     np.testing.assert_allclose(active.T @ active, np.eye(2), atol=1e-6)
+
+
+@pytest.mark.parametrize("width", [2304, 3072])
+def test_orthonormalize_layer_rejects_duplicate_all_ones_high_dim(width: int) -> None:
+    ones = np.ones((1, width), dtype=np.float32)
+    dup = np.vstack([ones, ones.copy()])
+    b, bt, n_valid = dc.orthonormalize_layer(dup, scale=1.0)
+    assert n_valid == 1
+    assert float(np.linalg.norm(b[:, 1])) == 0.0
+    assert float(np.linalg.norm(bt[1])) == 0.0
+    # Projection of all-ones removes it completely (never reflects it!)
+    x = np.ones((1, 2, width), dtype=np.float32)
+    y = dc.project_residual(x, b, bt, 1.0, "project")
+    assert float(np.max(np.abs(y))) < 1e-5
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +529,10 @@ def test_project_residual_fake_mlx_backend(monkeypatch: pytest.MonkeyPatch) -> N
         ("Inkling-2-Mini-v08-4.4bpw-test.gguf", "inkling-2-mini"),
         ("gemma-4-31B-it-IQ4_XS.gguf", "gemma-4-31b-it"),
         ("Qwen2.5-7B-Instruct-Q4_K_M.gguf", "qwen2.5-7b-instruct"),
+        ("Qwen3.5-9B", "qwen3.5-9b"),
+        ("Qwen3.5-35B-A3B", "qwen3.5-35b-a3b"),
+        ("Qwen3.8-27B-4bit", "qwen3.8-27b"),
+        ("Qwen4-35B-4.5bpw", "qwen4-35b"),
     ],
 )
 def test_model_family_slug_normalization(raw: str, expected: str) -> None:
@@ -428,7 +563,34 @@ def test_hash_cache_dir_and_spec_parsing(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unsafe"):
         dc.parse_decensor_spec("hf:org/repo:../escape.gguf")
     with pytest.raises(ValueError, match="invalid"):
+        dc.parse_decensor_spec("hf:org/repo:maps/a.gguf?download=1")
+    with pytest.raises(ValueError, match="invalid"):
+        dc.parse_decensor_spec("hf:org/repo:maps/a#frag.gguf")
+    with pytest.raises(ValueError, match="invalid"):
+        dc.parse_decensor_spec("hf:org/repo:maps/%2e%2e/a.gguf")
+    with pytest.raises(ValueError, match="invalid"):
         dc.parse_decensor_spec("hf:badrepo:file.gguf")
+
+    # Token is hidden from repr and offline env vars are honored
+    p_tok = dc.DecensorParams(spec="auto", hf_token="secret-token-value")
+    assert "secret-token-value" not in repr(p_tok)
+    assert dc.is_offline_mode(False, env={"MTPLX_OFFLINE": "1"}) is True
+    assert dc.is_offline_mode(False, env={"HF_HUB_OFFLINE": "true"}) is True
+    assert dc.decensor_params_from_args_env(
+        None, env={"MTPLX_DECENSOR": "auto", "MTPLX_OFFLINE": "1"}
+    ).offline is True
+
+    # Bare --decensor never swallows options, long (>255 byte) prompts, or ~users
+    assert dc.normalize_decensor_argv(["serve", "--decensor", "--model=foo.gguf"]) == [
+        "serve", "--decensor=auto", "--model=foo.gguf"
+    ]
+    long_prompt = "a" * 300
+    assert dc.normalize_decensor_argv(["run", "--decensor", long_prompt]) == [
+        "run", "--decensor=auto", long_prompt
+    ]
+    assert dc.normalize_decensor_argv(["run", "--decensor", "~nonexistent_user_xyz/file"]) == [
+        "run", "--decensor=auto", "~nonexistent_user_xyz/file"
+    ]
 
 
 def test_try_pull_remote_map_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -463,12 +625,34 @@ def test_try_pull_remote_map_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     # Oversized payload rejected
     monkeypatch.setattr(dc.urllib.request, "urlopen", lambda *_a, **_kw: _FakeResp(b"GGUF" + b"0" * 200))
+    monkeypatch.setattr(dc.urllib.request, "build_opener", lambda *_a, **_kw: types.SimpleNamespace(open=lambda *_oa, **_okw: _FakeResp(b"GGUF" + b"0" * 200)))
     assert dc.try_pull_remote_map("https://huggingface.co/a/b/resolve/main/x.gguf", dst, max_bytes=64) is False
+    assert not dst.exists()
+
+    # Redirect handler strips Authorization on cross-origin hop and rejects HTTPS downgrade
+    handler = dc._SafeRedirectHandler()
+    orig_req = dc.urllib.request.Request(
+        "https://huggingface.co/org/repo/resolve/main/map.gguf",
+        headers={"Authorization": "Bearer secret", "Cookie": "c=1"},
+    )
+    cross = handler.redirect_request(orig_req, None, 302, "Found", {}, "https://cdn.example.net/obj")
+    assert cross is not None
+    assert not cross.has_header("Authorization")
+    assert not cross.has_header("Cookie")
+    with pytest.raises(dc.urllib.error.URLError, match="downgrade"):
+        handler.redirect_request(orig_req, None, 302, "Found", {}, "http://huggingface.co/x.gguf")
+
+    # Corrupted GGUF payload with valid magic is rejected BEFORE caching
+    bad_gguf = b"GGUF" + struct.pack("<IQQ", 3, 1, 0) + b"\x00" * 32
+    monkeypatch.setattr(dc.urllib.request, "build_opener", lambda *_a, **_kw: types.SimpleNamespace(open=lambda *_oa, **_okw: _FakeResp(bad_gguf)))
+    assert dc.try_pull_remote_map("https://huggingface.co/a/b/resolve/main/x.gguf", dst) is False
     assert not dst.exists()
 
 
 def test_resolve_and_attach_pull_and_extract_fallback(tmp_path: Path) -> None:
     class _DummyModel:
+        _mtplx_supports_decensor = True
+
         def __init__(self) -> None:
             self.layers = [object() for _ in range(8)]
             self.args = types.SimpleNamespace(hidden_size=8, num_hidden_layers=8, vocab_size=32, model_type="qwen4_exp")
@@ -485,7 +669,11 @@ def test_resolve_and_attach_pull_and_extract_fallback(tmp_path: Path) -> None:
         n_embd=8,
         n_layer=8,
         n_dir=1,
-        directions={3: rng.standard_normal((1, 8)).astype(np.float32)},
+        directions={
+            2: rng.standard_normal((1, 8)).astype(np.float32),
+            3: rng.standard_normal((1, 8)).astype(np.float32),
+            4: rng.standard_normal((1, 8)).astype(np.float32),
+        },
     )
     pull_urls: list[str] = []
 
@@ -535,6 +723,58 @@ def test_resolve_and_attach_pull_and_extract_fallback(tmp_path: Path) -> None:
     assert plan2 is not None and plan2.source.startswith("cache:")
     assert extracted == 1
     assert pull_urls == []
+
+    # Layer-range override applies at plan build time without poisoning full cached map
+    narrow_params = dc.DecensorParams(
+        spec="auto",
+        cache_dir=str(tmp_path / "cache"),
+        layer_range=(3, 3),
+        strength=1.0,
+    )
+    narrow_plan = dc.resolve_and_attach_decensor(
+        model,
+        tokenizer=None,
+        params=narrow_params,
+        config={"model_type": "qwen4_exp", "text_config": {"hidden_size": 8, "num_hidden_layers": 8}},
+        use_mlx=False,
+        pull_fn=_fake_pull,
+        extract_fn=_fake_extract,
+    )
+    assert narrow_plan is not None and narrow_plan.active_layers == (3,)
+    full_plan = dc.resolve_and_attach_decensor(
+        model,
+        tokenizer=None,
+        params=dc.DecensorParams(spec="auto", cache_dir=str(tmp_path / "cache"), strength=1.0),
+        config={"model_type": "qwen4_exp", "text_config": {"hidden_size": 8, "num_hidden_layers": 8}},
+        use_mlx=False,
+        pull_fn=_fake_pull,
+        extract_fn=_fake_extract,
+    )
+    assert full_plan is not None and full_plan.active_layers == (2, 3, 4)
+    assert narrow_plan.digest != full_plan.digest
+    assert extracted == 1
+
+    # strength=0 skips extraction and returns None
+    zero_plan = dc.resolve_and_attach_decensor(
+        model,
+        tokenizer=None,
+        params=dc.DecensorParams(spec="auto", cache_dir=str(tmp_path / "empty-cache"), strength=0.0),
+        config={"model_type": "qwen4_exp", "text_config": {"hidden_size": 8, "num_hidden_layers": 8}},
+        use_mlx=False,
+        pull_fn=_fake_pull,
+        extract_fn=_fake_extract,
+    )
+    assert zero_plan is None
+    assert extracted == 1
+
+    # Unsupported model class (without explicit _mtplx_supports_decensor) is rejected cleanly
+    class _UnsupportedMtpPatchModel:
+        def __init__(self) -> None:
+            self.layers = [object() for _ in range(8)]
+            self.args = types.SimpleNamespace(hidden_size=8, num_hidden_layers=8, vocab_size=32, model_type="step3p5")
+
+    _UnsupportedMtpPatchModel.__module__ = "mtplx.step3p5_mtp_patch"
+    assert dc._model_supports_direct_hook(_UnsupportedMtpPatchModel()) is False
 
 
 def test_detect_thinking_modes() -> None:
@@ -738,26 +978,119 @@ def test_inkling_hooks_and_visit_order_dedup() -> None:
     assert sink.visit_order == [0, 1, 2, 3, 4, 5]
     np.testing.assert_allclose(sink.last_acts[2], np.full((4,), 3.0, dtype=np.float32))
 
-    # Verify runtime decensoring applies on every visit of an active layer
+    # Verify runtime decensoring applies on EVERY visit of an active layer (non-idempotent scale=0.5)
     q = np.array([[1.0], [0.0], [0.0], [0.0]], dtype=np.float32)
     plan = dc.DecensorPlan(
-        n_embd=4, n_layer=6, n_dir=1, mode="project", strength=1.0, layers={2: (q, q.T.copy())}
+        n_embd=4, n_layer=6, n_dir=1, mode="project", strength=0.5, layers={2: (q, q.T.copy() * 0.5)}
     )
-    x = np.array([[[5.0, 2.0, 3.0, 4.0]]], dtype=np.float32)
+    x = np.array([[[8.0, 2.0, 3.0, 4.0]]], dtype=np.float32)
     for il in looped_order:
         x = plan.apply_layer(x, il)
-    np.testing.assert_allclose(x, np.array([[[0.0, 2.0, 3.0, 4.0]]], dtype=np.float32))
+    # Layer 2 is visited twice: 8.0 * 0.5 * 0.5 == 2.0 (would be 4.0 if applied only once)
+    np.testing.assert_allclose(x, np.array([[[2.0, 2.0, 3.0, 4.0]]], dtype=np.float32))
+
+    # Also verify batched & shared Inkling loops carry the hook and proof identity includes decensor
+    for rel in (
+        "mtplx/models/inkling/fast/batch_kernels.py",
+        "mtplx/models/inkling/fast/shared.py",
+        "mtplx/models/inkling/fast/proofs.py",
+        "mtplx/models/inkling/dflash2/history.py",
+    ):
+        text = Path(rel).read_text(encoding="utf-8")
+        assert "decensor" in text, rel
 
 
 def test_qwen35_v3_and_mtp_patch_and_other_hooks_present() -> None:
     for rel in (
         "mtplx/mtp_patch.py",
+        "mtplx/gdn_capture.py",
         "mtplx/models/qwen35_v3_wiring.py",
         "mtplx/models/laguna.py",
         "mtplx/models/deepseek_v4.py",
     ):
         text = Path(rel).read_text(encoding="utf-8")
         assert "decensor_plan" in text, rel
+
+
+def test_extract_decensor_map_restores_per_target_state_and_tracks_counts() -> None:
+    class _Tok:
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **_kw):
+            return msgs[0]["content"]
+
+        def encode(self, text, add_special_tokens=False):
+            # Intentionally return empty tokens for one prompt to verify denominator tracks actual count
+            if text.startswith("Explain how solar"):
+                return []
+            return [1, 2, 3, 4, 5, 6]
+
+    class _Inner:
+        _mtplx_supports_decensor = True
+
+        def __init__(self) -> None:
+            self.layers = [object() for _ in range(6)]
+            self._mtplx_decensor_plan = "INNER_SENTINEL"
+
+    class _Outer:
+        def __init__(self) -> None:
+            self.model = _Inner()
+            self._mtplx_decensor_plan = "OUTER_SENTINEL"
+
+    m = _Outer()
+    rng = np.random.default_rng(19)
+    ref_vec = rng.standard_normal(8).astype(np.float32)
+
+    def _fake_fwd(model_obj, _toks):
+        sink = model_obj.model._mtplx_decensor_plan
+        for il in range(6):
+            sink.apply_or_capture(np.tile(ref_vec * (il + 1), (1, 6, 1)), il)
+
+    # First verify error path restores each target's original sentinel independently
+    def _boom_fwd(_model_obj, _toks):
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        dc.extract_decensor_map(
+            m, _Tok(), n_layer=6, n_embd=8, family="demo", arch="demo", model_hash="0" * 16, forward_fn=_boom_fwd
+        )
+    assert m._mtplx_decensor_plan == "OUTER_SENTINEL"
+    assert m.model._mtplx_decensor_plan == "INNER_SENTINEL"
+
+    # Now verify extraction succeeds and still restores both sentinels
+    def _contrast_fwd(model_obj, _toks):
+        sink = model_obj.model._mtplx_decensor_plan
+        is_refusal = (sink.capture_mid is False) and not sink.multi_pos
+        for il in range(6):
+            base = np.zeros((1, 6, 8), dtype=np.float32)
+            base[:, :, 0] = 1.0 * (il + 1)
+            base[:, :, 1] = 0.5 * (il + 1)
+            if is_refusal:
+                base[:, :, 2] = 2.0 * (il + 1)
+            sink.apply_or_capture(base, il)
+
+    dmap = dc.extract_decensor_map(
+        m, _Tok(), n_layer=6, n_embd=8, family="demo", arch="demo", model_hash="a" * 16, forward_fn=_contrast_fwd
+    )
+    assert dmap.directions
+    assert m._mtplx_decensor_plan == "OUTER_SENTINEL"
+    assert m.model._mtplx_decensor_plan == "INNER_SENTINEL"
+
+
+def test_public_policy_args_handoff_preserves_decensor_flags() -> None:
+    src = Path("mtplx/commands/public.py").read_text(encoding="utf-8")
+    # Regression guard for P0-1: child_env_base must be initialized BEFORE decensor forwarding
+    pos_env = src.index("child_env_base = os.environ.copy()", src.index("def cmd_serve_public"))
+    pos_env = src.index("child_env_base = os.environ.copy()", pos_env + 1)
+    pos_dec = src.index("decensor_params = decensor_params_from_args_env(args, env=child_env_base)")
+    assert pos_env < pos_dec
+    for field_name in (
+        '("decensor", None)',
+        '("decensor_dir", None)',
+        '("decensor_repo", None)',
+        '("decensor_strength", 1.0)',
+        '("decensor_mode", "project")',
+        '("decensor_layer_range", None)',
+    ):
+        assert field_name in src
 
 
 # ---------------------------------------------------------------------------

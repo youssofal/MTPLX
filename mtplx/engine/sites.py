@@ -284,6 +284,15 @@ def persistent_operands() -> list:
                 arrays.append(val)
     except Exception:  # noqa: BLE001
         pass
+    try:
+        from ..decensor import decensor_weight_tables
+
+        for val in decensor_weight_tables():
+            if hasattr(val, "nbytes") and id(val) not in seen:
+                seen.add(id(val))
+                arrays.append(val)
+    except Exception:  # noqa: BLE001
+        pass
     return arrays
 
 

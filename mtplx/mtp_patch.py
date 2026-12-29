@@ -946,6 +946,7 @@ def inject_mtp_support(
     class _MTPLXTextModel(original_text_class):
         # _mtp_core below calls the configured projection directly.
         _mtplx_uses_configured_draft_head = True
+        _mtplx_supports_decensor = True
 
         def __call__(
             self,

@@ -138,6 +138,7 @@ def run_mtp_depth_sweep(
     draft_lm_head_bits: int | None = None,
     draft_lm_head_group_size: int = 64,
     draft_lm_head_mode: str = "affine",
+    decensor_kwargs: Mapping[str, Any] | None = None,
     on_load: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
     contract_kwargs: dict[str, Any] = {
@@ -159,6 +160,7 @@ def run_mtp_depth_sweep(
         mtp_adapter=mtp_adapter_path,
         merge_mtp_adapter=merge_mtp_adapter,
         gemma4_draft_block_size=gemma4_draft_block_size,
+        **dict(decensor_kwargs or {}),
     )
     if on_load is not None:
         on_load(rt)

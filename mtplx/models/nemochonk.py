@@ -4315,6 +4315,7 @@ _HAND_OVER_LAYERS = 2
 
 
 class NemoChonkModel(nn.Module):
+    _mtplx_supports_decensor = True
     """40-block wide-residual hybrid GDP/DSA/Latent-MoE decoder trunk."""
 
     def __init__(self, args: ModelArgs):

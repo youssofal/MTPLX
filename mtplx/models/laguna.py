@@ -390,6 +390,7 @@ class DecoderLayer(nn.Module):
 
 
 class LagunaModel(nn.Module):
+    _mtplx_supports_decensor = True
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

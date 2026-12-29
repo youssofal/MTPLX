@@ -16984,6 +16984,8 @@ def _resolve_split_vocab_spec(split_vocab: Optional[Dict[str, Any]], suffix: str
 
 
 class Qwen4ExpTextModel(nn.Module):
+    _mtplx_supports_decensor = True
+
     def __init__(self, args: TextArgs):
         super().__init__()
         self.args = args

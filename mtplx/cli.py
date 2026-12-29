@@ -2887,10 +2887,23 @@ def _cmd_bench_profile(args: argparse.Namespace) -> int:
     requested_seed = _benchmark_seed(
         args, runtime_profile="native_mtp_60_cold", harness="depth-sweep"
     )
+    from .decensor import is_offline_mode
+
+    _dec_lr = getattr(args, "decensor_layer_range", None)
+    _dec_kwargs = {
+        "decensor": getattr(args, "decensor", None),
+        "decensor_dir": getattr(args, "decensor_dir", None),
+        "decensor_repo": getattr(args, "decensor_repo", None),
+        "decensor_strength": float(getattr(args, "decensor_strength", 1.0)),
+        "decensor_mode": str(getattr(args, "decensor_mode", "project")),
+        "decensor_layer_range": ((int(_dec_lr[0]), int(_dec_lr[1])) if _dec_lr is not None else None),
+        "offline": is_offline_mode(bool(getattr(args, "offline", False))),
+    }
     result = run_mtp_depth_sweep(
         model_arg,
         prompts,
         on_load=on_load,
+        decensor_kwargs=_dec_kwargs,
         depths=requested_depths,
         temperature=args.temperature,
         top_p=args.top_p,
