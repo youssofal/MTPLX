@@ -8,6 +8,7 @@
 - [Server](server.md)
 - [Concurrency modes](concurrency.md)
 - [API](api.md)
+- [Xcode](xcode.md)
 - [Dashboard](dashboard.md)
 - [Architecture](architecture.md)
 - [Architectures](architectures.md)
