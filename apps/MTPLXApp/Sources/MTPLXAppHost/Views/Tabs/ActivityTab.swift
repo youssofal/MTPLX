@@ -407,6 +407,14 @@ struct ActivityTab: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            if let failure = metric.failure {
+                Label(tr("Failed: %@", failure), systemImage: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(Color.mtplxDanger)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                    .help(failure)
+            }
         }
         .padding(.vertical, 4)
     }

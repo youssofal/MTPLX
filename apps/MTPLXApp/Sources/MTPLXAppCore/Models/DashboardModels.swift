@@ -753,6 +753,11 @@ public struct MetricsLatest: Codable, Equatable, Sendable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
+    /// Why the engine ended this answer before it was done, in its own words. Nil for every answer that ended well.
+    public var failure: String? {
+        guard values["stream_error"]?.boolValue == true else { return nil }
+        return values["error_detail"]?.stringValue ?? ""
+    }
     /// Effective reasoning effort resolved by the engine for this request
     /// (e.g. `"xhigh"`, `"high"`, `"medium"`, `"low"`).
     public var resolvedReasoningEffort: String? {
