@@ -96,6 +96,7 @@ struct ForgeDiscoverView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                     Text(tr("Refresh"))
                         .font(.system(size: 11, weight: .semibold))
+                        .fixedSize()
                 }
                 .foregroundStyle(Brand.typeBody)
                 .padding(.horizontal, 10)
@@ -182,6 +183,7 @@ struct ForgeDiscoverView: View {
             Text(value.label)
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .tracking(letterSpacing(0.2))
+                .fixedSize()
                 .foregroundStyle(isSelected ? Brand.typeHi : Brand.typeSecondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)

@@ -20,13 +20,23 @@ struct ForgeTabHeader: View {
     @Namespace private var highlight
 
     var body: some View {
-        ZStack {
-            segmentedControl
+        // Side by side the three need about 600 points. In a narrower window
+        // the title goes (the tab below says Forge) and the button keeps its
+        // plus; they used to lie over each other.
+        ViewThatFits(in: .horizontal) {
             HStack(alignment: .center, spacing: 16) {
                 title
-                Spacer(minLength: 12)
-                newCTA
+                    .frame(width: 132, alignment: .leading)
+                Spacer(minLength: 0)
+                segmentedControl
+                Spacer(minLength: 0)
+                newCTA()
                     .frame(width: 132, alignment: .trailing)
+            }
+            HStack(alignment: .center, spacing: 10) {
+                segmentedControl
+                Spacer(minLength: 0)
+                newCTA(labelled: false)
             }
         }
         .padding(.horizontal, 22)
@@ -81,6 +91,8 @@ struct ForgeTabHeader: View {
                     .font(.system(size: 10.5, weight: .semibold))
                 Text(label)
                     .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .foregroundStyle(isActive ? Brand.typeHi : Brand.typeSecondary)
             .padding(.horizontal, 10)
@@ -106,8 +118,9 @@ struct ForgeTabHeader: View {
     // MARK: - + New CTA
 
     @ViewBuilder
-    private var newCTA: some View {
+    private func newCTA(labelled: Bool = true) -> some View {
         let isMidBuild = orchestrator.isBuilding
+        let label = isMidBuild ? tr("Continue build") : tr("New build")
         Button {
             if !isMidBuild {
                 orchestrator.resetWizard()
@@ -119,9 +132,11 @@ struct ForgeTabHeader: View {
             HStack(spacing: 5) {
                 Image(systemName: isMidBuild ? "arrow.forward" : "plus")
                     .font(.system(size: 10.5, weight: .heavy))
-                Text(isMidBuild ? tr("Continue build") : tr("New build"))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .lineLimit(1)
+                if labelled {
+                    Text(label)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
             }
             .foregroundStyle(Brand.bgOuter)
             .padding(.horizontal, 12)
@@ -133,6 +148,7 @@ struct ForgeTabHeader: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
         .help(isMidBuild ? tr("A build is in progress. Go back to it.") : tr("Start a new build"))
     }
 }
