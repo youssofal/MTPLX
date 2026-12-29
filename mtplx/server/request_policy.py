@@ -745,17 +745,20 @@ def resolve_request_policy(
         else None
     )
     opencode_simple_chat_contract_active = False
+    # A turn that forbids calls still shows its tools (above). Its history must read as on the turns around it too:
+    # this pass joins adjacent user messages, and without it the prompt left the cached one at the first such pair.
+    canonicalize_with_tools = agent_transcript_tools_active or bool(prompt_tool_specs)
     if chat:
         messages_for_generation, transcript_stats = srv._canonicalize_agent_transcript(
             request.messages,
-            tools_active=agent_transcript_tools_active,
+            tools_active=canonicalize_with_tools,
             replace_simple_chitchat_system_prompt=False,
             initial_client_system_prompt=opencode_prompt_contract_system_prompt,
         )
     else:
         messages_for_generation, transcript_stats = srv._canonicalize_agent_transcript(
             request.messages,
-            tools_active=tools_active,
+            tools_active=canonicalize_with_tools,
         )
     messages_for_generation, backend_chat_policy_active = (
         srv._with_backend_chat_policy(
