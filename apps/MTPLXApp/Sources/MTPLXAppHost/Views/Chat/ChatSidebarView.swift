@@ -22,8 +22,10 @@ struct ChatSidebarView: View {
             if collapsed {
                 EmptyView()
             } else {
+                // In a narrow window the list gives up some of its width,
+                // so the chat beside it still fits.
                 content
-                    .frame(width: 240)
+                    .frame(minWidth: 200, idealWidth: 240, maxWidth: 240)
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
         }
