@@ -1,0 +1,1258 @@
+"""Opt-in MongrelKV v1/v2 (.mkkv, MHSP, CHSP) integration for MTPLX.
+
+Consumes the canonical ``mongrelkv`` Python package and ``mongrelkv-mlx``
+hydration adapter with zero duplicated wire codec logic.
+
+Security & Runtime Invariants:
+- Disabled by default; activated only via ``--enable-mongrel-kv-dir``.
+- Confined descriptor-pinned file reads (``O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC``),
+  mandatory HMAC + ``.raw`` sidecar binding when an HMAC key is configured,
+  ``system_prompt_sha256`` binding (unconditionally blocked on ``/v1/completions``),
+  and local ``mindfall_base_fingerprint.json`` verification.
+- Zero MLX array allocations or GPU/Metal work on the FastAPI asyncio event loop;
+  all pre-flight checks run in pure Python/NumPy before streaming begins, and all
+  MLX cache hydration runs strictly on the generation worker thread.
+- Strict solo autoregressive isolation: MongrelKV requests force AR mode, bypass
+  MTP/speculative/block-draft/batched lanes, never read or write ``SessionBank``
+  or SSD session cache, and enforce ``enable_thinking == false``.
+"""
+
+from __future__ import annotations
+
+import errno
+import importlib.util
+import json
+import os
+import stat
+import sys
+import types
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+try:
+    import mongrelkv as _mongrelkv_mod
+    from mongrelkv import CascadeStatePage as CHSPPage
+    from mongrelkv import (
+        LoadedMongrelKVPage,
+        MongrelKVCompatibilityError,
+        MongrelKVError,
+        MongrelKVPage,
+        MongrelKVSecurityError,
+        MongrelKVValidationError,
+        compute_prefix_cache_isolation_salt,
+        escape_standard_cache_salt,
+        extract_chat_system_prompt,
+        load_mongrelkv_page,
+        resolve_mongrelkv_page_path,
+        scope_has_local_layers,
+        verify_effective_system_prompt,
+        verify_local_model_base_fingerprint,
+    )
+    from mongrelkv import Qwen4StatePage as MHSPPage
+
+    MONGRELKV_AVAILABLE = True
+except ImportError:
+    _mongrelkv_mod = None
+    MONGRELKV_AVAILABLE = False
+
+    class MongrelKVError(Exception):
+        """Fallback base error when the optional mongrelkv package is absent."""
+
+    class MongrelKVValidationError(MongrelKVError):
+        pass
+
+    class MongrelKVSecurityError(MongrelKVError):
+        pass
+
+    class MongrelKVCompatibilityError(MongrelKVError):
+        pass
+
+    LoadedMongrelKVPage = Any  # type: ignore[assignment,misc]
+    MongrelKVPage = Any  # type: ignore[assignment,misc]
+    MHSPPage = Any  # type: ignore[assignment,misc]
+    CHSPPage = Any  # type: ignore[assignment,misc]
+
+
+_MAX_HMAC_KEY_FILE_BYTES = 4096
+_MONGRELKV_REQUEST_FIELDS = frozenset(
+    {"mongrel_kv", "mongrel_kv_page", "mongrel_kv_pages", "mongrel_kv_pos_offset"}
+)
+_ALLOWED_MONGRELKV_OBJECT_KEYS = frozenset({"page", "pos_offset"})
+_BUDGET_FIELDS = (
+    "thinking_budget",
+    "thinking_token_budget",
+    "max_thinking_tokens",
+    "reasoning_budget",
+    "budget_tokens",
+)
+_DISABLED_EFFORT_VALUES = frozenset({"none", "off"})
+_MULTIMODAL_PART_TYPES = frozenset(
+    {
+        "image",
+        "image_url",
+        "input_image",
+        "audio",
+        "audio_url",
+        "input_audio",
+        "video",
+        "video_url",
+        "input_video",
+        "document",
+        "file",
+    }
+)
+_MONGRELKV_SALT_PREFIX = "mongrelkv:"
+_STANDARD_SALT_ESCAPE_PREFIX = "standard:"
+_SUPPORTED_ROPE_TYPES = frozenset({"default", "linear", "proportional"})
+
+
+def _require_mongrelkv() -> None:
+    if not MONGRELKV_AVAILABLE:
+        raise MongrelKVCompatibilityError(
+            "MongrelKV support requires the optional 'mongrelkv' and 'mongrelkv-mlx' packages "
+            "(install with: pip install 'mtplx[mongrelkv]')."
+        )
+
+
+def _load_mongrelkv_mlx_hydrate() -> Any:
+    """Load canonical ``mongrelkv_mlx.hydrate`` without duplicating hydration logic.
+
+    ``mongrelkv_mlx/__init__.py`` eagerly imports its stock ``mlx-lm`` CLI/server
+    wrappers (which reference ``mlx_lm.processors`` / ``mlx_lm.server._apply_stop_words``).
+    MTPLX targets ``mlx-lm 0.31.x`` and uses only ``mongrelkv_mlx.hydrate`` (which
+    depends solely on ``mlx.core``, ``mlx_lm.models.cache``, and canonical ``mongrelkv``).
+    """
+    _require_mongrelkv()
+    if "mongrelkv_mlx.hydrate" in sys.modules:
+        mod = sys.modules["mongrelkv_mlx.hydrate"]
+        _sync_hydrate_arrays_cache_binding(mod)
+        return mod
+    try:
+        from mongrelkv_mlx import hydrate as hydrate_mod
+
+        _sync_hydrate_arrays_cache_binding(hydrate_mod)
+        return hydrate_mod
+    except (ImportError, ModuleNotFoundError) as exc:
+        err_text = str(exc)
+        if "mlx_lm.processors" not in err_text and "mlx_lm.server" not in err_text:
+            raise MongrelKVCompatibilityError(
+                f"Failed to import canonical mongrelkv-mlx hydration adapter: {exc}"
+            ) from exc
+
+    spec = importlib.util.find_spec("mongrelkv_mlx")
+    if spec is None or not spec.submodule_search_locations:
+        raise MongrelKVCompatibilityError(
+            "The optional 'mongrelkv-mlx' package is required for MLX cache hydration."
+        )
+    hydrate_path = Path(next(iter(spec.submodule_search_locations))) / "hydrate.py"
+    if not hydrate_path.is_file():
+        raise MongrelKVCompatibilityError(
+            "Installed 'mongrelkv-mlx' package is missing hydrate.py."
+        )
+
+    created_pkg = False
+    pkg = sys.modules.get("mongrelkv_mlx")
+    if pkg is None:
+        pkg = types.ModuleType("mongrelkv_mlx")
+        pkg.__path__ = list(spec.submodule_search_locations)
+        pkg.__package__ = "mongrelkv_mlx"
+        sys.modules["mongrelkv_mlx"] = pkg
+        created_pkg = True
+
+    hspec = importlib.util.spec_from_file_location("mongrelkv_mlx.hydrate", hydrate_path)
+    if hspec is None or hspec.loader is None:
+        if created_pkg:
+            sys.modules.pop("mongrelkv_mlx", None)
+        raise MongrelKVCompatibilityError("Unable to load mongrelkv_mlx.hydrate module spec.")
+
+    mod = importlib.util.module_from_spec(hspec)
+    sys.modules["mongrelkv_mlx.hydrate"] = mod
+    try:
+        hspec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop("mongrelkv_mlx.hydrate", None)
+        if created_pkg:
+            sys.modules.pop("mongrelkv_mlx", None)
+        raise
+    _sync_hydrate_arrays_cache_binding(mod)
+    return mod
+
+
+def _sync_hydrate_arrays_cache_binding(hydrate_mod: Any) -> None:
+    """Keep mongrelkv_mlx.hydrate aligned with MTPLX's FixedArraysCache patch."""
+    import mlx_lm.models.cache as _cache_mod
+
+    current = getattr(_cache_mod, "ArraysCache", None)
+    if current is not None and getattr(hydrate_mod, "ArraysCache", None) is not current:
+        hydrate_mod.ArraysCache = current
+
+
+def escape_mtplx_cache_salt(salt: str) -> str:
+    """Escape untrusted standard cache/session keys attempting to spoof ``mongrelkv:``."""
+    if MONGRELKV_AVAILABLE:
+        return escape_standard_cache_salt(salt)
+    if salt.startswith(_MONGRELKV_SALT_PREFIX):
+        return f"{_STANDARD_SALT_ESCAPE_PREFIX}{salt}"
+    return salt
+
+
+def load_hmac_key_file(path: str | Path) -> bytes:
+    """Load an HMAC secret from a confined, owner-only regular file (<= 4096 B).
+
+    Enforces ``O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC``, ``S_ISREG``, and POSIX
+    permissions ``0600`` or stricter (``mode & 0o077 == 0``).
+    """
+    raw_path = str(path or "").strip()
+    if not raw_path:
+        raise MongrelKVSecurityError("--mongrel-kv-hmac-key-file must be a non-empty path")
+    flags = os.O_RDONLY
+    for flag_name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+        flags |= getattr(os, flag_name, 0)
+    try:
+        fd = os.open(raw_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"HMAC key file must not be a symlink: {raw_path}"
+            ) from exc
+        raise MongrelKVSecurityError(f"Unable to open HMAC key file {raw_path!r}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MongrelKVSecurityError(
+                f"HMAC key file must be a regular file (refused special file): {raw_path}"
+            )
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise MongrelKVSecurityError(
+                f"HMAC key file {raw_path!r} permissions are too permissive "
+                f"(mode {oct(stat.S_IMODE(st.st_mode))}); require 0600 or stricter"
+            )
+        if st.st_size > _MAX_HMAC_KEY_FILE_BYTES:
+            raise MongrelKVSecurityError(
+                f"HMAC key file exceeds {_MAX_HMAC_KEY_FILE_BYTES} bytes: {raw_path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _MAX_HMAC_KEY_FILE_BYTES + 1 - total)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_HMAC_KEY_FILE_BYTES:
+                raise MongrelKVSecurityError(
+                    f"HMAC key file exceeds {_MAX_HMAC_KEY_FILE_BYTES} bytes: {raw_path}"
+                )
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+    secret = b"".join(chunks).rstrip(b"\r\n")
+    if not secret:
+        raise MongrelKVSecurityError(f"HMAC key file is empty: {raw_path}")
+    return secret
+
+
+@dataclass(frozen=True)
+class MongrelKVServerPolicy:
+    """Server-wide opt-in MongrelKV confinement & authentication policy."""
+
+    enabled: bool = False
+    allowed_dir: str | None = None
+    hmac_key: bytes | None = None
+
+    @classmethod
+    def disabled(cls) -> MongrelKVServerPolicy:
+        return cls(enabled=False, allowed_dir=None, hmac_key=None)
+
+    @classmethod
+    def from_cli(
+        cls,
+        *,
+        enable_dir: str | Path | None = None,
+        hmac_key: str | bytes | None = None,
+        hmac_key_file: str | Path | None = None,
+    ) -> MongrelKVServerPolicy:
+        dir_str = str(enable_dir).strip() if enable_dir is not None else ""
+        has_inline_key = hmac_key is not None and (
+            (isinstance(hmac_key, bytes) and len(hmac_key) > 0)
+            or (isinstance(hmac_key, str) and len(hmac_key) > 0)
+        )
+        key_file_str = str(hmac_key_file).strip() if hmac_key_file is not None else ""
+
+        if has_inline_key and key_file_str:
+            raise MongrelKVValidationError(
+                "Specify at most one of --mongrel-kv-hmac-key or --mongrel-kv-hmac-key-file"
+            )
+        if not dir_str:
+            if has_inline_key or key_file_str:
+                raise MongrelKVValidationError(
+                    "--mongrel-kv-hmac-key and --mongrel-kv-hmac-key-file require "
+                    "--enable-mongrel-kv-dir"
+                )
+            return cls.disabled()
+
+        canonical_dir = os.path.realpath(os.path.expanduser(dir_str))
+        if not os.path.isdir(canonical_dir):
+            raise MongrelKVSecurityError(
+                f"--enable-mongrel-kv-dir does not exist or is not a directory: {dir_str}"
+            )
+
+        resolved_key: bytes | None = None
+        if key_file_str:
+            resolved_key = load_hmac_key_file(os.path.expanduser(key_file_str))
+        elif has_inline_key:
+            resolved_key = (
+                bytes(hmac_key) if isinstance(hmac_key, bytes) else str(hmac_key).encode("utf-8")
+            )
+            if not resolved_key:
+                raise MongrelKVSecurityError("--mongrel-kv-hmac-key must not be empty")
+
+        return cls(enabled=True, allowed_dir=canonical_dir, hmac_key=resolved_key)
+
+    @classmethod
+    def from_args(cls, args: Any) -> MongrelKVServerPolicy:
+        if args is None:
+            return cls.disabled()
+        return cls.from_cli(
+            enable_dir=getattr(args, "enable_mongrel_kv_dir", None),
+            hmac_key=getattr(args, "mongrel_kv_hmac_key", None),
+            hmac_key_file=getattr(args, "mongrel_kv_hmac_key_file", None),
+        )
+
+
+@dataclass(frozen=True)
+class MongrelKVRequestParams:
+    """Validated per-request MongrelKV selector."""
+
+    page: str
+    pos_offset: int = 0
+
+
+@dataclass
+class PreparedMongrelKV:
+    """Event-loop-validated MongrelKV bundle ready for worker-thread hydration.
+
+    Strictly holds pure-Python / NumPy data — zero MLX arrays or GPU objects.
+    """
+
+    request_params: MongrelKVRequestParams
+    loaded_page: LoadedMongrelKVPage
+    resolved_path: Path
+    format_name: str
+    injected_tokens: int
+    pos_offset: int
+    captured_token_origin: int
+    cache_salt: str
+    rope_overrides: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def delta_pos(self) -> int:
+        return int(self.pos_offset) - int(self.captured_token_origin)
+
+
+def _request_field_dict(request: Any) -> dict[str, Any]:
+    """Collect declared attributes and Pydantic ``model_extra`` into one dict."""
+    if isinstance(request, Mapping):
+        return dict(request)
+    out: dict[str, Any] = {}
+    extra = getattr(request, "model_extra", None)
+    if isinstance(extra, Mapping):
+        out.update(extra)
+    for attr in (
+        "mongrel_kv",
+        "mongrel_kv_page",
+        "mongrel_kv_pages",
+        "mongrel_kv_pos_offset",
+        "enable_thinking",
+        "thinking",
+        "reasoning",
+        "reasoning_effort",
+        "effort",
+        "output_config",
+        "thinking_budget",
+        "thinking_token_budget",
+        "max_thinking_tokens",
+        "reasoning_budget",
+        "budget_tokens",
+        "preserve_thinking",
+        "chat_template_kwargs",
+        "chat_template_args",
+        "echo",
+        "logprobs",
+        "metadata",
+    ):
+        if hasattr(request, attr):
+            val = getattr(request, attr)
+            if attr not in out or val is not None:
+                out[attr] = val
+    return out
+
+
+def request_has_mongrel_kv_fields(request: Any) -> bool:
+    fields = _request_field_dict(request)
+    return any(fields.get(k) is not None for k in _MONGRELKV_REQUEST_FIELDS)
+
+
+def extract_mongrel_kv_request_params(request: Any) -> MongrelKVRequestParams | None:
+    """Parse and validate MongrelKV request fields, or return None when absent."""
+    fields = _request_field_dict(request)
+    raw_obj = fields.get("mongrel_kv")
+    raw_page = fields.get("mongrel_kv_page")
+    raw_pages = fields.get("mongrel_kv_pages")
+    raw_offset = fields.get("mongrel_kv_pos_offset")
+
+    if raw_pages is not None:
+        raise MongrelKVValidationError(
+            "mongrel_kv_pages (multi-page composition) is not supported; pass a single page"
+        )
+
+    if raw_obj is None and raw_page is None and raw_offset is None:
+        return None
+
+    if raw_obj is not None and (raw_page is not None or raw_offset is not None):
+        raise MongrelKVValidationError(
+            "Specify either 'mongrel_kv' object or flat 'mongrel_kv_page'/'mongrel_kv_pos_offset', "
+            "not both"
+        )
+
+    if raw_obj is not None:
+        if not isinstance(raw_obj, Mapping):
+            raise MongrelKVValidationError("'mongrel_kv' must be a JSON object")
+        unknown = sorted(set(raw_obj.keys()) - _ALLOWED_MONGRELKV_OBJECT_KEYS)
+        if unknown:
+            raise MongrelKVValidationError(
+                f"Unknown key(s) in 'mongrel_kv': {', '.join(unknown)}"
+            )
+        page_val = raw_obj.get("page")
+        offset_val = raw_obj.get("pos_offset", 0)
+    else:
+        if raw_page is None:
+            raise MongrelKVValidationError(
+                "'mongrel_kv_pos_offset' requires 'mongrel_kv_page'"
+            )
+        page_val = raw_page
+        offset_val = 0 if raw_offset is None else raw_offset
+
+    if not isinstance(page_val, str) or not page_val.strip():
+        raise MongrelKVValidationError("MongrelKV page path must be a non-empty string")
+    if "\x00" in page_val:
+        raise MongrelKVSecurityError("MongrelKV page path must not contain NUL bytes")
+    if isinstance(offset_val, bool) or not isinstance(offset_val, int) or offset_val < 0:
+        raise MongrelKVValidationError(
+            f"MongrelKV pos_offset must be an integer >= 0, got {offset_val!r}"
+        )
+    return MongrelKVRequestParams(page=page_val.strip(), pos_offset=int(offset_val))
+
+
+def _check_thinking_mapping(container: Mapping[str, Any], *, source: str) -> None:
+    if "enable_thinking" in container and container["enable_thinking"] is not None:
+        val = container["enable_thinking"]
+        if not isinstance(val, bool) or val is not False:
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV requires thinking disabled; rejected {source}.enable_thinking={val!r}"
+            )
+
+    if "preserve_thinking" in container and container["preserve_thinking"] is not None:
+        val = container["preserve_thinking"]
+        if not isinstance(val, bool) or val is not False:
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV requires thinking disabled; rejected {source}.preserve_thinking={val!r}"
+            )
+
+    for effort_key in ("reasoning_effort", "effort"):
+        if effort_key in container and container[effort_key] is not None:
+            val = container[effort_key]
+            if not isinstance(val, str) or val.strip().lower() not in _DISABLED_EFFORT_VALUES:
+                raise MongrelKVCompatibilityError(
+                    f"MongrelKV requires thinking disabled; rejected {source}.{effort_key}={val!r}"
+                )
+
+    if "thinking" in container and container["thinking"] is not None:
+        tval = container["thinking"]
+        if not isinstance(tval, Mapping):
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV requires thinking disabled; rejected {source}.thinking={tval!r}"
+            )
+        ttype = tval.get("type")
+        if not isinstance(ttype, str) or ttype.strip().lower() != "disabled":
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV requires thinking disabled; rejected {source}.thinking.type={ttype!r}"
+            )
+        for bk in _BUDGET_FIELDS:
+            if bk in tval and tval[bk] is not None:
+                bval = tval[bk]
+                if isinstance(bval, bool) or not isinstance(bval, int) or bval != 0:
+                    raise MongrelKVCompatibilityError(
+                        f"MongrelKV requires thinking disabled; rejected {source}.thinking.{bk}={bval!r}"
+                    )
+        extra_tkeys = set(tval.keys()) - {"type", *_BUDGET_FIELDS}
+        if extra_tkeys:
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV rejected unsupported key(s) in {source}.thinking: "
+                + ", ".join(sorted(str(k) for k in extra_tkeys))
+            )
+
+    if "reasoning" in container and container["reasoning"] is not None:
+        rval = container["reasoning"]
+        if not isinstance(rval, Mapping):
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV requires thinking disabled; rejected {source}.reasoning={rval!r}"
+            )
+        allowed_rkeys = {"effort", "enabled", "summary", "context"}
+        extra_rkeys = set(rval.keys()) - allowed_rkeys
+        if extra_rkeys:
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV requires thinking disabled; rejected {source}.reasoning key(s): "
+                + ", ".join(sorted(str(k) for k in extra_rkeys))
+            )
+        if (
+            "enabled" in rval
+            and rval["enabled"] is not None
+            and (not isinstance(rval["enabled"], bool) or rval["enabled"] is not False)
+        ):
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV requires thinking disabled; rejected {source}.reasoning.enabled={rval['enabled']!r}"
+            )
+        if "effort" in rval and rval["effort"] is not None:
+            eff = rval["effort"]
+            if not isinstance(eff, str) or eff.strip().lower() not in _DISABLED_EFFORT_VALUES:
+                raise MongrelKVCompatibilityError(
+                    f"MongrelKV requires thinking disabled; rejected {source}.reasoning.effort={eff!r}"
+                )
+
+    if "output_config" in container and container["output_config"] is not None:
+        oval = container["output_config"]
+        if not isinstance(oval, Mapping):
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV rejected non-object {source}.output_config={oval!r}"
+            )
+        if "effort" in oval and oval["effort"] is not None:
+            eff = oval["effort"]
+            if not isinstance(eff, str) or eff.strip().lower() not in _DISABLED_EFFORT_VALUES:
+                raise MongrelKVCompatibilityError(
+                    f"MongrelKV requires thinking disabled; rejected {source}.output_config.effort={eff!r}"
+                )
+
+    for bk in _BUDGET_FIELDS:
+        if bk in container and container[bk] is not None:
+            bval = container[bk]
+            if isinstance(bval, bool) or not isinstance(bval, int) or bval != 0:
+                raise MongrelKVCompatibilityError(
+                    f"MongrelKV requires thinking disabled; rejected {source}.{bk}={bval!r}"
+                )
+
+
+def enforce_mongrel_kv_thinking_disabled(
+    request: Any,
+    *,
+    server_args: Any | None = None,
+) -> None:
+    """Fail closed if any thinking/reasoning control is enabled on a MongrelKV request."""
+    fields = _request_field_dict(request)
+    _check_thinking_mapping(fields, source="request")
+
+    for kw_key in ("chat_template_kwargs", "chat_template_args"):
+        if kw_key in fields and fields[kw_key] is not None:
+            kw_val = fields[kw_key]
+            if not isinstance(kw_val, dict):
+                raise MongrelKVCompatibilityError(
+                    f"MongrelKV requires {kw_key} to be a JSON object when provided"
+                )
+            _check_thinking_mapping(kw_val, source=f"request.{kw_key}")
+
+    if server_args is not None:
+        for attr in ("chat_template_kwargs", "chat_template_args"):
+            srv_kw = getattr(server_args, attr, None)
+            if isinstance(srv_kw, str) and srv_kw.strip():
+                try:
+                    srv_kw = json.loads(srv_kw)
+                except json.JSONDecodeError as exc:
+                    raise MongrelKVCompatibilityError(
+                        f"Invalid server {attr} JSON: {exc}"
+                    ) from exc
+            if isinstance(srv_kw, Mapping):
+                _check_thinking_mapping(srv_kw, source=f"server.{attr}")
+
+
+def _part_is_multimodal(part: Any) -> bool:
+    if not isinstance(part, Mapping):
+        return False
+    ptype = str(part.get("type") or "").strip().lower()
+    if ptype in _MULTIMODAL_PART_TYPES:
+        return True
+    for media_key in (
+        "image_url",
+        "image",
+        "input_audio",
+        "audio",
+        "video",
+        "video_url",
+        "source",
+    ):
+        if part.get(media_key) is not None:
+            return True
+    return bool(ptype != "text" and part.get("media_type") is not None)
+
+
+def reject_mongrel_kv_multimodal_messages(messages: Sequence[Any] | None) -> None:
+    """Reject any multimodal media parts on MongrelKV requests before vision decode."""
+    for idx, msg in enumerate(messages or ()):
+        content = msg.get("content") if isinstance(msg, Mapping) else getattr(msg, "content", None)
+        if isinstance(content, list):
+            for p_idx, part in enumerate(content):
+                if _part_is_multimodal(part):
+                    raise MongrelKVCompatibilityError(
+                        f"MongrelKV does not support multimodal content (messages[{idx}].content[{p_idx}])"
+                    )
+        elif isinstance(content, Mapping) and _part_is_multimodal(content):
+            raise MongrelKVCompatibilityError(
+                f"MongrelKV does not support multimodal content (messages[{idx}].content)"
+            )
+
+
+def extract_anthropic_system_prompt_strict(system: Any) -> str:
+    """Strictly extract Anthropic ``system`` text, failing closed on non-text blocks."""
+    if system is None:
+        return ""
+    if isinstance(system, str):
+        return system
+    if isinstance(system, list):
+        parts: list[str] = []
+        for idx, block in enumerate(system):
+            if not isinstance(block, Mapping):
+                raise MongrelKVValidationError(
+                    f"Anthropic system[{idx}] must be a text block object for MongrelKV requests"
+                )
+            btype = str(block.get("type") or "").strip().lower()
+            if btype != "text":
+                raise MongrelKVValidationError(
+                    f"Anthropic system[{idx}] has non-text type {btype!r}; "
+                    "MongrelKV requires text-only system blocks"
+                )
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise MongrelKVValidationError(
+                    f"Anthropic system[{idx}].text must be a string"
+                )
+            parts.append(text)
+        return "\n".join(parts)
+    raise MongrelKVValidationError("Anthropic 'system' must be a string or list of text blocks")
+
+
+def _messages_to_plain_dicts(messages: Sequence[Any]) -> list[dict[str, Any]]:
+    plain: list[dict[str, Any]] = []
+    for msg in messages:
+        if isinstance(msg, Mapping):
+            plain.append(dict(msg))
+        else:
+            plain.append(
+                {
+                    "role": getattr(msg, "role", None),
+                    "content": getattr(msg, "content", None),
+                }
+            )
+    return plain
+
+
+def _extract_model_config_dict(state: Any) -> dict[str, Any]:
+    """Read model config purely in Python (no MLX ops)."""
+    runtime = getattr(state, "runtime", None)
+    model = getattr(runtime, "model", None) if runtime is not None else None
+    candidates = [
+        getattr(runtime, "config", None),
+        getattr(runtime, "model_config", None),
+        getattr(model, "args", None),
+        getattr(model, "config", None),
+    ]
+    lm = getattr(model, "language_model", None) if model is not None else None
+    if lm is not None:
+        candidates.extend(
+            [
+                getattr(lm, "args", None),
+                getattr(lm, "config", None),
+                getattr(getattr(lm, "model", None), "config", None),
+            ]
+        )
+    target = getattr(runtime, "target", None) if runtime is not None else None
+    if target is not None:
+        candidates.extend(
+            [
+                getattr(getattr(target, "text_model", None), "config", None),
+                getattr(getattr(target, "language_model", None), "args", None),
+                getattr(getattr(target, "target_model", None), "args", None),
+            ]
+        )
+
+    merged: dict[str, Any] = {}
+    for cand in candidates:
+        if cand is None:
+            continue
+        if isinstance(cand, Mapping):
+            for k, v in cand.items():
+                merged.setdefault(k, v)
+        elif hasattr(cand, "__dict__"):
+            for k, v in vars(cand).items():
+                if not k.startswith("_"):
+                    merged.setdefault(k, v)
+    text_cfg = merged.get("text_config")
+    if isinstance(text_cfg, Mapping):
+        for k, v in text_cfg.items():
+            merged.setdefault(k, v)
+    elif text_cfg is not None and hasattr(text_cfg, "__dict__"):
+        for k, v in vars(text_cfg).items():
+            if not k.startswith("_"):
+                merged.setdefault(k, v)
+
+    # Fall back to on-disk config.json if config fields were not attached to the model object.
+    model_path = _resolve_state_model_path(state)
+    if model_path is not None and not merged.get("num_hidden_layers"):
+        cfg_file = model_path / "config.json"
+        if cfg_file.is_file():
+            try:
+                disk_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(disk_cfg, Mapping):
+                    for k, v in disk_cfg.items():
+                        merged.setdefault(k, v)
+                    disk_text = disk_cfg.get("text_config")
+                    if isinstance(disk_text, Mapping):
+                        for k, v in disk_text.items():
+                            merged.setdefault(k, v)
+            except (OSError, ValueError):
+                pass
+    return merged
+
+
+def _resolve_state_model_path(state: Any) -> Path | None:
+    runtime = getattr(state, "runtime", None)
+    for raw in (
+        getattr(runtime, "model_path", None),
+        getattr(getattr(runtime, "config", None), "target_model_path", None),
+        getattr(getattr(state, "args", None), "model", None),
+    ):
+        if raw is not None and str(raw).strip():
+            return Path(str(raw).strip())
+    return None
+
+
+def _resolve_rope_config_from_model_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract RoPE metadata from BOTH flat and nested ``rope_parameters``/``rope_scaling``."""
+    rope_entry: Mapping[str, Any] = {}
+    for container_key in ("rope_parameters", "rope_scaling"):
+        val = cfg.get(container_key)
+        if not isinstance(val, Mapping):
+            continue
+        nested_full = val.get("full_attention")
+        if isinstance(nested_full, Mapping):
+            rope_entry = nested_full
+            break
+        rope_entry = val
+        break
+
+    rope_type_raw = rope_entry.get("rope_type") or rope_entry.get("type") or "default"
+    rope_type = str(rope_type_raw).strip().lower()
+    rope_theta = rope_entry.get("rope_theta")
+    if rope_theta is None:
+        rope_theta = cfg.get("rope_theta")
+    if rope_theta is None:
+        rope_theta = cfg.get("rope_global_base_freq")
+    factor = rope_entry.get("factor")
+    partial_factor = rope_entry.get("partial_rotary_factor")
+    if partial_factor is None:
+        partial_factor = cfg.get("partial_rotary_factor")
+    return {
+        "rope_type": rope_type,
+        "rope_theta": float(rope_theta) if rope_theta is not None else None,
+        "factor": float(factor) if factor is not None else None,
+        "partial_rotary_factor": (
+            float(partial_factor) if partial_factor is not None else None
+        ),
+        "k_norm_after_rope": bool(cfg.get("k_norm_after_rope", False)),
+        "ext_factor": float(rope_entry.get("ext_factor", 0.0) or 0.0),
+        "mscale": float(rope_entry.get("mscale", 1.0) if rope_entry.get("mscale") is not None else 1.0),
+        "mscale_all_dim": float(
+            rope_entry.get("mscale_all_dim", 1.0)
+            if rope_entry.get("mscale_all_dim") is not None
+            else 1.0
+        ),
+        "has_yarn_betas": (
+            rope_entry.get("beta_fast") is not None or rope_entry.get("beta_slow") is not None
+        ),
+    }
+
+
+def _check_runtime_mode_compatibility(state: Any) -> None:
+    """Reject active lossy KV quantization or S-Mode on MongrelKV requests."""
+    args = getattr(state, "args", None)
+    kv_quant = str(getattr(args, "paged_kv_quantization", "off") or "off").strip().lower()
+    if kv_quant != "off":
+        raise MongrelKVCompatibilityError(
+            f"MongrelKV is incompatible with active paged KV quantization ({kv_quant!r}); "
+            "run with --paged-kv-quantization off"
+        )
+    env_kv_quant = str(os.environ.get("MTPLX_PAGED_KV_QUANTIZATION", "off") or "off").strip().lower()
+    if env_kv_quant not in {"", "off", "none", "0", "false"}:
+        raise MongrelKVCompatibilityError(
+            f"MongrelKV is incompatible with active MTPLX_PAGED_KV_QUANTIZATION={env_kv_quant!r}"
+        )
+
+    compute_mode = getattr(state, "compute_mode", None)
+    wire_name = str(getattr(compute_mode, "wire_name", "lossless") or "lossless").strip().lower()
+    if wire_name != "lossless":
+        raise MongrelKVCompatibilityError(
+            f"MongrelKV requires lossless compute mode (active compute_mode={wire_name!r})"
+        )
+    if getattr(state, "smode_runtime_context", None) is not None:
+        raise MongrelKVCompatibilityError(
+            "MongrelKV is incompatible with active S-Mode runtime context"
+        )
+
+
+def validate_mtplx_mongrelkv_compatibility(
+    state: Any,
+    loaded: LoadedMongrelKVPage,
+    *,
+    pos_offset: int,
+    captured_token_origin: int,
+) -> dict[str, Any]:
+    """Pure-Python/NumPy pre-flight check against MTPLX runtime & model geometry.
+
+    Returns any resolved RoPE overrides to pass into worker-thread hydration.
+    NEVER touches ``mlx.core`` or allocates Metal/GPU buffers.
+    """
+    _require_mongrelkv()
+    _check_runtime_mode_compatibility(state)
+
+    inner = loaded.page
+    cfg = _extract_model_config_dict(state)
+    rope_overrides: dict[str, Any] = {}
+
+    if isinstance(inner, MongrelKVPage):
+        delta_pos = int(pos_offset) - int(captured_token_origin)
+        if (pos_offset > 0 or delta_pos != 0) and scope_has_local_layers(inner.scope):
+            raise MongrelKVCompatibilityError(
+                "Non-zero pos_offset or RoPE delta is unsupported for MKKV scopes containing "
+                "local sliding-window attention layers"
+            )
+        n_layers = cfg.get("num_hidden_layers")
+        if isinstance(n_layers, int) and n_layers > 0:
+            for layer in inner.layers:
+                if int(layer.layer_id) >= n_layers:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer_id {layer.layer_id} out of range for model with "
+                        f"{n_layers} layers"
+                    )
+        # If the model declares explicit layer_types, verify all global layers are
+        # covered, layer is_global symmetry holds, and local SWA layers are either
+        # all covered or completely omitted.
+        layer_types = cfg.get("layer_types")
+        if isinstance(layer_types, (list, tuple)) and layer_types:
+            for layer in inner.layers:
+                lid = int(layer.layer_id)
+                if lid >= len(layer_types):
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer_id {lid} exceeds model layer_types length {len(layer_types)}"
+                    )
+                model_is_global = str(layer_types[lid]) == "full_attention"
+                if bool(layer.is_global) != model_is_global:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer {lid} is_global={bool(layer.is_global)} conflicts with "
+                        f"model layer_types[{lid}]={layer_types[lid]!r}"
+                    )
+            page_ids = {int(layer.layer_id) for layer in inner.layers}
+            expected_global = {
+                idx for idx, lt in enumerate(layer_types) if str(lt) == "full_attention"
+            }
+            expected_local = {
+                idx for idx, lt in enumerate(layer_types) if str(lt) != "full_attention"
+            }
+            if expected_global and not expected_global.issubset(page_ids):
+                missing = sorted(expected_global - page_ids)
+                raise MongrelKVCompatibilityError(
+                    f"MKKV page is missing required global attention layer(s): {missing}"
+                )
+            covered_local = page_ids & expected_local
+            if covered_local and covered_local != expected_local:
+                raise MongrelKVCompatibilityError(
+                    "MKKV page has partial local SWA layer coverage; local layers must be "
+                    "either all covered or omitted"
+                )
+        n_kv_heads = cfg.get("num_global_key_value_heads") or cfg.get("num_key_value_heads")
+        if (
+            isinstance(n_kv_heads, int)
+            and n_kv_heads > 0
+            and int(inner.n_kv_heads) != n_kv_heads
+        ):
+            raise MongrelKVCompatibilityError(
+                f"MKKV n_kv_heads={inner.n_kv_heads} does not match model "
+                f"num_key_value_heads={n_kv_heads}"
+            )
+        global_hd = cfg.get("global_head_dim") or cfg.get("head_dim")
+        if isinstance(global_hd, int) and global_hd > 0:
+            for layer in inner.layers:
+                if layer.is_global and int(layer.head_dim) != global_hd:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV global layer {layer.layer_id} head_dim={layer.head_dim} "
+                        f"does not match model global_head_dim={global_hd}"
+                    )
+
+        rope_info = _resolve_rope_config_from_model_cfg(cfg)
+        if delta_pos != 0:
+            if rope_info["k_norm_after_rope"]:
+                raise MongrelKVCompatibilityError(
+                    "Non-zero RoPE rebasing is unsupported for models with k_norm_after_rope"
+                )
+            if (
+                rope_info["ext_factor"] != 0.0
+                or rope_info["mscale"] != 1.0
+                or rope_info["mscale_all_dim"] != 1.0
+                or rope_info["has_yarn_betas"]
+            ):
+                raise MongrelKVCompatibilityError(
+                    "Non-zero RoPE rebasing is unsupported for extended YaRN/mscale RoPE configs"
+                )
+            rtype = rope_info["rope_type"]
+            if rtype not in _SUPPORTED_ROPE_TYPES:
+                raise MongrelKVCompatibilityError(
+                    f"Unsupported rope_type {rtype!r} for non-zero MongrelKV RoPE rebasing"
+                )
+            factor = rope_info.get("factor")
+            if rtype == "default" and factor is not None and factor != 1.0:
+                raise MongrelKVCompatibilityError(
+                    f"Unsupported default RoPE factor {factor!r} != 1.0 for non-zero rebasing"
+                )
+            if rtype == "linear" and (factor is None or factor <= 0.0):
+                raise MongrelKVCompatibilityError(
+                    f"Linear RoPE scaling requires finite factor > 0, got {factor!r}"
+                )
+        return rope_overrides
+
+    if isinstance(inner, (MHSPPage, CHSPPage)):
+        if pos_offset != 0:
+            raise MongrelKVCompatibilityError(
+                "Non-zero pos_offset is unsupported for hybrid MHSP/CHSP pages"
+            )
+        if captured_token_origin != 0:
+            raise MongrelKVCompatibilityError(
+                "Non-zero captured_token_origin is unsupported for hybrid MHSP/CHSP pages"
+            )
+        if isinstance(inner, MHSPPage):
+            if getattr(inner.header, "enable_thinking", 0):
+                raise MongrelKVCompatibilityError(
+                    "MHSP page declares enable_thinking=true; MongrelKV requires enable_thinking=false"
+                )
+            loop_cfg = cfg.get("loop")
+            num_loop_passes = cfg.get("num_loop_passes") or cfg.get("loop_count")
+            if (
+                (isinstance(loop_cfg, Mapping) and bool(loop_cfg.get("active")))
+                or (isinstance(num_loop_passes, int) and num_loop_passes > 1)
+            ):
+                raise MongrelKVCompatibilityError(
+                    "MHSP hydration is unsupported on looped Qwen4 architectures with extra loop passes"
+                )
+            n_layers = cfg.get("num_hidden_layers")
+            if (
+                isinstance(n_layers, int)
+                and n_layers > 0
+                and int(inner.header.n_layers) != n_layers
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MHSP n_layers={inner.header.n_layers} does not match model "
+                    f"num_hidden_layers={n_layers}"
+                )
+            n_kv_heads = cfg.get("num_key_value_heads")
+            if (
+                isinstance(n_kv_heads, int)
+                and n_kv_heads > 0
+                and int(inner.header.n_kv_heads) != n_kv_heads
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MHSP n_kv_heads={inner.header.n_kv_heads} does not match model "
+                    f"num_key_value_heads={n_kv_heads}"
+                )
+        else:
+            n_kv_heads = cfg.get("num_key_value_heads")
+            if (
+                isinstance(n_kv_heads, int)
+                and n_kv_heads > 0
+                and int(inner.header.n_kv_heads) != n_kv_heads
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"CHSP n_kv_heads={inner.header.n_kv_heads} does not match model "
+                    f"num_key_value_heads={n_kv_heads}"
+                )
+            pattern = cfg.get("hybrid_override_pattern")
+            if isinstance(pattern, str) and pattern:
+                m_count = pattern.count("M")
+                a_count = pattern.count("*")
+                if m_count != int(inner.header.n_mamba) or a_count != int(inner.header.n_attn):
+                    raise MongrelKVCompatibilityError(
+                        f"CHSP layer counts (mamba={inner.header.n_mamba}, attn={inner.header.n_attn}) "
+                        f"do not match model hybrid_override_pattern (M={m_count}, *={a_count})"
+                    )
+        return rope_overrides
+
+    raise MongrelKVValidationError(f"Unsupported MongrelKV page type: {type(inner).__name__}")
+
+
+def _manifest_get(manifest: Any, key: str, default: Any = None) -> Any:
+    if manifest is None:
+        return default
+    if isinstance(manifest, Mapping):
+        return manifest.get(key, default)
+    return getattr(manifest, key, default)
+
+
+def _resolve_captured_token_origin(loaded: LoadedMongrelKVPage) -> int:
+    manifest = getattr(loaded, "manifest", None)
+    if manifest is None:
+        return 0
+    raw = _manifest_get(manifest, "captured_token_origin")
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise MongrelKVValidationError(
+            f"Manifest captured_token_origin must be an integer >= 0, got {raw!r}"
+        )
+    return int(raw)
+
+
+def _page_injected_tokens(loaded: LoadedMongrelKVPage) -> int:
+    inner = loaded.page
+    if isinstance(inner, MongrelKVPage):
+        return int(inner.n_tokens)
+    return int(inner.envelope.n_pos)
+
+
+def _page_format_name(loaded: LoadedMongrelKVPage) -> str:
+    inner = loaded.page
+    if isinstance(inner, MongrelKVPage):
+        return "mkkv"
+    if isinstance(inner, MHSPPage):
+        return "mhsp"
+    if isinstance(inner, CHSPPage):
+        return "chsp"
+    return "unknown"
+
+
+def prepare_route_mongrel_kv(
+    state: Any,
+    request: Any,
+    *,
+    endpoint: str,
+    messages: Sequence[Any] | None = None,
+    raw_anthropic_system: Any = None,
+    has_raw_anthropic_system: bool = False,
+    tenant_id: str | None = None,
+) -> PreparedMongrelKV | None:
+    """Complete pure-Python/NumPy pre-flight for a server route (zero MLX ops).
+
+    Returns ``None`` immediately if the request carries no MongrelKV fields.
+    Raises ``MongrelKVError`` (caller maps to HTTP 400 before streaming begins)
+    on any security, validation, or compatibility failure.
+    """
+    params = extract_mongrel_kv_request_params(request)
+    if params is None:
+        return None
+
+    _require_mongrelkv()
+    policy = getattr(state, "mongrel_kv_policy", None)
+    if policy is None:
+        policy = MongrelKVServerPolicy.from_args(getattr(state, "args", None))
+    if not getattr(policy, "enabled", False) or not getattr(policy, "allowed_dir", None):
+        raise MongrelKVSecurityError(
+            "MongrelKV page injection is disabled on this server; start with "
+            "--enable-mongrel-kv-dir <DIR> to opt in"
+        )
+
+    if endpoint == "responses":
+        raise MongrelKVCompatibilityError(
+            "MongrelKV page injection is not supported on /v1/responses; "
+            "use /v1/chat/completions, /v1/messages, or /v1/completions"
+        )
+
+    if endpoint == "completions":
+        fields = _request_field_dict(request)
+        if bool(fields.get("echo")) and fields.get("logprobs") is not None:
+            raise MongrelKVCompatibilityError(
+                "MongrelKV is not supported with /v1/completions echo+logprobs prompt scoring"
+            )
+
+    enforce_mongrel_kv_thinking_disabled(request, server_args=getattr(state, "args", None))
+    reject_mongrel_kv_multimodal_messages(messages)
+
+    effective_system_prompt: str | None = None
+    if endpoint == "messages" and has_raw_anthropic_system:
+        effective_system_prompt = extract_anthropic_system_prompt_strict(raw_anthropic_system)
+    elif endpoint in {"chat", "messages"}:
+        plain_msgs = _messages_to_plain_dicts(messages or ())
+        effective_system_prompt = extract_chat_system_prompt(plain_msgs)
+
+    resolved_path = resolve_mongrelkv_page_path(params.page, policy.allowed_dir)
+    hmac_key = policy.hmac_key
+    loaded = load_mongrelkv_page(
+        params.page,
+        allowed_dir=policy.allowed_dir,
+        hmac_key=hmac_key,
+        require_manifest=hmac_key is not None,
+        require_checksum=hmac_key is not None,
+    )
+
+    manifest = getattr(loaded, "manifest", None)
+    if _manifest_get(manifest, "enable_thinking") is True:
+        raise MongrelKVCompatibilityError(
+            "MongrelKV manifest declares enable_thinking=true; serving requires enable_thinking=false"
+        )
+
+    manifest_sys_sha = _manifest_get(manifest, "system_prompt_sha256")
+    if endpoint == "completions":
+        if manifest_sys_sha is not None:
+            raise MongrelKVSecurityError(
+                "Pages bound to system_prompt_sha256 cannot be served on /v1/completions "
+                "(no trusted system-prompt channel); use /v1/chat/completions or /v1/messages"
+            )
+    else:
+        verify_effective_system_prompt(loaded, effective_system_prompt or "")
+
+    model_path = _resolve_state_model_path(state)
+    if model_path is not None:
+        verify_local_model_base_fingerprint(loaded, model_path)
+
+    captured_origin = _resolve_captured_token_origin(loaded)
+    rope_overrides = validate_mtplx_mongrelkv_compatibility(
+        state,
+        loaded,
+        pos_offset=params.pos_offset,
+        captured_token_origin=captured_origin,
+    )
+
+    base_fp_obj = _manifest_get(manifest, "base_fingerprint")
+    base_fp_hex = _manifest_get(base_fp_obj, "vo_basis_sha256")
+    cache_salt = compute_prefix_cache_isolation_salt(
+        tenant_id or "",
+        [loaded.sha256],
+        pos_offset=params.pos_offset,
+        system_prompt_sha256=manifest_sys_sha,
+        base_fingerprint=base_fp_hex,
+    )
+
+    return PreparedMongrelKV(
+        request_params=params,
+        loaded_page=loaded,
+        resolved_path=resolved_path,
+        format_name=_page_format_name(loaded),
+        injected_tokens=_page_injected_tokens(loaded),
+        pos_offset=params.pos_offset,
+        captured_token_origin=captured_origin,
+        cache_salt=cache_salt,
+        rope_overrides=rope_overrides,
+    )
+
+
+def _clear_expired_prewindow_swa_caches(
+    cache: Sequence[Any],
+    *,
+    injected_tokens: int,
+    pos_offset: int,
+) -> None:
+    """Defense-in-depth reset of SWA RotatingKVCache entries expired by injected page span."""
+    if pos_offset <= 0 or injected_tokens <= 0:
+        return
+    from mlx_lm.models.cache import RotatingKVCache
+
+    for layer_cache in cache:
+        if isinstance(layer_cache, RotatingKVCache):
+            max_size = getattr(layer_cache, "max_size", None)
+            if isinstance(max_size, int) and max_size > 0 and injected_tokens >= max_size:
+                layer_cache.keys = None
+                layer_cache.values = None
+                layer_cache.offset = 0
+                if hasattr(layer_cache, "_idx"):
+                    layer_cache._idx = 0
+
+
+def hydrate_mtplx_prompt_cache(
+    model: Any,
+    prompt_ids: Sequence[int],
+    prepared: PreparedMongrelKV,
+    *,
+    prebuilt_cache: list[Any] | None = None,
+    prefix_prefill_fn: Callable[[list[int], list[Any]], None] | None = None,
+    prefill_step_size: int = 2048,
+    dtype: Any | None = None,
+) -> tuple[list[Any], list[int], Any]:
+    """Hydrate ``prepared`` into a fresh MLX prompt cache on the worker thread.
+
+    Delegates all binary dequantization, FP64 RoPE rebasing, and cache population
+    to canonical ``mongrelkv_mlx.hydrate``.
+    """
+    hydrate_mod = _load_mongrelkv_mlx_hydrate()
+    tokens = [int(t) for t in prompt_ids]
+    pos_offset = int(prepared.pos_offset)
+    origin = int(prepared.captured_token_origin)
+    if pos_offset > 0 and len(tokens) <= pos_offset:
+        raise MongrelKVValidationError(
+            f"Prompt token length ({len(tokens)}) must exceed pos_offset ({pos_offset}) "
+            "to leave at least 1 continuation token"
+        )
+    if not tokens:
+        raise MongrelKVValidationError("prompt_ids must not be empty for MongrelKV hydration")
+
+    rope_kw: dict[str, Any] = {}
+    if "rope_base" in prepared.rope_overrides:
+        rope_kw["rope_base"] = prepared.rope_overrides["rope_base"]
+    if "rope_type" in prepared.rope_overrides:
+        rope_kw["rope_type"] = prepared.rope_overrides["rope_type"]
+    if "rope_dim" in prepared.rope_overrides:
+        rope_kw["rope_dim"] = prepared.rope_overrides["rope_dim"]
+
+    if prebuilt_cache is not None:
+        cache = prebuilt_cache
+        if pos_offset > 0:
+            prefix = tokens[:pos_offset]
+            if prefix_prefill_fn is not None:
+                prefix_prefill_fn(prefix, cache)
+            else:
+                import mlx.core as mx
+
+                step = max(1, int(prefill_step_size))
+                y = mx.array(prefix, dtype=mx.int32)
+                for start in range(0, len(prefix), step):
+                    chunk = y[start : start + step]
+                    model(chunk[None], cache=cache)
+                    mx.eval([c.state for c in cache])
+            continuation = tokens[pos_offset:]
+        else:
+            continuation = tokens
+        hydration = hydrate_mod.hydrate_prompt_cache(
+            model,
+            cache,
+            prepared.loaded_page,
+            pos_offset=pos_offset,
+            captured_token_origin=origin,
+            dtype=dtype,
+            _allow_verified_prefilled_swa=(pos_offset > 0),
+            **rope_kw,
+        )
+    else:
+        cache, continuation, hydration = hydrate_mod.prepare_and_hydrate_prompt_cache(
+            model,
+            tokens,
+            prepared.loaded_page,
+            pos_offset=pos_offset,
+            captured_token_origin=origin,
+            prefill_step_size=prefill_step_size,
+            dtype=dtype,
+            **rope_kw,
+        )
+
+    if prepared.format_name == "mkkv":
+        _clear_expired_prewindow_swa_caches(
+            cache,
+            injected_tokens=int(hydration.n_tokens),
+            pos_offset=pos_offset,
+        )
+
+    return cache, continuation, hydration

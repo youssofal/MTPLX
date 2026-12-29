@@ -123,6 +123,10 @@ Issues = "https://github.com/youssofal/mtplx/issues"
 Citation = "https://github.com/youssofal/mtplx/blob/main/CITATION.cff"
 
 [project.optional-dependencies]
+mongrelkv = [
+  "mongrelkv>=0.1.0",
+  "mongrelkv-mlx>=0.1.0",
+]
 server = [
   "fastapi>=0.136",
   "llguidance>=1.8",

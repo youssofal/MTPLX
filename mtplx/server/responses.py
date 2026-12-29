@@ -954,6 +954,13 @@ def response_fields(request: ResponsesRequest) -> dict[str, Any]:
 
 
 def translate_request(request: ResponsesRequest) -> ResponsesConversion:
+    from mtplx.mongrelkv import escape_mtplx_cache_salt, request_has_mongrel_kv_fields
+
+    if request_has_mongrel_kv_fields(request):
+        raise unsupported(
+            "MongrelKV page injection is not supported on /v1/responses; "
+            "use /v1/chat/completions, /v1/messages, or /v1/completions"
+        )
     # Sampler settings that this API does not have work here as on the other routes.
     sampler = {name: value for name, value in (request.model_extra or {}).items() if name in SAMPLER_FIELDS}
     extras = sorted((request.model_extra or {}).keys() - sampler.keys())
@@ -1061,7 +1068,9 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
     ):
         metadata.pop(internal_key, None)
     if request.prompt_cache_key is not None:
-        metadata.setdefault("session_id", request.prompt_cache_key)
+        metadata.setdefault(
+            "session_id", escape_mtplx_cache_salt(request.prompt_cache_key)
+        )
     if request.client_metadata is not None:
         metadata["responses_client_metadata"] = dict(request.client_metadata)
     if request.include:

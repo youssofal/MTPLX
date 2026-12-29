@@ -1112,6 +1112,58 @@ def _add_ngram_prewarm_args(
     )
 
 
+def _add_mongrel_kv_args(
+    parser: argparse._ActionsContainer, *, advanced: bool = False
+) -> None:
+    dir_help = (
+        "Opt-in directory containing MongrelKV (.mkkv/.mhsp/.chsp) pages "
+        "(disabled by default)."
+    )
+    key_help = (
+        "Optional UTF-8 HMAC-SHA256 secret requiring signed manifests and "
+        ".raw checksum binding for MongrelKV pages."
+    )
+    key_file_help = (
+        "Optional path to a 0600 regular file (no symlinks) containing the "
+        "MongrelKV HMAC-SHA256 secret."
+    )
+    if advanced:
+        _add_advanced_argument(
+            parser,
+            "--enable-mongrel-kv-dir",
+            default=None,
+            metavar="DIR",
+            advanced_help=dir_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--mongrel-kv-hmac-key",
+            default=None,
+            metavar="SECRET",
+            advanced_help=key_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--mongrel-kv-hmac-key-file",
+            default=None,
+            metavar="PATH",
+            advanced_help=key_file_help,
+        )
+    else:
+        parser.add_argument(
+            "--enable-mongrel-kv-dir", default=None, metavar="DIR", help=dir_help
+        )
+        parser.add_argument(
+            "--mongrel-kv-hmac-key", default=None, metavar="SECRET", help=key_help
+        )
+        parser.add_argument(
+            "--mongrel-kv-hmac-key-file",
+            default=None,
+            metavar="PATH",
+            help=key_file_help,
+        )
+
+
 def _add_batching_args(
     parser: argparse._ActionsContainer, *, advanced: bool = False
 ) -> None:
@@ -3692,6 +3744,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         advanced_help="Requests per minute per client/key (0 disables).",
     )
+    _add_mongrel_kv_args(start_server_group, advanced=True)
     _add_batching_args(start_server_group, advanced=True)
     _add_fan_mode_args(
         start_server_group,
@@ -4322,6 +4375,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Committed-token batch size per chat SSE chunk.",
     )
     _add_batching_args(quickstart_server_p)
+    _add_mongrel_kv_args(quickstart_server_p)
     _add_ssd_session_cache_args(quickstart_server_p)
     _add_paged_kv_quant_args(quickstart_server_p)
     _add_v3_runtime_knob_args(quickstart_server_p)
@@ -5894,6 +5948,7 @@ def build_parser() -> argparse.ArgumentParser:
         advanced_help="Fail server startup if warmup fails.",
     )
     _add_batching_args(serve_server_group, advanced=True)
+    _add_mongrel_kv_args(serve_server_group, advanced=True)
     _add_fan_mode_args(
         serve_server_group,
         server=True,

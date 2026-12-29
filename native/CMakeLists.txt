@@ -30,6 +30,27 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(MTPLX_ENGINE_ASAN "Build with AddressSanitizer (tests only)" OFF)
+set(MONGRELKV_INCLUDE_DIR
+    ""
+    CACHE PATH "Optional directory containing canonical mongrelkv.h")
+
+if(NOT MONGRELKV_INCLUDE_DIR)
+  foreach(_mk_candidate IN ITEMS
+      "${CMAKE_CURRENT_LIST_DIR}/../third_party/mongrelkv/c"
+      "${CMAKE_CURRENT_LIST_DIR}/../../mongrelkv/c")
+    if(EXISTS "${_mk_candidate}/mongrelkv.h")
+      set(MONGRELKV_INCLUDE_DIR "${_mk_candidate}")
+      break()
+    endif()
+  endforeach()
+endif()
+set(MTPLX_HAS_MONGRELKV 0)
+if(MONGRELKV_INCLUDE_DIR AND EXISTS "${MONGRELKV_INCLUDE_DIR}/mongrelkv.h")
+  set(MTPLX_HAS_MONGRELKV 1)
+  message(STATUS "mtplx._engine: MongrelKV canonical C codec enabled (${MONGRELKV_INCLUDE_DIR})")
+else()
+  message(STATUS "mtplx._engine: MongrelKV canonical C codec not found; building fail-closed stub")
+endif()
 
 find_package(
   Python 3.11
@@ -82,6 +103,7 @@ nanobind_add_module(
   ${CMAKE_CURRENT_LIST_DIR}/bindings/copy_lane.cpp
   ${CMAKE_CURRENT_LIST_DIR}/engine/copy_lane.cpp
   ${CMAKE_CURRENT_LIST_DIR}/engine/history_rows.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/engine/mongrelkv.cpp
   ${CMAKE_CURRENT_LIST_DIR}/engine/kernels.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/recorder.mm
   ${CMAKE_CURRENT_LIST_DIR}/engine/side_by_side.mm
@@ -97,7 +119,11 @@ target_compile_definitions(
   _engine
   PRIVATE MTPLX_ENGINE_VERSION="${MTPLX_ENGINE_VERSION}"
           MTPLX_ENGINE_MLX_VERSION="${MTPLX_ENGINE_MLX_VERSION}"
-          MTPLX_ENGINE_NANOBIND_VERSION="${MTPLX_ENGINE_NANOBIND_VERSION}")
+          MTPLX_ENGINE_NANOBIND_VERSION="${MTPLX_ENGINE_NANOBIND_VERSION}"
+          MTPLX_HAS_MONGRELKV=${MTPLX_HAS_MONGRELKV})
+if(MTPLX_HAS_MONGRELKV)
+  target_include_directories(_engine PRIVATE "${MONGRELKV_INCLUDE_DIR}")
+endif()
 target_link_libraries(
   _engine
   PRIVATE mlx

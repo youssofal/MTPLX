@@ -3804,6 +3804,7 @@ def generate_gemma4_ar(
     first_token_logprobs_top_k: int | None = None,
     abort_check: Any | None = None,
     vision_splice: Any | None = None,
+    mongrel_kv: Any | None = None,
 ):
     """Generate with the Gemma target only, using the local target adapter."""
 
@@ -3845,18 +3846,66 @@ def generate_gemma4_ar(
             )
         except Exception:
             pass
-    prompt_state = _restore_or_prefill_gemma4_prompt(
-        runtime,
-        prompt_ids,
-        session_bank=session_bank,
-        session_restore_mode=session_restore_mode,
-        session_template_hash=session_template_hash,
-        session_draft_head_identity=session_draft_head_identity,
-        session_policy_fingerprint=session_policy_fingerprint,
-        require_shared_kv=False,
-        abort_check=abort_check,
-        vision_splice=vision_splice,
-    )
+    if mongrel_kv is not None:
+        from mtplx.mongrelkv import hydrate_mtplx_prompt_cache
+
+        session_bank = None
+        capture_final_state = False
+        mk_started = time.perf_counter()
+        mk_cache = runtime.make_cache()
+
+        def _gemma4_prefix_prefill(prefix: list[int], cache_list: list[Any]) -> None:
+            _gemma4_prefill_prompt(
+                runtime,
+                prefix,
+                cache=cache_list,
+                phase="prefill",
+                abort_check=abort_check,
+            )
+
+        target_model = getattr(
+            getattr(runtime, "target", None), "language_model", None
+        ) or getattr(runtime, "model", None)
+        mk_cache, continuation, _hydration = hydrate_mtplx_prompt_cache(
+            target_model,
+            prompt_ids,
+            mongrel_kv,
+            prebuilt_cache=mk_cache,
+            prefix_prefill_fn=_gemma4_prefix_prefill,
+        )
+        output, _suffix_elapsed = _gemma4_prefill_prompt(
+            runtime,
+            continuation,
+            cache=mk_cache,
+            phase="prefill",
+            abort_check=abort_check,
+        )
+        prompt_state = Gemma4PromptState(
+            cache=mk_cache,
+            logits=output.logits[:, -1, :],
+            hidden=output.hidden[:, -1:, :],
+            shared_kv_states=output.shared_kv_states,
+            kv_offset=int(output.cache_offset),
+            prompt_eval_time_s=float(time.perf_counter() - mk_started),
+            cached_tokens=0,
+            suffix_tokens=len(prompt_ids),
+            cache_hit=False,
+            cache_miss_reason=None,
+            restore_mode="mongrel_kv",
+        )
+    else:
+        prompt_state = _restore_or_prefill_gemma4_prompt(
+            runtime,
+            prompt_ids,
+            session_bank=session_bank,
+            session_restore_mode=session_restore_mode,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+            require_shared_kv=False,
+            abort_check=abort_check,
+            vision_splice=vision_splice,
+        )
     if prefill_callback is not None:
         try:
             elapsed = max(0.0, time.perf_counter() - prefill_started_s)
