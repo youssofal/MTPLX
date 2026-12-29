@@ -135,14 +135,45 @@ def test_the_tables_are_as_wide_as_eight_rows_can_see(heads, rows, keys, most, b
 
 
 @older_mac
-def test_a_bank_with_room_to_grow_is_read_right():
-    """The keys and values of a chat are the front of a longer bank, so their rows are not next to each other."""
+@pytest.mark.parametrize("lie", ["the front of a longer bank", "a part of its middle", "rows between the rows of other heads"])
+def test_keys_and_values_are_read_where_they_lie(lie):
+    """A chat's keys and values are the front of a longer bank, so its heads are not next to each other. The kernels read them
+    there: a copy of both for every slice took 0.28 GB at 136,469 tokens, seventy times a piece of 2,048."""
 
     q, k, v = _drawn(16, 64, 1024, mx.float16)
-    k, v = k[:, :, :700], v[:, :, :700]
+    if lie == "rows between the rows of other heads":
+        q, k, v = (mx.contiguous(x.transpose(0, 2, 1, 3)).transpose(0, 2, 1, 3) for x in (q, k, v))
+    first = 100 if lie == "a part of its middle" else 0
+    k, v = k[:, :, first : first + 700], v[:, :, first : first + 700]
+    beside_each_other = mx.contiguous(k), mx.contiguous(v)
     mask = _masks(64, 700)["chosen blocks"][None, None]
     want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask=mask)
-    assert launch_cuts.bits_equal(prompt_attention.attend(q, k, v, scale=0.0625, mask=mask), want)
+    mx.eval(q, k, v, mask, want, *beside_each_other)
+
+    def read(k, v):
+        mx.synchronize()
+        mx.clear_cache()
+        rest = mx.get_active_memory()
+        mx.reset_peak_memory()
+        got = prompt_attention.attend(q, k, v, scale=0.0625, mask=mask)
+        mx.eval(got)
+        mx.synchronize()
+        assert launch_cuts.bits_equal(got, want)
+        return mx.get_peak_memory() - rest
+
+    assert read(k, v) < read(*beside_each_other) + k.nbytes // 2, "a copy of the keys or the values"
+
+
+@older_mac
+@pytest.mark.parametrize("keys", [262_139, 262_144, 300_001])
+def test_a_chat_longer_than_its_block_numbers_is_read_in_blocks_of_eight_keys(keys):
+    """A block's number has 16 bits. The library read such a chat, with a table as wide as the chat."""
+
+    q, k, v = _drawn(16, 40, keys, mx.bfloat16)
+    mask = prompt_seen.chosen(40, keys, mx.random.key(5))
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask=mask)
+    assert launch_cuts.bits_equal(prompt_attention.prompt(q, k, v, scale=0.0625, mask=mask, most_blocks=513), want)
+    assert prompt_attention._PROVEN == ({(8, mx.bfloat16, 4): 4} if keys == 262_139 else {(8, mx.bfloat16, 8): 8})
 
 
 @older_mac
@@ -173,7 +204,7 @@ def test_a_gpu_that_adds_a_step_in_another_order_gets_the_library_s_own_steps(mo
     monkeypatch.setattr(prompt_attention, "attend", lambda *a, block, **kw: real(*a, block=block, **kw) * (2 if block == 4 else 1))
     with attention_phase("prefill"):
         assert launch_cuts.bits_equal(qwen4_exp._prefill_dense_slice(q, k, v, scale=0.0625, mask=mask), want)
-    assert prompt_attention._PROVEN == {(8, mx.float16): 8} and prompt_attention.CUT not in launch_cuts.refused()
+    assert prompt_attention._PROVEN == {(8, mx.float16, 4): 8} and prompt_attention.CUT not in launch_cuts.refused()
 
 
 @older_mac
@@ -182,7 +213,7 @@ def test_the_load_proves_it_so_no_first_prompt_waits(monkeypatch):
     norm = SimpleNamespace(weight=mx.ones((4,), dtype=mx.float16))
     layers = [SimpleNamespace(linear_attn=object()), SimpleNamespace(self_attn=attention, input_layernorm=norm)]
     runtime._warmup_qwen4_prefill_kernels(SimpleNamespace(model=SimpleNamespace(layers=layers)), {})
-    assert prompt_attention._PROVEN == {(8, mx.float16): 4}
+    assert prompt_attention._PROVEN == {(8, mx.float16, 4): 4}
     monkeypatch.setattr(prompt_attention, "_differs", None)
     q, k, v = _drawn(16, 64, 128, mx.float16)
     assert prompt_attention.prompt(q, k, v, scale=0.0625, mask=mx.ones((1, 1, 64, 128), dtype=mx.bool_)) is not None
@@ -195,6 +226,7 @@ def test_what_it_leaves_to_the_library():
     assert not prompt_attention.fits(q, k, v, None) and not prompt_attention.fits(q, k, v, "causal")
     assert not prompt_attention.fits(q, k, v, mask.astype(mx.float16))  # a mask that is added
     assert not prompt_attention.fits(q[:, :, :8], k, v, mask[:, :, :8])  # a check of a few rows
+    assert not prompt_attention.fits(q, k[:, :1], v[:, :1], mask)  # one key head: other bits from 65,536 tokens on
     assert not prompt_attention.fits(q[..., :128], k[..., :128], v[..., :128], mask)  # a head the library has a kernel for
 
 
@@ -208,11 +240,11 @@ def test_a_mac_with_tensor_units_keeps_its_own_way():
 
 ARGUMENTS = {
     "_LIT": "const device bool* mask, const constant int* mask_shape, device ushort* blocks, device int* count, device ushort* place",
-    "_SCORES": "const device T_* q, const constant int* q_shape, const device T_* k, const constant int* k_shape, "
+    "_SCORES": "const device T_* q, const constant int* q_shape, const device T_* k, const constant int* k_shape, const constant int64_t* k_strides, "
     "const device bool* mask, const device ushort* blocks, const device int* count, const constant int& wide, device T_* plane",
     "_CHANCES": "const device T_* plane, const constant int* plane_shape, const device ushort* place, "
     "const constant int* place_shape, device T_* chances",
-    "_VALUES": "const device T_* p, const constant int* p_shape, const device T_* v, const constant int* v_shape, "
+    "_VALUES": "const device T_* p, const constant int* p_shape, const device T_* v, const constant int* v_shape, const constant int64_t* v_strides, "
     "const device ushort* blocks, const device int* count, device T_* y",
 }
 PLACES = {

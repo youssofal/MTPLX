@@ -119,6 +119,20 @@ def test_an_only_piece_is_priced_at_its_own_rows():
 
 def test_where_the_library_reads_it_is_one_table_as_wide_as_the_chat(mac, monkeypatch):
     mac("M4")
-    monkeypatch.setattr(prompt_attention, "_PROVEN", {(8, generation.mx.bfloat16): 0})  # its bits were not the library's here
+    monkeypatch.setattr(prompt_attention, "_PROVEN", {(8, generation.mx.bfloat16, 4): 0})  # its bits were not the library's here
     one = qwen4_exp._dense_row_bytes(16, 2, 100_000, 513, generation.mx.bfloat16)
     assert one == 16 * 2 * 100_000
+
+
+@pytest.mark.parametrize("tokens, table", [(262_139, 16_416), (262_144, 32_832), (360_448, 32_832), (524_279, 32_832), (524_280, None), (774_144, None)])
+def test_the_bill_ends_where_the_kernel_of_an_older_mac_ends(mac, tokens, table):
+    """A block's number has 16 bits. The bill went on with narrow tables where the library read already: 0.5 GiB for 2.7."""
+
+    mac("M4")
+    mx = generation.mx
+    q, k = (mx.zeros((1, heads, length, 256), mx.bfloat16) for heads, length in ((16, 2048), (2, tokens)))
+    assert prompt_attention.fits(q, k, k, mx.zeros((1, 1, 2048, tokens), mx.bool_)) is (table is not None)
+    one = qwen4_exp._dense_row_bytes(16, 2, tokens, 513, mx.bfloat16)
+    assert one == (2 * 2 * 16 * table + 3 * tokens if table else 2 * 16 * tokens)
+    whole = qwen4_exp.prompt_piece_bytes(2048, tokens, heads=16, kv_heads=2)
+    assert whole == one * prefill_dense_rows.billed_rows(2048, one) and (table is None or whole <= prefill_dense_rows.AUTO_TABLE_BYTES)

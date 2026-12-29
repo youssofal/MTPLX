@@ -33,7 +33,8 @@
 // MARK: - _SCORES
 
     // F query heads of one key head by 32 lit keys, for 8 rows.  Past the last row, the last key or the last lit block a
-    // lane repeats it: the same operands give the same score, so every store is right and none needs a branch.
+    // lane repeats it: the same operands give the same score, so every store is right and none needs a branch.  The keys
+    // are the front of a longer bank and are read where they lie.
     constexpr int C = 4, EACH = 8 / B;
     const int S = q_shape[2], T = k_shape[2], BLOCKS = (T + B - 1) / B, WIDE = wide;
     const int r = int(threadgroup_position_in_grid.y);
@@ -54,8 +55,8 @@
         const int own = B * int(blocks[size_t(r) * BLOCKS + min(EACH * tile[c] + at.x / B, lit - 1)]) + at.x % B;
         real[c] = bool2(own < T, own + 1 < T);
         key[c] = min(own, T - 1);
-        after[c] = min(own + 1, T - 1) - key[c];
-        keys[c] = k + (size_t(head / REPEAT) * T + key[c]) * DIM + at.y;
+        after[c] = (min(own + 1, T - 1) - key[c]) * int(k_strides[2]);
+        keys[c] = k + size_t(head / REPEAT) * k_strides[1] + size_t(key[c]) * k_strides[2] + at.y;
     }
     mtplx_prompt::frag2 acc[F][C] = {};
     #pragma clang loop unroll(disable)
@@ -64,7 +65,7 @@
         #pragma unroll
         for (int f = 0; f < F; ++f) x[f] = mtplx_prompt::frag2(float(query[f * next]), float(query[f * next + 1]));
         #pragma unroll
-        for (int c = 0; c < C; ++c) w[c] = mtplx_prompt::frag2(float(keys[c][d]), float(keys[c][after[c] * DIM + d]));
+        for (int c = 0; c < C; ++c) w[c] = mtplx_prompt::frag2(float(keys[c][d]), float(keys[c][after[c] + d]));
         #pragma unroll
         for (int f = 0; f < F; ++f) {
             #pragma unroll
@@ -80,7 +81,7 @@
     const uint step = uint(S) * uint(WIDE);
     #pragma unroll
     for (int c = 0; c < C; ++c) {
-        const bool2 seen = real[c] && bool2(sees[key[c]], sees[key[c] + after[c]]);
+        const bool2 seen = real[c] && bool2(sees[key[c]], sees[min(key[c] + 1, T - 1)]);
         #pragma unroll
         for (int f = 0; f < F; ++f) {
             const vec<T_, 2> score = select(vec<T_, 2>(Limits<T_>::finite_min), vec<T_, 2>(acc[f][c]), seen);
@@ -164,7 +165,7 @@
     const device ushort* mine = blocks + size_t(r) * BLOCKS;
     const device T_* chance = p + (size_t(head) * S + min(row, S - 1)) * WIDE;
     const uint next = uint(S) * uint(WIDE);  // from a head to the one after it
-    const device T_* values = v + size_t(head / REPEAT) * T * DIM + column + at.x;
+    const device T_* values = v + size_t(head / REPEAT) * v_strides[1] + column + at.x;
     mtplx_prompt::frag2 acc[F][C] = {};
     #pragma clang loop unroll(disable)
     for (int i = 0; i < lit; i += EACH) {
@@ -172,7 +173,7 @@
         const int own = B * int(mine[seat]) + at.x % B;
         // The list may end inside a step and the history inside a block: nothing there has a chance.
         const float2 real = float2(bool2(own < T, own + 1 < T) && i + at.x / B < lit);
-        const device T_* value = values + size_t(min(B * int(mine[min(i + at.y / B, lit - 1)]) + at.y % B, T - 1)) * DIM;
+        const device T_* value = values + size_t(min(B * int(mine[min(i + at.y / B, lit - 1)]) + at.y % B, T - 1)) * v_strides[2];
         mtplx_prompt::frag2 x[F], w[C];
         #pragma unroll
         for (int f = 0; f < F; ++f) {
