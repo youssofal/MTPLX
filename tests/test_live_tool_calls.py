@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import random
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from mtplx.models.inkling.protocol import Channels
 from mtplx.server import openai as oa
 from mtplx.server.call_ids import arguments_as_written, begun_before_orders, id_with_first_arguments
 from mtplx.server.live_calls import ENOUGH_LETTERS, JsonText
@@ -49,6 +51,11 @@ def _call(name, *arguments):
 
 def _nano_call(name, *arguments, **how):
     return f"[TOOL_CALLS]{name}[CALL_ID]abcDEF123[ARGS]" + json.dumps(dict(arguments), **how)
+
+
+def _json_call(name, *arguments, **how):
+    body = json.dumps(dict(arguments), **how)
+    return f'<tool_call>\n{{"name": "{name}", "arguments": {body}}}\n</tool_call>'
 
 
 def _read(text, live=True, step=5, **more):
@@ -136,10 +143,63 @@ def test_the_pieces_of_a_nano_call_put_together_are_the_arguments(call, how, ste
     assert shown == "I do it." and not reader.call_left_open
 
 
+@pytest.mark.parametrize("step", [1, 7, 5000])
+@pytest.mark.parametrize("how", [{}, {"ensure_ascii": False, "indent": 2}])
+@pytest.mark.parametrize(
+    "call",
+    [
+        ("write", ("path", "a.html"), ("content", PAGE)),
+        ("edit", ("path", "a"), ("edits", [{"oldText": PAGE, "n": [1, 2.0, None, {}]}] * 2)),
+        ("write", ("path", "a"), ("content", "text </tool_call> and <function=run> and <tool_call> " * 4)),
+        ("run", ("command", "x " * 80), ("timeout", "3")),
+        ("run", ("command", "ls")),
+        ("pick",),
+    ],
+)
+def test_the_pieces_of_a_json_call_put_together_are_the_arguments(call, how, step):
+    name, *arguments = call
+    text = "I do it.\n\n" + _json_call(name, *arguments, **how) + "\n" + _json_call("write", ("path", "b"), ("content", "second"))
+    reader, pieces, _, shown = _read(text, step=step)
+    wanted = [{**dict(arguments), "timeout": 3} if ("timeout", "3") in arguments else dict(arguments), {"path": "b", "content": "second"}]
+    assert ["".join(pieces[i]) for i in (0, 1)] == [oa._json_object_string(w, context="") for w in wanted]
+    assert [c["function"]["arguments"] for c in reader.tool_calls] == ["".join(pieces[i]) for i in (0, 1)]
+    assert shown.strip() == "I do it." and not reader.call_left_open
+
+
+@pytest.mark.parametrize("cut", [None, 700])
+def test_inklings_calls_flow_through_its_channels(cut):
+    """Its calls are JSON between control tokens. They used to wait there for their end."""
+    names = {}
+    tokens = SimpleNamespace(convert_tokens_to_ids=lambda text: names.setdefault(text, 300 + len(names)))
+    channels = Channels(tokens, live=True)
+    call = json.dumps({"name": "write", "args": {"path": "a", "content": PAGE}}, ensure_ascii=False).encode()
+    control = lambda name: names[f"<|{name}|>"]  # noqa: E731
+    ids = [control("message_model"), *b"write", control("content_invoke_tool_json"), *call[:cut]]
+    ids += [] if cut else [control("end_message")]
+    reader = oa._ToolAwareContentStreamTranslator(tools=TOOLS, argument_chunk_chars=1, live_arguments=True)
+    decode, pieces, first = (lambda ids: bytes(ids).decode("latin-1")), [], None
+    for at in range(0, len(ids) + 9, 9):
+        text = channels.feed(ids[at : at + 9], decode, str) if at < len(ids) else channels.finish(str)
+        for delta in reader.feed("content", text) + (reader.finish() if at >= len(ids) else []):
+            assert "content" not in delta
+            first = first or at
+            pieces += [c["function"].get("arguments") or "" for c in delta["tool_calls"]]
+    want = oa._json_object_string({"path": "a", "content": PAGE.encode().decode("latin-1")}, context="")
+    assert first < 200 and want.startswith("".join(pieces))
+    assert reader.call_left_open == bool(cut) and ("".join(pieces) == want) == (not cut)
+
+
 def _left_after(call, **more):
     """How much of a call was written when its first piece left, 0 to 1."""
     _, _, first, _ = _read(call, step=1, **more)
     return first / len(call)
+
+
+def test_a_json_call_leaves_early_and_stays_open_when_it_breaks_off():
+    call = _json_call("write", ("path", "a"), ("content", "plain words, " * 60))
+    assert _left_after(call) < 0.25
+    reader, _, _, shown = _read(call[:500])
+    assert reader.call_left_open and not reader.tool_calls and shown == ""
 
 
 def test_a_nano_call_leaves_early_and_stays_open_when_it_breaks_off():

@@ -304,6 +304,8 @@ class JsonArguments:
         r'\s*[{,]\s*("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})){0,200}")\s*:\s*(?=\S)'
     )
 
+    _END_RE = re.compile(r"\s*(?:\{\s*)?\}")
+
     def __init__(self, live: LiveArguments, as_finished: Callable[[str, str], Any]) -> None:
         self._live = live
         self._as_finished = as_finished
@@ -311,6 +313,16 @@ class JsonArguments:
         self._name = ""
         self._value: JsonText | None = None
         self._pieces: list[str] = []  # of the open value
+
+    @property
+    def broken(self) -> bool:
+        return self._value is not None and self._value.broken
+
+    @property
+    def rest(self) -> str | None:
+        """What came behind the object, once it is complete."""
+        end = self._END_RE.match(self._ahead) if self._value is None else None
+        return self._ahead[end.end() :] if end else None
 
     def feed(self, text: str) -> None:
         text, self._ahead = self._ahead + text, ""

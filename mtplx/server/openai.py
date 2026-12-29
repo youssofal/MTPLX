@@ -15784,6 +15784,7 @@ def _parse_generated_tool_calls(
     *,
     tools: list[dict[str, Any]],
     tokenizer: Any | None = None,
+    validate: bool = True,
 ) -> list[dict[str, Any]] | None:
     if not tools:
         return None
@@ -15849,12 +15850,13 @@ def _parse_generated_tool_calls(
                 arguments=arguments_value,
                 tools=tools,
             )
-            _validate_tool_arguments_for_schema(
-                tool_name=canonical_name,
-                arguments=arguments_value,
-                tools=tools,
-                context=f"tool_call[{index}]",
-            )
+            if validate:
+                _validate_tool_arguments_for_schema(
+                    tool_name=canonical_name,
+                    arguments=arguments_value,
+                    tools=tools,
+                    context=f"tool_call[{index}]",
+                )
         calls.append(
             {
                 "id": id_with_argument_order(f"call_{uuid.uuid4().hex[:24]}", arguments_value),
@@ -16492,6 +16494,13 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     _PARAM_CLOSE_SEARCH_RE = re.compile(r"</parameter>", re.IGNORECASE)
     _TOOL_CALL_CLOSE_SEARCH_RE = re.compile(r"</tool_call>", re.IGNORECASE)
     _LEADING_BRACE_RE = re.compile(r"\s*\{")
+    # The JSON dialect. Read as JSON a file may hold any tag. Any other form of
+    # it is left to the parser of complete calls.
+    _JSON_CALL_RE = re.compile(
+        r'\s*(?i:<tool_call>)\s*\{\s*"name"\s*:\s*"([^"\\]+)"\s*,\s*'
+        r'"(?:arguments|args|parameters)"\s*:(?=\s*\{)'
+    )
+    _JSON_CALL_END_RE = re.compile(r"\s*\}\s*</tool_call>", re.IGNORECASE)
     # The end of a value that may be the line break and the tag that close it.
     _PARAM_CLOSE_SO_FAR_RE = re.compile(r"\n?(?:<(?:/[a-z]{0,9})?)?\Z", re.IGNORECASE)
 
@@ -16523,6 +16532,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         self._started = False
         self._name_delta_emitted = False
         self._live_allowed = bool(live) and _tool_arguments_exact()
+        self._json: JsonArguments | None = None
+        self._json_from = 0  # where the arguments begin
         self._remaining_text = ""
         self._finishing = False
 
@@ -16542,7 +16553,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
 
     @property
     def started(self) -> bool:
-        return self._started
+        """This parser reads the call to its end, whatever tags stand in it."""
+        return self._started or (self._stage == "json" and not self._json.broken)
 
     def _adopt_json_object_body(self, body: str) -> bool:
         """Adopt a pure JSON-object function body as the arguments (#170)."""
@@ -16609,6 +16621,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
 
     @property
     def in_known_tool_parameter(self) -> bool:
+        if self._stage == "json":
+            return True
         if not (self._started and self._name and self._name in self._known):
             return False
         if self._stage == "in_parameter":
@@ -16692,7 +16706,30 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     def _read(self) -> list[dict[str, Any]]:
         deltas: list[dict[str, Any]] = []
         while True:
+            if self._stage == "json":
+                self._json.feed(self._buf)
+                self._buf = ""
+                rest = self._json.rest
+                end = self._JSON_CALL_END_RE.match(rest) if rest is not None else None
+                if end is None:
+                    return deltas
+                raw = self.raw_text
+                try:
+                    self._params = json.loads(raw[self._json_from : len(raw) - len(rest)])
+                except ValueError:
+                    return deltas
+                self._remaining_text = rest[end.end() :]
+                return self._finish_call(deltas)
+
             if self._stage == "find_function":
+                if self._live_allowed and (begin := self._JSON_CALL_RE.match(self._buf)):
+                    self._json = self._follow_json(begin[1], self._call_id)
+                    self._live_allowed = False
+                    if self._json is not None:
+                        self._json_from = begin.end()
+                        self._buf = self._buf[begin.end() :]
+                        self._stage = "json"
+                        continue
                 open_match = self._FUNCTION_OPEN_SEARCH_RE.search(self._buf)
                 function_start = open_match.start() if open_match else -1
                 if function_start < 0:
@@ -16899,12 +16936,15 @@ class _BufferedFallbackToolCallParser(_ToolCallStreamParser):
         tokenizer: Any | None = None,
         repair_unclosed_complete: bool = True,
         first_index: int = 0,
+        begun: _ToolCallStreamParser | None = None,
     ) -> None:
         self._tools = tools
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
         self._repair_unclosed_complete = bool(repair_unclosed_complete)
         self._first_index = max(0, int(first_index))
+        # The parser that has sent the beginning of the first call.
+        self._begun = begun if begun is not None and begun.part_sent else None
         self._raw = ""
         self._tool_calls: list[dict[str, Any]] | None = None
         self._fallback_reason: str | None = None
@@ -16931,20 +16971,28 @@ class _BufferedFallbackToolCallParser(_ToolCallStreamParser):
                 self._raw,
                 tools=self._tools,
                 tokenizer=self._tokenizer,
+                validate=self._begun is None,
             )
         except HTTPException as exc:
             self._fallback_reason = _tool_protocol_reason(exc)
             return []
         if not tool_calls:
             return []
+        deltas = []
+        if self._begun is not None:
+            deltas = self._begun._end_of(tool_calls[0])
+            if not deltas:
+                self._fallback_reason = "the call changed what had left of it"
+                return []
         self._tool_calls = tool_calls
-        return list(
+        deltas.extend(
             _stream_tool_call_deltas(
-                tool_calls,
+                tool_calls[len(deltas) :],
                 argument_chunk_chars=self._argument_chunk_chars,
-                first_index=self._first_index,
+                first_index=self._first_index + len(deltas),
             )
         )
+        return deltas
 
 
 class _ToolAwareContentStreamTranslator:
@@ -17741,10 +17789,12 @@ class _ToolAwareContentStreamTranslator:
                 tokenizer=self._tokenizer,
                 repair_unclosed_complete=self._repair_unclosed_complete,
                 first_index=len(self.tool_calls or []),
+                begun=self._tool_parser,
             )
             self.tool_parser_dialect = buffered.dialect
             buffered.feed(self._tool_parser.raw_text)
             buffered_deltas = buffered.finish()
+            self.call_left_open = self.call_left_open or self.call_part_sent
             self._tool_parser = None
             if buffered.tool_calls:
                 self.tool_calls = (self.tool_calls or []) + buffered.tool_calls
@@ -17809,6 +17859,7 @@ class _ToolAwareContentStreamTranslator:
                     tokenizer=self._tokenizer,
                     repair_unclosed_complete=self._repair_unclosed_complete,
                     first_index=len(self.tool_calls or []),
+                    begun=self._tool_parser,
                 )
                 candidate_parser.feed(candidate_raw)
                 candidate_deltas = candidate_parser.finish()
@@ -17825,12 +17876,14 @@ class _ToolAwareContentStreamTranslator:
                 tokenizer=self._tokenizer,
                 repair_unclosed_complete=self._repair_unclosed_complete,
                 first_index=len(self.tool_calls or []),
+                begun=self._tool_parser,
             )
             buffered.feed(raw_text)
             buffered_deltas = buffered.finish()
             parsed_raw = raw_text
             tail = ""
         self.tool_parser_dialect = buffered.dialect
+        self.call_left_open = self.call_left_open or self.call_part_sent
         self._tool_parser = None
         self._non_xml_close_scan_from = 0
         if buffered.tool_calls:
@@ -62682,7 +62735,7 @@ class _IncrementalTokenDecoder:
         if getattr(tokenizer, "inkling_protocol", False) is True:
             from mtplx.models.inkling.protocol import Channels
 
-            self._inkling_channels = Channels(tokenizer)
+            self._inkling_channels = Channels(tokenizer, live=True)
 
     def _decode(self, tokens: list[int]) -> str:
         try:
@@ -75078,6 +75131,14 @@ def create_app(state: ServerState) -> FastAPI:
                                 if (
                                     extraction.status == "malformed_as_content"
                                     and not call_left_open
+                                    # Not when the stream has read every call: a
+                                    # file with "</tool_call>" in it only looks
+                                    # malformed here, and its rest is no answer.
+                                    and not (
+                                        streamed_assistant_tool_calls
+                                        and content_tool_translator is not None
+                                        and not content_tool_translator.fallback_reason
+                                    )
                                     and extraction.cleaned_text
                                     and (
                                         fallback_visible_text
