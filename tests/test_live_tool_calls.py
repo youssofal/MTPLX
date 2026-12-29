@@ -225,12 +225,11 @@ def test_a_json_call_leaves_early_and_stays_open_when_it_breaks_off():
     assert reader.call_left_open and not reader.tool_calls and shown == ""
 
 
-def test_a_nano_call_leaves_early_and_stays_open_when_it_breaks_off():
+def test_a_nano_call_waits_until_complete_and_sends_none_when_it_breaks_off():
     call = _nano_call("write", ("path", "a"), ("content", "plain words, " * 60))
-    assert _left_after(call, mistral_tool_codec=True) < 0.25
+    assert _left_after(call, mistral_tool_codec=True) == 1
     reader, pieces, _, shown = _read(call[:500], mistral_tool_codec=True)
-    assert reader.call_left_open and not reader.tool_calls and shown == ""
-    assert json.dumps({"path": "a", "content": "plain words, " * 60}, separators=(",", ":")).startswith("".join(pieces[0]))
+    assert not reader.call_left_open and not reader.tool_calls and not pieces and shown == ""
 
 
 def test_texts_and_lists_leave_early_and_what_may_still_change_waits():
@@ -391,7 +390,7 @@ FAMILIES = {
 }
 
 
-def _served(monkeypatch, request, parts, *, ending="stop", needs=64, family="qwen4"):
+def _served(monkeypatch, request, parts, *, ending="stop", needs=64, family="qwen4", wait_timeout=60):
     """The answer in ``parts``; each is written only once the client has got ``needs`` letters of the part before it."""
     state = _fake_streaming_session_state()
     state.args.stream_interval = 1
@@ -417,7 +416,7 @@ def _served(monkeypatch, request, parts, *, ending="stop", needs=64, family="qwe
             for at in range(0, len(ids), 9):
                 emit(ids[at : at + 9])
             if number < len(parts) - 1:
-                heard.append(arrived.wait(timeout=60))  # seconds only on a Mac that is very busy
+                heard.append(arrived.wait(timeout=wait_timeout))
                 arrived.clear()
         text = "".join(parts)
         if family == "inkling":
@@ -479,8 +478,13 @@ def test_a_client_reads_the_file_that_other_families_write(monkeypatch, family, 
     text = _as_the_family_writes(family, name, *arguments)
     middle = text.index("line 9")
     request = _ask(route, name, _properties(arguments), later)
-    client, heard = _served(monkeypatch, request, [text[:middle], text[middle:]], family=family)
-    assert heard == [True] and client.names == [name] and client.text == ""
+    # Nano sends complete validated arguments, not an irrevocable partial call.
+    # Other model-family live argument behaviour is unchanged.
+    client, heard = _served(
+        monkeypatch, request, [text[:middle], text[middle:]], family=family,
+        wait_timeout=0.1 if family == "nano" else 60,
+    )
+    assert heard == [family != "nano"] and client.names == [name] and client.text == ""
     assert client.pieces == oa._json_object_string(dict(arguments), context="")
     assert client.end in ("tool_calls", "tool_use", "response.completed")
 

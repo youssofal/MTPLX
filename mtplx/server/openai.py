@@ -279,7 +279,6 @@ from mtplx.tool_calling import (
     MISTRAL_ARGS,
     MISTRAL_CALL_ID,
     MISTRAL_TOOL_CALLS,
-    generate_mistral_call_id,
     parse_mistral_tool_calls,
 )
 from mtplx.server.dashboard_state import TOGETHER, DashboardState, InFlightHandle
@@ -16365,22 +16364,16 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
 
     dialect = "mistral_v15"
     _JSON_DECODER = json.JSONDecoder()
-    _ARGUMENTS_RE = re.compile(
-        r"\s*\[TOOL_CALLS\]\s*([^\[\]\s]+)\s*(?:\[CALL_ID\]\s*([^\[\]\s]+)\s*)?\[ARGS\](?=\s*\{)"
-    )
 
     def __init__(
         self,
         *,
         tools: list[dict[str, Any]],
         first_index: int = 0,
-        live: bool = False,
     ) -> None:
         self._tools = tools
         self._call_index = max(0, int(first_index))
         self._raw = ""
-        self._live_allowed = bool(live)
-        self._json: JsonArguments | None = None
         self._tool_calls: list[dict[str, Any]] | None = None
         self._fallback_reason: str | None = None
         self._remaining_text = ""
@@ -16464,42 +16457,28 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
             normalized_calls = _normalize_mistral_parsed_tool_calls(
                 parsed.tool_calls,
                 tools=self._tools,
-                validate=not self.part_sent,
             )
         except HTTPException as exc:
             self._fallback_reason = _tool_protocol_reason(exc)
             return []
-        deltas: list[dict[str, Any]] = []
-        if self.part_sent:
-            deltas = self._end_of(normalized_calls[0])
-            if not deltas:
-                self._fallback_reason = f"tool '{self._name}' changed what had left of it"
-                return []
         self._tool_calls = normalized_calls
         self._remaining_text = remaining
         self._done = True
-        deltas.extend(
-            _stream_tool_call_deltas(
-                normalized_calls[1:] if deltas else normalized_calls,
-                argument_chunk_chars=None,
-                first_index=self._call_index + bool(deltas),
-            )
-        )
-        return deltas
+        return list(_stream_tool_call_deltas(
+            normalized_calls,
+            argument_chunk_chars=None,
+            first_index=self._call_index,
+        ))
 
     def feed(self, text: str) -> list[dict[str, Any]]:
         self._raw += text
         if self._done or self._fallback_reason:
             return []
-        if self._live_allowed and (begin := self._ARGUMENTS_RE.match(self._raw)):
-            self._live_allowed = False
-            self._json = self._follow_json(begin[1], begin[2] or generate_mistral_call_id())
-            text = self._raw[begin.end() :]
-        if self._json is not None:
-            self._json.feed(text)
+        # Do not publish provisional tool deltas. A long but schema-invalid
+        # JSON object cannot be retracted once the client has seen its call.
         span = self._complete_first_call_span(final=False)
         if span is None:
-            return self._live_deltas()
+            return []
         return self._finish_complete(*span)
 
     def finish(self) -> list[dict[str, Any]]:
@@ -17186,7 +17165,13 @@ class _ToolAwareContentStreamTranslator:
         self._non_xml_close_scan_from = 0
         if not emitted_tool_deltas and self._only_said(raw_text):
             return self._say_tag(raw_text + tail)
-        visible_text = _visible_malformed_tool_content(raw_text, self._tokenizer)
+        if self._mistral_tool_codec and raw_text.lstrip().startswith(MISTRAL_TOOL_CALLS):
+            # Tekken's malformed argument suffix has no reliable closing tag.
+            # Do not expose it as ordinary answer text when buffering rejects
+            # a call that previously would have left partial tool deltas.
+            visible_text = ""
+        else:
+            visible_text = _visible_malformed_tool_content(raw_text, self._tokenizer)
         if visible_text != raw_text:
             self._suppressed_tool_markup = True
         self._mode = "done"
@@ -17694,7 +17679,6 @@ class _ToolAwareContentStreamTranslator:
             return _MistralToolCallStreamParser(
                 tools=self._tools,
                 first_index=len(self.tool_calls or []),
-                live=live,
             )
         if stripped.startswith(PYTHONIC_TOOL_CALL_START):
             return _PythonicToolCallStreamParser(
