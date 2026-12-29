@@ -401,6 +401,7 @@ class Server:
         for module in (own, oa):
             swap(module, "phys_footprint_bytes", lambda _: lambda *_a: int(mx.get_active_memory() + mx.get_cache_memory()))
         state.metal_memory_caps = {"applied": True, "memory_limit_bytes": 1 << 45}
+        swap(oa, "_shutdown_flush_timeout_s", lambda _: lambda: 0.0)  # stopped, its folder is thrown away
 
         self.tier = SessionBankColdTier(base_dir=folder, mode="on")
         self.bank = bank = SessionBank(max_entries=256, max_bytes=8 << 30, per_session_max_bytes=4 << 30, cold_tier=self.tier)
@@ -425,7 +426,8 @@ class Server:
         sock.bind(("127.0.0.1", 0))
         self.port = sock.getsockname()[1]
         self.web = uvicorn.Server(uvicorn.Config(oa.create_app(state), log_level="error"))
-        threading.Thread(target=self.web.run, kwargs={"sockets": [sock]}, daemon=True).start()
+        self.web_thread = threading.Thread(target=self.web.run, kwargs={"sockets": [sock]}, daemon=True)
+        self.web_thread.start()
         while not self.web.started:
             time.sleep(0.01)
 
@@ -680,6 +682,7 @@ class Server:
 
     def stop(self):
         self.web.should_exit = True
+        self.web_thread.join(20)  # it ends the scheduler, as the real one does
         self.state.model_scheduler.shutdown(wait=False, cancel_futures=True)
         self.tier.close()
         Server.undo()
