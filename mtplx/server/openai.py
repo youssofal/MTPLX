@@ -169,6 +169,7 @@ from mtplx.constrained import (
 # (mtplx.errors, shared with the generation's optional allocations).
 from mtplx.errors import is_allocation_failure as _is_allocation_failure
 from mtplx.errors import is_resource_count_failure as _is_resource_count_failure
+from mtplx.engine.runtime import ReplayLost
 from mtplx.gemma4_pair import (
     GEMMA4_BACKEND,
     gemma4_pair_sampler_defaults,
@@ -23759,6 +23760,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
                        tuple(record.get(f"effective_{name}") for name in ("temperature", "top_p", "top_k")),
                        int(record.get("context_copy_accepted_tokens") or 0))
     record["mtplx_version"] = _mtplx_version
+    if session := str(record.get("session_id") or "").strip():
+        # What the app shows instead of the session: a search of the logs for it finds the row.
+        record["session_fingerprint"] = hashlib.sha256(session.encode()).hexdigest()[:8]
     if _RUNTIME_WHEEL_ID:
         record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
     try:
@@ -28320,18 +28324,33 @@ def _memory_pressure_guard_enabled() -> bool:
     }
 
 
-def _is_non_finite_logits(exc: BaseException) -> bool:
-    return isinstance(exc, NonFiniteLogitsError)
-
-
-def _non_finite_logits_failure(
+def _broken_answer(
     state: "ServerState",
     exc: BaseException,
     *,
     request_id: str,
     session_id: str | None = None,
-) -> str:
-    """Log, evict the session's banked state and word the wire message.
+) -> tuple[str, str] | None:
+    """What a person reads when the engine itself broke an answer, and the error's code. None for any other failure."""
+
+    if isinstance(exc, (NonFiniteLogitsError, FloatingPointError)):
+        what, code = "the GPU returned invalid numbers", "non_finite_logits"
+        _drop_state_of_invalid_numbers(state, exc, request_id=request_id, session_id=session_id)
+    elif isinstance(exc, ReplayLost) or "Command buffer execution failed" in str(exc):
+        what, code = "the GPU ended a step with an error", "gpu_error"
+    else:
+        return None
+    log = (_request_log_path(state) or "").replace(os.path.expanduser("~"), "~", 1)
+    return (
+        f"This answer broke off: {what}. Please send it again. If it happens again, restart the model. "
+        f"Cause: {exc} (request {request_id}{f' in {log}' if log else ''})"
+    ), code
+
+
+def _drop_state_of_invalid_numbers(
+    state: "ServerState", exc: BaseException, *, request_id: str, session_id: str | None
+) -> None:
+    """Log the fault and evict the session's banked state.
 
     A NaN/inf logits row is a numerical fault upstream of the sampler (a
     kernel, a quantized KV page, an overflowed fp16 activation). The state
@@ -28373,11 +28392,6 @@ def _non_finite_logits_failure(
             "kv_attention": kv_attention,
             "bank_entries_dropped": dropped,
         },
-    )
-    return (
-        f"the model produced non-finite logits ({exc}); this request failed, "
-        "its session's cached state was dropped, and the daemon stays up "
-        f"(request_id={request_id})"
     )
 
 
@@ -73340,23 +73354,15 @@ def create_app(state: ServerState) -> FastAPI:
                             if status_code == 507
                             else type(exc).__name__
                         )
-                    elif _is_non_finite_logits(exc):
+                    else:
                         try:
                             _failed_session = session_id
                         except NameError:  # lane without a session binding
                             _failed_session = None
-                        message = _non_finite_logits_failure(
-                            state,
-                            exc,
-                            request_id=response_id,
-                            session_id=_failed_session,
-                        )
+                        message, error_code = _broken_answer(
+                            state, exc, request_id=response_id, session_id=_failed_session
+                        ) or (str(exc), type(exc).__name__)
                         status_code = 500
-                        error_code = "non_finite_logits"
-                    else:
-                        message = str(exc)
-                        status_code = 500
-                        error_code = type(exc).__name__
                     payload = {
                         "id": response_id,
                         "object": "chat.completion.chunk",
@@ -75664,6 +75670,32 @@ def create_app(state: ServerState) -> FastAPI:
                     mode="nonstream",
                 )
             raise
+        except Exception as exc:
+            broken = None if _is_allocation_failure(exc) else _broken_answer(
+                state, exc, request_id=response_id, session_id=session_id
+            )
+            if broken is None:
+                raise
+            logging.getLogger("mtplx.server").exception(
+                "broken answer request_id=%s session_id=%s", response_id, session_id or "-"
+            )
+            _record_stream_error_metric(
+                state,
+                response_id=response_id,
+                session_id=session_id,
+                prompt_tokens=len(prompt_ids),
+                streamed_completion_tokens=nonstream_completion_tokens,
+                stream_started_s=nonstream_started_s,
+                error=exc,
+                request_observability=request_observability,
+                client_disconnected=nonstream_client_disconnected,
+                progress=nonstream_progress,
+                mode="nonstream",
+            )
+            return JSONResponse(
+                status_code=500,
+                content=_openai_error_content(broken[0], status_code=500, code=broken[1]),
+            )
         finally:
             disconnect_monitor_task.cancel()
             with suppress(asyncio.CancelledError, TimeoutError):
@@ -76592,9 +76624,10 @@ def create_app(state: ServerState) -> FastAPI:
                             else type(exc).__name__
                         )
                     else:
-                        message = str(exc)
+                        message, error_code = _broken_answer(
+                            state, exc, request_id=response_id
+                        ) or (str(exc), type(exc).__name__)
                         status_code = 500
-                        error_code = type(exc).__name__
                     payload = {
                         "id": response_id,
                         "object": "text_completion",
@@ -77276,16 +77309,6 @@ def create_app(state: ServerState) -> FastAPI:
                 ),
             )
         request_id = uuid.uuid4().hex[:12]
-        if _is_non_finite_logits(exc):
-            # Non-streaming lanes: the same truthful failure the streaming
-            # error frame reports (session id is not known here).
-            message = _non_finite_logits_failure(state, exc, request_id=request_id)
-            return JSONResponse(
-                status_code=500,
-                content=_openai_error_content(
-                    message, status_code=500, code="non_finite_logits"
-                ),
-            )
         # Full detail belongs in the server log, not the wire: exception
         # class + repr in client bodies got quoted verbatim by external
         # endpoint probes as "MTPLX python errors" (2026-08-05 showdown).
@@ -77295,6 +77318,14 @@ def create_app(state: ServerState) -> FastAPI:
             getattr(getattr(request, "url", None), "path", "?"),
             exc,
         )
+        broken = _broken_answer(state, exc, request_id=request_id)
+        if broken is not None:
+            # Non-streaming lanes: the same truthful failure the streaming
+            # error frame reports (session id is not known here).
+            return JSONResponse(
+                status_code=500,
+                content=_openai_error_content(broken[0], status_code=500, code=broken[1]),
+            )
         if str(os.environ.get("MTPLX_DEBUG_ERRORS", "")).strip().lower() in (
             "1",
             "true",

@@ -27,6 +27,8 @@ from fastapi.testclient import TestClient
 
 import mtplx.server.openai as srv
 import mtplx.server.responses as responses_api
+from mtplx.engine.runtime import ReplayLost
+from mtplx.sampling import NonFiniteLogitsError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_server_openai import CaptureTokenizer, _fake_state  # noqa: E402
@@ -264,7 +266,7 @@ class TestMidStreamLoggingAndTelemetry:
         assert capsys.readouterr().out.strip() == ""
 
     @staticmethod
-    def _streaming_error_app(monkeypatch):
+    def _streaming_error_app(monkeypatch, error=None, sessions=None):
         rows: list[dict] = []
         monkeypatch.setattr(
             srv, "_record_request_metrics", lambda _state, row: rows.append(row)
@@ -274,7 +276,7 @@ class TestMidStreamLoggingAndTelemetry:
             token_callback = kwargs.get("token_callback")
             if token_callback is not None:
                 token_callback([ord("h"), ord("i")])
-            raise RuntimeError(
+            raise error or RuntimeError(
                 "[METAL] Command buffer execution failed: Impacting Interactivity"
             )
 
@@ -282,6 +284,7 @@ class TestMidStreamLoggingAndTelemetry:
         state = _fake_state()
         state.runtime.tokenizer = CaptureTokenizer()
         state.args.stats_footer = False
+        state.sessions = sessions or state.sessions
         return TestClient(srv.create_app(state)), rows
 
     @staticmethod
@@ -380,6 +383,42 @@ class TestMidStreamLoggingAndTelemetry:
         ]
         assert len(gen_events) == 1
         assert gen_events[0]["finish_reason"] == "error"
+
+    @pytest.mark.parametrize("error, says, code", [
+        (NonFiniteLogitsError("non-finite logits in accept[row=1]", nan_count=262144), "invalid numbers", "non_finite_logits"),
+        (ReplayLost("failed:command_buffer: Caused GPU Address Fault Error"), "a step with an error", "gpu_error"),
+    ])
+    @pytest.mark.parametrize("route", ["chat", "chat at once", "completions", "messages"])
+    def test_an_answer_the_engine_broke_says_so_in_words_and_leaves_its_cause_in_the_log(
+        self, monkeypatch, route, error, says, code
+    ):
+        """#823: the person read an exception's text or "internal server error", and an answer that was not streamed left no row."""
+        client, rows = self._streaming_error_app(monkeypatch, error, sessions=srv.EngineSessionManager())
+        body = {"model": "mtplx-test-model", "max_tokens": 32, "stream": route != "chat at once"}
+        body.update({"prompt": "hello"} if route == "completions" else {"messages": [{"role": "user", "content": "hello"}]})
+        path = {"completions": "/v1/completions", "messages": "/v1/messages"}.get(route, "/v1/chat/completions")
+        response = client.post(path, headers={"x-session-id": "chat-1"}, json=body)
+        if route == "chat at once":
+            assert response.status_code == 500
+            told = response.json()["error"]
+        else:
+            frames = [json.loads(data) for _, data in self._parse_sse(response.text) if data != "[DONE]"]
+            told = frames[-1]["error"]
+        (row,) = rows
+        assert told["message"].startswith("This answer broke off: the GPU ")
+        assert says in told["message"] and "Please send it again." in told["message"]
+        assert str(error) in told["message"] and row["request_id"] in told["message"]
+        assert route == "messages" or told["code"] == code
+        assert row["stream_error"] is True and row["error_detail"] == str(error)
+        assert route == "completions" or row["session_id"] == "chat-1"
+
+    def test_the_log_row_carries_the_short_name_the_app_shows_for_a_session(self, monkeypatch, tmp_path):
+        """The app shows eight hex digits of the session's SHA-256, never the session itself."""
+        state = _fake_state()
+        state.args.request_log_jsonl = str(tmp_path / "requests.jsonl")
+        srv._record_request_metrics(state, {"request_id": "r-1", "session_id": "chat-1"})
+        (row,) = map(json.loads, (tmp_path / "requests.jsonl").read_text().splitlines())
+        assert row["session_fingerprint"] == "eaeb9111"  # printf 'chat-1' | shasum -a 256
 
     def test_messages_mid_stream_error_logs_and_records_telemetry(
         self, monkeypatch, caplog, capsys
