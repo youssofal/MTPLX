@@ -523,6 +523,13 @@ public final class HermesAgentStore: ObservableObject {
         #endif
     }
 
+    /// The same question without holding up the window: it looks through every
+    /// program that runs.
+    public func lookForTerminalAgent() async {
+        let integration = integration
+        terminalAgentRunning = await Task.detached { integration.hasLaunchedTerminalAgent() }.value
+    }
+
     /// Opens Hermes where Start opens it: its Desktop app when that is the
     /// destination, a Terminal window otherwise or if the app does not open.
     public func open(configuration: MTPLXAppConfiguration) {

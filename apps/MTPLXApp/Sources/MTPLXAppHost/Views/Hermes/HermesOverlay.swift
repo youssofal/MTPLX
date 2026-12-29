@@ -115,7 +115,7 @@ struct HermesPanel: View {
         }
         // Back from the Terminal, where Hermes may have been quit.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            hermes.refreshTerminalAgentState()
+            Task { await hermes.lookForTerminalAgent() }
         }
         .onChange(of: hermes.activeReference) { _, reference in
             if let reference {
