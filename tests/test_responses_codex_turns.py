@@ -10,6 +10,7 @@ and stopped. Item shapes come from the #603 report (Codex CLI 0.154).
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -130,6 +131,78 @@ def test_mtplxs_own_empty_message_item_does_not_become_an_empty_turn():
         ("assistant", "", ["c1"]),
         ("tool", "x", []),
     ]
+
+
+def _say(text):
+    return [{"content": text}]
+
+
+def _write(index, *pieces, name="exec_command"):
+    head = {"index": index, "id": f"c{index}", "type": "function", "function": {"name": name, "arguments": ""}}
+    return [{"tool_calls": [head]}, *({"tool_calls": [{"index": index, "function": {"arguments": p}}]} for p in pieces)]
+
+
+def _events(*deltas, finish="tool_calls"):
+    """What Codex reads while the chat lane writes these deltas."""
+
+    async def chat_sse():
+        for delta in [d for part in deltas for d in part]:
+            yield "data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}) + "\n\n"
+        yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    async def collect():
+        stream = responses_api.stream_from_chat_sse(
+            chat_sse(), response_id="r", model="m", response_fields={}, custom_tool_names={"apply_patch"}, namespace_functions={}
+        )
+        return [json.loads(line[6:]) async for frame in stream for line in frame.splitlines() if line.startswith("data: ")]
+
+    return asyncio.run(collect())
+
+
+ARGS = ('{"cmd":', '"ls"}')
+
+
+@pytest.mark.parametrize(
+    "deltas, order, text",
+    [
+        ([_say("I write "), _say("the page."), _write(0, *ARGS)], "+message text text message. +call args args call.", "I write the page."),
+        ([[{"reasoning_content": "Hm."}], _say("Now."), _write(0, *ARGS)], "+message text message. +call args args call.", "Now."),
+        ([_say("Now."), _write(0, '{"input":"*** Begin Patch', '"}', name="apply_patch")], "+message text message. +call args call.", "Now."),
+        ([_write(0, *ARGS)], "+call args args call.", ""),
+        ([_write(0, *ARGS), _write(1, *ARGS)], "+call args args +call args args call. call.", ""),
+        ([_write(0, *ARGS), _say("Behind it.")], "+call args args +message text message. call.", "Behind it."),
+        ([_say("One. "), _write(0, *ARGS), _say("Two.")], "+message text message. +call args args +message text message. call.", "One. Two."),
+        ([_say("One. "), _write(0, *ARGS), _say("Two."), _write(1, *ARGS)],
+         "+message text message. +call args args +message text message. +call args args call. call.", "One. Two."),
+    ],
+    ids=["sentence, call", "reasoning, sentence, call", "sentence, patch", "call", "two calls", "call, sentence", "sentence, call, sentence", "sentence, call, twice"],
+)
+def test_a_sentence_is_over_before_the_call_behind_it_is_written(deltas, order, text):
+    """Codex hides "Working ... esc to interrupt" as long as a sentence is open. Ours was
+    closed with the whole answer, so its window stood still for half a minute while a
+    long file was written behind "Now the page:"."""
+    events = _events(*deltas)
+    kind = lambda item: "message" if item["type"] == "message" else "call"
+    words = {
+        "response.output_item.added": lambda e: "+" + kind(e["item"]),
+        "response.output_item.done": lambda e: kind(e["item"]) + ".",
+        "response.output_text.delta": lambda e: "text",
+        "response.function_call_arguments.delta": lambda e: "args",
+        "response.custom_tool_call_input.delta": lambda e: "args",
+    }
+    assert " ".join(words[e["type"]](e) for e in events if e["type"] in words) == order
+    assert [e["sequence_number"] for e in events] == list(range(events[0]["sequence_number"], events[0]["sequence_number"] + len(events)))
+    done = {e["output_index"]: e["item"] for e in events if e["type"] == "response.output_item.done"}
+    output = events[-1]["response"]["output"]
+    assert events[-1]["type"] == "response.completed" and output == [done[k] for k in range(len(done))]
+    # What the client sends back is still one answer of the model: Codex sends the items in
+    # the order they closed, other programs the response's own list.
+    calls = [item["call_id"] for item in output if item["type"] != "message"]
+    results = [{"type": f"{item['type']}_output", "call_id": item["call_id"], "output": "ok"} for item in output if item["type"] != "message"]
+    closed = [e["item"] for e in events if e["type"] == "response.output_item.done"]
+    for sent in (output, closed):
+        assert _shape(_messages([_user("go"), *sent, *results])) == [("user", "go", []), ("assistant", text, calls), *[("tool", "ok", [])] * len(calls)]
 
 
 def test_a_call_after_a_user_message_still_opens_its_own_turn():

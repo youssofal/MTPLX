@@ -24,7 +24,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Mapping, Sequence
+from typing import Any, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
@@ -637,6 +637,17 @@ def _input_to_chat_messages(
                 "type": "function",
                 "function": {"name": chat_name, "arguments": arguments},
             }
+            while (
+                len(messages) > 1
+                and messages[-1]["role"] == messages[-2]["role"] == "assistant"
+                and not messages[-1].get("tool_calls")
+            ):
+                # Codex sends an answer's items in the order they closed: the
+                # sentence in front of a call, the one behind it, then the call.
+                behind = messages.pop()
+                messages[-1]["content"] += behind["content"]
+                if behind.get("reasoning_content"):
+                    messages[-1].setdefault("reasoning_content", behind["reasoning_content"])
             if messages and messages[-1]["role"] == "assistant":
                 # One response is one assistant turn: a message item (Codex's
                 # preamble, or the text MTPLX itself returned with its tool
@@ -695,6 +706,11 @@ def _input_to_chat_messages(
                 item.get("content"), field_name=f"input[{index}].content"
             ),
         }
+        if role == "assistant" and messages and messages[-1].get("tool_calls"):
+            # A sentence behind a call, with no result in between: still the same answer.
+            messages[-1]["content"] += msg["content"]
+            pending_reasoning.clear()
+            continue
         if role == "assistant" and pending_reasoning:
             msg["reasoning_content"] = "\n\n".join(pending_reasoning)
         pending_reasoning.clear()
@@ -1500,6 +1516,30 @@ async def stream_from_chat_sse(
             **fields,
         }
 
+    def close_text(status: str) -> Iterator[str]:
+        """The sentence is whole. A client takes an open one for one that is still being
+        written: Codex hides its "Working" line meanwhile, and with a long file behind
+        the sentence its window stood still until the answer was over."""
+        nonlocal text_item
+        place = {"item_id": text_item["id"], "output_index": output.index(text_item), "content_index": 0}
+        part = text_item["content"][0]
+        yield _sse(
+            "response.output_text.done",
+            event_payload("response.output_text.done", **place, text=part["text"], logprobs=[]),
+        )
+        yield _sse(
+            "response.content_part.done",
+            event_payload("response.content_part.done", **place, part=part),
+        )
+        text_item["status"] = status
+        yield _sse(
+            "response.output_item.done",
+            event_payload(
+                "response.output_item.done", output_index=place["output_index"], item=text_item
+            ),
+        )
+        text_item = None
+
     yield _sse(
         "response.created",
         event_payload("response.created", response=base("in_progress")),
@@ -1601,6 +1641,7 @@ async def stream_from_chat_sse(
             text = delta.get("content")
             if isinstance(text, str) and text:
                 if text_item is None:
+                    text_chunks.clear()
                     text_item = {
                         "id": "msg_" + uuid.uuid4().hex,
                         "type": "message",
@@ -1678,6 +1719,9 @@ async def stream_from_chat_sse(
                         item["arguments"] += argument_text
                         item["raw_arguments"] += argument_text
                 if item["output_index"] is None and item["name"]:
+                    if text_item is not None:
+                        for event in close_text("completed"):
+                            yield event
                     item["custom"] = item["chat_name"] in custom_tool_names
                     item["id"] = (
                         "ctc_" if item["custom"] else "fc_"
@@ -1817,37 +1861,8 @@ async def stream_from_chat_sse(
             final_chat["choices"] = [{**final_choice, "finish_reason": finish_reason}]
         terminal_status = "incomplete" if finish_reason == "length" else "completed"
         if text_item is not None:
-            output_index = output.index(text_item)
-            yield _sse(
-                "response.output_text.done",
-                event_payload(
-                    "response.output_text.done",
-                    item_id=text_item["id"],
-                    output_index=output_index,
-                    content_index=0,
-                    text=text_item["content"][0]["text"],
-                    logprobs=[],
-                ),
-            )
-            yield _sse(
-                "response.content_part.done",
-                event_payload(
-                    "response.content_part.done",
-                    item_id=text_item["id"],
-                    output_index=output_index,
-                    content_index=0,
-                    part=text_item["content"][0],
-                ),
-            )
-            text_item["status"] = terminal_status
-            yield _sse(
-                "response.output_item.done",
-                event_payload(
-                    "response.output_item.done",
-                    output_index=output_index,
-                    item=text_item,
-                ),
-            )
+            for event in close_text(terminal_status):
+                yield event
         for item in tool_items.values():
             output_index = item.get("output_index")
             if output_index is None:
