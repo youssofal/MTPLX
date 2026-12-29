@@ -392,7 +392,7 @@ def _served(monkeypatch, request, parts, *, ending="stop", needs=64, family="qwe
             for at in range(0, len(ids), 9):
                 emit(ids[at : at + 9])
             if number < len(parts) - 1:
-                heard.append(arrived.wait(timeout=5))
+                heard.append(arrived.wait(timeout=60))  # seconds only on a Mac that is very busy
                 arrived.clear()
         text = "".join(parts)
         if family == "inkling":
