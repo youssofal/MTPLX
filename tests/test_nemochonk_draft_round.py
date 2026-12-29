@@ -83,19 +83,11 @@ def test_a_rollout_that_adds_the_kept_rows_matches_one_after_an_append(on_cpu, k
 
 @pytest.mark.parametrize("leave", ["skip", "drop"])
 def test_drafts_that_are_dropped_leave_the_history_its_position(on_cpu, leave):
-    """A recorded program may reuse the memory of its position input: the history must not share it."""
+    """A recorded program may use the memory of its position input again: the history must not share it."""
     args = _tiny_nano_args(pattern="M-*E", mtp_layers=1)
     model = _make_random_nano(args)
-
-    class Reusing(_LiveSite):
-        def begin(self, key, inputs, **_kw):
-            outputs = list(self.fn(*inputs))
-            mx.eval(*outputs)
-            np.array(inputs[-1], copy=False)[...] = 1065353216  # any value that is not a position
-            return SimpleNamespace(native=True, outputs=outputs, finish=lambda outputs: None)
-
     program = NemoChonkDraftProgram(SimpleNamespace(model=model, backend_id="nemochonk"), native=False)
-    site = Reusing(SimpleNamespace(leads=[], finish_leads=lambda through=None: 0.0))
+    site = _LiveSite(SimpleNamespace(leads=[], finish_leads=lambda through=None: 0.0))
     program._native_enabled, program._site, build = True, site, program._get_rollout_program
 
     def built(*a, **kw):
@@ -116,19 +108,25 @@ def test_drafts_that_are_dropped_leave_the_history_its_position(on_cpu, leave):
 
 
 class _LiveSite:
-    """A replay site whose program is live from the first call: it runs the function itself."""
+    """A replay site whose program is live from the first call: it runs the function itself.
+
+    Like a recorded program it uses the memory of the position it is given for something else."""
 
     def __init__(self, engine, recorded=0):
         self._engine, self.counters, self.fn = engine, {"calls": 0, "native": 0, "native_calls": 0, "fallback": {}}, None
         self.recorded = recorded  # the calls it leaves to the library first
 
-    def begin(self, key, inputs, **_kw):
+    def begin(self, key, inputs, windows=None, **_kw):
         if self.recorded > self.counters["fallback"].get("recording", 0):
             self.counters["fallback"]["recording"] = self.counters["fallback"].get("recording", 0) + 1
             return SimpleNamespace(native=False, outputs=None, finish=lambda outputs: mx.eval(*outputs))
         for name in ("calls", "native", "native_calls"):
             self.counters[name] += 1
-        return SimpleNamespace(native=True, outputs=list(self.fn(*inputs)), finish=lambda outputs: mx.eval(*outputs))
+        outputs = list(self.fn(*inputs))
+        mx.eval(*outputs)
+        for _bank, _axis, position, *_ in windows or ():
+            np.array(inputs[position], copy=False)[...] = 0
+        return SimpleNamespace(native=True, outputs=outputs, finish=lambda outputs: None)
 
     declined = quiet_start = lambda self, *a: False
     plan = lambda self, *a, **kw: True
