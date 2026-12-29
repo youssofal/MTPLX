@@ -917,7 +917,7 @@ RELEASE_WRITE_OUT_BYTES_PER_S = 340_000_000
 # had room for all of them. While the store has room a chat rests this long before the SSD gets it, which is what a crash
 # or a power cut can cost. When the server stops, or memory wants its place, it is saved at once.
 LONG_REST_S = 300.0
-# A chat that never rests so long is saved this often.
+# A chat that never rests so long is saved this often, then in its first quiet moment.
 LONGEST_UNSAVED_S = 1800.0
 # From this part of what it may hold on the store is short of room: a chat may have to leave any moment, and is saved as
 # soon as it rests (``REST_S``), so that it can go at once.
@@ -3499,8 +3499,7 @@ class SessionBank:
         # when it releases an idle session whose newest entry is not on disk
         # yet, because the queued job holds that entry's arrays until it runs.
         self.cold_enqueue_cancel: Callable[[str], int] | None = None
-        # Ends the rest of queued saves (``hurry_idle_persistence``). Without it none rests: each runs in the first quiet
-        # moment.
+        # Ends the rest of queued saves (``hurry_idle_persistence``). Without it no chat rests longer than ``REST_S``.
         self.cold_enqueue_hurry: Callable[..., None] | None = None
         self._server_stops = False
         self._mac_is_short = False
@@ -9214,7 +9213,7 @@ class SessionBank:
             for entry in list(self._entries.values())
             if entry.leaves
             or (
-                (stops or entry.session_id and now - entry.last_access_s >= REST_S)
+                (stops or entry.session_id)
                 and entry.session_id not in busy
                 and entry.cold_encode_completed_at is None
                 and not entry.save_refused
@@ -9239,13 +9238,13 @@ class SessionBank:
     def _rest_before_a_save(self, key: str, has_room: bool) -> float:
         """How long the chat under ``key`` rests before the SSD gets it, while nothing asks it to leave memory."""
 
-        if self.cold_enqueue_hurry is None or self._server_stops:
+        if self._server_stops:
             return 0.0
-        if not has_room:
+        if not has_room or self.cold_enqueue_hurry is None:
             return REST_S
         now = time.monotonic()
         unsaved_s = now - self._persistence_pending_since.get(key, now)
-        return min(LONG_REST_S, max(REST_S, LONGEST_UNSAVED_S - unsaved_s))
+        return max(0.0, min(LONG_REST_S, LONGEST_UNSAVED_S - unsaved_s))
 
     def hurry_saves(self, *, mac_is_short: bool = False) -> None:
         """Have the chats saved that rest while room got short, in the store or on the whole Mac: in the middle of a

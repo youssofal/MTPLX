@@ -116,8 +116,8 @@ def test_it_is_saved_as_soon_as_it_rests_when_other_apps_take_the_memory(desk, m
     assert on_the_ssd(desk, chat) == [True] and desk.bank._entries.get(chat.token_ids) is chat
 
 
-def test_a_chat_that_never_rests_long_is_saved_now_and_then(desk):
-    desk.rest(longest=0.8)
+def test_a_chat_that_never_rests_is_saved_now_and_then(desk):
+    desk.rest(short=NEVER, longest=0.8)
     begun, tokens = time.monotonic(), MAIN[:64]
     while saves(desk) == 0 and time.monotonic() < begun + 20:
         tokens = [*tokens, 9, 9, 9, 9]
