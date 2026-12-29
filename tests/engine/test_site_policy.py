@@ -2153,6 +2153,26 @@ def test_full_capture_recording_keeps_state_views_but_not_append_banks():
         assert (sys.getrefcount(bank), sys.getrefcount(state)) == before
 
 
+def test_a_recording_never_gets_the_memory_of_a_small_input():
+    """Whoever handed the position in may go on from it. The bank is there to be written, however small it is."""
+    import sys
+
+    site, windows = _site(FakeEngine(_fn)), [(0, 1, 1, 1)]
+    bank, _ = _inputs(1)
+    position, state = mx.array(3, dtype=mx.int32), mx.zeros((1024,), dtype=mx.float32)
+    mx.eval(position, state)
+
+    def held():
+        return tuple(sys.getrefcount(a) for a in (bank, position, state))
+
+    assert site.begin("k", [bank, position, state], windows=windows).kind == "fallback"  # the first call warms up
+    before = held()
+    ticket = site.begin("k", [bank, position, state], windows=windows)
+    assert ticket.kind == "record" and held() == (before[0], before[1] + 1, before[2])
+    ticket.abandon("test", "nothing to record")
+    assert held() == before
+
+
 def test_burst_only_runs_after_bitcheck_and_counts_every_dispatch():
     engine = FakeEngine(_fn)
     site = _site(engine)

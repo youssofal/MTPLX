@@ -266,7 +266,7 @@ def test_flash_next_on_192gb_mac_stays_pinned_even_when_scoped_unpin_enabled(tmp
 
 @pytest.mark.parametrize(
     ("ram_gib", "expected"),
-    [(8, False), (16, False), (24, False), (32, False), (36, True), (48, True), (64, True), (128, True)],
+    [(8, False), (16, False), (24, False), (32, False), (36, False), (48, False), (63, False), (64, True), (128, True)],
 )
 def test_small_mac_auto_off_and_runtime_unification(
     monkeypatch: pytest.MonkeyPatch,
@@ -283,7 +283,7 @@ def test_small_mac_auto_off_and_runtime_unification(
     assert prg.pin_metadata_enabled(ram_gib * GIB) is expected
     assert rt_mod.pin_metadata_enabled() is expected
     assert rt_mod.pin_metadata_enabled(ram_gib * GIB) is expected
-    if ram_gib <= 32:
+    if ram_gib < 48:
         assert "small_mac_auto_off" in dec.reason
 
 

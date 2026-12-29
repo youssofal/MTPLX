@@ -59,6 +59,7 @@
 "%@ handoff from MTPLX." = "Traspaso a %@ desde MTPLX.";
 "%@ hit" = "%@ acierto";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ está en la unidad %@, que no está conectada. Conéctala y vuelve a iniciar, o elige otro modelo.";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "%@ se movió, se renombró o se eliminó. Vuelve a ponerlo en su sitio e inicia de nuevo, o elige otro modelo. Estaba en %@.";
 "%@ is ready" = "%@ está listo";
 "%@ is ready." = "%@ está listo.";
 "%@ model ready from this folder." = "Modelo %@ listo desde esta carpeta.";
@@ -523,7 +524,7 @@
 "Drop this session's cached prefix" = "Descartar el prefijo en caché de esta sesión";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "Dtype de los pesos no cuantizados. FP16 procesa los prompts más rápido en Mac M1/M2, que no tienen BF16 nativo.";
 "DURATION" = "DURACIÓN";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "Cuantización dinámica de 4 bits con atención de 8 bits. Mayor calidad y algo más lento.";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "Cuantización dinámica de 4 bits con las partes sensibles en 8 bits. Mayor calidad y algo más lento.";
 "Earlier heavy history hidden" = "Historial pesado anterior oculto";
 "Edit" = "Editar";
 "effective %@" = "efectivo %@";
@@ -681,7 +682,6 @@
 "Hermes returned a malformed response." = "Hermes devolvió una respuesta con formato incorrecto.";
 "Hermes root .env has invalid UTF-8; some Hermes status/tools commands may fail." = "El .env raíz de Hermes contiene UTF-8 no válido; algunos comandos de estado/herramientas de Hermes pueden fallar.";
 "Hermes RPC failed." = "Falló la RPC de Hermes.";
-"Hermes Terminal did not report its launch receipt." = "Terminal de Hermes no informó de su recibo de lanzamiento.";
 "HF" = "HF";
 "HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "Espejo de descarga de HF";
@@ -846,6 +846,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "Profundidad MTP";
 "MTP did not accelerate this model." = "MTP no aceleró este modelo.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP no aceleró este modelo; casi ningún borrador fue aceptado.";
+"MTP did not accelerate this model; AR was faster." = "MTP no aceleró este modelo; sin MTP fue más rápido.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "Con MTP fue más rápido, pero la profundidad rápida no pasó el control de calidad.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "La calibración de MTP falló; el sidecar no coincide con el modelo principal.";
+"Forge could not produce an accelerated MTPLX model." = "Forge no pudo crear un modelo MTPLX acelerado.";
 "MTP HEADS" = "CABEZAS MTP";
 "MTP heads detected. Ready to download." = "Cabezas MTP detectadas. Listo para descargar.";
 "MTP off" = "MTP desactivado";
@@ -888,6 +893,8 @@
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX perdió el contacto con las métricas en vivo. Inícialo de nuevo.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX perdió el contacto con el servidor de modelos. Inícialo de nuevo.";
 "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX abrió Terminal, pero %@ no se inició. Si Terminal indica que no está instalado, instálalo y vuelve a elegirlo.";
+"Opening %@…" = "Abriendo %@…";
+"The model is ready. On a busy Mac a new window can take a while." = "El modelo está listo. En un Mac ocupado, una ventana nueva puede tardar un poco.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX abrió Terminal, pero no se detectó ningún proceso del agente Pi. Instala Pi y vuelve a elegir Pi.";
 "MTPLX pair bundle detected%@. Ready to download." = "Paquete de pareja MTPLX detectado%@. Listo para descargar.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX reinstala automáticamente su runtime gestionado por la app a partir del wheel incluido.";
@@ -1053,11 +1060,9 @@
 "Pi" = "Pi";
 "Pi and Hermes terminal tools start in this folder." = "Las herramientas de terminal de Pi y Hermes se inician en esta carpeta.";
 "Pi handoff cancelled because the daemon lifecycle changed." = "Traspaso a Pi cancelado porque cambió el ciclo de vida del daemon.";
-"Pi handoff unavailable" = "Traspaso a Pi no disponible";
 "Pi not detected" = "Pi no detectado";
 "Pi running" = "Pi en ejecución";
 "Pi Terminal" = "Terminal de Pi";
-"Pi Terminal did not report its launch receipt." = "Terminal de Pi no informó de su recibo de lanzamiento.";
 "Pick a model" = "Elige un modelo";
 "Pick how you want to use it, then start" = "Elige cómo quieres usarlo y luego inicia";
 "Pick the next available name so Forge does not collide with an existing build." = "Elige el siguiente nombre disponible para que Forge no choque con una construcción existente.";
@@ -1115,6 +1120,7 @@
 "Publish to Hugging Face" = "Publicar en Hugging Face";
 "Python" = "Python";
 "Python 3.11 or newer was not found, so MTPLX could not prepare its command-line runtime. Install Homebrew from brew.sh, then press Retry." = "No se encontró Python 3.11 o posterior, así que MTPLX no pudo preparar su runtime de línea de comandos. Instala Homebrew desde brew.sh y pulsa Reintentar.";
+"MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry." = "MTPLX necesita internet una sola vez, para unos 110 MB. Comprueba tu conexión y pulsa Reintentar.";
 "Q%lld · %@ #%lld" = "P%lld · %@ n.º %lld";
 "Querying DuckDuckGo + Brave…" = "Consultando DuckDuckGo + Brave…";
 "Quick Check" = "Comprobación rápida";
@@ -2020,6 +2026,7 @@
 "All of this model fits in memory." = "El modelo cabe entero en la memoria.";
 "rest on the SSD" = "el resto en el SSD";
 "On the SSD" = "En el SSD";
+"Written to the SSD since the start" = "Escrito en el SSD desde el inicio";
 "Needs a Mac with %lld GB of memory or more." = "Necesita un Mac con %lld GB de memoria o más.";
 "Faster drafter" = "Borrador más rápido";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Un complemento opcional que adelanta bloques enteros en los modelos que lo ofrecen. Solo descarga el borrador; el modelo no se vuelve a descargar.";
@@ -2102,7 +2109,7 @@
 "Pre-quantized sources keep standard affine weights." = "Las fuentes precuantizadas conservan pesos afines estándar.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "Las compilaciones de 8 bits usan cuantización afín estándar. La rotación de Hadamard solo se aplica a 4 bits.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "La rotación de Hadamard reparte los valores atípicos antes de cuantizar a 4 bits para lograr mayor precisión a velocidad Metal nativa.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Afín es el valor predeterminado para este modelo. Los núcleos Metal nativos para modelos rotados fuera de Qwen4 llegan en 3.0.1.";
+"Affine is the default for this model." = "Afín es el valor predeterminado para este modelo.";
 "%lld-bit %@, group size %lld" = "%lld bits %@, tamaño de grupo %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · %.0f%% de aceptación · Block Drafter · verificado en %@";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · verificado en %@";

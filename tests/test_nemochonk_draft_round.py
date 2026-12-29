@@ -81,20 +81,52 @@ def test_a_rollout_that_adds_the_kept_rows_matches_one_after_an_append(on_cpu, k
         np.testing.assert_allclose(got[2], want[2], atol=1e-5)
 
 
+@pytest.mark.parametrize("leave", ["skip", "drop"])
+def test_drafts_that_are_dropped_leave_the_history_its_position(on_cpu, leave):
+    """A recorded program may use the memory of its position input again: the history must not share it."""
+    args = _tiny_nano_args(pattern="M-*E", mtp_layers=1)
+    model = _make_random_nano(args)
+    program = NemoChonkDraftProgram(SimpleNamespace(model=model, backend_id="nemochonk"), native=False)
+    site = _LiveSite(SimpleNamespace(leads=[], finish_leads=lambda through=None: 0.0))
+    program._native_enabled, program._site, build = True, site, program._get_rollout_program
+
+    def built(*a, **kw):
+        site.fn, host = build(*a, **kw)
+        return site.fn, host
+
+    program._get_rollout_program = built
+    cache = model.make_mtp_cache()
+    model.mtp_update_cache(mx.random.normal((1, 5, args.hidden_size)), mx.array([[1, 2, 3, 4, 5]]), mtp_cache=cache)
+    cache[0].promote_tensor_offset(64)
+    mx.eval(*cache[0].state_leaves)
+    rows = mx.random.normal((1, 3, args.hidden_size))
+    behind = Behind(rows, mx.array([[0, 7, 9]], dtype=mx.int32), mx.array(1, dtype=mx.int32), mx.array(11, dtype=mx.int32))
+    out = program.rollout(None, 11, cache, 2, draft_sampler=SAMPLER, uniforms=[0.3, 0.7], resume=behind, lead=True)
+    program._ahead = (out, (1, 11))
+    getattr(program, leave)()
+    assert cache[0].offset == 5 == int(cache[0]._offset_arr)
+
+
 class _LiveSite:
-    """A replay site whose program is live from the first call: it runs the function itself."""
+    """A replay site whose program is live from the first call: it runs the function itself.
+
+    Like a recorded program it uses the memory of the position it is given for something else."""
 
     def __init__(self, engine, recorded=0):
         self._engine, self.counters, self.fn = engine, {"calls": 0, "native": 0, "native_calls": 0, "fallback": {}}, None
         self.recorded = recorded  # the calls it leaves to the library first
 
-    def begin(self, key, inputs, **_kw):
+    def begin(self, key, inputs, windows=None, **_kw):
         if self.recorded > self.counters["fallback"].get("recording", 0):
             self.counters["fallback"]["recording"] = self.counters["fallback"].get("recording", 0) + 1
             return SimpleNamespace(native=False, outputs=None, finish=lambda outputs: mx.eval(*outputs))
         for name in ("calls", "native", "native_calls"):
             self.counters[name] += 1
-        return SimpleNamespace(native=True, outputs=list(self.fn(*inputs)), finish=lambda outputs: mx.eval(*outputs))
+        outputs = list(self.fn(*inputs))
+        mx.eval(*outputs)
+        for _bank, _axis, position, *_ in windows or ():
+            np.array(inputs[position], copy=False)[...] = 0
+        return SimpleNamespace(native=True, outputs=outputs, finish=lambda outputs: None)
 
     declined = quiet_start = lambda self, *a: False
     plan = lambda self, *a, **kw: True

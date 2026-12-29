@@ -62,6 +62,35 @@ final class HuggingFaceProbeVerdictTests: XCTestCase {
         XCTAssertEqual(result.hfRepo, "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed")
     }
 
+    /// Mistral 5 Nano's config names its draft heads its own way: a person who
+    /// pasted its address read "runs autoregressive, 2-3x slower". What our own
+    /// packs are is known, so nothing is asked, and what this Mac gets is said
+    /// before the download.
+    func testOurOwnPackIsKnownAndSaysWhatThisMacGets() async {
+        let repo = "Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed"
+        func check(_ typed: String, onMacWith gib: Double) async -> OtherModelProbe {
+            await HuggingFaceProbe(macGiB: gib) { url, _ in
+                XCTFail("asked for \(url)")
+                return (404, Data())
+            }.probe(repo: typed)
+        }
+        for typed in [repo, "https://huggingface.co/\(repo)"] {
+            let small = await check(typed, onMacWith: 36)
+            XCTAssertEqual(small.verdict, .ready)
+            XCTAssertEqual(
+                small.message,
+                "MTP heads detected. Ready to download. Runs partly from the SSD on this Mac, at about 45% of full speed."
+            )
+            let large = await check(typed, onMacWith: 96)
+            XCTAssertEqual(large.message, "MTP heads detected. Ready to download.")
+            for gib in [24.0, 32] {
+                let refused = await check(typed, onMacWith: gib)
+                XCTAssertEqual(refused.verdict, .tooLarge)
+                XCTAssertEqual(refused.message, "Needs a Mac with 36 GB of memory or more.")
+            }
+        }
+    }
+
     func testAConfigWithNoMTPFieldsIsStillAutoregressive() async {
         XCTAssertFalse(HuggingFaceProbe.configDeclaresMTP(["model_type": "qwen3"]))
         XCTAssertFalse(HuggingFaceProbe.configDeclaresMTP(["mtp_config": ["num_hidden_layers": 0]]))
@@ -81,7 +110,7 @@ final class HuggingFaceProbeVerdictTests: XCTestCase {
         ]
         for tree in outcomes {
             let result = await probe(config: Self.inklingConfig, tree: tree)
-                .probe(repo: "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed")
+                .probe(repo: "Someone/Inkling-2-Mini-Own-Build")
 
             XCTAssertEqual(result.verdict, .unverified, "\(String(describing: tree))")
             XCTAssertTrue(result.message.hasPrefix("Couldn't verify yet"), result.message)

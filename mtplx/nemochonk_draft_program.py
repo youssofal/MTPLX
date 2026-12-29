@@ -905,6 +905,11 @@ class NemoChonkDraftProgram:
         leaf_counts: list[int] = []
         for e in entries:
             e_leaves = e.state_leaves
+            if unseen:
+                # These drafts may still be dropped, and the history then goes on from its old leaves.
+                # Its banks are written only behind their end, but a program may reuse the memory of
+                # the position, so it gets a position of its own.
+                e_leaves[-1] = mx.array(int(e.offset), dtype=mx.int32)
             state_in.extend(e_leaves)
             leaf_counts.append(len(e_leaves))
             del e_leaves
@@ -1137,7 +1142,7 @@ class NemoChonkDraftProgram:
         self._ahead = None
 
     def drop(self) -> None:
-        """Forget them. They wrote only rows behind the end of the draft history."""
+        """Forget them. They wrote only rows behind the end of the draft history, and a position of their own."""
         if self._ahead is not None:
             self._ahead = None
             self._site._engine.finish_leads()

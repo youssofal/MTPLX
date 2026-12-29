@@ -285,6 +285,14 @@ _FAMILY_QUIET_TOKENS = 1
 _REMEMBERED_FAMILIES = 64
 _TRUTHY = {"1", "true", "yes", "on"}
 
+# Inputs up to this size (positions, tokens, draws, settings) are held while a
+# step is recorded. MLX uses an input's memory again as soon as nobody holds it,
+# and whether it does hangs on which pieces lie free in that moment. A recording
+# made then writes over the input in every replay, also when somebody goes on
+# from it: Nano's draft history, after drafts started ahead were thrown away
+# (#823). For so few bytes there is nothing to gain from it.
+HELD_BYTES = 1024
+
 # Fallback reason codes (ENGINE-CONTRACT.md section 4).
 WARMING = "warming"
 KEY_NEW = "key_new"
@@ -2602,6 +2610,7 @@ class ReplaySite:
         ``root_nonbanks`` keeps input views other than the named append-only
         banks alive until a recording finishes. MLX cannot recycle the parent
         allocation of a previous capture as scratch for the new capture.
+        Inputs of up to ``HELD_BYTES`` are always kept.
 
         ``lead`` lets a live program return before the GPU has run it: its
         outputs can be handed to the next replay, which follows it on the GPU
@@ -2722,9 +2731,11 @@ class ReplaySite:
                 self._count(RESTING)
                 return Ticket(self, entry, "fallback", RESTING)
             ticket = self._begin_record(engine, key, entry, inputs)
-            if root_nonbanks and ticket.kind == "record":
+            if ticket.kind == "record":
                 banks = {window[0] for window in windows or ()}
-                ticket._record_roots = tuple(a for i, a in enumerate(inputs) if i not in banks)
+                ticket._record_roots = tuple(
+                    a for i, a in enumerate(inputs) if i not in banks and (root_nonbanks or a.nbytes <= HELD_BYTES)
+                )
             return ticket
         if state == "recorded":
             if quiet:

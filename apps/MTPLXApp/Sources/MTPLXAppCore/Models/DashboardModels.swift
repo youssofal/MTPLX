@@ -753,6 +753,11 @@ public struct MetricsLatest: Codable, Equatable, Sendable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
+    /// Why the engine ended this answer before it was done, in its own words. Nil for every answer that ended well.
+    public var failure: String? {
+        guard values["stream_error"]?.boolValue == true else { return nil }
+        return values["error_detail"]?.stringValue ?? ""
+    }
     /// Effective reasoning effort resolved by the engine for this request
     /// (e.g. `"xhigh"`, `"high"`, `"medium"`, `"low"`).
     public var resolvedReasoningEffort: String? {
@@ -1001,6 +1006,7 @@ public struct SessionBankColdTier: Codable, Equatable, Sendable {
     public var writesEnqueued: Int?
     public var writesCompleted: Int?
     public var writeFailures: Int?
+    public var writtenBytesSinceStart: Int?
     public var dedupedBlobHits: Int?
     public var entriesEvicted: Int?
     public var restoreHits: Int?
@@ -1043,6 +1049,7 @@ public struct SessionBankColdTier: Codable, Equatable, Sendable {
         case writesEnqueued = "writes_enqueued"
         case writesCompleted = "writes_completed"
         case writeFailures = "write_failures"
+        case writtenBytesSinceStart = "written_bytes_since_start"
         case dedupedBlobHits = "deduped_blob_hits"
         case entriesEvicted = "entries_evicted"
         case restoreHits = "restore_hits"

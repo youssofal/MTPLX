@@ -257,6 +257,39 @@ def test_fix1_one_copy_prompt_lease_and_non_one_copy_fallback(monkeypatch: pytes
             assert put_end[1] is final_end[1]
 
 
+@pytest.mark.parametrize("digests", [(7,), None], ids=["known picture", "picture without a key"])
+def test_a_prompt_with_a_picture_keeps_a_place_for_its_rules_and_tools(monkeypatch: pytest.MonkeyPatch, digests):
+    """The places to keep are planned with the end of the system prompt, as for text. The read itself is cut nowhere. A
+    picture that cannot be told from others keeps none and is answered like any other."""
+    from mtplx.vision.splice import VisionSplice
+
+    monkeypatch.setattr(bd_pkg, "resolve_block_drafter_path", lambda _p: "/fake/drafter")
+    monkeypatch.setattr(bd_pkg, "load_or_cached_block_drafter", lambda _r, p: SimpleNamespace(path=p))
+    monkeypatch.setattr(gen, "_chatml_system_markers", lambda _rt: (1, (2,)))
+    sinks = []
+
+    def read(rt, prompt_ids, *, gdn_boundary_sink=None, gdn_boundary_edges=(), **_kw):
+        sinks.append((gdn_boundary_sink, tuple(gdn_boundary_edges)))
+        return _make_fake_bd_result(len(prompt_ids), tokens=[42])
+
+    monkeypatch.setattr(bd_pkg, "generate_block_draft", read)
+    prompt = [1, 2, *[3] * 2_998, 1, 4, 5, *[99] * 6, 7, 8]
+    gen._maybe_generate_block_draft(
+        _make_stub_runtime(one_copy=True), prompt, mode="mtp", sampler=SamplerConfig(temperature=0.0), max_tokens=4, seed=0,
+        stop_token_ids=set(), token_callback=None, prefill_callback=None, smode_session=None, constraint=None,
+        vision_splice=VisionSplice(image_pad_token_id=99, embeddings=mx.ones((6, 8)), image_digests=digests, pad_counts=(6,)),
+        first_token_logprobs_top_k=None, session_bank=SessionBank(max_entries=2), session_id="one",
+        commit_prompt_state_to_bank=True, capture_final_state=True, speculation_mode="block-drafter",
+    )
+    [(sink, edges)] = sinks
+    assert edges == ()
+    if digests is None:
+        assert sink is None
+    else:
+        assert sink.plan.system_end == 3_000 and sink.plan.image_spans == ((3_003, 3_009),)
+        assert not sink.cuts_forwards
+
+
 def test_fix1_warm_short_suffix_re_banks_one_copy_lease_and_supersedes(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -724,8 +757,24 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     """BlockDraftTargetAdapter.prefill activates qsa_rows_target matching FixedM4CapacityPlan
     so QSAKVCache, raw_keys, and pooled pre-size directly without geometric doubling."""
 
+    import weakref
+
+    from mlx_lm.models.cache import ArraysCache
+
     observed_targets: list[int] = []
-    qsa = QSACache(4)
+    views = []
+
+    class TrackedQSA(QSACache):
+        @property
+        def state(self):
+            state = super().state
+            if state[-2] is not None:
+                views.append(weakref.ref(state[-2]))
+            return state
+
+    recurrent = ArraysCache(size=1)
+    recurrent[0] = mx.zeros((1, 8, 16, 16), dtype=mx.float32)
+    qsa = TrackedQSA(4)
     qsa.kv.step = 4
 
     inner = SimpleNamespace(
@@ -745,7 +794,7 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     rt = SimpleNamespace(
         model=text_model,
         qwen4_fixed_m4_compiled_verify=True,
-        make_cache=lambda: [qsa],
+        make_cache=lambda: [qsa, recurrent],
     )
 
     monkeypatch.setattr(serve_loop, "_needs_qwen4_sidecar_aux", lambda _m: False)
@@ -753,6 +802,7 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("mtplx.one_copy.prefill_rows_target", lambda _rt, _tot, _plan: 32)
 
     def _fake_fwd(tm, chunk_ids, cache, *, emit_logits=False, **kw):
+        assert all(view() is None for view in views)
         observed_targets.append(qsa_rows_target_value())
         c = int(chunk_ids.shape[1])
         k = mx.zeros((1, 1, c, 8), dtype=mx.bfloat16)
@@ -772,6 +822,8 @@ def test_fix3_prefill_wraps_in_qsa_rows_target_scope(monkeypatch: pytest.MonkeyP
     )
     assert qsa_rows_target_value() == 0
     adapter.prefill(list(range(12)), tail=0, reserve_tokens=16)
+    assert views
+    assert rt.one_copy_anchor_nbytes == recurrent[0].nbytes
     assert qsa_rows_target_value() == 0
     assert observed_targets == [32, 32, 32]
     assert int(qsa.kv.keys.shape[2]) == 32

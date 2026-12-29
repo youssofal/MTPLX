@@ -13866,6 +13866,14 @@ def test_chat_stream_tools_plain_content_stays_incremental(monkeypatch):
 
 
 def test_chat_stream_tool_call_arguments_are_incremental(monkeypatch):
+    arguments = json.dumps({"text": "a line of the note, " * 12}, separators=(",", ":"))
+    note = {
+        "type": "function",
+        "function": {
+            "name": "note",
+            "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+        },
+    }
     state = _fake_state()
     state.args.stream_interval = 1
     client = TestClient(create_app(state))
@@ -13874,7 +13882,7 @@ def test_chat_stream_tool_call_arguments_are_incremental(monkeypatch):
         openai,
         "_run_generation",
         _fake_streaming_generation(
-            '<tool_call>{"name":"add","arguments":{"a":25,"b":17}}</tool_call>'
+            '<tool_call>{"name":"note","arguments":' + arguments + "}</tool_call>"
         ),
     )
 
@@ -13882,8 +13890,8 @@ def test_chat_stream_tool_call_arguments_are_incremental(monkeypatch):
         "/v1/chat/completions",
         headers={"x-mtplx-cache-mode": "bypass"},
         json={
-            "messages": [{"role": "user", "content": "Use add."}],
-            "tools": [_add_tool_schema()],
+            "messages": [{"role": "user", "content": "Use note."}],
+            "tools": [note],
             "tool_choice": "auto",
             "stream": True,
             "max_tokens": 16,
@@ -13899,16 +13907,15 @@ def test_chat_stream_tool_call_arguments_are_incremental(monkeypatch):
     ]
     assert tool_deltas[0]["id"].startswith("call_")
     assert tool_deltas[0]["type"] == "function"
-    assert tool_deltas[0]["function"] == {"name": "add", "arguments": ""}
+    assert tool_deltas[0]["function"] == {"name": "note", "arguments": ""}
 
     argument_fragments = [
         delta["function"]["arguments"]
         for delta in tool_deltas
         if delta.get("function", {}).get("arguments") is not None
     ]
-    assert "".join(argument_fragments) == '{"a":25,"b":17}'
+    assert "".join(argument_fragments) == arguments
     assert len([fragment for fragment in argument_fragments if fragment]) > 1
-    assert '{"a":25,"b":17}' not in argument_fragments
 
 
 def test_chat_stream_completed_tool_call_suppresses_trailing_text(monkeypatch):

@@ -152,7 +152,28 @@ DEFAULT_ENCODE_UNIT_BYTES = 32 * 1024 * 1024
 # per 256-token block regardless of size.
 INCREMENTAL_WHOLE_TENSOR_MIN_BYTES = 1024 * 1024
 
+# A tensor with its tokens on axis 1 (the search index of the 35B's attention, every row of Nano) goes to the disk in
+# files of this many blocks. Its rows are a tenth as wide as keys and values: one block to a file would double the files
+# of a long chat.
+AXIS_1_FILE_BLOCKS = 8
+
 _UINT_VIEW_BY_ITEMSIZE: dict[int, Any] = {1: mx.uint8, 2: mx.uint16, 4: mx.uint32}
+
+
+def tokens_per_file(shape: list[int], block_size: int, axis: int | None = None) -> tuple[int, int] | None:
+    """On which axis a tensor has its tokens, and how many of them go into one file, so that a chat that went on writes
+    its new rows and finds the others there. None: the whole tensor is one file. ``axis``: the caller knows it.
+
+    Rows of several heads have their tokens on axis 2, all others on axis 1. The last axis of a recurrent state or of
+    the word scores is channels or words: cut there, 20 MB of a chat became 13,000 files."""
+
+    if axis is not None:
+        return (axis, block_size) if axis < len(shape) and shape[axis] >= block_size * 2 else None
+    if len(shape) == 3 and shape[1] > block_size * AXIS_1_FILE_BLOCKS:
+        return 1, block_size * AXIS_1_FILE_BLOCKS
+    if len(shape) >= 4 and shape[2] >= block_size * 2:
+        return 2, block_size
+    return None
 
 
 def _mix32(bits: Any) -> Any:
@@ -375,13 +396,8 @@ class TreeCodec:
         dtype = _dtype_name(value.dtype)
         shape = [int(dim) for dim in value.shape]
         seq_axis = self._seq_axis_override
-        if seq_axis is not None:
-            if seq_axis < len(shape) and shape[seq_axis] >= self.block_size * 2:
-                return self._encode_tensor_blocks(
-                    value, dtype=dtype, shape=shape, axis=seq_axis
-                )
-        elif len(shape) >= 3 and shape[2] >= self.block_size * 2:
-            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=2)
+        if (cut := tokens_per_file(shape, self.block_size, seq_axis)) is not None:
+            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=cut[0], rows=cut[1])
         name = f"tensor_{self._next_tensor_id:08d}"
         self._next_tensor_id += 1
         if (
@@ -457,30 +473,31 @@ class TreeCodec:
         *,
         dtype: str,
         shape: list[int],
-        axis: int = 2,
+        axis: int,
+        rows: int,
     ) -> dict[str, Any]:
         axis = int(axis)
         blocks: list[dict[str, Any]] = []
         total = 0
         block_fps: list[int] | None = None
         if self.reuse is not None:
-            full = (shape[axis] // self.block_size) * self.block_size
+            full = (shape[axis] // rows) * rows
             if full:
                 slices = [slice(None)] * len(shape)
                 slices[axis] = slice(0, full)
                 block_fps = self._fingerprints(
-                    value[tuple(slices)], rows=self.block_size, axis=axis
+                    value[tuple(slices)], rows=rows, axis=axis
                 )
-        for start in range(0, shape[axis], self.block_size):
+        for start in range(0, shape[axis], rows):
             # No check here: _encode_tensor checked before the first block and
             # _materialize checks after every block.
-            end = min(shape[axis], start + self.block_size)
+            end = min(shape[axis], start + rows)
             slices = [slice(None)] * len(shape)
             slices[axis] = slice(start, end)
             chunk = value[tuple(slices)]
             name = f"tensor_{self._next_tensor_id:08d}"
             self._next_tensor_id += 1
-            block_index = start // self.block_size
+            block_index = start // rows
             if block_fps is not None and block_index < len(block_fps):
                 chunk_shape = [int(dim) for dim in chunk.shape]
                 key = (dtype, tuple(chunk_shape), int(start), block_fps[block_index])
@@ -517,7 +534,7 @@ class TreeCodec:
             "dtype": dtype,
             "shape": shape,
             "axis": axis,
-            "block_size": self.block_size,
+            "block_size": rows,
             "blocks": blocks,
             "nbytes": total,
         }
@@ -835,15 +852,8 @@ def encode_staged_payload(
         shape = [int(dim) for dim in node["shape"]]
         itemsize = int(node["itemsize"])
         seq_axis_override = node.get("seq_axis")
-        block_axis: int | None = None
-        if seq_axis_override is not None:
-            ax = int(seq_axis_override)
-            if ax < len(shape) and shape[ax] >= block_size * 2:
-                block_axis = ax
-        elif len(shape) >= 3 and shape[2] >= block_size * 2:
-            block_axis = 2
-        if block_axis is not None:
-            axis = block_axis
+        if (cut := tokens_per_file(shape, block_size, None if seq_axis_override is None else int(seq_axis_override))) is not None:
+            axis, rows = cut
             seq_len = shape[axis]
             outer = int(math.prod(shape[:axis]))
             inner = int(itemsize * math.prod(shape[axis + 1 :]))
@@ -855,10 +865,10 @@ def encode_staged_payload(
             blocks: list[dict[str, Any]] = []
             total = 0
             try:
-                for start in range(0, seq_len, block_size):
+                for start in range(0, seq_len, rows):
                     if start > 0:
                         _yield_and_check()
-                    end = min(seq_len, start + block_size)
+                    end = min(seq_len, start + rows)
                     chunk_shape = [*shape[:axis], end - start, *shape[axis + 1 :]]
                     if outer == 0 or inner == 0:
                         chunk_raw = b""
@@ -890,7 +900,7 @@ def encode_staged_payload(
                 "dtype": dtype,
                 "shape": shape,
                 "axis": axis,
-                "block_size": block_size,
+                "block_size": rows,
                 "blocks": blocks,
                 "nbytes": total,
             }

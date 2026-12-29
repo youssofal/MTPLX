@@ -52,7 +52,7 @@ def test_a_call_the_client_changed_stays_as_it_sent_it(sent):
     assert _back(sent) == list(sent.items())
 
 
-@pytest.mark.parametrize("call_id", ["", "_", "toolu_01AbC", "call_1f3a", "call_1_abd", "call_1_aab", "call_1_ab", "call_1_ABC", "call_1_\u00e4bc"])
+@pytest.mark.parametrize("call_id", ["", "_", "toolu_01AbC", "call_1f3a", "call_1_abd", "call_1_aab", "call_1_ab", "call_1_AE", "call_1_Abc", "call_1_\u00e4bc"])
 def test_an_id_that_tells_no_order_changes_nothing(call_id):
     sent = {"new_string": "x", "old_string": "y", "file_path": "/p/a.py"}
     assert _back(sent, call_id) == list(sent.items())

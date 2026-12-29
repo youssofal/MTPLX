@@ -163,12 +163,17 @@ struct ChatComposerView: View {
         return Button {
             viewModel.webSearchEnabled.toggle()
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "globe")
-                    .font(.system(size: 12, weight: .semibold))
-                Text(tr("Web"))
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .tracking(letterSpacing(0.2))
+            let globe = Image(systemName: "globe")
+                .font(.system(size: 12, weight: .semibold))
+            // Beside the open list of chats a narrow window has no room for the word.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    globe
+                    Text(tr("Web"))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .tracking(letterSpacing(0.2))
+                }
+                globe
             }
             .foregroundStyle(isOn ? Brand.accentChrome : Brand.typeSecondary)
             .padding(.horizontal, 10)

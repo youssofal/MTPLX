@@ -477,3 +477,27 @@ def test_describe_plan_names_the_machine_bound() -> None:
 def test_detect_total_ram_reports_this_machine() -> None:
     detected = detect_total_ram_bytes()
     assert detected is not None and detected > 8 * GIB
+
+
+def test_a_36_gb_mac_holds_the_35bs_separate_drafter_and_the_room_every_client_needs() -> None:
+    """The first 3.2.1 gave the drafter up there for the room, and code came 18 to 34% slower."""
+    config = {"model_type": "qwen4_moe"}
+    bare_speed = dict(model_weights_bytes=22_891_563_721, kv_bytes_per_token=20_480, aux_bytes_per_token=6_976)
+
+    def room(gib: int, budget: int | None = None) -> int:
+        plan = plan_memory(
+            total_ram_bytes=gib * GIB, memory_budget_bytes=budget, block_drafter_bytes=488_131_072,
+            runtime_transients_bytes=memory_plan.measured_runtime_transients_bytes(config, gib * GIB, budget), **bare_speed,
+        )  # fmt: skip
+        return plan.context_window_fit
+
+    assert room(36) == room(128, budget=36 * GIB) == 65_536
+
+
+def test_only_the_35b_on_a_36_gb_mac_plans_with_its_measured_working_memory() -> None:
+    measured, qwen4_35b = memory_plan.measured_runtime_transients_bytes, {"model_type": "qwen4_moe"}
+    assert measured(qwen4_35b, 36 * GIB) == memory_plan.QWEN4_35B_36GB_TRANSIENTS_BYTES
+    for config, gib in ((qwen4_35b, 24), (qwen4_35b, 32), (qwen4_35b, 48), ({"model_type": "qwen4_exp"}, 36), ({}, 36), (None, 36)):
+        assert measured(config, gib * GIB) is None
+    assert measured(qwen4_35b, None) is None
+    assert measured(qwen4_35b, 36 * GIB, None, "qsa_sym_int8") is None  # S mode was not measured

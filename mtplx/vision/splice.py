@@ -10,8 +10,10 @@ injection when enabled.
 
 from __future__ import annotations
 
+import contextvars
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -23,12 +25,37 @@ from mtplx.token_ids import (
 )
 
 
+class ImageRows:
+    """The rows of a request's images in prompt order, read like the one array they would make.
+
+    A chat that is saved holds its pictures already, so most requests read none of the old ones. Where the
+    rows of an image are not at hand (None), ``encode(index)`` makes them when somebody reads that image.
+    """
+
+    def __init__(self, blocks: Sequence[Any], counts: Sequence[int], encode: Callable[[int], Any]) -> None:
+        self._blocks, self._counts, self._encode = list(blocks), [int(count) for count in counts], encode
+        self.shape = (sum(self._counts),)
+
+    def __getitem__(self, rows: slice) -> Any:
+        start, stop, _ = rows.indices(self.shape[0])
+        parts, first = [], 0
+        for index, count in enumerate(self._counts):
+            low, high = max(start - first, 0), min(stop - first, count)
+            if low < high:
+                if self._blocks[index] is None:
+                    # A prompt is being read here. The image model knows nothing of the scopes of that forward.
+                    self._blocks[index] = contextvars.Context().run(self._encode, index)
+                parts.append(self._blocks[index][low:high])
+            first += count
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
+
+
 @dataclass
 class VisionSplice:
     """Per-request vision state consumed during prefill."""
 
     image_pad_token_id: int
-    embeddings: Any  # mx.array [total_pad_tokens, text_hidden_size]
+    embeddings: Any  # mx.array [total_pad_tokens, text_hidden_size], or the ImageRows of the same
     deepstack: dict[int, Any] = field(default_factory=dict)
     cursor: int = 0
     # Content identity for token-keyed caches: one 64-bit digest of the raw

@@ -152,6 +152,28 @@ inline void product(WP w, SP scales, SP biases, XP x, device T* y, uint block, u
     }
 }
 
+// How many rows share a walk: as many as an M1's registers hold. It adds BF16 numbers in integer steps, and with four
+// rows of 4-bit codes its compiler sent 55 values of every step out to memory and back.
+template <typename T, int BITS>
+constexpr int together() { return BITS == 4 && metal::is_same_v<T, bfloat> ? 2 : 4; }
+
+// The same for any number of rows. The walks are a loop, not copies one after the other: an M1 or M2 keeps 12 KB of
+// instructions, and two copies of a walk of four rows took an M2 Pro three times as long as one.
+template <typename T, int K, int N, int BITS, int G, int VPT, int ROWS,
+          typename WP, typename SP, typename XP>
+inline void product_rows(WP w, SP scales, SP biases, XP x, device T* y, uint block, uint sg, uint lane) {
+    constexpr int EACH = ROWS <= 3 ? ROWS : together<T, BITS>();
+    constexpr int REST = ROWS % EACH;
+    #pragma clang loop unroll(disable)
+    for (int r = 0; r + EACH <= ROWS; r += EACH) {
+        product<T, K, N, BITS, G, VPT, EACH>(w, scales, biases, x + size_t(r) * K, y + size_t(r) * N, block, sg, lane);
+    }
+    if constexpr (REST > 0) {
+        constexpr size_t LAST = ROWS - REST;
+        product<T, K, N, BITS, G, VPT, REST>(w, scales, biases, x + LAST * K, y + LAST * N, block, sg, lane);
+    }
+}
+
 }  // namespace mtplx_one_read
 
 // END HEADER

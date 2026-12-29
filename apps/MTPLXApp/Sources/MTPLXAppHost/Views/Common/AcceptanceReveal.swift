@@ -130,16 +130,15 @@ public struct AcceptanceRevealTPSPanel: View {
             && data.multiplierVsAr > 1.0
         Group {
             if showReveal {
-                HStack(alignment: .center, spacing: 22) {
-                    beforeColumn
-                    arrow
-                    afterColumn
-                    Spacer(minLength: 8)
-                    multiplierColumn
+                // In a narrow window the gaps give way, not the numbers:
+                // "112.4" broken over two lines read as "112." and "4".
+                ViewThatFits(in: .horizontal) {
+                    beforeAndNow(gap: 22)
+                    beforeAndNow(gap: 10)
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(String(format: "%.1f", data.bestTokS))
+                    Text(String(format: "%.1f", locale: L10n.language.locale, data.bestTokS))
                         .font(.system(size: 32, weight: .heavy, design: .rounded))
                         .foregroundStyle(Brand.typeHi)
                         .monospacedDigit()
@@ -154,13 +153,23 @@ public struct AcceptanceRevealTPSPanel: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private func beforeAndNow(gap: CGFloat) -> some View {
+        HStack(alignment: .center, spacing: gap) {
+            beforeColumn
+            arrow
+            afterColumn
+            Spacer(minLength: 8)
+            multiplierColumn
+        }
+    }
+
     private var beforeColumn: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(tr("BEFORE"))
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
                 .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeTertiary)
-            Text(String(format: "%.1f", data.arTokS))
+            Text(String(format: "%.1f", locale: L10n.language.locale, data.arTokS))
                 .font(.system(size: 22, weight: .medium, design: .rounded))
                 .foregroundStyle(Brand.typeTertiary)
                 .monospacedDigit()
@@ -180,7 +189,7 @@ public struct AcceptanceRevealTPSPanel: View {
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
                 .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeBody)
-            Text(String(format: "%.1f", data.bestTokS))
+            Text(String(format: "%.1f", locale: L10n.language.locale, data.bestTokS))
                 .font(.system(size: 32, weight: .heavy, design: .rounded))
                 .foregroundStyle(Brand.typeHi)
                 .monospacedDigit()
@@ -261,7 +270,8 @@ private struct ARBaselineRow: View {
             Text(row.label)
                 .font(.system(size: 10, weight: .heavy, design: .monospaced))
                 .foregroundStyle(Brand.typeTertiary)
-                .frame(width: 24, alignment: .leading)
+                .fixedSize()
+                .frame(minWidth: 24, alignment: .leading)
             Text(tr("baseline (no MTP predictions)"))
                 .font(.system(size: 11, weight: .regular))
                 .foregroundStyle(Brand.typeTertiary)
@@ -304,7 +314,7 @@ private struct AcceptanceBarRow: View {
                 .font(.system(size: 11, weight: row.isWinner ? .semibold : .medium, design: .monospaced))
                 .foregroundStyle(row.isWinner ? Brand.typeHi : Brand.typeSecondary)
                 .monospacedDigit()
-                .frame(width: 70, alignment: .trailing)
+                .frame(width: 76, alignment: .trailing)
         }
     }
 }

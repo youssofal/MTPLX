@@ -53,6 +53,24 @@ struct RuntimeMetadataTable: View {
         let rest = json.keys.filter { !priority.contains($0) }.sorted()
         return known + rest
     }
+
+    static func text(of value: Any) -> String {
+        if let s = value as? String { return s }
+        // JSON's 0 and 1 cast to Bool as well: a depth of 1 read "true".
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue ? "true" : "false"
+        }
+        if let i = value as? Int { return String(i) }
+        if let i64 = value as? Int64 { return String(i64) }
+        if let d = value as? Double {
+            if d.truncatingRemainder(dividingBy: 1) == 0 {
+                return String(Int(d))
+            }
+            return String(format: "%.4g", d)
+        }
+        if value is NSNull { return "null" }
+        return String(describing: value)
+    }
 }
 
 private struct RuntimeMetadataRow: View {
@@ -64,44 +82,64 @@ private struct RuntimeMetadataRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .top, spacing: 8) {
-                if isCollapsibleValue {
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            expanded.toggle()
-                        }
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                            .foregroundStyle(Brand.typeTertiary)
-                            .frame(width: 12)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Color.clear.frame(width: 12)
+            // Beside its key while the value has 90 points, else under it:
+            // each level down has less room, and a narrow window left the
+            // values a column of single letters.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 8) {
+                    keyCell
+                        .frame(width: 200, alignment: .leading)
+                    valueCell
+                        .frame(minWidth: 90, idealWidth: 90, alignment: .leading)
+                    Spacer(minLength: 0)
                 }
-
-                Text(key)
-                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    .tracking(letterSpacing(0.8))
-                    .foregroundStyle(Brand.typeTertiary)
-                    .frame(width: 180, alignment: .leading)
-
-                if !isCollapsibleValue {
-                    scalarValue
-                } else {
-                    Text(collapsibleHint)
-                        .font(.caption2)
-                        .foregroundStyle(Brand.typeTertiary)
+                VStack(alignment: .leading, spacing: 1) {
+                    keyCell
+                    valueCell
+                        .padding(.leading, 20)
                 }
-
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             if isCollapsibleValue && expanded {
                 expandedValue
                     .padding(.leading, 12 + 8 + 12)
             }
+        }
+    }
+
+    private var keyCell: some View {
+        HStack(alignment: .top, spacing: 8) {
+            if isCollapsibleValue {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        expanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .foregroundStyle(Brand.typeTertiary)
+                        .frame(width: 12)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Color.clear.frame(width: 12, height: 1)
+            }
+            Text(key)
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .tracking(letterSpacing(0.8))
+                .foregroundStyle(Brand.typeTertiary)
+        }
+    }
+
+    @ViewBuilder
+    private var valueCell: some View {
+        if !isCollapsibleValue {
+            scalarValue
+        } else {
+            Text(collapsibleHint)
+                .font(.caption2)
+                .foregroundStyle(Brand.typeTertiary)
         }
     }
 
@@ -130,7 +168,7 @@ private struct RuntimeMetadataRow: View {
                         if let dict = element as? [String: Any] {
                             RuntimeMetadataTable(json: dict, depth: depth + 1)
                         } else {
-                            Text(displayScalar(element))
+                            Text(RuntimeMetadataTable.text(of: element))
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(Brand.typeBody)
                         }
@@ -155,22 +193,6 @@ private struct RuntimeMetadataRow: View {
     }
 
     private var displayValue: String {
-        guard let value else { return "--" }
-        return displayScalar(value)
-    }
-
-    private func displayScalar(_ value: Any) -> String {
-        if let s = value as? String { return s }
-        if let b = value as? Bool { return b ? "true" : "false" }
-        if let i = value as? Int { return String(i) }
-        if let i64 = value as? Int64 { return String(i64) }
-        if let d = value as? Double {
-            if d.truncatingRemainder(dividingBy: 1) == 0 {
-                return String(Int(d))
-            }
-            return String(format: "%.4g", d)
-        }
-        if value is NSNull { return "null" }
-        return String(describing: value)
+        value.map(RuntimeMetadataTable.text(of:)) ?? "--"
     }
 }

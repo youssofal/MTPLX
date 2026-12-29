@@ -24,7 +24,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Mapping, Sequence
+from typing import Any, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
@@ -609,12 +609,13 @@ def _input_to_chat_messages(
             namespace = str(item.get("namespace") or "").strip()
             chat_name = name
             if namespace:
-                chat_name = namespace_flat_names.get((namespace, name), "")
-                if not chat_name:
-                    raise unsupported(
-                        f"input[{index}] references undeclared namespace function "
-                        f"{namespace}.{name}"
-                    )
+                # A tool in the history need not be declared any more: Codex
+                # compacts with no tools at all, and a tool server can be gone.
+                # The call keeps the name it had while it was declared, so the
+                # prompt still begins as the chat in memory does (#824).
+                chat_name = namespace_flat_names.get(
+                    (namespace, name)
+                ) or _namespace_chat_name(namespace, name, set())
             arguments = (
                 json.dumps(
                     {
@@ -636,6 +637,17 @@ def _input_to_chat_messages(
                 "type": "function",
                 "function": {"name": chat_name, "arguments": arguments},
             }
+            while (
+                len(messages) > 1
+                and messages[-1]["role"] == messages[-2]["role"] == "assistant"
+                and not messages[-1].get("tool_calls")
+            ):
+                # Codex sends an answer's items in the order they closed: the
+                # sentence in front of a call, the one behind it, then the call.
+                behind = messages.pop()
+                messages[-1]["content"] += behind["content"]
+                if behind.get("reasoning_content"):
+                    messages[-1].setdefault("reasoning_content", behind["reasoning_content"])
             if messages and messages[-1]["role"] == "assistant":
                 # One response is one assistant turn: a message item (Codex's
                 # preamble, or the text MTPLX itself returned with its tool
@@ -694,6 +706,11 @@ def _input_to_chat_messages(
                 item.get("content"), field_name=f"input[{index}].content"
             ),
         }
+        if role == "assistant" and messages and messages[-1].get("tool_calls"):
+            # A sentence behind a call, with no result in between: still the same answer.
+            messages[-1]["content"] += msg["content"]
+            pending_reasoning.clear()
+            continue
         if role == "assistant" and pending_reasoning:
             msg["reasoning_content"] = "\n\n".join(pending_reasoning)
         pending_reasoning.clear()
@@ -1168,6 +1185,36 @@ def _usage(chat_usage: Any) -> dict[str, Any]:
     }
 
 
+class _CustomInput:
+    """The text of a custom tool's one argument, ``{"input": "..."}``, while its JSON arrives."""
+
+    _BEGIN = '{"input":"'
+    _TEXT_RE = re.compile(r'(?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')
+
+    def __init__(self) -> None:
+        self._held = ""  # what comes ahead of the text, then an escape that is not complete
+        self._begun = False
+        self.sent = ""
+
+    def feed(self, arguments: str) -> str:
+        held = self._held + arguments
+        if not self._begun and held.startswith(self._BEGIN):
+            self._begun, held = True, held[len(self._BEGIN) :]
+        text = self._TEXT_RE.match(held)[0] if self._begun else ""
+        self._held = held[len(text) :]
+        text = json.loads(f'"{text}"')
+        self.sent += text
+        return text
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
 def _custom_input(arguments: Any) -> str:
     text = str(arguments or "")
     try:
@@ -1469,6 +1516,30 @@ async def stream_from_chat_sse(
             **fields,
         }
 
+    def close_text(status: str) -> Iterator[str]:
+        """The sentence is whole. A client takes an open one for one that is still being
+        written: Codex hides its "Working" line meanwhile, and with a long file behind
+        the sentence its window stood still until the answer was over."""
+        nonlocal text_item
+        place = {"item_id": text_item["id"], "output_index": output.index(text_item), "content_index": 0}
+        part = text_item["content"][0]
+        yield _sse(
+            "response.output_text.done",
+            event_payload("response.output_text.done", **place, text=part["text"], logprobs=[]),
+        )
+        yield _sse(
+            "response.content_part.done",
+            event_payload("response.content_part.done", **place, part=part),
+        )
+        text_item["status"] = status
+        yield _sse(
+            "response.output_item.done",
+            event_payload(
+                "response.output_item.done", output_index=place["output_index"], item=text_item
+            ),
+        )
+        text_item = None
+
     yield _sse(
         "response.created",
         event_payload("response.created", response=base("in_progress")),
@@ -1570,6 +1641,7 @@ async def stream_from_chat_sse(
             text = delta.get("content")
             if isinstance(text, str) and text:
                 if text_item is None:
+                    text_chunks.clear()
                     text_item = {
                         "id": "msg_" + uuid.uuid4().hex,
                         "type": "message",
@@ -1628,6 +1700,7 @@ async def stream_from_chat_sse(
                         "arguments": "",
                         "raw_arguments": "",
                         "custom": False,
+                        "input": _CustomInput(),
                         "output_index": None,
                     },
                 )
@@ -1646,6 +1719,9 @@ async def stream_from_chat_sse(
                         item["arguments"] += argument_text
                         item["raw_arguments"] += argument_text
                 if item["output_index"] is None and item["name"]:
+                    if text_item is not None:
+                        for event in close_text("completed"):
+                            yield event
                     item["custom"] = item["chat_name"] in custom_tool_names
                     item["id"] = (
                         "ctc_" if item["custom"] else "fc_"
@@ -1700,6 +1776,17 @@ async def stream_from_chat_sse(
                 elif item["custom"]:
                     if item["arguments"]:
                         emitted_delta_chunks += 1
+                        written = item["input"].feed(item["arguments"])
+                        if written:
+                            yield _sse(
+                                "response.custom_tool_call_input.delta",
+                                event_payload(
+                                    "response.custom_tool_call_input.delta",
+                                    item_id=item["id"],
+                                    output_index=item["output_index"],
+                                    delta=written,
+                                ),
+                            )
                     item["arguments"] = ""
     except (asyncio.CancelledError, GeneratorExit):
         raise
@@ -1763,54 +1850,45 @@ async def stream_from_chat_sse(
             if isinstance(final_choice, Mapping)
             else None
         )
+        if (latest_stats or {}).get("tool_call_left_open") == "stop" and all(
+            not item["custom"] or item["chat_name"] == "apply_patch"
+            for item in tool_items.values()
+        ):
+            # The model stopped inside a call. At "incomplete" Codex ends the whole
+            # turn. Arguments that are no JSON, or a patch without its end, it
+            # refuses, and the model hears of it and writes the call again.
+            finish_reason = "tool_calls"
+            final_chat["choices"] = [{**final_choice, "finish_reason": finish_reason}]
         terminal_status = "incomplete" if finish_reason == "length" else "completed"
         if text_item is not None:
-            output_index = output.index(text_item)
-            yield _sse(
-                "response.output_text.done",
-                event_payload(
-                    "response.output_text.done",
-                    item_id=text_item["id"],
-                    output_index=output_index,
-                    content_index=0,
-                    text=text_item["content"][0]["text"],
-                    logprobs=[],
-                ),
-            )
-            yield _sse(
-                "response.content_part.done",
-                event_payload(
-                    "response.content_part.done",
-                    item_id=text_item["id"],
-                    output_index=output_index,
-                    content_index=0,
-                    part=text_item["content"][0],
-                ),
-            )
-            text_item["status"] = terminal_status
-            yield _sse(
-                "response.output_item.done",
-                event_payload(
-                    "response.output_item.done",
-                    output_index=output_index,
-                    item=text_item,
-                ),
-            )
+            for event in close_text(terminal_status):
+                yield event
         for item in tool_items.values():
             output_index = item.get("output_index")
             if output_index is None:
                 continue
             output_item = output[int(output_index)]
+            if terminal_status == "incomplete" and not _is_json(item["raw_arguments"]):
+                # The answer ended inside this call. A client runs a call that
+                # is done, so this one is not; the response says "incomplete".
+                if not item["custom"]:
+                    output_item["status"] = terminal_status
+                continue
             if item["custom"]:
-                custom_input = _custom_input(item["raw_arguments"])
-                if custom_input:
+                custom_input = (
+                    _custom_input(item["raw_arguments"])
+                    if _is_json(item["raw_arguments"])
+                    else item["input"].sent
+                )
+                unsent = custom_input.removeprefix(item["input"].sent)
+                if unsent:
                     yield _sse(
                         "response.custom_tool_call_input.delta",
                         event_payload(
                             "response.custom_tool_call_input.delta",
                             item_id=item["id"],
                             output_index=output_index,
-                            delta=custom_input,
+                            delta=unsent,
                         ),
                     )
                 output_item["input"] = custom_input

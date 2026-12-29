@@ -1,5 +1,7 @@
 """Read extents are a property of the sole consumer, never of equal prefixes."""
 
+import struct
+
 import pytest
 
 from mtplx.engine import builder
@@ -63,3 +65,20 @@ def test_unknown_access_additional_reader_or_seed_keeps_all_bytes():
                   (_copy(), _launch("overwrite", [(0, 0, 0, "w")]))):
         buf, = [b for b in _build(data, *steps).buffers if b.data is not None]
         assert buf.data == data and buf.nbytes == len(data)
+
+
+def _offset(*strides, axes=(2,)):
+    return _launch("compute_dynamic_offset_int32", [(0, 0, 0, "r"), (1, 2, 0, "w")],
+                   [(2, struct.pack(f"<{len(strides)}q", *strides)), (3, struct.pack(f"<{len(axes)}i", *axes)),
+                    (4, struct.pack("<i", len(axes)))])
+
+
+def test_a_stride_the_offset_kernel_never_reads_is_no_part_of_a_recording():
+    """It multiplies ``indices[i] * strides[axes[i]]``. The other strides are whatever the array's history left."""
+
+    one, other = (_build(bytes(4), _offset(batch, 3072, 128, 1)) for batch in (393216, 524288))
+    assert one.signature() == other.signature() and compare_structure(one, other) is None
+    assert struct.unpack("<4q", dict(one.steps[0].inline)[2]) == (0, 0, 128, 0)
+    for read in (_offset(393216, 3072, 256, 1), _offset(393216, 3072, 128, 1, axes=(1,)), _offset(393216, 3072, 128, 1, axes=(0, 2))):
+        changed = _build(bytes(4), read)
+        assert changed.signature() != one.signature() and compare_structure(one, changed)

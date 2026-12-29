@@ -78,6 +78,9 @@ DEFAULT_CHECKPOINT_COUNT = 8
 #: (MTPLX_GDN_BOUNDARY_TAIL_BACKOFF's default, where the tail ladder puts it).
 DEFAULT_TAIL_BACKOFF = 64
 
+#: Two checkpoints this few tokens apart stand in for each other: whoever needs the later one reads that much more.
+NEIGHBOUR_TOKENS = 512
+
 _FIRST_LEVEL = 1 << 30  # the first checkpoint represents every grid cell
 
 
@@ -371,6 +374,22 @@ def next_prompt_leaves_at(tokens: Sequence[int] | None) -> int | None:
     return int(opens[-1]) + 1 if len(opens) else None
 
 
+def last_prompt_left_at(tokens: Sequence[int] | None) -> int | None:
+    """``next_prompt_leaves_at`` of the prompt before this one: right after the ``<|im_start|>`` that opened its answer."""
+
+    markers = _TURN_MARKERS
+    if markers is None or not tokens:
+        return None
+    import numpy as np
+
+    start_id, _user_ids, assistant_ids, _tool_id = markers
+    ids = token_numbers(tokens)
+    for start in np.flatnonzero(ids == start_id)[-2::-1]:
+        if ids[start + 1 : start + 1 + len(assistant_ids)].tolist() == list(assistant_ids):
+            return int(start) + 1
+    return None
+
+
 def first_answer_start(tokens: Sequence[int]) -> int | None:
     """Where a chat prompt's first answer begins. Before it stand the system prompt, the tools and the first message: what
     different conversations can have in common. None without ChatML markers."""
@@ -448,6 +467,15 @@ class AnchorPlan:
         if self.ceiling is not None:
             limit = min(limit, int(self.ceiling))
         return max((position for position in positions if position <= limit), default=None)
+
+    def system_anchor(self, positions: Sequence[int]) -> int | None:
+        """Of the ascending checkpoint ``positions``, the last one in the
+        system segment: its end, or the chunk end before it where the read is
+        not cut there, as in a prompt with pictures."""
+
+        if self.system_end is None:
+            return None
+        return max((position for position in positions if position <= int(self.system_end)), default=None)
 
     def front_anchor(self, positions: Sequence[int]) -> int | None:
         """Of the ascending checkpoint ``positions``, the first one in the
@@ -548,14 +576,19 @@ def retain_checkpoints(records: Iterable[Any], plan: AnchorPlan) -> list:
         if plan.turn_start is not None
         else []
     )
+    # A place right in front of the restore point stands in for it: with both kept, a chat lost one of the places spread
+    # over its length, and whoever edited an older message read twice as much again.
+    restore = plan.restore_point
+    if restore is not None and any(0 < int(restore) - int(p) <= NEIGHBOUR_TOKENS for p in plan.parting if int(p) in by_position):
+        restore = None
     protected: list[int] = []
     for position in (
         plan.reply_end if reply_end_checkpoint_enabled() else None,
         plan.prompt_end_anchor(positions),
         pre_image[-1] if pre_image else None,
         turn[-1] if turn else None,
-        plan.restore_point,
-        plan.system_end,
+        restore,
+        plan.system_anchor(positions),
         newest,
         *plan.parting,
         plan.front_anchor(positions),

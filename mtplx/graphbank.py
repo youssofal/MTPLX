@@ -5268,7 +5268,7 @@ class CompiledVerifyBank:
         from the model and the width.
         """
 
-        from .attention_context import exact_verify_required
+        from .attention_context import exact_verify_required, row_stable_verify_required
         from .engine.sites_qwen4 import verify_key
 
         is_verify = (width <= 4) if verify_round is None else bool(verify_round)
@@ -5301,6 +5301,9 @@ class CompiledVerifyBank:
                 ("ple_fast", ple_flag),
                 ("qsa_dense_fused", qsa_fused_flag),
                 ("qsa_kv_int8", qsa_i8_flag),
+                # Temperature 0 has kernels of its own. A read plan names it by the way, but a check for JSON has none,
+                # nor has a copied window.
+                ("row_stable", row_stable_verify_required()),
             )
             if on
         )

@@ -13,7 +13,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from mtplx import expert_stream, memory_plan
+from mtplx import expert_stream, memory_plan, nax_detect
 from mtplx.engine import runtime as engine_runtime
 from mtplx.engine.site import ReplaySite, load_early
 from mtplx.errors import ModelTooLargeError
@@ -261,10 +261,13 @@ def test_every_pick_of_a_prompt_meets_its_own_expert(tmp_path, monkeypatch, slot
 @pytest.mark.skipif(not mx.metal.is_available(), reason="needs the GPU")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("size", [{}, KERNEL_SIZE], ids=["pack order", "kernel layout"])
-@pytest.mark.parametrize("rows", [1, 2, 3, 6, 9, 32, 33, 200])
-def test_streamed_experts_give_the_resident_bits(tmp_path, rows, size, dtype):
-    """Decode turns, a short pass that overflows the slots, and wide passes in groups."""
+@pytest.mark.parametrize("rows", [1, 2, 3, 6, 9, 32, 33, 200, 225])
+@pytest.mark.parametrize("tensor_units", sorted({False, nax_detect.nax_available()}))
+def test_streamed_experts_give_the_resident_bits(tmp_path, monkeypatch, rows, size, dtype, tensor_units):
+    """Decode turns, a short pass that overflows the slots, and wide passes in groups. Without tensor units the
+    kernels that write answers read up to 224 rows, from memory and from the SSD alike."""
 
+    monkeypatch.setattr(nax_detect, "nax_available", lambda: tensor_units)
     shards, top_k, slots, latent = _pack(tmp_path, **size), 4, 24, size.get("latent", 32)
     stream = expert_stream.ExpertStream(expert_stream.read_table(shards), [slots, 40], uncached=True)
     whole = _resident(shards, 3, 64)
@@ -508,7 +511,7 @@ def test_a_pack_that_vanishes_is_an_error_not_a_wrong_answer(tmp_path):
 def test_a_long_prompt_reads_each_expert_once_for_several_steps(monkeypatch):
     from types import SimpleNamespace
 
-    from mtplx import generation, nax_detect
+    from mtplx import generation
 
     monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE", "auto")
     monkeypatch.setenv("MTPLX_PREFILL_CHUNK_SIZE_DENSE", "4096")  # the family's own width on tensor units
@@ -560,6 +563,43 @@ def test_start_and_serve_refuse_before_the_download(monkeypatch):
             _require_memory_to_run("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed")
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", str(96 * GIB))
     _require_memory_to_run("Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed")
+
+
+def test_the_terminal_says_what_this_mac_gets_before_the_download(monkeypatch, capsys):
+    """A person who types the name of a pack that runs partly from the SSD read that only after 57 GB."""
+
+    from types import SimpleNamespace
+
+    from mtplx.commands import public
+    from mtplx.model_catalog import catalog_model_with_id, fit_note
+
+    nano, sentence = "Youssofal/Mistral-5-Nano-MTPLX-Bare-Speed", "Runs partly from the SSD on this Mac, at about 45% of full speed."
+    asked = []
+
+    def ask(ref, *_args, **_kwargs):
+        asked.append(capsys.readouterr())
+        raise OSError("no network in a test")
+
+    monkeypatch.setattr(public, "inspect_model", ask)
+    monkeypatch.setattr("mtplx.hf_loader.pull_model", ask)
+    monkeypatch.setattr(public, "_resolve_runtime_model_path", lambda *_a, **_k: (None, {"error": "not here"}))
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    public._quickstart_resolve_model(nano, cache_dir=None, download=True)
+    public.cmd_pull_public(SimpleNamespace(model=nano, cache_dir=None))
+    assert [sentence in said.out + said.err for said in asked] == [True, True]
+    # One sentence for every list: the app's words, for the same Macs.
+    bare, flash = catalog_model_with_id("mistral5-nano-bare-speed"), catalog_model_with_id("flash-next-bare-speed")
+    assert {gib: fit_note(bare, ram_gib=gib) for gib in (32, 36, 48, 64, 96)} == {
+        32: "Needs a Mac with 36 GB of memory or more.",
+        36: sentence,
+        48: sentence.replace("45", "65"),
+        64: sentence.replace("45", "75"),
+        96: None,
+    }
+    assert fit_note(flash, ram_gib=64) == sentence.replace("45", "40")
+    swift = (Path(__file__).parents[1] / "apps/MTPLXApp/Sources/MTPLXAppCore/Onboarding/ModelFeasibility.swift").read_text()
+    for words in ("Runs partly from the SSD on this Mac, at about %lld%% of full speed.", "Needs a Mac with %lld GB of memory or more."):
+        assert f'tr("{words}"' in swift
 
 
 def test_a_refusal_is_one_line_in_the_terminal_not_a_traceback(monkeypatch, capsys):

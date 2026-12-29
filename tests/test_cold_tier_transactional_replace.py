@@ -285,14 +285,14 @@ def _fail_blob_write(monkeypatch) -> None:
 
 
 def _fail_payload_write(monkeypatch) -> None:
-    original = Path.write_text
+    original = cold_tier.write_file
 
-    def write_text(self, data, *args, **kwargs):
-        if self.name == "payload.json":
-            raise OSError(errno.ENOSPC, "No space left on device", str(self))
-        return original(self, data, *args, **kwargs)
+    def write_file(path, data, *args, **kwargs):
+        if Path(path).name == "payload.json":
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        return original(path, data, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(cold_tier, "write_file", write_file)
 
 
 def _fail_entry_rename(monkeypatch) -> None:

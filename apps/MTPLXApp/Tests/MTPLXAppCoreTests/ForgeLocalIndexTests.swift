@@ -67,4 +67,52 @@ final class ForgeLocalIndexTests: XCTestCase {
 
         XCTAssertEqual(listed.sorted(), ["My-Coder-MTPLX", "My-Flash-Next-MTPLX"])
     }
+
+    /// A folder as `mtplx forge inkling --recipe speed` leaves it: the recipe
+    /// and no `mtplx_runtime.json`. The recipe's name is the catalog pack's.
+    private func writeInklingBuild(_ name: String, downloaded: Bool = false) throws -> URL {
+        let folder = root.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let recipe = [
+            "display_name": "Inkling 2 Mini Optimized Speed",
+            "recipe": "speed",
+            "source": "thinkingmachines/Inkling-2-Mini",
+        ]
+        try JSONEncoder().encode(recipe).write(to: folder.appendingPathComponent("mtplx-pack.json"))
+        for file in ["config.json", "tokenizer.json"] {
+            try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+        }
+        for file in ["model.safetensors", "mtp.safetensors"] {
+            try Data(count: 1_024).write(to: folder.appendingPathComponent(file))
+        }
+        if downloaded {
+            try Data(#"{"repo_id":"somebody/Inkling"}"#.utf8).write(to: folder.appendingPathComponent(".mtplx-source.json"))
+        }
+        return folder
+    }
+
+    /// #763: the pack somebody built with `mtplx forge inkling` was not listed.
+    func testAnInklingPackBuiltInTheTerminalIsListed() throws {
+        _ = try writeInklingBuild("Tof-Inkling-2-Mini-Optimized-Speed")
+        _ = try writeInklingBuild("Youssofal--Inkling-2-Mini-MTPLX-Optimized-Speed")
+        _ = try writeInklingBuild("somebody--Inkling", downloaded: true)
+
+        let listed = ForgeLocalIndex(roots: [root]).scan()
+
+        XCTAssertEqual(listed.map(\.brandedName), ["Tof-Inkling-2-Mini-Optimized-Speed"])
+        XCTAssertEqual(listed.first?.metadata?.baseTrunk, "thinkingmachines/Inkling-2-Mini")
+    }
+
+    /// The picker showed it as a second "Inkling 2 Mini Optimized Speed".
+    func testAnOwnInklingPackGoesByItsFoldersNameInThePickerAndTheTopBar() throws {
+        let mine = "Tof-Inkling-2-Mini-Optimized-Speed"
+        let folder = try writeInklingBuild(mine)
+        let library = ModelLibrary(primaryDirectory: root.path, environment: [:], includeHuggingFaceCache: false)
+
+        let rows = MTPLXModelOption.pickerCatalog(customModels: [], modelLibrary: library)
+
+        XCTAssertEqual(rows.filter { $0.id.hasPrefix("local:") }.map(\.displayName), [mine])
+        XCTAssertEqual(MTPLXModelOption.displayName(for: folder.path, customModels: []), mine)
+        XCTAssertEqual(MTPLXModelOption.localFolderModel(path: folder.path)?.displayName, mine)
+    }
 }

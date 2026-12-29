@@ -59,6 +59,7 @@
 "%@ handoff from MTPLX." = "MTPLX से %@ हैंडऑफ़।";
 "%@ hit" = "%@ हिट";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ ड्राइव %@ पर है, जो कनेक्ट नहीं है। इसे लगाएँ और फिर से शुरू करें, या कोई दूसरा मॉडल चुनें।";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "%@ को दूसरी जगह ले जाया गया, उसका नाम बदला गया या उसे हटा दिया गया। इसे वापस रखें और फिर से शुरू करें, या कोई दूसरा मॉडल चुनें। यह %@ में था।";
 "%@ is ready" = "%@ तैयार है";
 "%@ is ready." = "%@ तैयार है।";
 "%@ model ready from this folder." = "इस फ़ोल्डर से %@ मॉडल तैयार है।";
@@ -525,7 +526,7 @@
 "Drop this session's cached prefix" = "इस सत्र के कैश किए गए प्रीफ़िक्स को हटाएं";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "गैर-क्वांटाइज़्ड वज़न के लिए Dtype। FP16 M1/M2 Mac पर प्रॉम्प्ट-प्रोसेस तेज़ी से करता है, जिनमें कोई नेटिव BF16 नहीं है।";
 "DURATION" = "अवधि";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "8-बिट अटेंशन के साथ डायनेमिक 4-बिट क्वांट। उच्च गुणवत्ता और थोड़ा धीमा।";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "डायनेमिक 4-बिट क्वांट, संवेदनशील भाग 8-बिट में। उच्च गुणवत्ता और थोड़ा धीमा।";
 "Earlier heavy history hidden" = "पहला भारी इतिहास छिपा हुआ है";
 "Edit" = "संपादित करें";
 "effective %@" = "प्रभावी %@";
@@ -683,7 +684,6 @@
 "Hermes returned a malformed response." = "Hermes ने विकृत उत्तर दिया।";
 "Hermes root .env has invalid UTF-8; some Hermes status/tools commands may fail." = "Hermes रूट .env में अमान्य UTF-8 है; कुछ Hermes स्थिति/टूल कमांड विफल हो सकते हैं।";
 "Hermes RPC failed." = "Hermes RPC विफल रहा।";
-"Hermes Terminal did not report its launch receipt." = "Hermes Terminal ने अपनी लॉन्च रसीद की सूचना नहीं दी।";
 "HF" = "HF";
 "HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HF डाउनलोड मिरर";
@@ -852,6 +852,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP गहराई";
 "MTP did not accelerate this model." = "MTP ने इस मॉडल को त्वरित नहीं किया।";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP ने इस मॉडल को त्वरित नहीं किया; लगभग कोई ड्राफ़्ट स्वीकार नहीं हुआ।";
+"MTP did not accelerate this model; AR was faster." = "MTP ने इस मॉडल को त्वरित नहीं किया; MTP के बिना यह ज़्यादा तेज़ था।";
+"MTP measured faster, but the quality gate rejected the fast depth." = "MTP के साथ यह ज़्यादा तेज़ था, लेकिन वह गहराई गुणवत्ता जाँच में पास नहीं हुई।";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "MTP का कैलिब्रेशन विफल रहा; साइडकार मुख्य मॉडल से मेल नहीं खाता।";
+"Forge could not produce an accelerated MTPLX model." = "Forge त्वरित MTPLX मॉडल नहीं बना सका।";
 "MTP HEADS" = "MTP हेड";
 "MTP heads detected. Ready to download." = "MTP हेड का पता चला। डाउनलोड के लिए तैयार।";
 "MTP off" = "MTP बंद";
@@ -894,6 +899,8 @@
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX का लाइव मेट्रिक्स से संपर्क टूट गया। इसे फिर से शुरू करें।";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX का मॉडल सर्वर से संपर्क टूट गया। इसे फिर से शुरू करें।";
 "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX ने Terminal खोला, लेकिन %@ शुरू नहीं हुआ। अगर Terminal बताए कि यह इंस्टॉल नहीं है, तो इसे इंस्टॉल करें और फिर से चुनें।";
+"Opening %@…" = "%@ खुल रहा है…";
+"The model is ready. On a busy Mac a new window can take a while." = "मॉडल तैयार है। Mac व्यस्त हो तो नई विंडो खुलने में थोड़ा समय लग सकता है।";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX ने Terminal खोला, लेकिन किसी Pi एजेंट प्रक्रिया का पता नहीं चला। Pi स्थापित करें, फिर से Pi चुनें।";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLX युग्म बंडल का पता चला%@। डाउनलोड के लिए तैयार।";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX बंडल किए गए व्हील से अपने ऐप-प्रबंधित रनटाइम को स्वचालित रूप से पुनर्स्थापित करता है।";
@@ -1061,11 +1068,9 @@
 "Pi" = "Pi";
 "Pi and Hermes terminal tools start in this folder." = "Pi और Hermes टर्मिनल टूल इस फ़ोल्डर में शुरू होते हैं।";
 "Pi handoff cancelled because the daemon lifecycle changed." = "Pi हैंडऑफ़ रद्द कर दिया गया क्योंकि डेमन जीवनचक्र बदल गया।";
-"Pi handoff unavailable" = "Pi हैंडऑफ़ अनुपलब्ध";
 "Pi not detected" = "Pi का पता नहीं चला";
 "Pi running" = "Pi चल रहा है";
 "Pi Terminal" = "Pi Terminal";
-"Pi Terminal did not report its launch receipt." = "Pi Terminal ने अपनी लॉन्च रसीद की सूचना नहीं दी।";
 "Pick a model" = "एक मॉडल चुनें";
 "Pick how you want to use it, then start" = "चुनें कि आप इसका उपयोग कैसे करना चाहते हैं, फिर शुरू करें";
 "Pick the next available name so Forge does not collide with an existing build." = "अगला उपलब्ध नाम चुनें ताकि Forge किसी मौजूदा बिल्ड से न टकराए।";
@@ -1124,6 +1129,7 @@
 "published" = "प्रकाशित";
 "Python" = "Python";
 "Python 3.11 or newer was not found, so MTPLX could not prepare its command-line runtime. Install Homebrew from brew.sh, then press Retry." = "Python 3.11 या नया संस्करण नहीं मिला, इसलिए MTPLX अपने कमांड-लाइन रनटाइम को तैयार नहीं कर सका। brew.sh से Homebrew स्थापित करें, फिर पुनः प्रयास दबाएं।";
+"MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry." = "MTPLX को एक बार इंटरनेट चाहिए, लगभग 110 MB के लिए। अपना कनेक्शन जांचें, फिर पुनः प्रयास दबाएं।";
 "Q%lld · %@ #%lld" = "Q%1$lld · %2$@ #%3$lld";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Brave से क्वेरी की जा रही है…";
 "Quick Check" = "क्विक चेक";
@@ -2020,6 +2026,7 @@
 "All of this model fits in memory." = "यह पूरा मॉडल मेमोरी में आ जाता है।";
 "rest on the SSD" = "बाकी SSD पर";
 "On the SSD" = "SSD पर";
+"Written to the SSD since the start" = "शुरू होने के बाद से SSD पर लिखा गया";
 "Needs a Mac with %lld GB of memory or more." = "%lld GB या अधिक मेमोरी वाला Mac चाहिए।";
 "Faster drafter" = "तेज़ ड्राफ़्टर";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "एक वैकल्पिक ऐड-ऑन जो इसे देने वाले मॉडलों पर पूरे ब्लॉक ड्राफ़्ट करता है। केवल ड्राफ़्टर डाउनलोड होता है; मॉडल दोबारा डाउनलोड नहीं होता।";
@@ -2102,7 +2109,7 @@
 "Pre-quantized sources keep standard affine weights." = "पहले से क्वांटाइज्ड स्रोत मानक अफाइन वेट रखते हैं।";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8-बिट बिल्ड मानक अफाइन क्वांटाइजेशन का उपयोग करते हैं। हैडामार्ड रोटेशन केवल 4-बिट बिल्ड पर लागू होता है।";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "हैडामार्ड रोटेशन 4-बिट क्वांटाइजेशन से पहले वेट आउटलायर को फैलाता है ताकि पूरी नेटिव Metal गति पर बेहतर सटीकता मिले।";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "इस मॉडल के लिए अफाइन डिफ़ॉल्ट है। रोटेटेड गैर-Qwen4 मॉडल के लिए नेटिव Metal कर्नेल 3.0.1 में आएंगे।";
+"Affine is the default for this model." = "इस मॉडल के लिए अफाइन डिफ़ॉल्ट है।";
 "%lld-bit %@, group size %lld" = "%lld-बिट %@, ग्रुप आकार %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · %.0f%% स्वीकृति · Block Drafter · %@ पर सत्यापित";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · %@ पर सत्यापित";

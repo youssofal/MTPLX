@@ -163,6 +163,18 @@ public struct ClientHandoffNotice: Equatable, Sendable {
     public let status: String
     public let detail: String
     public let isWarning: Bool
+    /// The client's window is on its way, and nothing has gone wrong.
+    public var isOpening = false
+
+    public static func opening(_ target: LaunchTarget) -> ClientHandoffNotice {
+        ClientHandoffNotice(
+            target: target,
+            status: tr("Opening %@…", target.title),
+            detail: tr("The model is ready. On a busy Mac a new window can take a while."),
+            isWarning: false,
+            isOpening: true
+        )
+    }
 
     public static func openCode(result: OpenCodeDesktopResult) -> ClientHandoffNotice {
         let status: String
@@ -205,7 +217,7 @@ public struct ClientHandoffNotice: Equatable, Sendable {
             : tr("MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again.")
         return ClientHandoffNotice(
             target: .pi,
-            status: result.action == .unavailable ? tr("Pi handoff unavailable") : tr("Pi not detected"),
+            status: result.action == .unavailable ? tr("%@ did not start", "Pi") : tr("Pi not detected"),
             detail: detail,
             isWarning: true
         )
@@ -215,7 +227,7 @@ public struct ClientHandoffNotice: Equatable, Sendable {
         guard result.action == .unavailable else { return nil }
         return ClientHandoffNotice(
             target: .hermes,
-            status: "Hermes unavailable",
+            status: tr("%@ did not start", "Hermes"),
             detail: result.detail,
             isWarning: true
         )
@@ -1289,7 +1301,7 @@ public final class MTPLXBackendStore: ObservableObject {
             )
             return
         }
-        if let message = modelDriveNotConnectedMessage(for: next) {
+        if let message = modelDriveNotConnectedMessage(for: next) ?? modelFolderGoneMessage(for: next) {
             // The running daemon keeps the previous model; nothing is
             // downloaded again onto this Mac.
             configurationChangeFailure = message
@@ -1739,7 +1751,9 @@ public final class MTPLXBackendStore: ObservableObject {
             configuration = next
             try? persistConfiguration(next)
         }
-        if let message = modelDriveNotConnectedMessage(for: configuration) {
+        if let message = modelDriveNotConnectedMessage(for: configuration)
+            ?? modelFolderGoneMessage(for: configuration)
+        {
             recordStartupFailure(message)
             daemonState = .degraded(message)
             startupPhase = .failed(message)
@@ -4698,6 +4712,21 @@ public final class MTPLXBackendStore: ObservableObject {
         piTerminalAgentProcessIDs = Array(launchedPiAgentPIDs).sorted()
     }
 
+    /// Quitting Pi by hand tells the app nothing, so whoever shows "Pi
+    /// running" asks here first: is the process still there, and still the one
+    /// MTPLX opened? One system call for each.
+    public func refreshPiTerminalAgentState() {
+        let alive = launchedPiAgentPIDs.filter { pid in
+            guard let lease = launchedPiHandoffLeases.values.first(where: { $0.processID == pid }) else {
+                return kill(pid_t(pid), 0) == 0
+            }
+            return MTPLXTerminalHandoffLease.processHasExactHandoffID(pid_t(pid), handoffID: lease.handoffID)
+        }.sorted()
+        guard alive != piTerminalAgentProcessIDs else { return }
+        piTerminalAgentProcessIDs = alive
+        piTerminalAgentRunning = !alive.isEmpty
+    }
+
     /// Registers the real ownership receipt and its presentation PID as one
     /// operation. Package tests use this narrow seam to exercise lifecycle
     /// cleanup without inventing a Terminal process discovery fixture.
@@ -5374,6 +5403,27 @@ public final class MTPLXBackendStore: ObservableObject {
             "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model.",
             name,
             (volume as NSString).lastPathComponent
+        )
+    }
+
+    /// The selected model is a folder of one's own, picked or built with
+    /// Forge, and the folder was moved, renamed or deleted. Nobody has it for
+    /// a download, so offering one ended in an error. Nil while the folder is
+    /// there, and for a model that Hugging Face has.
+    func modelFolderGoneMessage(for configuration: MTPLXAppConfiguration) -> String? {
+        let selected = NSString(string: configuration.model).expandingTildeInPath
+        guard selected.hasPrefix("/"), !FileManager.default.fileExists(atPath: selected) else { return nil }
+        if let option = downloadableModelOption(for: configuration.model),
+           MTPLXModelOption.normalizedHuggingFaceRepoID(option.hfModelID) != nil
+           || option.installedLocalPath(in: configuration.modelLibrary) != nil
+        {
+            return nil
+        }
+        let folder = selected as NSString
+        return tr(
+            "%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@.",
+            MTPLXModelOption.localFolderModel(path: selected)?.displayName ?? folder.lastPathComponent,
+            (folder.deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
         )
     }
 
@@ -6382,6 +6432,18 @@ public final class MTPLXBackendStore: ObservableObject {
         }
         await syncClientWindowWithDaemon(target: target, configuration: configuration)
         guard isCurrent() else { return false }
+        // What the last start said is over, and a client that takes its time is
+        // announced: it has not failed, and nobody has forgotten it.
+        clientHandoffNotice = nil
+        let announcement = Task { @MainActor in
+            try await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let target, isCurrent() else { return }
+            clientHandoffNotice = .opening(target)
+        }
+        defer {
+            announcement.cancel()
+            if clientHandoffNotice?.isOpening == true { clientHandoffNotice = nil }
+        }
         if target == .hermes {
             let handoffID = UUID()
             guard await launchHermesTerminalHandoff(
@@ -6897,6 +6959,9 @@ public final class MTPLXBackendStore: ObservableObject {
         }
 
         guard isCurrent() else { return false }
+        // The last Pi's card reads "Pi not detected" while the new one opens.
+        piTerminalLaunchCommand = nil
+        piTerminalLaunchDetail = nil
         await beforeClientHandoffLaunch(.pi)
         guard isCurrent() else { return false }
         let launch = await piIntegration.launchInTerminal(

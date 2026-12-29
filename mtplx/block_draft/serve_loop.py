@@ -4008,13 +4008,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                 ):
                     _gen_mod = None
                     _inforward_hooks = None
-                    first_safe_end = 0
                     if gdn_boundary_sink is not None:
-                        if self.vision_splice is not None:
-                            # Only natural chunk ends after the last complete image.
-                            plan = getattr(gdn_boundary_sink, "plan", None)
-                            image_spans = getattr(plan, "image_spans", ())
-                            first_safe_end = image_spans[-1][1] if image_spans else total
                         try:
                             from .. import generation as _gen_mod
 
@@ -4130,6 +4124,9 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                             _a for _a in _st if _a is not None
                                         )
                         mx.eval(cache_states, fresh, _cap_leaves, logits if last else [])
+                        # QSA state includes views of the live KV and indexer buffers.
+                        # Release them before the next chunk writes to those buffers.
+                        del cache_states
                         if on_tap_chunk is not None and fresh:
                             chunk_taps = (
                                 mx.concatenate(fresh, axis=-1) if len(fresh) > 1 else fresh[0]
@@ -4150,11 +4147,7 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
                                     position_base=0,
                                     hidden_chunk=None,
                                 )
-                            if (
-                                not last
-                                and end >= first_safe_end
-                                and int(end) in _boundary_capture_ends
-                            ):
+                            if not last and int(end) in _boundary_capture_ends:
                                 _gen_mod._capture_gdn_boundary(gdn_boundary_sink, end, self.cache)
                         del _captured, _cap_leaves
                         self.prefill_chunks_total += 1
@@ -4260,6 +4253,12 @@ class BlockDraftTargetAdapter(_BlockDraftAdapterReasonMixin):
 
         assert logits is not None
         last_row = logits[0, -1] if logits.ndim == 3 else (logits[-1] if logits.ndim == 2 else logits)
+        # Block-draft warmup bypasses generation._emit_prefill_complete.
+        # Measure the recurrent anchor even when no prompt is being banked.
+        from ..one_copy import note_anchor, one_copy_runtime
+
+        if one_copy_runtime(self.rt):
+            note_anchor(self.rt, self.cache)
         if on_prompt_prefilled is not None:
             on_prompt_prefilled(self.cache, last_row)
 
@@ -10481,7 +10480,7 @@ def generate_block_draft(
                         if row_rule is not None and copied is None:
                             if planned is None and learns and not draft_sampler.greedy:
                                 # (A chosen seed keeps to sizes every start proves: what is recorded is a question of time.)
-                                row_rule.only(adapter.proved_checks(row_rule.sizes, int(gpu_cand_ids_mx.shape[1])), len(block))
+                                row_rule.only(adapter.proved_checks(row_rule.sizes, int(gpu_cand_ids_mx.shape[1])))
                             rows = planned or row_rule.choose(*np.asarray(sure_mx).T.tolist(), room=max_tokens - len(tokens))
                             active_drafts = active_drafts[: rows - 1]
                             if draft_sampler.greedy:

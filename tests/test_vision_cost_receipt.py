@@ -95,6 +95,33 @@ def test_a_screenshot_already_seen_costs_a_hit_and_no_tower_time(tmp_path, monke
     assert len(calls) == 2
 
 
+def test_pictures_a_saved_chat_holds_are_not_encoded_again_when_the_store_is_full(tmp_path, monkeypatch):
+    """24 agents that had each looked at two previews: every request, and the save after every answer, ran the image model
+    on all their old pictures, because the store holds 32,768 rows. The chat holds them, and a turn needs only their size."""
+    calls: list = []
+    _fake_tower(monkeypatch, calls)
+    monkeypatch.setattr(vision, "load_vision_tower", lambda _path: lambda pixels, _grids: (calls.append(pixels), (pixels, None))[1])
+    monkeypatch.setattr(processing, "preprocess_images", lambda images, _config: (mx.full((6, 64), float(images[0][-1])), [GRID]))
+    monkeypatch.setattr(openai, "_VISION_EMBED_CACHE_MAX_ROWS", 12)  # room for two pictures
+    openai._clear_vision_embed_cache()
+    state, pictures = _state(tmp_path, calls), [b"\x01", b"\x02", b"\x03", b"\x04"]
+
+    def turn(images):
+        return openai._materialize_vision_splice(state, images, _prompt(len(images)))
+
+    ids, held = turn(pictures[:3])
+    for picture in pictures[2:]:
+        turn([picture])  # other agents' pictures take the room
+    assert len(calls) == 4
+    again_ids, again = turn(pictures[:3])
+    assert len(calls) == 4 and again_ids == ids and again.total_rows == held.total_rows == 18
+    assert (again.pad_counts, again.image_grids, again.image_digests) == (held.pad_counts, held.image_grids, held.image_digests)
+    # The chat is gone and its second half is read again: the pictures in it are encoded, those before it are not.
+    assert mx.array_equal(again.embeddings[8:18], held.embeddings[8:18]) and len(calls) == 5
+    assert mx.array_equal(again.embeddings[8:18], held.embeddings[8:18]) and len(calls) == 5
+    assert mx.array_equal(again.embeddings[0:3], held.embeddings[0:3]) and len(calls) == 6
+
+
 @pytest.mark.parametrize("family", ["qwen4_exp", "gemma4"])
 def test_parallel_image_misses_share_the_tower_through_evaluation(tmp_path, monkeypatch, family):
     # Three cold lookups, including a repeated image. All can prepare pixels

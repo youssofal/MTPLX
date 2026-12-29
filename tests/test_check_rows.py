@@ -175,29 +175,29 @@ def test_the_size_of_a_draft_hears_of_finished_rounds_only():
 def test_only_recorded_sizes_are_taken():
     chooser = CheckRows(LARGE, Learned())
     sure, unsure = [0.99] * 7, [0.12] * 7
-    chooser.only((4, 8), 8)
+    chooser.only((4, 8))
     assert chooser.choose(sure, sure, room=99) == 8 and chooser.choose(unsure, unsure, room=99) == 4
     assert chooser.choose(unsure, unsure, room=1) == 4  # also where two rows would hold what is left
-    chooser.only((2, 4, 8), 8)
+    chooser.only((2, 4, 8))
     assert chooser.choose(unsure, unsure, room=99) == 2
 
 
-def test_on_new_memory_an_answer_records_one_size_first():
+def test_on_new_memory_an_answer_records_the_checks_of_whole_drafts():
     chooser = CheckRows(LARGE, Learned())
-    sure, unsure, taken = [0.99] * 7, [0.12] * 7, []
-    for row in (sure, unsure, unsure, sure):  # nothing recorded yet
-        rows = chooser.draft(99)
-        chooser.only((), rows)
-        taken.append(chooser.choose(row[: rows - 1], row[: rows - 1], room=99))
-        chooser.observe(taken[-1], 0, words=1)
-    assert taken == [4] * 4 and chooser.draft(1) == chooser.draft(99) == 4
-    chooser.only((4,), 4)  # its own check is recorded by now, the others are not
-    assert chooser.choose(sure[:3], sure[:3], room=99) == 4 and chooser.open == (4, 8)
-    chooser.only((2, 4, 8), 8)  # the idle server has been here
-    assert chooser.choose(unsure, unsure, room=99) == 2 and chooser.draft(99) == 4
-    # Hard text drafts three words, so that is what a chat records that grows further.
-    chooser.only((), 4)
-    assert chooser.choose(unsure[:3], unsure[:3], room=99) == 4 and chooser.draft(99) == 4
+    sure, unsure = [0.99] * 7, [0.12] * 7
+    for proved in ((), (4,), (8,), ()):  # as they come: what a check is recorded for depends on the one before it
+        chooser.only(proved)
+        assert chooser.open == (4, 8)
+        assert chooser.choose(sure, sure, room=99) == 8 and chooser.choose(unsure, unsure, room=99) == 4
+    chooser.only((2, 8))  # a request has stopped the idle server half way
+    assert chooser.open == (2, 4, 8)
+    chooser.only((2, 4, 8))
+    assert chooser.choose(unsure, unsure, room=99) == 2
+    # Hard text drafts three words. Then there is one size, and the longer one is recorded when the words get easier.
+    for _ in range(6):
+        chooser.only(())
+        chooser.observe(chooser.choose(unsure, unsure, room=99), 0, words=1)
+    assert chooser.draft(99) == 4 and chooser.choose(sure[:3], sure[:3], room=99) == 4
 
 
 def test_a_check_of_eight_rows_does_not_shut_the_way_back_to_four():
@@ -208,57 +208,88 @@ def test_a_check_of_eight_rows_does_not_shut_the_way_back_to_four():
     recorded, before, taken = {(4, 4), (8, 4), (8, 8)}, 4, []  # (rows of a check, rows of the one before it)
     chooser = CheckRows(LARGE, Learned())
     for sure in (0.12, 0.12, 0.99, 0.12, 0.12, 0.12, 0.99, 0.12):
-        chooser.only([n for n in LARGE if {(n, before), (n, n)} <= recorded], 8)
+        chooser.only([n for n in LARGE if {(n, before), (n, n)} <= recorded])
         taken.append(chooser.choose([sure] * 7, [sure] * 7, room=99))
-        chooser.observe(taken[-1], 7 if sure > 0.5 else 1, words=1)
+        chooser.observe(taken[-1], 7 if sure > 0.5 else 1, words=1, ms=16.0 if taken[-1] == 8 else 13.0)
         before = taken[-1]
     assert taken == [4, 4, 8, 4, 4, 4, 8, 4]
 
 
-def _after(stands, rounds=400, seed=3):
-    """A pack that has written: each drafted word stood with the chance ``stands``, whatever the drafter thought of it."""
+def test_a_size_the_engine_never_takes_is_left_out():
+    """Otherwise words that are sure would ask for it again and again, and all those rounds would run outside the engine."""
 
-    rng, learned = np.random.default_rng(seed), Learned()
-    chooser = CheckRows(LARGE, learned)
-    for _ in range(rounds):
-        best = rng.uniform(0.3, 1, 7)
-        rows, stood = chooser.choose(best, best, room=99), 0
-        while stood < rows - 1 and rng.random() < stands:
-            stood += 1
-        chooser.observe(rows, stood, words=stood + 1)
-    return learned
-
-
-@pytest.mark.parametrize("stands", [0.2, 0.4, 0.55, 0.65, 0.85, 0.95])
-def test_the_size_that_stands_alone_is_the_faster_one_for_this_text(stands):
-    """An agent's long chat right after a start makes no pause, so its memory has one size for thousands of words. It was
-    always eight rows. On ordinary text those bring no more words than four and take a quarter to a third longer."""
-
-    faster = max((4, 8), key=lambda rows: sum(stands**k for k in range(rows)) / LARGE[rows])
-    assert faster == (4 if stands < 0.7 else 8)
-    learned = _after(stands)
-    chooser = CheckRows(LARGE, learned)
-    chooser.only((), chooser.draft(99))
-    assert chooser.open == (faster,)
-    # It stays with it while that is recorded, whatever the next rounds bring.
-    for stood in (0, 7, 7, 7, 7, 7, 0, 0):
-        rows = chooser.choose([0.9] * 7, [0.9] * 7, room=99)
-        assert rows == faster
-        chooser.observe(rows, min(stood, rows - 1), words=2)
-        chooser.only((), chooser.draft(99))
-    # And it never takes more than what is drafted.
-    late = CheckRows(LARGE, learned)
-    late.only((), 4)
-    assert late.open == (4,)
+    chooser, sure, taken = CheckRows(LARGE, Learned()), [0.99] * 7, []
+    for _ in range(40):
+        chooser.only((4,))
+        taken.append(chooser.choose(sure, sure, room=99))
+        chooser.observe(taken[-1], taken[-1] - 1, words=taken[-1], ms=None if taken[-1] == 8 else 12.0)
+    assert taken == [8] * 16 + [4] * 24
+    # Four rounds record a check, and there is one behind each size. An answer that grows into new memory again and again
+    # does it each time, and each time the engine takes the size in the end.
+    chooser = CheckRows(LARGE, Learned())
+    for ms in ([None] * 12 + [16.0]) * 5:
+        chooser.only((4,))
+        assert chooser.choose(sure, sure, room=99) == 8
+        chooser.observe(8, 7, words=8, ms=ms)
+    # Without the engine every round runs outside it. Then all sizes stay, or the one the rule likes least would be left.
+    chooser = CheckRows(LARGE, Learned())
+    for _ in range(60):
+        chooser.only(tuple(LARGE))
+        rows = chooser.choose(sure, sure, room=99)
+        chooser.observe(rows, rows - 1, words=rows)
+    chooser.only(tuple(LARGE))
+    assert chooser.open == tuple(LARGE) and rows == 8
 
 
-def test_before_anybody_has_written_four_rows_stand_alone():
-    from mtplx.block_draft.check_rows import FIRST_CHANCE, FIRST_PACE
+def test_a_size_that_is_left_out_takes_its_draft_with_it():
+    """Where the engine never takes four rows, a draft of three words could only be checked by two. One drafted word would
+    stand at most, so the rule would believe the text is still hard, and stay with two rows for the rest of the answer."""
+
+    chooser, taken = CheckRows(LARGE, Learned()), []
+    for sure, stands in [(0.75, 2)] * 40 + [(0.35, 1)] * 25 + [(0.98, 7)] * 40:
+        chooser.only((2, 8))
+        words = [sure] * (chooser.draft(99) - 1)
+        taken.append(chooser.choose(words, words, room=99))
+        stood = min(stands, taken[-1] - 1)
+        chooser.observe(taken[-1], stood, words=stood + 1, ms=None if taken[-1] == 4 else 10.0 if taken[-1] == 2 else 16.0)
+    assert chooser.open == (2, 8) and taken[45:65] == [2] * 20 and taken[-20:] == [8] * 20, taken
+    # With all sizes there, hard text gets short drafts as before.
+    chooser = CheckRows(LARGE, Learned())
+    for _ in range(6):
+        chooser.only((2, 4, 8))
+        chooser.observe(chooser.choose([0.35] * 7, [0.35] * 7, room=99), 0, words=1, ms=10.0)
+    assert chooser.draft(99) == 4
+
+
+@pytest.mark.parametrize("easy, at_least", [(0.0, 0.97), (0.25, 1.05), (0.5, 1.05), (0.75, 0.98), (1.0, 0.94)])
+def test_two_sizes_pay_for_their_recording_within_an_answer(easy, at_least):
+    """An agent's long chat right after a start makes no pause, so its memory keeps for thousands of words what its first
+    answer records. With one size, eight rows checked words in vain or four left them out, and nobody knows beforehand
+    which text comes. Here ``easy`` of the passages are, ten rounds each. A slow round costs as much again as one of four
+    rows, and a pair of sizes takes four of them. Against the better one alone, in 400 rounds:"""
+
+    def speed(sizes, rounds=400, seed=3):
+        rng, chooser = np.random.default_rng(seed), CheckRows(LARGE, Learned())
+        words, cost, before, left = 0, 0.0, 0, {(a, b): 4 for a in sizes for b in sizes}
+        for n in range(rounds):
+            if n % 10 == 0:
+                chance = 0.93 if rng.random() < easy else 0.3
+            best = np.clip(rng.normal(chance, 0.05, 7), 0.01, 0.99)
+            chooser.only(())
+            chooser.open = sizes
+            rows, stood = chooser.choose(best, best, room=99), 0
+            while stood < rows - 1 and rng.random() < chance:
+                stood += 1
+            slow = left[before or rows, rows] > 0
+            left[before or rows, rows] -= slow
+            chooser.observe(rows, stood, words=stood + 1, ms=None if slow else 12.0 * LARGE[rows])
+            words, cost, before = words + stood + 1, cost + LARGE[rows] + slow, rows
+        return words / cost
 
     chooser = CheckRows(LARGE, Learned())
-    chooser.only((), 8)
-    assert chooser.open == (4,)
-    assert sum(FIRST_CHANCE**k for k in range(4)) == pytest.approx(FIRST_PACE, abs=0.02)
+    chooser.only(())
+    both, four, eight = (np.mean([speed(sizes, seed=seed) for seed in range(3)]) for sizes in (chooser.open, (4,), (8,)))
+    assert both > at_least * max(four, eight), (both, four, eight)
 
 
 def test_a_drafter_that_is_too_sure_is_found_out():

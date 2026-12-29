@@ -59,6 +59,7 @@
 "%@ handoff from MTPLX." = "MTPLXから%@へのハンドオフ。";
 "%@ hit" = "%@ヒット";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ は未接続のドライブ %@ にあります。接続してからもう一度開始するか、別のモデルを選んでください。";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "%@ は移動、名前の変更、または削除されました。元に戻してからもう一度開始するか、別のモデルを選んでください。元の場所: %@";
 "%@ is ready" = "%@の準備ができました";
 "%@ is ready." = "%@の準備ができました。";
 "%@ model ready from this folder." = "このフォルダから%@モデルを使用できます。";
@@ -525,7 +526,7 @@
 "Drop this session's cached prefix" = "このセッションのキャッシュ済みプレフィックスを破棄";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "非量子化の重みのdtypeです。ネイティブBF16のないM1/M2 Macでは、FP16の方がプロンプト処理が高速です。";
 "DURATION" = "所要時間";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "8ビットアテンション付きの動的4ビット量子化。より高品質でわずかに低速。";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "動的4ビット量子化、重要部分は8ビット。より高品質でわずかに低速。";
 "Earlier heavy history hidden" = "以前の大きな履歴は非表示";
 "Edit" = "編集";
 "effective %@" = "有効 %@";
@@ -683,7 +684,6 @@
 "Hermes returned a malformed response." = "Hermesから不正な形式の応答が返されました。";
 "Hermes root .env has invalid UTF-8; some Hermes status/tools commands may fail." = "Hermesのルート.envに無効なUTF-8が含まれています。一部のHermesステータス/ツールコマンドが失敗する可能性があります。";
 "Hermes RPC failed." = "Hermes RPCが失敗しました。";
-"Hermes Terminal did not report its launch receipt." = "Hermes Terminalから起動レシートが報告されませんでした。";
 "HF" = "HF";
 "HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HFダウンロードミラー";
@@ -852,6 +852,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP深度";
 "MTP did not accelerate this model." = "このモデルではMTPによる高速化は見られませんでした。";
+"MTP did not accelerate this model; draft acceptance collapsed." = "このモデルではMTPによる高速化は見られませんでした。ドラフトがほとんど受理されませんでした。";
+"MTP did not accelerate this model; AR was faster." = "このモデルではMTPによる高速化は見られませんでした。MTPなしの方が高速でした。";
+"MTP measured faster, but the quality gate rejected the fast depth." = "MTPありの方が高速でしたが、その深さは品質チェックを通過しませんでした。";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "MTPのキャリブレーションに失敗しました。サイドカーが本体のモデルと一致しませんでした。";
+"Forge could not produce an accelerated MTPLX model." = "Forgeは高速化されたMTPLXモデルを作成できませんでした。";
 "MTP HEADS" = "MTPヘッド";
 "MTP heads detected. Ready to download." = "MTPヘッドが検出されました。ダウンロード準備完了。";
 "MTP off" = "MTPオフ";
@@ -894,6 +899,8 @@
 "MTPLX lost contact with live metrics. Start it again." = "MTPLXがライブメトリクスとの接続を失いました。再起動してください。";
 "MTPLX lost contact with the model server. Start it again." = "MTPLXがモデルサーバーとの接続を失いました。再起動してください。";
 "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLXはターミナルを開きましたが、%@は起動しませんでした。ターミナルに未インストールと表示された場合は、インストールしてからもう一度選択してください。";
+"Opening %@…" = "%@を開いています…";
+"The model is ready. On a busy Mac a new window can take a while." = "モデルの準備ができました。Macが混み合っていると、新しいウインドウが開くまで少し時間がかかることがあります。";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLXがTerminalを開きましたが、Piエージェントプロセスが検出されませんでした。Piをインストールしてから、再度Piを選択してください。";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLXペアバンドルが検出されました%@。ダウンロード準備完了。";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLXはバンドルされたwheelからアプリ管理ランタイムを自動的に再インストールします。";
@@ -1061,11 +1068,9 @@
 "Pi" = "Pi";
 "Pi and Hermes terminal tools start in this folder." = "PiおよびHermesターミナルツールはこのフォルダで開始されます。";
 "Pi handoff cancelled because the daemon lifecycle changed." = "デーモンのライフサイクルが変更されたため、Piのハンドオフがキャンセルされました。";
-"Pi handoff unavailable" = "Piハンドオフを利用できません";
 "Pi not detected" = "Piが検出されませんでした";
 "Pi running" = "Pi実行中";
 "Pi Terminal" = "Pi Terminal";
-"Pi Terminal did not report its launch receipt." = "Pi Terminalから起動レシートが報告されませんでした。";
 "Pick a model" = "モデルを選択";
 "Pick how you want to use it, then start" = "使用方法を選択してから開始してください";
 "Pick the next available name so Forge does not collide with an existing build." = "既存のビルドと衝突しないよう、次に使用可能な名前を選択してください。";
@@ -1124,6 +1129,7 @@
 "published" = "公開済み";
 "Python" = "Python";
 "Python 3.11 or newer was not found, so MTPLX could not prepare its command-line runtime. Install Homebrew from brew.sh, then press Retry." = "Python 3.11以降が見つからなかったため、MTPLXはコマンドラインランタイムを準備できませんでした。brew.shからHomebrewをインストールし、「再試行」を押してください。";
+"MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry." = "MTPLXは最初に一度だけ、約110 MBのダウンロードのためにインターネット接続が必要です。接続を確認してから「再試行」を押してください。";
 "Q%lld · %@ #%lld" = "Q%lld · %@ #%lld";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Braveに問い合わせ中…";
 "Quick Check" = "クイックチェック";
@@ -2020,6 +2026,7 @@
 "All of this model fits in memory." = "モデル全体がメモリに収まります。";
 "rest on the SSD" = "残りはSSD上";
 "On the SSD" = "SSD上";
+"Written to the SSD since the start" = "起動後にSSDへ書き込んだ量";
 "Needs a Mac with %lld GB of memory or more." = "%lld GB以上のメモリを搭載したMacが必要です。";
 "Faster drafter" = "高速ドラフター";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "対応モデルでブロック単位にドラフトするオプションのアドオンです。ドラフターのみをダウンロードし、モデル本体は再ダウンロードされません。";
@@ -2102,7 +2109,7 @@
 "Pre-quantized sources keep standard affine weights." = "量子化済みソースは標準のアフィン重みを維持します。";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8ビットビルドは標準のアフィン量子化を使用します。アダマール回転は4ビットビルドのみに適用されます。";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "アダマール回転により4ビット量子化前に重みの外れ値を分散し、ネイティブMetalのフル速度で精度を高めます。";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "このモデルの既定はアフィンです。Qwen4以外の回転モデル向けネイティブMetalカーネルは3.0.1で追加されます。";
+"Affine is the default for this model." = "このモデルの既定はアフィンです。";
 "%lld-bit %@, group size %lld" = "%lldビット %@、グループサイズ %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · 受理率%.0f%% · Block Drafter · %@で検証済み";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · %@で検証済み";

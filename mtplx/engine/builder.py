@@ -10,6 +10,7 @@ its rules are easier to read and test here than in the module.
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -131,6 +132,23 @@ def _constant_read_size(step: tuple, trace_id: int) -> int | None:
         return None
     reads = [b for b in bindings if b[1] == trace_id]
     return size if reads == [(slot, trace_id, 0, "r")] else None
+
+
+def _arguments_read(name: str, inline: list[tuple]) -> list[tuple[int, bytes]]:
+    """A launch's small arguments, zero where its kernel is handed a number and does not look at it.
+
+    MLX's offset kernel gets every stride of an array and uses those of its axes. The stride of a dimension of
+    length one is whatever was left there, and two recordings of one step were taken for two steps over it.
+    """
+
+    arguments = [(int(slot), bytes(data)) for slot, data in inline]
+    small = dict(arguments)
+    if not name.startswith("compute_dynamic_offset") or not {2, 3} <= small.keys():
+        return arguments
+    axes = struct.unpack(f"<{len(small[3]) // 4}i", small[3])
+    strides = struct.unpack(f"<{len(small[2]) // 8}q", small[2])
+    small[2] = struct.pack(f"<{len(strides)}q", *(s if axis in axes else 0 for axis, s in enumerate(strides)))
+    return [(slot, small[slot]) for slot, _ in arguments]
 
 
 def build_ir(
@@ -394,7 +412,7 @@ def build_ir(
                     (int(slot), program_buffer(int(buffer), position), int(offset), "r" if access == "r" else "w")
                     for slot, buffer, offset, access in step[4]
                 ],
-                inline=[(int(slot), bytes(data)) for slot, data in step[5]],
+                inline=_arguments_read(str(step[1]), step[5]),
                 dispatch=(
                     "indirect" if grid is not None else ("threads" if step[7] else "groups"),
                     (0, 0, 0) if grid is not None else tuple(int(v) for v in step[8]),

@@ -551,12 +551,14 @@ final class Qwen35FourBV2CatalogTests: XCTestCase {
         XCTAssertEqual(modern4, [old4BitID])
 
         // 16..512 GiB modern: V2 leads the 4B tail without displacing larger flagships.
+        // On 36 GiB Mistral 5 Nano Bare Speed, which runs partly from the SSD there, stands behind them all.
         for gib in [16.0, 24, 32, 36, 48, 64, 128, 256] {
             let visible = MTPLXModelOption.hardwareAwareOfficialCatalog(
                 hardware: mac("m5", gib: gib),
                 includeInstalledOverrides: false
             ).map(\.id)
-            XCTAssertEqual(Array(visible.suffix(3)), [v2ID, old4BitID, qualityID], "\(gib)")
+            let behind = gib == 36 ? ["mistral5-nano-bare-speed"] : []
+            XCTAssertEqual(Array(visible.suffix(3 + behind.count)), [v2ID, old4BitID, qualityID] + behind, "\(gib)")
         }
 
         // Legacy M1/M2: never receive BF16 V2, while modern never receives FP16 V2.

@@ -1102,7 +1102,7 @@ struct RecommendedModelRow: Identifiable, Sendable {
         modelID: "flash-next-optimized-speed",
         logo: .qwen,
         title: "Qwen 3.8 Flash-Next Optimized Speed",
-        detailLocalizationKey: "Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower."
+        detailLocalizationKey: "Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower."
     )
 
     static let qwen27SpeedV2 = RecommendedModelRow(

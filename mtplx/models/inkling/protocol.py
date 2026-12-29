@@ -142,10 +142,15 @@ def encode(
     return tokenizer.encode(rendered, add_special_tokens=False)
 
 
-class Channels:
-    """Streaming state machine. Text and reasoning stream immediately, tool JSON commits at its delimiter."""
+# A call the server can read as it comes: its name, then its arguments.
+_CALL_BEGINS_RE = re.compile(r'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")\s*,\s*"args"\s*:(?=\s*\{)')
 
-    def __init__(self, tokenizer):
+
+class Channels:
+    """Streaming state machine. Text and reasoning stream immediately, tool JSON commits at its delimiter.
+    With ``live`` a call streams too, from its arguments on."""
+
+    def __init__(self, tokenizer, live=False):
         self.ids = {
             int(tokenizer.convert_tokens_to_ids("<|" + name + "|>")): name
             for name in (
@@ -160,14 +165,27 @@ class Channels:
         }
         self.mode = "text"
         self.payload = []
+        self.live = live
+        self.begun = False
 
     def _content(self, text):
         if self.mode in ("header", "tool"):
             self.payload.append(text)
+            if self.begun:
+                return text
+            if self.live and self.mode == "tool":
+                body = "".join(self.payload)
+                begin = _CALL_BEGINS_RE.match(body)
+                if begin is not None:
+                    self.begun = True
+                    return f'<tool_call>{{"name":{begin[1]},"arguments":' + body[begin.end():]
             return ""
         return text
 
     def _close(self):
+        if self.begun:
+            self.begun = False
+            return "</tool_call>"
         if self.mode == "reasoning":
             return "</think>"
         if self.mode == "tool" and self.payload:
@@ -216,8 +234,10 @@ class Channels:
         return "".join(pieces)
 
     def finish(self, flush):
-        result = self._content(flush()) + self._close()
-        self.mode, self.payload = "text", []
+        result = self._content(flush())
+        # A call that broke off stays open.
+        result += "" if self.begun else self._close()
+        self.mode, self.payload, self.begun = "text", [], False
         return result
 
 

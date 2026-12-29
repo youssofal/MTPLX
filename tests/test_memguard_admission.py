@@ -32,6 +32,7 @@ import mtplx.server.openai as srv
 import mtplx.system_memory as sm
 from mtplx.engine_session import EngineSessionManager, per_session_play_ceiling_bytes
 from mtplx.session_bank import SessionBank
+from tests.played_mac import play_clock, play_mac
 
 GIB = 1024**3
 
@@ -96,9 +97,7 @@ def _served_profile(monkeypatch):
     monkeypatch.delenv("MTPLX_VLLM_METAL_PAGED_KV_QUANT", raising=False)
     monkeypatch.delenv("MTPLX_HOST_MEMORY_ALLOWANCE_BYTES", raising=False)
     # The sparse prefill lane serves Flash-Next on an M5 (tensor units).
-    import mtplx.models.qwen4_exp as qwen4
-
-    monkeypatch.setattr(qwen4, "_qsa_prefill_enabled", lambda: True)
+    play_mac(monkeypatch, "M5")
     monkeypatch.setattr(srv, "_record_guard_event", lambda state, payload: None)
 
 
@@ -1447,6 +1446,76 @@ class TestReleasedMemoryLeavesTheFootprint:
         # What stayed is this process's: later checks do not wait for it again.
         assert guard.steady_overhang >= self.HOST + int(1.6 * GIB) - srv._RELEASE_SETTLE_SLACK_BYTES
 
+    def test_a_pool_that_has_just_left_is_not_memory_outside_mlx(self, monkeypatch):
+        # The engine's own line counts the footprint past the allowance. Right after a pool of 2.5 GiB was given back between
+        # two pieces that line read 1.6 GiB too much, and the second time a request was stopped for it.
+        state, _ = self._mac(monkeypatch, [0] + [int(2.5 * GIB)] * 4 + [0])
+        state.metal_memory_caps["memory_limit_bytes"] = int(16.8 * GIB)
+        monkeypatch.setattr(srv, "_host_memory_allowance_bytes", lambda state: int(1.0 * GIB))
+        guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=int(0.4 * GIB))
+        assert guard._evaluate()["reason"] == "engine_limit"
+        assert guard() is False
+        assert guard.settles == 1 and guard.shed is None
+
+    def test_a_prompt_goes_on_when_a_closed_program_gives_its_memory_back(self, monkeypatch):
+        # 0.9 GiB short, and it comes back in steps after everything of the engine's own has gone.
+        state, _ = self._mac(monkeypatch, [])
+        monkeypatch.setattr(srv, "_RELEASE_SETTLE_POLL_S", 0.01)
+        others = [int(6.4 * GIB)]
+        now = play_clock(monkeypatch, lambda: others.append(max(self.OTHER_APPS, others[-1] - 200 * 1024**2)))
+
+        def reader():
+            available = self.RAM - self.ACTIVE - self.HOST - others[-1]
+            return sm.SystemMemory(
+                available_bytes=available, total_bytes=self.RAM, level_percent=10, free_bytes=available,
+                file_backed_bytes=0, wired_bytes=18 * GIB, compressor_bytes=GIB, swap_used_bytes=0,
+                monotonic_s=now[0],
+            )
+
+        monkeypatch.setattr(sm, "_reader", reader)
+        guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=int(0.81 * GIB))
+        assert guard() is False
+        assert guard.tripped is None and len(others) > 1
+
+    def test_an_agent_that_has_finished_meanwhile_makes_room_in_the_middle_of_a_prompt(self, monkeypatch):
+        """Idle chats went once a prompt. Whoever finished after that kept the memory, and the prompt was broken off."""
+        state, _ = self._mac(monkeypatch, [])
+        monkeypatch.setattr(srv, "_RELEASE_SETTLE_POLL_S", 0.01)
+        now, chats, under_way, others = play_clock(monkeypatch), {"idle": 2 * GIB, "agent": 2 * GIB}, {"reader", "agent"}, [0.0]
+
+        def reader():
+            available = 5 * GIB - sum(chats.values()) - int(others[0] * GIB)
+            return sm.SystemMemory(
+                available_bytes=available, total_bytes=self.RAM, level_percent=10, free_bytes=available,
+                file_backed_bytes=0, wired_bytes=18 * GIB, compressor_bytes=GIB, swap_used_bytes=0,
+                monotonic_s=now[0],
+            )
+
+        def release(target, *, keep_session_ids, **_how):
+            gone = {name: chats.pop(name) for name in list(chats) if name not in keep_session_ids}
+            return {"held_bytes": sum(gone.values()), "entries": len(gone), "sessions": [{"session_id": name} for name in gone]}
+
+        monkeypatch.setattr(sm, "_reader", reader)
+        monkeypatch.setattr(srv, "_in_flight_session_ids", lambda _state: set(under_way))
+        state.sessions = SimpleNamespace(release_idle_sessions=release)
+        guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=int(0.81 * GIB))
+        assert guard() is False and guard.shed["released_sessions"] == ["idle"]
+        under_way.discard("agent")
+        others[0] = 2.0  # other programs take what it had given back
+        assert guard() is False and guard.shed["released_sessions"] == ["agent"]
+        others[0] = 4.5
+        assert guard() is True  # nobody is left to go
+
+    def test_nobody_waits_for_memory_that_does_not_come(self, monkeypatch):
+        now = play_clock(monkeypatch)
+        assert srv._while_memory_comes_back(lambda: 5 * GIB) == 5 * GIB
+        assert now[0] == pytest.approx(0.5, abs=0.06)  # half a second without a sign
+        falls = [3 * GIB, 3 * GIB, 2 * GIB, 2 * GIB, GIB, 0]
+        assert srv._while_memory_comes_back(lambda: falls.pop(0)) == 0
+        now[0], drops = 0.0, iter(range(10**6, 0, -1))
+        assert srv._while_memory_comes_back(lambda: next(drops) * GIB) > 0
+        assert now[0] == pytest.approx(10, abs=0.06)  # and nobody waits without end
+
     def test_a_steady_footprint_is_read_once(self, monkeypatch):
         # Nothing on its way out: the check reads once, as before.
         state, reads = self._mac(monkeypatch, [])
@@ -2091,7 +2160,7 @@ class TestValidationTurn:
         monkeypatch.setattr(
             srv,
             "_admission_scratch_bytes",
-            lambda state, *, rows, prompt_tokens, geometry: (
+            lambda state, *, rows, prompt_tokens, geometry, start=0: (
                 V_SCRATCH_WIDE if rows > 2048 else V_SCRATCH_NARROW,
                 "qsa_itemized",
             ),
@@ -2242,7 +2311,7 @@ class TestValidationTurn:
         monkeypatch.setattr(
             srv,
             "_admission_scratch_bytes",
-            lambda state, *, rows, prompt_tokens, geometry: (
+            lambda state, *, rows, prompt_tokens, geometry, start=0: (
                 V_SCRATCH_WIDE if rows > 2048 else V_SCRATCH_NARROW,
                 "qsa_itemized",
             ),
@@ -2272,7 +2341,7 @@ class TestValidationTurn:
         monkeypatch.setattr(
             srv,
             "_admission_scratch_bytes",
-            lambda state, *, rows, prompt_tokens, geometry: (
+            lambda state, *, rows, prompt_tokens, geometry, start=0: (
                 V_SCRATCH_WIDE if rows > 2048 else V_SCRATCH_NARROW,
                 "qsa_itemized",
             ),

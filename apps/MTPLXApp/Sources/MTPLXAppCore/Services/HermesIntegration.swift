@@ -51,6 +51,18 @@ struct MTPLXTerminalHandoffReceiptResult: Sendable {
 extension MTPLXTerminalHandoffLease {
     static let environmentVariable = "MTPLX_APP_HANDOFF_ID"
 
+    /// What to do about a client whose window opened and never reported.
+    static func didNotStart(_ client: String) -> String {
+        tr(
+            "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again.",
+            client
+        )
+    }
+
+    /// How long a client's window has to report. A Mac that has just loaded a
+    /// model can need more than ten seconds to open a Terminal.
+    static let openingSeconds: TimeInterval = 20
+
     @MainActor
     static func awaitReceipt(
         handoffID: UUID,
@@ -58,7 +70,7 @@ extension MTPLXTerminalHandoffLease {
         cancellationMarkerURL: URL,
         commandURL: URL? = nil,
         isCurrent: (() -> Bool)?,
-        timeoutSeconds: TimeInterval = 5,
+        timeoutSeconds: TimeInterval = openingSeconds,
         delayedCancellationSeconds: TimeInterval = 1,
         markerWriter: ((URL) -> Bool)? = nil
     ) async -> MTPLXTerminalHandoffReceiptResult {
@@ -106,6 +118,8 @@ extension MTPLXTerminalHandoffLease {
                     cancellationMarked: cancellationMarked
                 )
             }
+            // The script found no client to start and says so in Terminal.
+            if (try? Data(contentsOf: receiptURL)) == Data("0\n".utf8) { break }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         let cancellationMarked = markerWriter?(cancellationMarkerURL)
@@ -261,7 +275,8 @@ extension MTPLXTerminalHandoffLease {
     /// Darwin's KERN_PROCARGS2 stores argv and environment as distinct NUL
     /// strings. This is deliberately not parsed from `ps -E`, whose display
     /// column permits an argv token to look like an environment assignment.
-    private static func processHasExactHandoffID(
+    /// False for a process that has ended, and for one that got its number since.
+    static func processHasExactHandoffID(
         _ pid: pid_t,
         handoffID: UUID
     ) -> Bool {
@@ -1412,7 +1427,7 @@ public struct HermesIntegration: Sendable {
                 return staleHandoffResult(command: command)
             }
             try process.run()
-            guard watchdog.wait(for: process, timeout: 30) else {
+            guard await watchdog.exit(of: process, timeout: 30) else {
                 await cancelPendingTerminalHandoff(handoff)
                 return HermesLaunchResult(
                     action: .unavailable,
@@ -1448,15 +1463,15 @@ public struct HermesIntegration: Sendable {
                     action: .unavailable,
                     command: command,
                     detail: stale
-                        ? "Hermes handoff cancelled because the daemon lifecycle changed."
-                        : "Hermes Terminal did not report its launch receipt."
+                        ? tr("Hermes handoff cancelled because the daemon lifecycle changed.")
+                        : MTPLXTerminalHandoffLease.didNotStart("Hermes")
                 )
             }
             guard let lease = receipt.lease else {
                 return HermesLaunchResult(
                     action: .unavailable,
                     command: command,
-                    detail: tr("Hermes Terminal did not report its launch receipt.")
+                    detail: MTPLXTerminalHandoffLease.didNotStart("Hermes")
                 )
             }
             guard isCurrent?() ?? true else {

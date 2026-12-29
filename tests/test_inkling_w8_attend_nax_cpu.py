@@ -15,7 +15,7 @@
    ``USE_REL_ONFLY`` for both ``[16, 1024]`` and ``[1024, 16]``, sink opening on ``split == 0`` vs
    ``split > 0``, ``DIRECT=1`` and multi-split log2 LSE merge + inline ``sigmoid(gate)``, and
    multi-slot ``B = 1..4``) verified against ``bridge.tree_relative_bias`` & FP64 reference ``< 1e-5``.
-5. ``_REPLAY_BUCKETS = (4, 5, 6, 8, 10, 12, 16, 32)``, ``_row_chunk`` / ``RCH`` across ``W = 1..32``,
+5. ``_REPLAY_BUCKETS = (4, 8, 12, 16, 32)``, ``_row_chunk`` / ``RCH`` across ``W = 1..32``,
    mock Stage A/C/B dispatch, ``attend.py`` + ``fast_verify.py`` NAX routing, env kill-switch
    ``MTPLX_INKLING_ATTEND_NAX=0``, M1-M4 graceful fallback, and ReplaySite recordability.
 
@@ -938,15 +938,12 @@ def test_attend_nax_multi_slot_grid_z_independence_cpu():
 
 
 def test_replay_buckets_and_rch_single_pass_divisors_all_widths():
-    """Verify expanded _REPLAY_BUCKETS = (4, 5, 6, 8, 10, 12, 16, 32) and _row_chunk(1..32)."""
-    assert fv._REPLAY_BUCKETS == (4, 5, 6, 8, 10, 12, 16, 32)
+    """Verify _REPLAY_BUCKETS = (4, 8, 12, 16, 32) and _row_chunk(1..32)."""
+    assert fv._REPLAY_BUCKETS == (4, 8, 12, 16, 32)
     expected_buckets = {
         1: 4, 2: 4, 3: 4, 4: 4,
-        5: 5,
-        6: 6,
-        7: 8, 8: 8,
-        9: 10, 10: 10,
-        11: 12, 12: 12,
+        5: 8, 6: 8, 7: 8, 8: 8,
+        9: 12, 10: 12, 11: 12, 12: 12,
         13: 16, 14: 16, 15: 16, 16: 16,
     }
     for r in range(1, 33):
@@ -1312,7 +1309,7 @@ def test_attend_py_and_fast_verify_nax_routing_and_replaysite_recordability(monk
         verifier = fv.FastTreeVerifier(fake_rt)
         verifier.verify_decode_state(tree6, [fake_win_kv, None, fake_glob_kv, None], use_metal=True)
 
-    # W=6 maps directly to bucket 6 (no padding to 8!), n_splits_win=8, n_splits_glob=64, 1 constant geometry!
+    # Six rows run in the size of eight, n_splits_win=8, n_splits_glob=64, 1 constant geometry!
     assert seen_splits == [(8, 64), (8, 64), (8, 64)]
     assert len(set(seen_geoms)) == 1
-    assert seen_geoms[0][0] == 6 and seen_geoms[0][1] == 8 and seen_geoms[0][2] == 64 and seen_geoms[0][-1] == "nax"
+    assert seen_geoms[0][0] == 8 and seen_geoms[0][1] == 8 and seen_geoms[0][2] == 64 and seen_geoms[0][-1] == "nax"

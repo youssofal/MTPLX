@@ -2635,7 +2635,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
             id: "flash-next-optimized-speed",
             displayName: "Qwen 3.8 Flash-Next Optimized Speed",
             shortName: "Flash-Next Optimized Speed",
-            localizedDetailKey: "Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower.",
+            localizedDetailKey: "Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower.",
             hfModelID: "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
             localCandidates: [
                 "~/.mtplx/models/Youssofal--Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
@@ -3458,6 +3458,7 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
                 return lead + small + [speed27, gemma, speed35, quality27] + tinyIDs
             }
             return lead + speed27V2 + [speed27] + small + [gemma, speed35, quality27] + bonsai + tinyIDs
+                + (hardware.unifiedMemoryGiB >= 36 ? [nano[1]] : [])
         }
         if hardware.unifiedMemoryGiB < 64 {
             return [qwen4Speed, qwen4Bare] + tail
@@ -3565,7 +3566,8 @@ public struct MTPLXModelOption: Codable, Equatable, Identifiable, Sendable {
 
     /// Mistral 5 Nano trio (3.2), behind Qwen 4 35B-A3B and Flash-Next on every Mac. From 96 GiB,
     /// where it is all in memory, the three packs; from 48 GiB, where part of the
-    /// experts stays on the SSD, Bare Speed alone. Mirrors model_catalog._NANO_IDS.
+    /// experts stays on the SSD, Bare Speed alone; on 36 GiB the same, behind
+    /// everything that runs from memory. Mirrors model_catalog._NANO_IDS.
     private static let nanoIDs = [
         "mistral5-nano-optimized-speed",
         "mistral5-nano-bare-speed",

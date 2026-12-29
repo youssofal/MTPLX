@@ -98,7 +98,12 @@ struct ChatHeaderView: View {
         if case .live(let value) = displayedReading {
             chipLabel(text: tr("%@ tok/s", Format.tps(value)), accent: Brand.accentChrome)
         } else if case .held(let value, _) = displayedReading {
-            chipLabel(text: tr("%@ tok/s · last", Format.tps(value)), accent: Brand.typeSecondary)
+            // Beside the open list of chats a narrow window has room for the
+            // number alone.
+            ViewThatFits(in: .horizontal) {
+                chipLabel(text: tr("%@ tok/s · last", Format.tps(value)), accent: Brand.typeSecondary)
+                chipLabel(text: tr("%@ tok/s", Format.tps(value)), accent: Brand.typeSecondary)
+            }
         } else {
             EmptyView()
         }
@@ -143,6 +148,7 @@ struct ChatHeaderView: View {
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .tracking(letterSpacing(0.2))
                 .foregroundStyle(Brand.typeSecondary)
+                .fixedSize()
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)

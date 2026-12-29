@@ -801,6 +801,14 @@ def split_sdpa_mask(
 _KEY_STEP = 16
 
 
+def _kept_for_reuse() -> int:
+    """Bytes of freed buffers MLX keeps for the next array of nearly the same size."""
+
+    limit = mx.set_cache_limit(1 << 60)  # the only way to read it; no other thread may meet a low one
+    mx.set_cache_limit(limit)
+    return int(limit)
+
+
 def split_sdpa_output(
     *,
     queries: mx.array,
@@ -838,11 +846,22 @@ def split_sdpa_output(
             mask=mask,
         )
 
+    # Without tensor units the library writes the score of every row against every key. A slice cut to the keys it may
+    # see writes a table of a size of its own, and the next layer uses them all again while they fit into what MLX
+    # keeps, beside the layer's other arrays. Past that every slice waits for new memory: 2,048 rows behind 75,000
+    # tokens took a 27B 27 s instead of 22 with the kernels of an M3 Ultra (#768). There every slice reads all keys,
+    # so one table serves them all, and its mask hides the later ones. That scores up to an eighth more pairs, so a
+    # short chat keeps its own.
+    tables = int(queries.shape[0]) * int(queries.shape[1]) * q_len * kv_total * queries.dtype.size
+    fit = 4 * tables <= 3 * _kept_for_reuse()
     outputs: list[mx.array] = []
     end = 0
     while end < q_len:
         start, end = end, end + chunk
-        if chunk >= 8 * _KEY_STEP:
+        if not fit:
+            if q_len - end < _KEY_STEP:
+                end = q_len
+        elif chunk >= 8 * _KEY_STEP:
             # MLX adds a row's keys in steps of 16 and starts with what is left over. A slice whose keys end on a
             # step adds them in the order of the single call, so past 4,096 keys, where its softmax is one kernel,
             # every row gets the bits of the single call. A few last rows go with the slice before them: up to
@@ -851,7 +870,7 @@ def split_sdpa_output(
             if q_len - end < _KEY_STEP:
                 end = q_len
         end = min(end, q_len)
-        key_end = min(kv_total, int(cached_prefix_len) + end)
+        key_end = min(kv_total, int(cached_prefix_len) + end) if fit else kv_total
         sliced_keys = _slice_kv_prefix(keys, key_end)
         sliced_values = _slice_kv_prefix(values, key_end)
         if sliced_keys is None or sliced_values is None:
@@ -869,6 +888,9 @@ def split_sdpa_output(
             query_end=end,
             key_end=key_end,
         )
+        if not fit and isinstance(mask, str):  # "causal"
+            rows = mx.arange(int(cached_prefix_len) + start, int(cached_prefix_len) + end)
+            chunk_mask = rows[:, None] >= mx.arange(kv_total)[None]
         chunk_out = scaled_dot_product_attention(
             queries[:, :, start:end, :],
             sliced_keys,

@@ -189,11 +189,11 @@ def test_the_error_carries_the_record_of_the_request_that_raised_it(attn, caplog
         line_b = kv_attention_failure_line()
     assert "bits=8" in error_a.kv_attention and "bits=4" in line_b
 
-    from mtplx.server.openai import _non_finite_logits_failure
+    from mtplx.server.openai import _broken_answer
 
-    state = SimpleNamespace(dashboard=SimpleNamespace(), sessions=None)
+    state = SimpleNamespace(dashboard=SimpleNamespace(), sessions=None, args=SimpleNamespace(port=0))
     with caplog.at_level(logging.ERROR, logger="mtplx.server"):
-        _non_finite_logits_failure(state, error_a, request_id="rid-a")
+        _broken_answer(state, error_a, request_id="rid-a")
     messages = [record.getMessage() for record in caplog.records]
     assert any(error_a.kv_attention in message for message in messages)
     assert not any("bits=4" in message for message in messages)

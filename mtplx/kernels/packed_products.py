@@ -79,6 +79,13 @@ def _every() -> int:
     return ANY - nax_detect.dual_die_gpu()
 
 
+def _four(n: int, one_row: bool) -> bool:
+    """Whether four rows of a matrix with ``n`` outputs pay. On two dies the library's many-row product is the faster
+    one: 36 microseconds against 44 on an M5 Ultra, forty times a check of the 35B. Its one-row product was not timed there."""
+
+    return n in FOUR and (one_row or not nax_detect.dual_die_gpu())
+
+
 def _rounded(rows: int, n: int) -> bool:
     """Whether the library's many-row call rounds the unpacked weights of this product."""
 
@@ -115,7 +122,7 @@ PROVEN: set = set()  # types whose products kept their bits on this Mac, see ``q
 
 def serves(rows: int, k: int, n: int, dtype, *, bits: int, group_size: int, mode: str = "affine", one_row: bool = False) -> bool:
     return (
-        dtype in PROVEN and rows in ROWS and (rows > 4 or n in FOUR)
+        dtype in PROVEN and rows in ROWS and (rows > 4 or _four(n, one_row))
         and (rows <= ANY if one_row else rows <= _every() or max(k, n) <= SMALL or _rounded(rows, n))
         and bits == 8 and group_size == GROUP and mode == "affine" and k % (512 if one_row else 256) == 0 and k <= MAX_K and n % 32 == 0
     )

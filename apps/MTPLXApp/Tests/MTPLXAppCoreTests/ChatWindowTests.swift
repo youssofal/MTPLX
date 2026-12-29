@@ -213,6 +213,115 @@ final class ChatWindowTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(engine.requests.last).joined().contains("[Attached file: next.pdf]"))
     }
 
+    /// 56,724 tokens pasted into the message on a Mac with 36 GB: the second
+    /// question went out without them, and the chat said that it was longer
+    /// than the window.
+    func testALongTextPastedIntoTheQuestionStaysLikeAFile() throws {
+        engine.window = 65_536
+        ask("Read this.\n\(text(56_724, "paste"))")
+        try answer("Read.")
+        ask("And who wrote it?")
+        try answer("Nobody says.")
+        XCTAssertEqual(leftOut, 0, "all of it fits, so nothing is left out and the chat says nothing")
+        XCTAssertEqual(engine.requests[1].count, 3)
+        XCTAssertLessThan(try XCTUnwrap(engine.read.last), 100, "the text is not read again")
+        var cuts = 0
+        for turn in 0..<30 {
+            let before = leftOut
+            ask("Question \(turn)?")
+            try answer(text(300, "a"))
+            cuts += leftOut == before ? 0 : 1
+            let request = try XCTUnwrap(engine.requests.last)
+            XCTAssertTrue(request[0].contains("Read this."), "the talk about the text goes, the text stays")
+            XCTAssertTrue(turn == 0 || request.joined().contains("Question \(turn - 1)?"), "the question before is still there")
+        }
+        XCTAssertTrue((1...6).contains(cuts), "\(cuts)")
+        XCTAssertNil(chat[0].leftOut)
+        XCTAssertEqual(engine.refusals, 0)
+    }
+
+    func testAPastedTextUnderAQuarterOfTheWindowIsTalkLikeAnyOther() throws {
+        for (tokens, stays) in [(15_000, false), (17_000, true)] {
+            chat = []
+            engine = Engine(window: 65_536)
+            ask("Read this.\n\(text(tokens, "paste"))")
+            try answer("Read.")
+            for turn in 0..<120 {
+                ask("Question \(turn)?")
+                try answer(text(400, "a"))
+            }
+            XCTAssertGreaterThan(leftOut, 0)
+            XCTAssertEqual(chat[0].leftOut == nil, stays, "\(tokens) of 65,536")
+            XCTAssertEqual(engine.refusals, 0)
+        }
+    }
+
+    func testAFileAndAPastedTextAreTwoDocumentsAndEachCountsOnce() throws {
+        // Both together take less than half of the room: they stay, and so does the newest talk.
+        engine.window = 32_768
+        ask("First", files: [pdf(3_000, "file")])
+        try answer("File read.")
+        ask("Second.\n\(text(8_600, "paste"))")
+        try answer("Text read.")
+        for turn in 0..<60 {
+            ask("Question \(turn)?")
+            try answer(text(400, "a"))
+            let request = try XCTUnwrap(engine.requests.last)
+            XCTAssertTrue(request[0].contains("[Attached file: file.pdf]") && request[2].contains("Second."))
+            XCTAssertTrue(turn < 5 || request.count > 2 * 7, "the text is not taken off the room for the talk as well: \(request.count)")
+        }
+        XCTAssertGreaterThan(leftOut, 0)
+        // Too much for that: the newest one stays, the other goes, whichever it is.
+        for pasteIsNewer in [true, false] {
+            chat = []
+            engine = Engine(window: 32_768)
+            for paste in [!pasteIsNewer, pasteIsNewer] {
+                ask(paste ? "Paste.\n\(text(9_000, "paste"))" : "File.", files: paste ? [] : [pdf(7_000, "file")])
+                try answer("Read.")
+            }
+            for turn in 0..<60 {
+                ask("Question \(turn)?")
+                try answer(text(400, "a"))
+            }
+            let last = try XCTUnwrap(engine.requests.last).joined()
+            XCTAssertEqual(last.contains("Paste."), pasteIsNewer)
+            XCTAssertEqual(last.contains("[Attached file: file.pdf]"), !pasteIsNewer)
+            XCTAssertEqual(engine.refusals, 0)
+        }
+    }
+
+    func testAPastedTextGoesWhenTheNextOneNeedsItsRoom() throws {
+        for (next, both) in [(24_000, true), (30_000, false), (50_000, false)] {
+            chat = []
+            engine = Engine(window: 65_536)
+            for (name, tokens) in [("First", 35_000), ("Second", next)] {
+                ask("\(name).\n\(text(tokens, "paste"))")
+                try answer("Read.")
+            }
+            let last = try XCTUnwrap(engine.requests.last).joined()
+            XCTAssertEqual(last.contains("First."), both, "35,000 and \(next) of 65,536")
+            XCTAssertTrue(last.contains("Second."))
+            XCTAssertEqual(engine.refusals, 0)
+        }
+    }
+
+    /// Guessed to fit, counted to be too long: the talk before it is not what
+    /// goes for its sake.
+    func testAPastedTextTheEngineRefusedIsNoDocument() throws {
+        engine.window = 32_768
+        engine.bytesPerToken = 3
+        for turn in 0..<10 {
+            ask("Question \(turn)?")
+            try answer(text(600, "a"))
+        }
+        ask(text(25_000, "log"))
+        ask("Without the log: what was the first thing I asked?")
+        try answer("Question 0.")
+        XCTAssertEqual(engine.refusals, 0)
+        XCTAssertEqual(leftOut, 1)
+        XCTAssertEqual(engine.requests.last?.count, 21)
+    }
+
     func testPicturesStayTheSameAndCountAsMuchAsTheEngineSays() throws {
         engine.window = 32_768
         let shot = ChatAttachment(

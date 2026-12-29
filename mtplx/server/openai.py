@@ -143,7 +143,7 @@ from mtplx.chat_encoding import (
     tekken_v15_tokenizer,
 )
 from mtplx.token_prefix import common_prefix_len
-from mtplx.server.call_ids import arguments_as_written, begun_before_orders, id_with_argument_order
+from mtplx.server.call_ids import arguments_as_written, begun_before_orders, id_with_argument_order, id_with_first_arguments
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
     _append_metrics_row,
@@ -169,6 +169,7 @@ from mtplx.constrained import (
 # (mtplx.errors, shared with the generation's optional allocations).
 from mtplx.errors import is_allocation_failure as _is_allocation_failure
 from mtplx.errors import is_resource_count_failure as _is_resource_count_failure
+from mtplx.engine.runtime import ReplayLost
 from mtplx.gemma4_pair import (
     GEMMA4_BACKEND,
     gemma4_pair_sampler_defaults,
@@ -220,6 +221,7 @@ from mtplx.runtime_options import (
 )
 from mtplx.draft_lm_head import _install_draft_lm_head
 from mtplx import request_capture
+from mtplx import system_memory as _system_memory_mod
 from mtplx.mlx_process_env import (
     applied_command_buffer_mb as _applied_command_buffer_mb,
 )
@@ -263,8 +265,10 @@ from mtplx.reasoning_codecs import (
     QWEN_STYLE_REASONING_OPEN_RE,
     QWEN_STYLE_REASONING_TAG_NAMES,
     STREAM_TAG_HOLDBACK,
+    hide_arguments,
     normalize_qwen_thinking_tags,
     normalize_reasoning_tags as normalize_backend_reasoning_tags,
+    show_arguments,
     split_reasoning_text,
     split_stripped_qwen_style_reasoning,
     strip_qwen_style_reasoning_control_markup,
@@ -275,6 +279,7 @@ from mtplx.tool_calling import (
     MISTRAL_ARGS,
     MISTRAL_CALL_ID,
     MISTRAL_TOOL_CALLS,
+    generate_mistral_call_id,
     parse_mistral_tool_calls,
 )
 from mtplx.server.dashboard_state import TOGETHER, DashboardState, InFlightHandle
@@ -302,6 +307,12 @@ from mtplx.server.mtp_batch import (
 )
 from mtplx.server import request_spans
 from mtplx.server import responses as responses_api
+from mtplx.server.live_calls import (
+    ENOUGH_LETTERS as LIVE_CALL_LETTERS,
+    JsonArguments,
+    LiveArguments,
+    live_arguments_for,
+)
 from mtplx.server.omlx_bridge import (
     ToolCallStreamFilter as OMLXToolCallStreamFilter,
     extract_thinking as omlx_extract_thinking,
@@ -313,7 +324,11 @@ from mtplx.server.omlx_bridge.tool_calling import (
     PYTHONIC_TOOL_CALL_END,
     PYTHONIC_TOOL_CALL_START,
     ToolCallExtraction,
+    close_unclosed_values as _close_unclosed_values,
     decode_escaped_tool_text as _decode_escaped_tool_text,
+    end_of_unclosed_value as _end_of_unclosed_value,
+    value_ends_itself as _value_ends_itself,
+    NEXT_PARAMETER_RE as _NEXT_PARAMETER_RE,
     order_tool_arguments_for_client_display as _order_tool_arguments_for_client_display,
     tool_arguments_exact as _tool_arguments_exact,
 )
@@ -5535,6 +5550,42 @@ def _arm_gpu_keepalive(state: "ServerState") -> dict[str, Any]:
     return receipt
 
 
+def _wire_saves_to_scheduler(bank: Any, scheduler: Any) -> None:
+    """Have the scheduler's idle lane save the bank's chats to the SSD.
+
+    The encode reads the immutable bank entry on the model owner thread, off
+    request and stream tails."""
+
+    if bank is None or not hasattr(bank, "cold_enqueue_dispatch"):
+        return
+    if not getattr(scheduler, "SUPPORTS_IDLE_PERSISTENCE", False):
+        bank.cold_enqueue_dispatch = lambda job: (
+            scheduler.submit_idle_postcommit(job, batch_key="ssd.cold_enqueue")
+        )
+        return
+    # Durability band: cold encodes must never displace the
+    # canonical postcommit whose entry anchors the next turn's
+    # restore (2026-08-06 causal probe: FIFO idle ordering cost
+    # 0.66-1.17s per warm agent turn). Explicit capability
+    # check; legacy schedulers keep the idle-postcommit lane.
+    bank.cold_enqueue_dispatch = lambda job: (
+        scheduler.submit_idle_persistence(
+            job,
+            batch_key="ssd.cold_enqueue",
+            coalesce_key=getattr(job, "coalesce_key", None),
+            # A count, or the bank's callable: what the job holds
+            # once the bank itself no longer holds the entry.
+            pinned_bytes=getattr(job, "pinned_bytes", 0) or 0,
+            rest_s=getattr(job, "rest_s", 0.0),
+        )
+    )
+    # The memory guard's idle-session release cancels a released
+    # session's queued encode by the same key the dispatch used,
+    # so the arrays that job pins are freed with the entries.
+    bank.cold_enqueue_cancel = getattr(scheduler, "cancel_idle_persistence", None)
+    bank.cold_enqueue_hurry = getattr(scheduler, "hurry_idle_persistence", None)
+
+
 def _wire_cold_tier_to_scheduler(cold_tier: Any, scheduler: Any) -> None:
     """Connect the SSD cold tier to the model-owner scheduler.
 
@@ -6930,6 +6981,17 @@ class ServerState:
             _ar_transients = _plan_ar_only_transients(_plan_model_config)
             if _ar_transients is not None:
                 _plan_inputs["runtime_transients_bytes"] = _ar_transients
+        if "runtime_transients_bytes" not in _plan_inputs:
+            from mtplx.memory_plan import (
+                measured_runtime_transients_bytes as _plan_measured_transients,
+            )
+
+            _plan_inputs["runtime_transients_bytes"] = _plan_measured_transients(
+                _plan_model_config,
+                _plan_inputs["total_ram_bytes"],
+                _plan_inputs["memory_budget_bytes"],
+                _plan_kv_mode,
+            )
         _fit_plan = _plan_memory(**_plan_inputs)
         self.block_drafter_max_fit_tokens = None
         _mtp_fallback_plan_inputs: dict[str, Any] | None = None
@@ -7093,33 +7155,7 @@ class ServerState:
                     _bank.compute_mode = _plan_compute_mode_wire
             except Exception:
                 pass
-        if _bank is not None and hasattr(_bank, "cold_enqueue_dispatch"):
-            _scheduler = self.model_scheduler
-            if getattr(_scheduler, "SUPPORTS_IDLE_PERSISTENCE", False):
-                # Durability band: cold encodes must never displace the
-                # canonical postcommit whose entry anchors the next turn's
-                # restore (2026-08-06 causal probe: FIFO idle ordering cost
-                # 0.66-1.17s per warm agent turn). Explicit capability
-                # check; legacy schedulers keep the idle-postcommit lane.
-                _bank.cold_enqueue_dispatch = lambda job: (
-                    _scheduler.submit_idle_persistence(
-                        job,
-                        batch_key="ssd.cold_enqueue",
-                        coalesce_key=getattr(job, "coalesce_key", None),
-                        # A count, or the bank's callable: what the job holds
-                        # once the bank itself no longer holds the entry.
-                        pinned_bytes=getattr(job, "pinned_bytes", 0) or 0,
-                    )
-                )
-                # The memory guard's idle-session release cancels a released
-                # session's queued encode by the same key the dispatch used,
-                # so the arrays that job pins are freed with the entries.
-                if callable(getattr(_scheduler, "cancel_idle_persistence", None)):
-                    _bank.cold_enqueue_cancel = _scheduler.cancel_idle_persistence
-            else:
-                _bank.cold_enqueue_dispatch = lambda job: (
-                    _scheduler.submit_idle_postcommit(job, batch_key="ssd.cold_enqueue")
-                )
+        _wire_saves_to_scheduler(_bank, self.model_scheduler)
         _wire_cold_tier_to_scheduler(
             self.session_bank_cold_tier, self.model_scheduler
         )
@@ -9167,6 +9203,18 @@ def _server_vision_spec(state: Any) -> Any | None:
     return spec
 
 
+def _image_fetch_failure(url: str, exc: Exception) -> str:
+    """Why a web address gave no image. Names only its host: the rest can carry a key."""
+    import http.client
+    import urllib.error
+
+    if isinstance(exc, http.client.InvalidURL):
+        return "the image_url is not a valid address"
+    cause = exc if isinstance(exc, urllib.error.HTTPError) else getattr(exc, "reason", exc)
+    host = urllib.parse.urlsplit(url).hostname
+    return f"the image could not be loaded from {host}: {getattr(cause, 'strerror', None) or cause}"
+
+
 def _image_bytes_from_url(url: str) -> bytes:
     if url.startswith("data:"):
         header, _, payload = url.partition(",")
@@ -9176,12 +9224,16 @@ def _image_bytes_from_url(url: str) -> bytes:
     else:
         if not url.startswith(("http://", "https://")):
             raise ValueError("image_url must be a data: URL or an http(s) URL")
+        import http.client as _http_client
         import urllib.request as _urllib_request
 
-        with _urllib_request.urlopen(
-            url, timeout=_VISION_IMAGE_FETCH_TIMEOUT_S
-        ) as response:
-            raw = response.read(_VISION_IMAGE_MAX_BYTES + 1)
+        try:
+            with _urllib_request.urlopen(
+                url, timeout=_VISION_IMAGE_FETCH_TIMEOUT_S
+            ) as response:
+                raw = response.read(_VISION_IMAGE_MAX_BYTES + 1)
+        except (OSError, _http_client.HTTPException) as exc:
+            raise ValueError(_image_fetch_failure(url, exc)) from exc
     if len(raw) > _VISION_IMAGE_MAX_BYTES:
         raise ValueError("image exceeds the 50MB limit")
     return raw
@@ -9509,6 +9561,12 @@ _VISION_EMBED_CACHE: (
 ) = OrderedDict()
 _PIXTRAL_PLACEHOLDER_CACHE: dict[tuple[str, int], tuple[int, ...]] = {}
 _VISION_EMBED_CACHE_MAX_ROWS = 32768
+# Row count and grid of the images whose rows made room for others. That is all
+# a later turn needs of them: its saved chat holds the rows. Eight agents that
+# had each looked at two previews were past the budget, and every request, and
+# the save after every answer, ran the image model on all their old pictures.
+_VISION_MADE_ROOM: "OrderedDict[tuple[str, int], tuple[int, tuple[int, int, int]]]" = OrderedDict()
+_VISION_MADE_ROOM_MAX = 4096
 # The cache is read on the request path and on the model-owner thread's
 # generation-final commit; mutations of the OrderedDict are serialized here.
 # The tower forward itself never runs under this lock.
@@ -9543,6 +9601,10 @@ def _vision_embed_cache_evict_locked(pinned: frozenset[tuple[str, int]]) -> None
         evicted = _VISION_EMBED_CACHE.pop(key)
         _PIXTRAL_PLACEHOLDER_CACHE.pop(key, None)
         cached_rows -= evicted[1]
+        _VISION_MADE_ROOM[key] = evicted[1:]
+        _VISION_MADE_ROOM.move_to_end(key)
+        if len(_VISION_MADE_ROOM) > _VISION_MADE_ROOM_MAX:
+            _VISION_MADE_ROOM.popitem(last=False)
 
 
 def _clear_vision_embed_cache() -> int:
@@ -9551,7 +9613,17 @@ def _clear_vision_embed_cache() -> int:
         count = len(_VISION_EMBED_CACHE)
         _VISION_EMBED_CACHE.clear()
         _PIXTRAL_PLACEHOLDER_CACHE.clear()
+        _VISION_MADE_ROOM.clear()
         return count
+
+
+def _vision_rows_made_room(model_dir: Any, digest: int) -> tuple[None, int, tuple[int, int, int]] | None:
+    """An image that was encoded before and whose rows are gone: no rows, their count, its grid."""
+
+    key = (str(model_dir), int(digest))
+    with _VISION_EMBED_CACHE_LOCK:
+        shape = None if key in _VISION_EMBED_CACHE else _VISION_MADE_ROOM.get(key)
+    return None if shape is None else (None, *shape)
 
 
 def _vision_embed_cache_enabled() -> bool:
@@ -10047,7 +10119,7 @@ def _materialize_vision_splice(
     import json as _json
     from pathlib import Path as _Path
 
-    from mtplx.vision.splice import VisionSplice, vision_bank_key_tuple
+    from mtplx.vision.splice import ImageRows, VisionSplice, vision_bank_key_tuple
 
     spec = _server_vision_spec(state)
     if spec is None:
@@ -10071,17 +10143,21 @@ def _materialize_vision_splice(
     row_blocks: list[Any] = []
     pad_counts: list[int] = []
     grids: list[tuple[int, int, int]] = []
-    for raw, digest in zip(images, digests):
-        rows, pad_count, grid = _vision_rows_for_image(
+
+    def encode(index: int) -> tuple[Any, int, tuple[int, int, int]]:
+        return _vision_rows_for_image(
             state,
             model_dir,
             preprocessor_config,
-            raw,
-            digest,
+            images[index],
+            digests[index],
             pinned=pinned,
             timing=timing,
             blank=blank,
         )
+
+    for index, digest in enumerate(digests):
+        rows, pad_count, grid = _vision_rows_made_room(model_dir, digest) or encode(index)
         row_blocks.append(rows)
         pad_counts.append(pad_count)
         grids.append(grid)
@@ -10134,12 +10210,15 @@ def _materialize_vision_splice(
         )
     import mlx.core as _mx
 
-    embeddings = (
-        row_blocks[0] if len(row_blocks) == 1 else _mx.concatenate(row_blocks, axis=0)
-    )
-    # Materialize before handing off: the generation worker runs on a
-    # different thread, and a pending lazy graph must not cross it.
-    _mx.eval(embeddings)
+    if any(rows is None for rows in row_blocks):
+        embeddings = ImageRows(row_blocks, pad_counts, lambda index: encode(index)[0])
+    else:
+        embeddings = (
+            row_blocks[0] if len(row_blocks) == 1 else _mx.concatenate(row_blocks, axis=0)
+        )
+        # Materialize before handing off: the generation worker runs on a
+        # different thread, and a pending lazy graph must not cross it.
+        _mx.eval(embeddings)
 
     numbers = token_numbers(expanded_ids)
     mrope_table, mrope_delta, dense_mrope = _vision_positions(
@@ -11533,8 +11612,8 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                 payload.get("mtplx_progress") is not None
                 and time.perf_counter() - quiet_since >= SSE_KEEPALIVE_DEFAULT_INTERVAL_S
             ):
-                # A tool call is checked whole before it is sent. A long file
-                # written through one would be minutes of silence.
+                # The text of a call that may still change waits for its end
+                # (mtplx/server/live_calls.py): minutes of silence, if long.
                 quiet_since = time.perf_counter()
                 for event in sign_of_life():
                     yield event
@@ -11794,7 +11873,6 @@ _ORPHAN_TOOL_MARKUP_RE = re.compile(
     r"|<function=[^>]*>(?:(?!</function>).)*(?:</function>|\Z)",
     re.IGNORECASE | re.DOTALL,
 )
-_CODE_FENCE_SPAN_RE = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
 
 
 # ---- opt-out for the no-tools markup strip -------------------------------
@@ -11834,32 +11912,21 @@ def _strip_orphan_tool_markup(text: str) -> tuple[str, int]:
     """Remove dead tool-call protocol markup from no-tools responses (#160).
 
     When a request declares no tools, protocol blocks the model emits from
-    training instinct cannot be executed or parsed — rendering them shows the
-    user raw `<tool_call><function=web_search>...` XML. Code fences are left
-    untouched (users legitimately ask for tool-call syntax as an example).
+    training instinct cannot be executed or parsed: rendering them shows the
+    user raw `<tool_call><function=web_search>...` XML. The stream's filter
+    says what such a block is; everything else stays as the model wrote it.
     Returns (cleaned_text, stripped_block_count).
     """
     if not text or "<" not in text:
         return text, 0
-    fences = [m.span() for m in _CODE_FENCE_SPAN_RE.finditer(text)]
-
-    def _inside_fence(start: int, end: int) -> bool:
-        return any(fs <= start and end <= fe for fs, fe in fences)
-
-    stripped = 0
-    out: list[str] = []
-    cursor = 0
-    for match in _ORPHAN_TOOL_MARKUP_RE.finditer(text):
-        if _inside_fence(match.start(), match.end()):
-            continue
-        out.append(text[cursor : match.start()])
-        cursor = match.end()
-        stripped += 1
-    if not stripped:
+    splitter = _ThinkingContentStreamSplitter(
+        thinking_enabled=False, suppress_orphan_tool_markup=True
+    )
+    kept = splitter._filter_orphan_tool_markup(text, final=True)
+    if not splitter.suppressed_tool_markup_blocks:
         return text, 0
-    out.append(text[cursor:])
-    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
-    return cleaned, stripped
+    cleaned = re.sub(r"\n{3,}", "\n\n", kept).strip()
+    return cleaned, splitter.suppressed_tool_markup_blocks
 
 
 _COMPLETE_ORPHAN_SPAN_RE = re.compile(
@@ -11880,7 +11947,8 @@ _ORPHAN_HEAD_OPENER_RE = re.compile(
 
 
 def _leading_json_blob_end(text: str) -> int | None:
-    """End index of a leading brace-balanced JSON blob, else None."""
+    """End index of a leading brace-balanced JSON blob; all of ``text`` when it
+    breaks off inside a string of the blob; else None."""
     depth = 0
     in_string = False
     escaped = False
@@ -11901,7 +11969,7 @@ def _leading_json_blob_end(text: str) -> int | None:
             depth -= 1
             if depth == 0:
                 return index + 1
-    return None
+    return len(text) if in_string else None
 
 
 def _sanitize_orphan_span_interior(text: str) -> str:
@@ -11932,6 +12000,9 @@ def _sanitize_orphan_span_interior(text: str) -> str:
                     s = "" if newline < 0 else s[newline + 1 :].lstrip()
         s = _COMPLETE_ORPHAN_SPAN_RE.sub("", s)
         s = _TOOL_PARAMETER_BLOCK_RE.sub("", s)
+        # Neither is the value or the tag prose that the answer broke off in.
+        s = re.sub(r"<parameter=(?:(?!</function>).)*", "", s, flags=re.DOTALL)
+        s = re.sub(r"</?[a-z_]*\Z", "", s)
         s = s.strip()
         if s == previous:
             break
@@ -11990,15 +12061,23 @@ def _unknown_tool_name_from_reason(reason: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _no_tools_unexecuted_call_notice(names: list[str]) -> str:
-    """Visible truth for a no-tools turn whose tool markup was suppressed."""
+def _no_tools_unexecuted_call_notice(names: list[str], *, own_chat: bool = False) -> str:
+    """Visible truth for a no-tools turn whose tool markup was suppressed. That
+    the chat can never read files is true of MTPLX's own only: a coding agent asks
+    without tools too, for the summary it goes on from."""
     called = ", ".join(f'"{name}"' for name in names) if names else "a tool"
     return (
         f"[MTPLX: this reply tried to call {called}, but no tools are active "
-        "on this request, so nothing was executed — there was no output and "
-        "no error. This chat cannot read files or run terminal commands. For "
-        "file and terminal access, connect a coding agent (Claude Code, "
-        "OpenCode, or the Hermes agent in the MTPLX app) to MTPLX.]"
+        "on this request, so nothing was executed. There was no output and "
+        "no error."
+        + (
+            " This chat cannot read files or run terminal commands. For "
+            "file and terminal access, connect a coding agent (Claude Code, "
+            "OpenCode, or the Hermes agent in the MTPLX app) to MTPLX."
+            if own_chat
+            else ""
+        )
+        + "]"
     )
 
 
@@ -12335,10 +12414,15 @@ def _visible_malformed_tool_content(text: str, tokenizer: Any | None) -> str:
 
     if not text:
         return ""
+    text, examples = _set_examples_aside(text, tokenizer, None)
+    if examples:
+        return _visible_malformed_tool_content(text, tokenizer).translate(examples)
+    if words := _words_before_a_call(text, tokenizer):
+        return text[:words] + _visible_malformed_tool_content(text[words:], tokenizer)
     tool_filter = OMLXToolCallStreamFilter(tokenizer)
     filtered = tool_filter.feed(text) + tool_filter.finish()
     visible = _strip_orphan_tool_control_markup(filtered).strip()
-    if visible and not re.search(r"[A-Za-z0-9]", visible):
+    if visible and not re.search(r"[A-Za-z0-9\U000f0000-\U0010ffff]", visible):
         return ""
     return visible
 
@@ -12383,15 +12467,18 @@ _ORPHAN_TOOL_CONTROL_INITIAL_BARE_RE = re.compile(
 )
 
 
-def _strip_orphan_tool_control_markup(text: str) -> str:
+def _strip_orphan_tool_control_markup(text: str, *, keep_tool_tags: bool = False) -> str:
     if not text:
         return text
-    text = _ORPHAN_TOOL_CONTROL_BARE_TAG_RE.sub(lambda match: match.group(1), text)
+    if not keep_tool_tags:
+        text = _ORPHAN_TOOL_CONTROL_BARE_TAG_RE.sub(lambda match: match.group(1), text)
     if "<" in text:
-        text = _ORPHAN_TOOL_EXEC_BLOCK_RE.sub("", text)
+        if not keep_tool_tags:
+            text = _ORPHAN_TOOL_EXEC_BLOCK_RE.sub("", text)
         text = _MTPLX_TOOL_RESULT_CONTINUATION_BLOCK_RE.sub("", text)
         text = _MTPLX_TOOL_RESULT_CONTINUATION_TAG_RE.sub("", text)
-        text = _ORPHAN_TOOL_CONTROL_TAG_RE.sub("", text)
+        if not keep_tool_tags:
+            text = _ORPHAN_TOOL_CONTROL_TAG_RE.sub("", text)
         text = _REASONING_CONTROL_TAG_RE.sub("", text)
     return text
 
@@ -12600,13 +12687,33 @@ def _initial_orphan_tool_control_state(text: str) -> str:
     return "normal"
 
 
+def _attempt_stands(text: str) -> bool:
+    """Whether an answer that begins with ``text`` can no longer be thrown
+    away and asked for again (_tool_fed_degenerate_completion_reason),
+    whatever follows. A tag that is still to come takes nothing away but words
+    of the line it closes on, or of one of the two blocks named here."""
+    if re.search(r"toolExec|mtplx_tool_result", text, re.IGNORECASE):
+        return False
+    lines, _, last = text.rpartition("\n")
+    if not re.match(
+        rf"[ \t]*/?(?:{'|'.join(_ORPHAN_TOOL_CONTROL_BARE_NAMES)})\b", last, re.IGNORECASE
+    ):
+        lines += "\n" + last.partition("<")[0]
+    return _tool_fed_degenerate_completion_reason(lines) is None
+
+
 class _InitialOrphanToolControlStreamGuard:
     """Hold an initial dangling tool fragment until it is safe to emit or drop."""
 
     _CLOSE = "</tool_call>"
     _CLOSE_TAIL_LEN = len(_CLOSE) - 1
 
-    def __init__(self) -> None:
+    def __init__(self, may_leave: Callable[[str], bool] | None = None) -> None:
+        # Whether held text is a call that leaves while it is written. Asked
+        # each time the text has grown by a quarter, so a long one is read
+        # five times in all.
+        self._may_leave = may_leave
+        self._ask_at = LIVE_CALL_LETTERS
         self._buffer = ""
         self._orphan_parts: list[str] = []
         self._close_tail = ""
@@ -12617,15 +12724,24 @@ class _InitialOrphanToolControlStreamGuard:
 
     def _reset_orphan_state(self, text: str, *, close_pending: bool) -> None:
         self._orphan_parts = [text] if text else []
+        self._orphan_letters = len(text)
         self._close_tail = text[-self._CLOSE_TAIL_LEN :] if text else ""
         self._close_pending = close_pending
 
     def _append_orphan(self, text: str) -> None:
         self._orphan_parts.append(text)
+        self._orphan_letters += len(text)
         window = self._close_tail + text
         if not self._close_pending and self._CLOSE in window:
             self._close_pending = True
         self._close_tail = window[-self._CLOSE_TAIL_LEN :]
+
+    def _hold_as_orphan(self) -> None:
+        self._mode = "orphan"
+        self.suppressed = True
+        buffered = self._buffer
+        self._buffer = ""
+        self._reset_orphan_state(buffered, close_pending=(self._CLOSE in buffered))
 
     @property
     def has_closed_tool_call(self) -> bool:
@@ -12639,24 +12755,37 @@ class _InitialOrphanToolControlStreamGuard:
         if self._mode == "orphan":
             self.suppressed = True
             self._append_orphan(text)
-            return ""
+            return self._hand_over()
         self._buffer += text
         state = _initial_orphan_tool_control_state(self._buffer)
+        if state == "orphan" and self._buffer.lstrip().startswith("<tool_call"):
+            # An answer may begin by talking about the tag.
+            state = _tool_tag_verdict(
+                self._buffer.lstrip(), _AnswerPosition(), final=False
+            )
         if state == "hold":
             return ""
-        if state == "orphan":
-            self._mode = "orphan"
-            self.suppressed = True
-            buffered = self._buffer
-            self._buffer = ""
-            self._reset_orphan_state(
-                buffered, close_pending=(self._CLOSE in buffered)
-            )
-            return ""
+        if state in ("orphan", "call"):
+            self._hold_as_orphan()
+            return self._hand_over()
         self._mode = "pass"
         emitted = self._buffer
         self._buffer = ""
         return emitted
+
+    def _hand_over(self) -> str:
+        """The held text, once it is a long call: the stream's reader sends it
+        from here on while the model writes it, as on a first turn."""
+        if self._may_leave is None or self._orphan_letters < self._ask_at:
+            return ""
+        self._ask_at = self._orphan_letters + max(32, self._orphan_letters // 4)
+        held = "".join(self._orphan_parts)
+        if not self._may_leave(held):
+            self._orphan_parts = [held]
+            return ""
+        self._mode = "pass"
+        self._reset_orphan_state("", close_pending=False)
+        return held
 
     def take_qwen_calls(
         self,
@@ -12720,6 +12849,11 @@ class _InitialOrphanToolControlStreamGuard:
         return calls
 
     def finish(self) -> str:
+        if (
+            self._mode == "undecided"
+            and _initial_orphan_tool_control_state(self._buffer) == "orphan"
+        ):
+            self._hold_as_orphan()
         if self._mode == "orphan":
             buffered = "".join(self._orphan_parts)
             self._reset_orphan_state("", close_pending=False)
@@ -14807,6 +14941,7 @@ def _parse_xml_tool_call(
     block: str,
     *,
     allow_unclosed_function: bool = False,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, Any] | None:
     match = _TOOL_FUNCTION_BLOCK_RE.match(block)
     if match is None:
@@ -14820,6 +14955,10 @@ def _parse_xml_tool_call(
     if allow_unclosed_function:
         body = re.sub(r"\s*</function>\s*$", "", body, flags=re.IGNORECASE)
         body = re.sub(r"\s*</tool_call\s*$", "", body, flags=re.IGNORECASE)
+    if tools:
+        body = _close_unclosed_values(
+            body, tools, tool_name=_canonical_tool_name_for_model_output(name, tools) or name
+        )
     arguments: dict[str, Any] = {}
     consumed: list[tuple[int, int]] = []
     for param_match in _TOOL_PARAMETER_BLOCK_RE.finditer(body):
@@ -15211,6 +15350,7 @@ def _parse_tool_call_payload(
     block: str,
     *,
     allow_unclosed_function: bool = False,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, Any] | None:
     parsed = _parse_json_tool_call(block)
     if parsed is not None:
@@ -15218,6 +15358,7 @@ def _parse_tool_call_payload(
     parsed = _parse_xml_tool_call(
         block,
         allow_unclosed_function=allow_unclosed_function,
+        tools=tools,
     )
     if parsed is not None:
         return parsed
@@ -15263,6 +15404,7 @@ def _normalize_mistral_parsed_tool_calls(
     raw_calls: list[dict[str, Any]],
     *,
     tools: list[dict[str, Any]],
+    validate: bool = True,
 ) -> list[dict[str, Any]]:
     """Validate and schema-normalize Mistral 5 parsed tool calls to OpenAI format."""
     calls: list[dict[str, Any]] = []
@@ -15286,12 +15428,13 @@ def _normalize_mistral_parsed_tool_calls(
                 arguments=arguments_value,
                 tools=tools,
             )
-            _validate_tool_arguments_for_schema(
-                tool_name=canonical_name,
-                arguments=arguments_value,
-                tools=tools,
-                context=f"tool_call[{index}]",
-            )
+            if validate:
+                _validate_tool_arguments_for_schema(
+                    tool_name=canonical_name,
+                    arguments=arguments_value,
+                    tools=tools,
+                    context=f"tool_call[{index}]",
+                )
         call_id = str(raw_call.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:24]}"
         calls.append(
             {
@@ -15310,6 +15453,219 @@ def _normalize_mistral_parsed_tool_calls(
     return calls
 
 
+# --- An answer that only talks about a tool-call tag ------------------------
+#
+# What stands behind the tag when a call begins there, in every dialect the
+# parsers here take: a JSON object or a list of them, a <function=NAME> or
+# <invoke> element, a second opener, or a tool's name and its arguments.
+_TOOL_TAG_RE = re.compile(
+    r"<tool_calls?(?::[\w.-]+|\s+[\w-]+\s*=[^<>]*)?(?:>|(?=\s*<))|<\|tool_call>|"
+    + re.escape(MISTRAL_TOOL_CALLS),
+    re.IGNORECASE,
+)
+_TOOL_TAG_SO_FAR_RE = re.compile(
+    r"<tool_calls?(?::[\w.-]*|\s+(?:[\w-]+\s*(?:=[^<>]*)?)?)?", re.IGNORECASE
+)
+_CALLED_NAME = r"[\w-][\w./:-]*\s*"
+_CALL_BODY_RE = re.compile(
+    r"\s*(?:\{\s*[\"}]|\[\s*\{|<tool_call|<(?:function|invoke)\b[^<>]*>\s*[<{]|"
+    + _CALLED_NAME
+    + r"(?:\(|:?\s*\{|<(?:arg_key|tool_sep|/tool_call)|\[(?:ARGS|CALL_ID)\]))",
+    re.IGNORECASE,
+)
+_CALL_BODY_SO_FAR_RE = re.compile(
+    r"\s*(?:[{\[]\s*|</?\w*|<(?:function|invoke)\b[^<>]*(?:>\s*)?|"
+    + _CALLED_NAME
+    + r"(?::\s*|</?\w*|\[\w*)?)?",
+    re.IGNORECASE,
+)
+# The sentence goes on behind the tag: punctuation, or a space and more words.
+_SENTENCE_GOES_ON_RE = re.compile(r"[ \t]+[^\s{\[<]|[^\s\w{\[<]|[^\x00-\x7f]")
+_MORE_MARKUP_RE = re.compile(r"</?[A-Za-z]|\[(?:ARGS|CALL_ID)\]|\A\s*[{\[<]")
+# The line that closes a code block, or as much of it as has arrived.
+_BLOCK_END_RE = re.compile(r"\A(?:(?:`{3,}|~{3,})[ \t]*(?=\n|\Z)|(?:`{1,2}|~{1,2})\Z)")
+_MISTRAL_CALL_ID_RE = re.compile(re.escape(MISTRAL_CALL_ID) + r"\s*\w+\s*")
+# A call in XML; the parsers also take one with words ahead of its function.
+_XML_CALL_RE = re.compile(r"<tool_call>[^<`]*<function=", re.IGNORECASE)
+
+
+class _AnswerPosition:
+    """Where the answer stands: inside code, inside a sentence, or neither."""
+
+    def __init__(self) -> None:
+        # Lines, code spans and fences, followed as in the thinking part.
+        self._lines = _ThinkingContentStreamSplitter(thinking_enabled=True)
+        self._tail = ""
+
+    def note(self, text: str) -> None:
+        self._lines._note_thinking_text(text)
+        self._tail = (self._tail + text)[-16:]
+
+    @property
+    def after_space(self) -> bool:
+        return not self._tail or self._tail[-1].isspace()
+
+    @property
+    def in_code(self) -> str:
+        """A "block", "backticks" opened on this line, or neither."""
+        lines = self._lines
+        if lines._think_fence_open:
+            closes = lines._think_line_prefix.startswith(("```", "~~~"))
+            return "" if closes else "block"
+        in_span = lines._think_line_has_text and lines._in_thinking_code_span()
+        return "backticks" if in_span else ""
+
+    @property
+    def in_sentence(self) -> bool:
+        return bool(self.in_code or re.search(r"[\w,;][ \t\"'(]+\Z", self._tail))
+
+
+def _tool_tag_verdict(text: str, position: _AnswerPosition, *, final: bool) -> str:
+    """Judge the tool-call tag that begins ``text``, as _thinking_exit_verdict
+    judges one in the thinking.
+
+    Returns "call" (a call may begin here, or a garbled one: the parsers
+    decide), "text" (no dialect goes on like this: the answer only talks about
+    the tag) or "hold" (not decidable until more text arrives).
+    """
+    undecided = "call" if final else "hold"
+    tag = _TOOL_TAG_RE.match(text)
+    if tag is None:
+        return undecided if _TOOL_TAG_SO_FAR_RE.fullmatch(text) else "text"
+    body = text[tag.end() :]
+    if _CALL_BODY_RE.match(body):
+        return "call"
+    if _CALL_BODY_SO_FAR_RE.fullmatch(body):
+        return undecided
+    if _SENTENCE_GOES_ON_RE.match(body) or (
+        position.in_sentence and not position.in_code
+    ):
+        return "text"
+    # Something else follows where a call would stand. With more markup it is a
+    # garbled call or an example of one, without any it was only the tag.
+    if position.in_code:
+        body, fence, _ = body.partition("```")
+        final = final or bool(fence)
+    if _MORE_MARKUP_RE.search(body):
+        return "call"
+    return "text" if final else "hold"
+
+
+class _PositionWithoutTools(_AnswerPosition):
+    """Without tools nothing can run: words ahead of a tag on its line are
+    enough to make it part of what the answer says."""
+
+    @property
+    def in_sentence(self) -> bool:
+        return self._lines._think_line_has_text
+
+
+def _orphan_tag_verdict(text: str, position: _AnswerPosition, *, final: bool) -> str:
+    """_tool_tag_verdict for a request without tools. What stands in code is an
+    example there, and ``text`` may begin with a bare "<function=NAME>"."""
+    if position.in_code:
+        return "text"
+    if text[:10].lower() != "<function=":
+        return _tool_tag_verdict(text, position, final=final)
+    if _CALL_BODY_RE.match(text):
+        return "call"
+    if _CALL_BODY_SO_FAR_RE.fullmatch(text):
+        return "call" if final else "hold"
+    return "text"
+
+
+def _is_orphan_call(block: str, position: _AnswerPosition, *, closed: bool) -> bool:
+    """Whether the markup in ``block`` is a call the model tried although the
+    request has no tools, and not a part of an answer about such calls."""
+    if not position.in_sentence and _tool_markup_call_names(block):
+        return True  # garbled or not, it names a tool where a call would stand
+    tag = _TOOL_TAG_RE.match(block)
+    if closed:
+        envelope = block if tag else f"<tool_call>{block}</tool_call>"
+        return bool(_parse_stream_tool_calls(envelope, None, []).tool_calls)
+    # Cut off or never closed: a call if its beginning is all there is.
+    body = block[tag.end() :] if tag else block
+    return bool(
+        _CALL_BODY_RE.match(body)
+        or (tag and body.strip() and _CALL_BODY_SO_FAR_RE.fullmatch(body))
+    ) and not _sanitize_orphan_span_interior(block)
+
+
+def _set_examples_aside(
+    text: str,
+    tokenizer: Any | None,
+    tools: list[dict[str, Any]] | None,
+    *,
+    mistral: bool | None = None,
+) -> tuple[str, dict[int, str]]:
+    """A finished answer as the parsers may read it: each call that stands in
+    code as an example is one private sign there. Returns that text and what the
+    signs stand for, the table with which str.translate puts them back."""
+    examples: dict[int, str] = {}
+    if "`" not in text and "~~~" not in text:
+        return text, examples
+    first_sign = max(0xF0000, ord(max(text)) + 1)
+    scan = _ToolAwareContentStreamTranslator(
+        tools=tools or [],
+        argument_chunk_chars=1,
+        tokenizer=tokenizer,
+        mistral_tool_codec=mistral,
+    )
+    scan._ended = True
+    kept: list[str] = []
+    at = 0
+    while (found := scan._find_tool_start(text[at:])) >= 0:
+        scan._position.note(text[at : at + found])
+        kept.append(text[at : at + found])
+        at += found
+        here = text[at:]
+        tag = _TOOL_TAG_RE.match(here)
+        talk = (
+            tag is not None
+            and not _XML_CALL_RE.match(here)
+            and _tool_tag_verdict(here, scan._position, final=True) == "text"
+        )
+        call = 0 if talk else scan._call_end(here)
+        example = 0
+        if scan._position.in_code:
+            # Of what nobody can read only the tag, so that no parser looks
+            # behind it for the rest of a call.
+            example = (tag.end() if tag else 1) if call == 0 else scan._example_end(here)
+        elif not call and not talk:
+            break  # nobody knows where it ends: the parsers decide
+        if example:
+            sign = first_sign + len(examples)
+            examples[sign] = here[:example]
+            kept.append(chr(sign))
+        else:
+            kept.append(here[: call or 1])
+        scan._position.note("x")
+        at += example or call or 1
+    return "".join(kept) + text[at:], examples
+
+
+def _words_before_a_call(
+    text: str, tokenizer: Any | None, *, mistral: bool | None = None
+) -> int:
+    """How far a finished answer only talks about tool-call tags: up to the
+    first one that may begin a call, or to the end. 0 if it mentions none."""
+    scan = _ToolAwareContentStreamTranslator(
+        tools=[],
+        argument_chunk_chars=1,
+        tokenizer=tokenizer,
+        mistral_tool_codec=mistral,
+    )
+    at = words = 0
+    while (found := scan._find_tool_start(text[at:])) >= 0:
+        scan._position.note(text[at : at + found])
+        at += found
+        if not scan._only_said(text[at:]):
+            return at if words else 0
+        words = len(text)
+        at += 1
+    return words
+
+
 def _extract_mistral_tool_calls_from_text(
     text: str,
     tools: list[dict[str, Any]] | None,
@@ -15317,6 +15673,9 @@ def _extract_mistral_tool_calls_from_text(
     """Single schema-validating Mistral ``[TOOL_CALLS]`` extractor for batch, stream, and retries."""
     raw = str(text or "")
     tool_list = list(tools or [])
+    if tool_list and (words := _words_before_a_call(raw, None, mistral=True)):
+        rest = _extract_mistral_tool_calls_from_text(raw[words:], tools)
+        return replace(rest, cleaned_text=raw[:words] + rest.cleaned_text)
     if not tool_list or MISTRAL_TOOL_CALLS not in raw:
         return ToolCallExtraction(
             cleaned_text=raw,
@@ -15379,6 +15738,35 @@ def _extract_tool_calls_with_thinking(
     *,
     state: ServerState | None = None,
 ) -> ToolCallExtraction:
+    """The calls of a finished answer, and what it says without them. An example
+    in code is what it says (_ToolAwareContentStreamTranslator._example_end)."""
+    mistral = _is_mistral_tool_codec(tokenizer, state=state)
+    content, examples = _set_examples_aside(
+        str(regular_content or ""), tokenizer, tools, mistral=mistral
+    )
+    thinking, thought = _set_examples_aside(
+        str(thinking_content or ""), tokenizer, tools, mistral=mistral
+    )
+    found = _extract_tool_calls_beside_examples(
+        thinking, content, tokenizer, tools, state=state
+    )
+    if not examples and not thought:
+        return found
+    return replace(
+        found,
+        cleaned_text=found.cleaned_text.translate(examples),
+        cleaned_thinking=found.cleaned_thinking.translate(thought),
+    )
+
+
+def _extract_tool_calls_beside_examples(
+    thinking_content: str,
+    regular_content: str,
+    tokenizer: Any | None,
+    tools: list[dict[str, Any]] | None = None,
+    *,
+    state: ServerState | None = None,
+) -> ToolCallExtraction:
     """Route Tekken/Mistral outputs through schema-validating Mistral extraction; preserve others."""
     if _is_mistral_tool_codec(tokenizer, state=state):
         result = _extract_mistral_tool_calls_from_text(regular_content, tools)
@@ -15412,11 +15800,24 @@ def _extract_tool_calls_with_thinking(
             malformed_reason=malformed,
             raw_tool_markup_suppressed=raw_suppressed,
         )
-    return omlx_extract_tool_calls_with_thinking(
+    result = omlx_extract_tool_calls_with_thinking(
         thinking_content,
         regular_content,
         tokenizer,
         tools,
+    )
+    words = _words_before_a_call(regular_content, tokenizer)
+    if not words:
+        return result
+    # What the answer says about the tag stays; only the rest is read for
+    # calls. A call found in the whole text is never given up for that.
+    rest = _parse_stream_tool_calls(regular_content[words:], tokenizer, tools)
+    if len(rest.tool_calls or ()) < len(result.tool_calls or ()):
+        return result
+    return replace(
+        rest,
+        cleaned_text=regular_content[:words] + rest.cleaned_text,
+        cleaned_thinking=result.cleaned_thinking,
     )
 
 
@@ -15425,6 +15826,7 @@ def _parse_generated_tool_calls(
     *,
     tools: list[dict[str, Any]],
     tokenizer: Any | None = None,
+    validate: bool = True,
 ) -> list[dict[str, Any]] | None:
     if not tools:
         return None
@@ -15468,6 +15870,7 @@ def _parse_generated_tool_calls(
             parsed = _parse_tool_call_payload(
                 block,
                 allow_unclosed_function=True,
+                tools=tools,
             )
         if parsed is None:
             raise _tool_protocol_error("unsupported tool_call payload format")
@@ -15489,12 +15892,13 @@ def _parse_generated_tool_calls(
                 arguments=arguments_value,
                 tools=tools,
             )
-            _validate_tool_arguments_for_schema(
-                tool_name=canonical_name,
-                arguments=arguments_value,
-                tools=tools,
-                context=f"tool_call[{index}]",
-            )
+            if validate:
+                _validate_tool_arguments_for_schema(
+                    tool_name=canonical_name,
+                    arguments=arguments_value,
+                    tools=tools,
+                    context=f"tool_call[{index}]",
+                )
         calls.append(
             {
                 "id": id_with_argument_order(f"call_{uuid.uuid4().hex[:24]}", arguments_value),
@@ -15659,9 +16063,79 @@ def _tool_delta(
 
 
 class _ToolCallStreamParser:
-    """Protocol-shaped base for streaming tool-call parsers."""
+    """Protocol-shaped base for streaming tool-call parsers.
+
+    A parser with ``_live`` sends the arguments of a long call while the model
+    writes them (mtplx/server/live_calls.py). From then on the client has the
+    call, and what the stream does with a flaw in it is what the finished
+    answer does: words between the arguments are passed over, and arguments
+    that do not fit the tool are the client's to refuse.
+    """
 
     dialect = "unknown"
+    _tools: list[dict[str, Any]] = []
+    _live: LiveArguments | None = None
+    _name: str | None = None
+    _call_id = ""
+    _call_index = 0
+    _name_delta_emitted = False
+    _done = False
+
+    @property
+    def part_sent(self) -> bool:
+        """The client has the beginning of this call and not its end."""
+        return self._name_delta_emitted and not self._done
+
+    def _live_deltas(self) -> list[dict[str, Any]]:
+        """What of the call may leave now."""
+        text = self._live.take() if self._live is not None else ""
+        if not text:
+            return []
+        deltas = [_tool_delta(self._call_index, arguments=text)]
+        if not self._name_delta_emitted:
+            self._name_delta_emitted = True
+            self._call_id = id_with_first_arguments(
+                self._call_id, self._live.names, self._live.declared
+            )
+            deltas.insert(
+                0,
+                _tool_delta(
+                    self._call_index,
+                    call_id=self._call_id,
+                    name=str(self._name or ""),
+                    arguments="",
+                ),
+            )
+        return deltas
+
+    def _follow_json(self, name: str, call_id: str) -> JsonArguments | None:
+        """Follows the JSON object of arguments of a call to ``name``."""
+        known = _canonical_tool_name_for_model_output(name, self._tools)
+        if known is None:
+            return None
+        self._live = live_arguments_for(_tool_schema_for_name(self._tools, tool_name=known))
+        if self._live is None:
+            return None
+        self._name, self._call_id = known, call_id
+        return JsonArguments(
+            self._live,
+            lambda key, value: _decode_tool_parameter_value(
+                value,
+                schema=_tool_parameter_schema(
+                    self._tools, tool_name=known, parameter_name=key
+                ),
+            ),
+        )
+
+    def _end_of(self, call: dict[str, Any]) -> list[dict[str, Any]]:
+        """What the client still lacks of the finished ``call`` whose beginning
+        it has. Nothing if that was not its beginning: the call stays open."""
+        unsent = self._live.finish(call["function"]["arguments"])
+        if unsent is None:
+            return []
+        call["id"] = self._call_id
+        self._done = True
+        return [_tool_delta(self._call_index, arguments=unsent)]
 
     @property
     def tool_calls(self) -> list[dict[str, Any]] | None:
@@ -15893,21 +16367,22 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
 
     dialect = "mistral_v15"
     _JSON_DECODER = json.JSONDecoder()
+    _ARGUMENTS_RE = re.compile(
+        r"\s*\[TOOL_CALLS\]\s*([^\[\]\s]+)\s*(?:\[CALL_ID\]\s*([^\[\]\s]+)\s*)?\[ARGS\](?=\s*\{)"
+    )
 
     def __init__(
         self,
         *,
         tools: list[dict[str, Any]],
-        tokenizer: Any | None,
-        argument_chunk_chars: int,
         first_index: int = 0,
+        live: bool = False,
     ) -> None:
         self._tools = tools
-        self._tokenizer = tokenizer
-        self._argument_chunk_chars = max(1, int(argument_chunk_chars))
-        self._first_index = max(0, int(first_index))
+        self._call_index = max(0, int(first_index))
         self._raw = ""
-        self._done = False
+        self._live_allowed = bool(live)
+        self._json: JsonArguments | None = None
         self._tool_calls: list[dict[str, Any]] | None = None
         self._fallback_reason: str | None = None
         self._remaining_text = ""
@@ -15943,42 +16418,42 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
         # Emit an earlier call mid-stream only once a subsequent [TOOL_CALLS]
         # begins strictly AFTER a valid JSON payload closes (so literal
         # [TOOL_CALLS] inside JSON arguments or trailing [CALL_ID] never split).
-        n = len(stripped)
-        pos = len(MISTRAL_TOOL_CALLS)
-        while pos < n and stripped[pos] in " \t\r\n":
-            pos += 1
-        if pos >= n:
+        if stripped.find(MISTRAL_TOOL_CALLS, len(MISTRAL_TOOL_CALLS)) < 0:
             return None
-        if stripped[pos] == "[":
-            try:
-                _arr, end = self._JSON_DECODER.raw_decode(stripped, pos)
-            except ValueError:
+        end = self.payload_end(stripped)
+        if end is None:
+            return None
+        if stripped.startswith(MISTRAL_CALL_ID, end):
+            next_tc = stripped.find(MISTRAL_TOOL_CALLS, end + len(MISTRAL_CALL_ID))
+            if next_tc < 0:
                 return None
-        else:
-            args_idx = stripped.find(MISTRAL_ARGS, pos)
-            if args_idx < 0:
-                return None
-            jpos = args_idx + len(MISTRAL_ARGS)
-            while jpos < n and stripped[jpos] in " \t\r\n":
-                jpos += 1
-            if jpos >= n:
-                return None
-            try:
-                _obj, end = self._JSON_DECODER.raw_decode(stripped, jpos)
-            except ValueError:
-                return None
-            while end < n and stripped[end] in " \t\r\n":
-                end += 1
-            if stripped.startswith(MISTRAL_CALL_ID, end):
-                next_tc = stripped.find(MISTRAL_TOOL_CALLS, end + len(MISTRAL_CALL_ID))
-                if next_tc < 0:
-                    return None
-                return stripped[:next_tc], stripped[next_tc:]
-        while end < n and stripped[end] in " \t\r\n":
-            end += 1
+            return stripped[:next_tc], stripped[next_tc:]
         if stripped.startswith(MISTRAL_TOOL_CALLS, end):
             return stripped[:end], stripped[end:]
         return None
+
+    @classmethod
+    def payload_end(cls, text: str) -> int | None:
+        """Behind the JSON payload of the call that begins ``text``, and the
+        space that follows it. None while it is open."""
+        n = len(text)
+
+        def skip_space(pos: int) -> int:
+            while pos < n and text[pos] in " \t\r\n":
+                pos += 1
+            return pos
+
+        pos = skip_space(len(MISTRAL_TOOL_CALLS))
+        if not text.startswith("[", pos):
+            pos = text.find(MISTRAL_ARGS, pos)
+            if pos < 0:
+                return None
+            pos = skip_space(pos + len(MISTRAL_ARGS))
+        try:
+            _payload, end = cls._JSON_DECODER.raw_decode(text, pos)
+        except ValueError:
+            return None
+        return skip_space(end)
 
     def _finish_complete(self, complete: str, remaining: str) -> list[dict[str, Any]]:
         parsed = parse_mistral_tool_calls(complete)
@@ -15991,29 +16466,42 @@ class _MistralToolCallStreamParser(_ToolCallStreamParser):
             normalized_calls = _normalize_mistral_parsed_tool_calls(
                 parsed.tool_calls,
                 tools=self._tools,
+                validate=not self.part_sent,
             )
         except HTTPException as exc:
             self._fallback_reason = _tool_protocol_reason(exc)
             return []
+        deltas: list[dict[str, Any]] = []
+        if self.part_sent:
+            deltas = self._end_of(normalized_calls[0])
+            if not deltas:
+                self._fallback_reason = f"tool '{self._name}' changed what had left of it"
+                return []
         self._tool_calls = normalized_calls
         self._remaining_text = remaining
         self._done = True
-        return list(
+        deltas.extend(
             _stream_tool_call_deltas(
-                normalized_calls,
-                argument_chunk_chars=self._argument_chunk_chars,
-                first_index=self._first_index,
+                normalized_calls[1:] if deltas else normalized_calls,
+                argument_chunk_chars=None,
+                first_index=self._call_index + bool(deltas),
             )
         )
+        return deltas
 
     def feed(self, text: str) -> list[dict[str, Any]]:
-        if self._done or self._fallback_reason:
-            self._raw += text
-            return []
         self._raw += text
+        if self._done or self._fallback_reason:
+            return []
+        if self._live_allowed and (begin := self._ARGUMENTS_RE.match(self._raw)):
+            self._live_allowed = False
+            self._json = self._follow_json(begin[1], begin[2] or generate_mistral_call_id())
+            text = self._raw[begin.end() :]
+        if self._json is not None:
+            self._json.feed(text)
         span = self._complete_first_call_span(final=False)
         if span is None:
-            return []
+            return self._live_deltas()
         return self._finish_complete(*span)
 
     def finish(self) -> list[dict[str, Any]]:
@@ -16048,6 +16536,17 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     _PARAM_CLOSE_SEARCH_RE = re.compile(r"</parameter>", re.IGNORECASE)
     _TOOL_CALL_CLOSE_SEARCH_RE = re.compile(r"</tool_call>", re.IGNORECASE)
     _LEADING_BRACE_RE = re.compile(r"\s*\{")
+    # The JSON dialect. Read as JSON a file may hold any tag. Any other form of
+    # it is left to the parser of complete calls.
+    _JSON_CALL_RE = re.compile(
+        r'\s*(?i:<tool_call>)\s*\{\s*"name"\s*:\s*"([^"\\]+)"\s*,\s*'
+        r'"(?:arguments|args|parameters)"\s*:(?=\s*\{)'
+    )
+    _JSON_CALL_END_RE = re.compile(r"\s*\}\s*</tool_call>", re.IGNORECASE)
+    # The end of a value that may be the line break and the tag that close it.
+    _PARAM_CLOSE_SO_FAR_RE = re.compile(r"\n?(?:<(?:/[a-z]{0,9})?)?\Z", re.IGNORECASE)
+    # The same for a value that shows itself where it is over: the line that opens the next parameter may end it too.
+    _NEXT_LINE_SO_FAR_RE = re.compile(r"\n(?:<(?:/?[a-z]{0,9}(?:=[^>\s]*)?)?)?\Z", re.IGNORECASE)
 
     def __init__(
         self,
@@ -16055,6 +16554,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         tools: list[dict[str, Any]],
         call_index: int = 0,
         repair_unclosed_complete: bool = True,
+        live: bool = False,
     ) -> None:
         self._tools = tools
         self._known = {name for tool in tools if (name := _tool_spec_name(tool))}
@@ -16067,6 +16567,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         self._name: str | None = None
         self._current_key: str | None = None
         self._current_value_parts: list[str] = []
+        self._value_ends_itself = False
         self._value_lead_newline_pending = False
         self._json_close_search_from = 0
         self._params: dict[str, Any] = {}
@@ -16075,6 +16576,9 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         self._fallback_reason: str | None = None
         self._started = False
         self._name_delta_emitted = False
+        self._live_allowed = bool(live)
+        self._json: JsonArguments | None = None
+        self._json_from = 0  # where the arguments begin
         self._remaining_text = ""
         self._finishing = False
 
@@ -16094,7 +16598,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
 
     @property
     def started(self) -> bool:
-        return self._started
+        """This parser reads the call to its end, whatever tags stand in it."""
+        return self._started or (self._stage == "json" and not self._json.broken)
 
     def _adopt_json_object_body(self, body: str) -> bool:
         """Adopt a pure JSON-object function body as the arguments (#170)."""
@@ -16135,12 +16640,36 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
             search_from = close + len(self._FUNCTION_CLOSE)
             self._json_close_search_from = search_from
 
+    def _put_back_left_out_close(self) -> bool:
+        """Close a list, an object, a number or a boolean the model did not close (#818).
+
+        Decided as soon as the line that opens the next parameter is complete. Until then that line is held, so what
+        comes behind a finished value is never read, or sent, as a part of it."""
+        if not self._value_ends_itself or _NEXT_PARAMETER_RE.search(self._buf) is None:
+            return False
+        close = self._PARAM_CLOSE_SEARCH_RE.search(self._buf)
+        stop = len(self._buf) if close is None else close.start()
+        begun = "".join(self._current_value_parts)
+        end = _end_of_unclosed_value(
+            begun + self._buf[:stop],
+            self._tools,
+            tool_name=str(self._name or ""),
+            parameter_name=str(self._current_key or ""),
+        )
+        if end is None:
+            return False
+        end -= len(begun)
+        self._buf = f"{self._buf[:end]}\n{self._PARAM_CLOSE}{self._buf[end:]}"
+        return True
+
     @property
     def remaining_text(self) -> str:
         return self._remaining_text
 
     @property
     def in_known_tool_parameter(self) -> bool:
+        if self._stage == "json":
+            return True
         if not (self._started and self._name and self._name in self._known):
             return False
         if self._stage == "in_parameter":
@@ -16172,9 +16701,20 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 context=f"tool_call[{self._call_index}]",
             )
         except HTTPException as exc:
-            self._fallback_reason = _tool_protocol_reason(exc)
-            return []
-        if not self._name_delta_emitted:
+            if not self._name_delta_emitted:
+                self._fallback_reason = _tool_protocol_reason(exc)
+                return []
+        arguments = _json_object_string(
+            self._params,
+            context=f"tool_call[{self._call_index}]",
+        )
+        unsent: str | None = arguments
+        if self._name_delta_emitted:
+            unsent = self._live.finish(arguments)
+            if unsent is None:
+                self._fallback_reason = f"tool '{self._name}' changed what had left of it"
+                return deltas
+        else:
             self._call_id = id_with_argument_order(self._call_id, self._params)
             deltas.append(
                 _tool_delta(
@@ -16185,11 +16725,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 )
             )
             self._name_delta_emitted = True
-        arguments = _json_object_string(
-            self._params,
-            context=f"tool_call[{self._call_index}]",
-        )
-        deltas.append(_tool_delta(self._call_index, arguments=arguments))
+        deltas.append(_tool_delta(self._call_index, arguments=unsent))
         self._done = True
         self._tool_calls = [
             {
@@ -16204,16 +16740,43 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         return deltas
 
     def feed(self, text: str) -> list[dict[str, Any]]:
-        if self._done or self._fallback_reason:
-            if text:
-                self._raw_parts.append(text)
-            return []
         if text:
             self._raw_parts.append(text)
-            self._buf += text
+        if self._done or self._fallback_reason:
+            return []
+        self._buf += text
+        deltas = self._read()
+        if not (self._done or self._fallback_reason):
+            deltas.extend(self._live_deltas())
+        return deltas
+
+    def _read(self) -> list[dict[str, Any]]:
         deltas: list[dict[str, Any]] = []
         while True:
+            if self._stage == "json":
+                self._json.feed(self._buf)
+                self._buf = ""
+                rest = self._json.rest
+                end = self._JSON_CALL_END_RE.match(rest) if rest is not None else None
+                if end is None:
+                    return deltas
+                raw = self.raw_text
+                try:
+                    self._params = json.loads(raw[self._json_from : len(raw) - len(rest)])
+                except ValueError:
+                    return deltas
+                self._remaining_text = rest[end.end() :]
+                return self._finish_call(deltas)
+
             if self._stage == "find_function":
+                if self._live_allowed and (begin := self._JSON_CALL_RE.match(self._buf)):
+                    self._json = self._follow_json(begin[1], self._call_id)
+                    self._live_allowed = False
+                    if self._json is not None:
+                        self._json_from = begin.end()
+                        self._buf = self._buf[begin.end() :]
+                        self._stage = "json"
+                        continue
                 open_match = self._FUNCTION_OPEN_SEARCH_RE.search(self._buf)
                 function_start = open_match.start() if open_match else -1
                 if function_start < 0:
@@ -16223,6 +16786,9 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     return deltas
                 raw_name = self._buf[function_start + len("<function=") : function_end]
                 name = raw_name.strip()
+                # "<function=NAME/>" is the whole function, without arguments.
+                self_closed = name.endswith("/")
+                name = name.removesuffix("/").rstrip()
                 if not name:
                     self._fallback_reason = "tool_call function is missing a name"
                     return deltas
@@ -16235,8 +16801,12 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     canonical_name = name
                 self._name = canonical_name
                 self._started = True
+                if self._live_allowed and canonical_name in self._known:
+                    self._live = live_arguments_for(
+                        _tool_schema_for_name(self._tools, tool_name=canonical_name)
+                    )
                 self._buf = self._buf[function_end + 1 :]
-                self._stage = "find_parameter"
+                self._stage = "after_function" if self_closed else "find_parameter"
                 continue
 
             if self._stage == "find_parameter":
@@ -16263,7 +16833,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     # Contract parity with _parse_xml_tool_call: unwrapped
                     # body text is a loud protocol fallback, never a silent
                     # drop that finishes the call with empty arguments.
-                    if self._buf[:function_close].strip():
+                    if self._buf[:function_close].strip() and not self._name_delta_emitted:
                         self._fallback_reason = f"tool '{self._name}' contains " + (
                             "text outside parameters"
                             if self._params
@@ -16275,7 +16845,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     continue
                 if param_start < 0:
                     return deltas
-                if self._buf[:param_start].strip():
+                if self._buf[:param_start].strip() and not self._name_delta_emitted:
                     self._fallback_reason = (
                         f"tool '{self._name}' contains text outside parameters"
                     )
@@ -16295,9 +16865,16 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 self._value_lead_newline_pending = True
                 self._buf = self._buf[param_end + 1 :]
                 self._stage = "in_parameter"
+                self._value_ends_itself = _value_ends_itself(
+                    self._tools, tool_name=str(self._name or ""), parameter_name=key
+                )
+                if self._live is not None:
+                    self._live.begin(key)
                 continue
 
             if self._stage == "in_parameter":
+                if self._put_back_left_out_close():
+                    continue
                 # The template writes "<parameter=k>\n{value}\n</parameter>":
                 # exactly one formatting newline comes off each side and every
                 # other character is the value (#691: a written file keeps its
@@ -16305,21 +16882,23 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 close_match = self._PARAM_CLOSE_SEARCH_RE.search(self._buf)
                 close_start = close_match.start() if close_match else -1
                 if close_start < 0:
-                    # Hold a whole closing tag's length: a partial
-                    # "</parameter" plus the formatting newline before it.
-                    # Holding one less let that newline into the value when a
-                    # chunk ended inside the closing tag.
-                    hold = len(self._PARAM_CLOSE)
-                    if len(self._buf) <= hold:
-                        return deltas
-                    value_piece = self._buf[:-hold]
-                    self._buf = self._buf[-hold:]
-                    if self._value_lead_newline_pending:
+                    # Hold what may be a partial "</parameter" and the
+                    # formatting newline before it: that newline is not the
+                    # value's when a chunk ends inside the closing tag.
+                    hold = self._PARAM_CLOSE_SO_FAR_RE.search(
+                        self._buf, max(0, len(self._buf) - len(self._PARAM_CLOSE))
+                    ).start()
+                    if self._value_ends_itself and (line := self._NEXT_LINE_SO_FAR_RE.search(self._buf)):
+                        hold = line.start()
+                    value_piece, self._buf = self._buf[:hold], self._buf[hold:]
+                    if value_piece and self._value_lead_newline_pending:
                         self._value_lead_newline_pending = False
                         if value_piece.startswith("\n"):
                             value_piece = value_piece[1:]
                     if value_piece:
                         self._current_value_parts.append(value_piece)
+                        if self._live is not None:
+                            self._live.add(value_piece)
                     return deltas
                 value_piece = self._buf[:close_start]
                 if value_piece.endswith("\n"):
@@ -16330,15 +16909,25 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                         value_piece = value_piece[1:]
                 if value_piece:
                     self._current_value_parts.append(value_piece)
+                    if self._live is not None:
+                        self._live.add(value_piece)
                 key = str(self._current_key or "")
-                self._params[key] = _decode_tool_parameter_value(
-                    "".join(self._current_value_parts),
-                    schema=_tool_parameter_schema(
-                        self._tools,
-                        tool_name=self._name,
-                        parameter_name=key,
-                    ),
+                schema = _tool_parameter_schema(
+                    self._tools,
+                    tool_name=self._name,
+                    parameter_name=key,
                 )
+                value = _decode_tool_parameter_value(
+                    "".join(self._current_value_parts), schema=schema
+                )
+                self._params[key] = value
+                if self._live is not None:
+                    # As _normalize_tool_arguments_for_schema will have it.
+                    self._live.end(
+                        _decode_tool_parameter_value(value, schema=schema)
+                        if isinstance(value, str)
+                        else value
+                    )
                 self._buf = self._buf[close_start + len(self._PARAM_CLOSE) :]
                 self._stage = "find_parameter"
                 continue
@@ -16348,7 +16937,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 tool_close = tool_close_match.start() if tool_close_match else -1
                 if tool_close < 0:
                     return deltas
-                if self._buf[:tool_close].strip():
+                if self._buf[:tool_close].strip() and not self._name_delta_emitted:
                     self._fallback_reason = (
                         f"tool '{self._name}' contains text outside parameters"
                     )
@@ -16365,7 +16954,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         if self._done or self._fallback_reason:
             return []
         self._finishing = True
-        deltas = self.feed("")
+        deltas = self._read()
         if self._done or self._fallback_reason:
             return deltas
         if (
@@ -16401,12 +16990,15 @@ class _BufferedFallbackToolCallParser(_ToolCallStreamParser):
         tokenizer: Any | None = None,
         repair_unclosed_complete: bool = True,
         first_index: int = 0,
+        begun: _ToolCallStreamParser | None = None,
     ) -> None:
         self._tools = tools
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
         self._repair_unclosed_complete = bool(repair_unclosed_complete)
         self._first_index = max(0, int(first_index))
+        # The parser that has sent the beginning of the first call.
+        self._begun = begun if begun is not None and begun.part_sent else None
         self._raw = ""
         self._tool_calls: list[dict[str, Any]] | None = None
         self._fallback_reason: str | None = None
@@ -16433,20 +17025,28 @@ class _BufferedFallbackToolCallParser(_ToolCallStreamParser):
                 self._raw,
                 tools=self._tools,
                 tokenizer=self._tokenizer,
+                validate=self._begun is None,
             )
         except HTTPException as exc:
             self._fallback_reason = _tool_protocol_reason(exc)
             return []
         if not tool_calls:
             return []
+        deltas = []
+        if self._begun is not None:
+            deltas = self._begun._end_of(tool_calls[0])
+            if not deltas:
+                self._fallback_reason = "the call changed what had left of it"
+                return []
         self._tool_calls = tool_calls
-        return list(
+        deltas.extend(
             _stream_tool_call_deltas(
-                tool_calls,
+                tool_calls[len(deltas) :],
                 argument_chunk_chars=self._argument_chunk_chars,
-                first_index=self._first_index,
+                first_index=self._first_index + len(deltas),
             )
         )
+        return deltas
 
 
 class _ToolAwareContentStreamTranslator:
@@ -16467,8 +17067,12 @@ class _ToolAwareContentStreamTranslator:
         suppress_tool_call_preamble: bool = False,
         allow_inter_call_prose: bool = False,
         mistral_tool_codec: bool | None = None,
+        untrimmed_answer: Callable[[], str] = str,
+        live_arguments: bool = False,
     ) -> None:
         self._tools = tools
+        self._live_arguments = bool(live_arguments)
+        self._untrimmed_answer = untrimmed_answer
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
         self._mistral_tool_codec = (
@@ -16496,8 +17100,17 @@ class _ToolAwareContentStreamTranslator:
         self.tool_parser_dialect: str | None = None
         self._suppress_remaining_tool_text = False
         self._emitted_tool_deltas = False
+        self.call_left_open = False
         self._suppressed_tool_markup = False
         self._deferred_content = ""
+        self._position = _AnswerPosition()
+        self._judges_tags = True
+        # The answer from the first tag on that it only talks about, behind the
+        # sign of the code that tag stands in.
+        self._since_said_tag: list[str] = []
+        # The whitespace the splitter dropped ahead of the tag now being read.
+        self._space_ahead = ""
+        self._ended = False
 
     @property
     def has_tool_calls(self) -> bool:
@@ -16514,6 +17127,16 @@ class _ToolAwareContentStreamTranslator:
     @property
     def buffering_tool_call(self) -> bool:
         return self._mode == "tool" or self._tool_parser is not None
+
+    def continue_after(self, calls: list[dict[str, Any]] | None) -> None:
+        """Number the calls that follow behind ``calls``, which have left."""
+        self.tool_calls = self.tool_calls or (list(calls) if calls else None)
+
+    @property
+    def call_part_sent(self) -> bool:
+        """The client has the beginning of a call and not its end. With
+        ``call_left_open`` the model never wrote that end."""
+        return bool(getattr(self._tool_parser, "part_sent", False))
 
     @property
     def tool_argument_in_progress(self) -> bool:
@@ -16557,10 +17180,14 @@ class _ToolAwareContentStreamTranslator:
         raw_text: str,
         *,
         emitted_tool_deltas: bool,
+        tail: str = "",
     ) -> list[dict[str, Any]]:
         """Preserve visible prose around malformed tool attempts, never markup."""
+        self.call_left_open = self.call_left_open or self.call_part_sent
         self._tool_parser = None
         self._non_xml_close_scan_from = 0
+        if not emitted_tool_deltas and self._only_said(raw_text):
+            return self._say_tag(raw_text + tail)
         visible_text = _visible_malformed_tool_content(raw_text, self._tokenizer)
         if visible_text != raw_text:
             self._suppressed_tool_markup = True
@@ -16574,14 +17201,151 @@ class _ToolAwareContentStreamTranslator:
             return []
         return [{"content": visible_text}] if visible_text else []
 
-    def _content_delta(self, text: str) -> list[dict[str, Any]]:
-        visible_text = _strip_orphan_tool_control_markup(text)
+    def _judges(self, text: str) -> bool:
+        """Whether ``text`` begins with a tag that may be mere talk."""
+        return (
+            self._judges_tags
+            and not self.tool_calls
+            and text[:12].lower().startswith(
+                ("<tool_call", "<|tool_call>", "[tool_calls]")
+            )
+        )
+
+    def _only_said(self, text: str) -> bool:
+        """True when the tag that begins ``text`` opens no call and belongs to
+        what the answer says: no dialect goes on like this, or no parser made a
+        call of it and it stands in code or inside a sentence."""
+        if not self._judges(text):
+            return False
+        if _tool_tag_verdict(text, self._position, final=True) == "text":
+            return True
+        tag = _TOOL_TAG_RE.match(text)
+        if tag is None or not self._position.in_sentence:
+            return False
+        if not self._position.in_code and re.match(
+            r"\s*(?:[{\[<]|call:)", text[tag.end() :]
+        ):
+            return False
+        if text.startswith(MISTRAL_TOOL_CALLS):
+            return not parse_mistral_tool_calls(text).tool_calls
+        end = self._call_end(text)
+        return not end and (end == 0 or not self._reads_as_call(text))
+
+    def _say_tag(self, text: str, example: int = 0) -> list[dict[str, Any]]:
+        """Send the tag that begins ``text`` as the answer's own words, or its
+        first ``example`` characters; what follows is content again, still to be
+        read."""
+        tag = _TOOL_TAG_RE.match(text)
+        end = example or (tag.end() if tag else len(self._START_MARKER))
+        if not self._since_said_tag:
+            opened = {"block": "```\n", "backticks": "`", "": ""}
+            self._since_said_tag = [opened[self._position.in_code], text]
+        self._pending = text[end:]
+        self._mode = "content"
+        self.fallback_reason = None
+        # A code block in the example does not open or close one of the answer.
+        noted = "x" if example else text[:end]
+        return self._content_delta(self._space_ahead + text[:end], noted)
+
+    def _begin_tag(self, text: str) -> None:
+        """Read on from the tag that begins ``text``. The splitter drops the
+        whitespace ahead of what may be a call; here it still tells whether the
+        tag begins a line."""
+        self._pending = text
+        self._mode = "tool"
+        self._space_ahead = ""
+        if not self._position.after_space:
+            ahead = self._untrimmed_answer().rpartition(text)[0]
+            self._space_ahead = ahead[len(ahead.rstrip()) :]
+            self._position.note(self._space_ahead)
+
+    def _content_delta(self, text: str, noted: str | None = None) -> list[dict[str, Any]]:
+        self._position.note(text if noted is None else noted)
+        # An answer that talks about tool calling keeps its tags.
+        visible_text = _strip_orphan_tool_control_markup(
+            text, keep_tool_tags=bool(self._since_said_tag)
+        )
         if visible_text != text:
             self._suppressed_tool_markup = True
         if self._suppress_tool_call_preamble:
             self._deferred_content += visible_text
             return []
         return [{"content": visible_text}] if visible_text else []
+
+    # --- a call that stands in code ---
+
+    def _example_end(self, text: str) -> int | None:
+        """A call in code is an example, and nobody may carry it out, unless
+        nothing but the end of its block comes behind it. In backticks it is
+        never a call, and neither is one that the answer breaks off in.
+
+        Returns where the example that begins ``text`` ends; 0 if it is none, or
+        nobody can read it and the parsers decide; None until more text tells.
+        """
+        place = self._position.in_code
+        if not place:
+            return 0
+        undecided = 0 if self._ended else None
+        end = self._call_end(text)
+        if end is None:
+            return len(text) if self._ended else None
+        if not end:
+            return 0
+        behind = text[end:]
+        if place == "backticks":
+            line, newline, _ = behind.partition("\n")
+            return end if "`" in line else 0 if newline else undecided
+        rest = behind.lstrip()
+        while rest and self._find_tool_start(rest) == 0:  # more calls in the block
+            more = self._call_end(rest)
+            if not more:
+                return None if more is None and not self._ended else end
+            rest = rest[more:].lstrip()
+        if rest and self._could_grow_into_marker(rest) and not self._ended:
+            return None
+        rest = _BLOCK_END_RE.sub("", rest, count=1).strip()
+        return end if rest else undecided
+
+    def _call_end(self, text: str) -> int | None:
+        """Where the call that begins ``text`` ends; None while it is open, 0
+        when it has ended and no parser reads it."""
+        if self._mistral_tool_codec and text.startswith(MISTRAL_TOOL_CALLS):
+            end = _MistralToolCallStreamParser.payload_end(text)
+            call_id = end and _MISTRAL_CALL_ID_RE.match(text, end)
+            return call_id.end() if call_id else end
+        opener = re.match(r"<([\w.:-]+)", text)
+        closer = f"</{opener[1]}>" if opener else ""
+        for start, end_marker in self._marker_pairs:
+            if text[: len(start)].lower() == start.lower():
+                closer = end_marker
+        if not closer:
+            bracket = _scan_bracket_tool_call(text, 0)
+            return bracket[0] if bracket else None
+        if closer not in text:
+            return None
+        if _XML_CALL_RE.match(text):
+            # The value of a parameter may hold the closing tag.
+            xml = _QwenXMLToolCallStreamParser(tools=self._tools)
+            xml.feed(text)
+            if xml.tool_calls:
+                return len(text) - len(xml.remaining_text)
+            if not xml.fallback_reason:
+                return None
+        end = text.index(closer) + len(closer)
+        return end if self._reads_as_call(text[:end]) else 0
+
+    def _reads_as_call(self, block: str) -> bool:
+        """Whether a parser makes a call of ``block``, under a name a tool can have."""
+        calls = (
+            _parse_stream_tool_calls(block, self._tokenizer, self._tools).tool_calls
+            or _parse_generated_tool_calls_or_content(
+                block, tools=self._tools, tokenizer=self._tokenizer
+            )[0]
+            or ()
+        )
+        return any(
+            re.fullmatch(_CALLED_NAME, call["function"]["name"]) for call in calls
+        )
 
     def _flush_deferred_content(self) -> list[dict[str, Any]]:
         content = self._deferred_content
@@ -16617,16 +17381,21 @@ class _ToolAwareContentStreamTranslator:
                 if idx > 0 and self._trailing[:idx].strip():
                     pre = self._sanitize_prefix_before_tool(self._trailing[:idx])
                     deltas.extend(self._content_delta(pre))
-                self._pending = self._trailing[idx:]
+                self._begin_tag(self._trailing[idx:])
                 self._trailing = ""
-                self._mode = "tool"
                 deltas.extend(self._tool_deltas_if_complete(final=False))
                 return deltas
             return []
 
         self._pending += text
+        if self._since_said_tag:
+            self._since_said_tag.append(text)
+        return self._read_pending()
+
+    def _read_pending(self) -> list[dict[str, Any]]:
+        deltas: list[dict[str, Any]] = []
         if self._mode == "tool":
-            return self._tool_deltas_if_complete(final=False)
+            deltas.extend(self._tool_deltas_if_complete(final=False))
 
         # Modes "undecided" and "content" both need to scan the pending buffer
         # for `<tool_call>` markers. Previously "content" mode locked in on the
@@ -16637,11 +17406,13 @@ class _ToolAwareContentStreamTranslator:
         # saw zero `delta.tool_calls` and the agent loop exited with no work
         # done. Now both modes look for the marker; "content" mode also holds
         # any trailing partial-marker bytes so the marker can complete on a
-        # later chunk.
+        # later chunk. Behind a marker the answer only talks about, the mode is
+        # "content" again and the scan goes on.
 
-        idx = self._find_tool_start(self._pending)
-        if idx >= 0:
-            deltas: list[dict[str, Any]] = []
+        while self._mode not in ("tool", "done"):
+            idx = self._find_tool_start(self._pending)
+            if idx < 0:
+                break
             if idx > 0:
                 pre = self._sanitize_prefix_before_tool(self._pending[:idx])
                 # In undecided mode, leading whitespace before the marker is
@@ -16651,9 +17422,9 @@ class _ToolAwareContentStreamTranslator:
                     pass
                 else:
                     deltas.extend(self._content_delta(pre))
-            self._pending = self._pending[idx:]
-            self._mode = "tool"
+            self._begin_tag(self._pending[idx:])
             deltas.extend(self._tool_deltas_if_complete(final=False))
+        if self._mode in ("tool", "done"):
             return deltas
 
         # No complete marker found in the pending buffer. We may still have a
@@ -16677,21 +17448,23 @@ class _ToolAwareContentStreamTranslator:
             # Either no partial marker (emit all) or pending is entirely a
             # partial marker (hold all, wait for more).
             if held >= len(self._pending):
-                return []
+                return deltas
             content = self._pending
             self._pending = ""
-            return self._content_delta(content)
+            return deltas + self._content_delta(content)
 
         # Emit everything up to the partial-marker tail; hold the tail.
         pre = self._pending[:-held]
         self._pending = self._pending[-held:]
-        return self._content_delta(pre)
+        return deltas + self._content_delta(pre)
 
     def _find_tool_start(self, text: str) -> int:
         candidates: list[int] = []
         # One lowered copy per scan, shared by every marker family below.
         lowered = text.lower()
         idx = lowered.find(self._START_MARKER)
+        while idx >= 0 and lowered.startswith("|", idx + len(self._START_MARKER)):
+            idx = lowered.find(self._START_MARKER, idx + 1)  # Gemma's closing tag
         if idx >= 0:
             candidates.append(idx)
         if self._mistral_tool_codec:
@@ -16820,8 +17593,53 @@ class _ToolAwareContentStreamTranslator:
         *,
         defer_content_resolution: bool = False,
     ) -> list[dict[str, Any]]:
+        self._ended = True
+        deltas: list[dict[str, Any]] = []
+        if self._mode == "tool" and self._tool_parser is None:
+            # A call in code waited for words behind it. None came: it is read
+            # as in the middle of an answer, and the end of its block is content.
+            deltas = self._read_pending()
+        deltas += self._finish_reading(defer_content_resolution=defer_content_resolution)
+        if self._since_said_tag and not self.tool_calls:
+            deltas.extend(self._calls_with_words_ahead())
+        return deltas
+
+    def _calls_with_words_ahead(self) -> list[dict[str, Any]]:
+        """The calls of an answer whose tags were all taken for talk. The parsers
+        also accept a call with words ahead of it in its envelope; it stays one."""
+        plain = _ToolAwareContentStreamTranslator(
+            tools=self._tools,
+            argument_chunk_chars=self._argument_chunk_chars,
+            tokenizer=self._tokenizer,
+            repair_unclosed_complete=self._repair_unclosed_complete,
+            mistral_tool_codec=self._mistral_tool_codec,
+        )
+        plain._judges_tags = False
+        text, _examples = _set_examples_aside(
+            "".join(self._since_said_tag),
+            self._tokenizer,
+            self._tools,
+            mistral=self._mistral_tool_codec,
+        )
+        deltas = plain.feed("content", text) + plain.finish()
+        self.tool_calls = plain.tool_calls
+        self._emitted_tool_deltas = plain._emitted_tool_deltas
+        return [delta for delta in deltas if self.tool_calls and "tool_calls" in delta]
+
+    def _finish_reading(
+        self,
+        *,
+        defer_content_resolution: bool,
+    ) -> list[dict[str, Any]]:
         if self._mode == "tool":
-            return self._tool_deltas_if_complete(final=True)
+            deltas = self._tool_deltas_if_complete(final=True)
+            if self._mode != "content":
+                return deltas
+            # The answer only talked about the tag: read on behind it.
+            deltas.extend(self._read_pending())
+            return deltas + self._finish_reading(
+                defer_content_resolution=defer_content_resolution
+            )
         if self._mode == "done":
             if self._suppress_tool_call_preamble and self.tool_calls:
                 self._deferred_content = ""
@@ -16866,14 +17684,19 @@ class _ToolAwareContentStreamTranslator:
 
     def _make_tool_parser(self, pending: str) -> _ToolCallStreamParser:
         self._non_xml_close_scan_from = 0
+        # In a code block it may be an example, which only its end tells.
+        live = (
+            self._live_arguments
+            and not self._position.in_code
+            and _tool_arguments_exact()
+        )
         stripped = pending.lstrip()
         lowered = stripped.lower()
         if self._mistral_tool_codec and stripped.startswith(MISTRAL_TOOL_CALLS):
             return _MistralToolCallStreamParser(
                 tools=self._tools,
-                tokenizer=self._tokenizer,
-                argument_chunk_chars=self._argument_chunk_chars,
                 first_index=len(self.tool_calls or []),
+                live=live,
             )
         if stripped.startswith(PYTHONIC_TOOL_CALL_START):
             return _PythonicToolCallStreamParser(
@@ -16893,6 +17716,7 @@ class _ToolAwareContentStreamTranslator:
             tools=self._tools,
             call_index=len(self.tool_calls or []),
             repair_unclosed_complete=self._repair_unclosed_complete,
+            live=live,
         )
 
     def _tool_deltas_if_complete(self, *, final: bool) -> list[dict[str, Any]]:
@@ -16901,6 +17725,22 @@ class _ToolAwareContentStreamTranslator:
             lowered_pending = stripped_pending.lower()
             if lowered_pending in {"<tool_call", "<tool_calls"} and not final:
                 return []
+            if self._judges(stripped_pending):
+                verdict = _tool_tag_verdict(stripped_pending, self._position, final=final)
+                if verdict == "hold":
+                    return []
+                if verdict == "text":
+                    return self._say_tag(stripped_pending)
+            example = self._example_end(stripped_pending)
+            if example is None:
+                return []
+            if example or (
+                # A closed block that is no call: the XML parser would look for
+                # its function in the text behind it.
+                self._only_said(stripped_pending)
+                and self._call_end(stripped_pending) == 0
+            ):
+                return self._say_tag(stripped_pending, example)
             self._tool_parser = self._make_tool_parser(self._pending)
             self.tool_parser_dialect = self._tool_parser.dialect
         chunk = self._pending
@@ -16916,7 +17756,7 @@ class _ToolAwareContentStreamTranslator:
             chunk = ""
             if self._tool_parser.fallback_reason:
                 self.fallback_reason = self._tool_parser.fallback_reason
-                return self._fallback_raw_tool_text_as_content(
+                return deltas + self._fallback_raw_tool_text_as_content(
                     self._tool_parser.raw_text,
                     emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
                 )
@@ -16936,11 +17776,8 @@ class _ToolAwareContentStreamTranslator:
                     if idx > 0 and remaining[:idx].strip():
                         pre = self._sanitize_prefix_before_tool(remaining[:idx])
                         deltas.extend(self._content_delta(pre))
-                    self._tool_parser = self._make_tool_parser(remaining[idx:])
-                    self.tool_parser_dialect = self._tool_parser.dialect
-                    chunk = remaining[idx:]
-                    self._mode = "tool"
-                    continue
+                    self._begin_tag(remaining[idx:])
+                    return deltas + self._tool_deltas_if_complete(final=final)
                 self._trailing += remaining
                 self._mode = "done"
                 return deltas
@@ -16993,11 +17830,8 @@ class _ToolAwareContentStreamTranslator:
                     if idx > 0 and remaining[:idx].strip():
                         pre = self._sanitize_prefix_before_tool(remaining[:idx])
                         deltas.extend(self._content_delta(pre))
-                    self._tool_parser = self._make_tool_parser(remaining[idx:])
-                    self.tool_parser_dialect = self._tool_parser.dialect
-                    chunk = remaining[idx:]
-                    self._mode = "tool"
-                    continue
+                    self._begin_tag(remaining[idx:])
+                    return deltas + self._tool_deltas_if_complete(final=final)
                 self._trailing += remaining
                 self._mode = "done"
                 return deltas
@@ -17013,10 +17847,12 @@ class _ToolAwareContentStreamTranslator:
                 tokenizer=self._tokenizer,
                 repair_unclosed_complete=self._repair_unclosed_complete,
                 first_index=len(self.tool_calls or []),
+                begun=self._tool_parser,
             )
             self.tool_parser_dialect = buffered.dialect
             buffered.feed(self._tool_parser.raw_text)
             buffered_deltas = buffered.finish()
+            self.call_left_open = self.call_left_open or self.call_part_sent
             self._tool_parser = None
             if buffered.tool_calls:
                 self.tool_calls = (self.tool_calls or []) + buffered.tool_calls
@@ -17081,6 +17917,7 @@ class _ToolAwareContentStreamTranslator:
                     tokenizer=self._tokenizer,
                     repair_unclosed_complete=self._repair_unclosed_complete,
                     first_index=len(self.tool_calls or []),
+                    begun=self._tool_parser,
                 )
                 candidate_parser.feed(candidate_raw)
                 candidate_deltas = candidate_parser.finish()
@@ -17097,12 +17934,14 @@ class _ToolAwareContentStreamTranslator:
                 tokenizer=self._tokenizer,
                 repair_unclosed_complete=self._repair_unclosed_complete,
                 first_index=len(self.tool_calls or []),
+                begun=self._tool_parser,
             )
             buffered.feed(raw_text)
             buffered_deltas = buffered.finish()
             parsed_raw = raw_text
             tail = ""
         self.tool_parser_dialect = buffered.dialect
+        self.call_left_open = self.call_left_open or self.call_part_sent
         self._tool_parser = None
         self._non_xml_close_scan_from = 0
         if buffered.tool_calls:
@@ -17120,9 +17959,8 @@ class _ToolAwareContentStreamTranslator:
                     if idx > 0 and self._trailing[:idx].strip():
                         pre = self._sanitize_prefix_before_tool(self._trailing[:idx])
                         extra_deltas.extend(self._content_delta(pre))
-                    self._pending = self._trailing[idx:]
+                    self._begin_tag(self._trailing[idx:])
                     self._trailing = ""
-                    self._mode = "tool"
                     return (
                         buffered_deltas
                         + extra_deltas
@@ -17136,6 +17974,7 @@ class _ToolAwareContentStreamTranslator:
         return self._fallback_raw_tool_text_as_content(
             parsed_raw,
             emitted_tool_deltas=emitted_tool_deltas,
+            tail=tail,
         )
 
 
@@ -17151,9 +17990,17 @@ def _template_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(
             status_code=400, detail="assistant tool_call is missing a name"
         )
-    arguments_text = _json_object_string(
-        arguments, context=f"assistant tool_call '{name}'"
-    )
+    try:
+        arguments_text = _json_object_string(
+            arguments, context=f"assistant tool_call '{name}'"
+        )
+    except HTTPException:
+        if not isinstance(arguments, str):
+            raise
+        # A call that was cut: the arguments leave while they are written, so
+        # a client can hold their beginning. The model is shown just that, as
+        # Qwen 4's encoder does. Refused, the chat could never go on.
+        arguments_text = json.dumps({"raw": arguments})
     normalized = {
         "type": "function",
         "function": {
@@ -23488,6 +24335,9 @@ def _record_request_metrics(state: "ServerState", record: dict[str, Any]) -> boo
                        tuple(record.get(f"effective_{name}") for name in ("temperature", "top_p", "top_k")),
                        int(record.get("context_copy_accepted_tokens") or 0))
     record["mtplx_version"] = _mtplx_version
+    if session := str(record.get("session_id") or "").strip():
+        # What the app shows instead of the session: a search of the logs for it finds the row.
+        record["session_fingerprint"] = hashlib.sha256(session.encode()).hexdigest()[:8]
     if _RUNTIME_WHEEL_ID:
         record["runtime_wheel_sha256"] = _RUNTIME_WHEEL_ID
     try:
@@ -28049,18 +28899,34 @@ def _memory_pressure_guard_enabled() -> bool:
     }
 
 
-def _is_non_finite_logits(exc: BaseException) -> bool:
-    return isinstance(exc, NonFiniteLogitsError)
-
-
-def _non_finite_logits_failure(
+def _broken_answer(
     state: "ServerState",
     exc: BaseException,
     *,
     request_id: str,
     session_id: str | None = None,
-) -> str:
-    """Log, evict the session's banked state and word the wire message.
+) -> tuple[str, str] | None:
+    """What a person reads when the engine itself broke an answer, and the error's code. None for any other failure."""
+
+    if isinstance(exc, (NonFiniteLogitsError, FloatingPointError)):
+        what, code = "the GPU returned invalid numbers", "non_finite_logits"
+        _drop_state_of_invalid_numbers(state, exc, request_id=request_id, session_id=session_id)
+    elif isinstance(exc, ReplayLost) or "Command buffer execution failed" in str(exc):
+        what, code = "the GPU ended a step with an error", "gpu_error"
+    else:
+        return None
+    log = (_request_log_path(state) or "").replace(os.path.expanduser("~"), "~", 1)
+    # The app shows three lines of it: the cause, the longest part, stands last.
+    return (
+        f"This answer broke off: {what}. Please send it again. If it happens again, restart the model. "
+        f"Details: request {request_id}{f' in {log}' if log else ''}. Cause: {exc}"
+    ), code
+
+
+def _drop_state_of_invalid_numbers(
+    state: "ServerState", exc: BaseException, *, request_id: str, session_id: str | None
+) -> None:
+    """Log the fault and evict the session's banked state.
 
     A NaN/inf logits row is a numerical fault upstream of the sampler (a
     kernel, a quantized KV page, an overflowed fp16 activation). The state
@@ -28102,11 +28968,6 @@ def _non_finite_logits_failure(
             "kv_attention": kv_attention,
             "bank_entries_dropped": dropped,
         },
-    )
-    return (
-        f"the model produced non-finite logits ({exc}); this request failed, "
-        "its session's cached state was dropped, and the daemon stays up "
-        f"(request_id={request_id})"
     )
 
 
@@ -28179,7 +29040,7 @@ def _memory_guard_health(state: Any) -> dict[str, Any]:
 
     health = getattr(getattr(state, "dashboard", None), "memory_guard_health", None)
     if not isinstance(health, dict):
-        return {"guard_degraded": False, "degraded": [], "errors": 0, "last_error": None}
+        health = {}
     degraded = sorted(
         (dict(record) for record in dict(health.get("degraded") or {}).values()),
         key=lambda record: record.get("ts") or 0.0,
@@ -28189,6 +29050,7 @@ def _memory_guard_health(state: Any) -> dict[str, Any]:
         "degraded": degraded,
         "errors": int(health.get("errors") or 0),
         "last_error": health.get("last_error"),
+        "live_counters": _system_memory_mod.live_counters,
     }
 
 
@@ -28820,6 +29682,28 @@ def _wait_until_gone(before: int | None, freed: int) -> dict[str, Any]:
     return receipt
 
 
+#: Memory on its way back shows a first sign within this time, and the next one within as much again.
+_COMING_BACK_SIGN_S = 0.5
+_COMING_BACK_SIGN_BYTES = 64 * 1024**2
+_COMING_BACK_MAX_S = 10.0
+
+
+def _while_memory_comes_back(missing: Callable[[], int]) -> int:
+    """``missing()``, the bytes that are short, asked again as long as it falls: the last step before a refusal.
+
+    What a step has just let go, or a program that has just been closed, comes back over some tenths of a second, and an
+    agent that is refused does not ask again. Without a sign for half a second nothing is coming, and nobody waits on."""
+
+    began = sign = time.monotonic()
+    least = missing()
+    while least > 0 and (now := time.monotonic()) - sign < _COMING_BACK_SIGN_S and now - began < _COMING_BACK_MAX_S:
+        time.sleep(_RELEASE_SETTLE_POLL_S * 5)
+        short = missing()
+        if short <= max(0, least - _COMING_BACK_SIGN_BYTES):
+            least, sign = short, time.monotonic()
+    return least
+
+
 def _engine_idle_temporaries_bytes(state: Any | None = None) -> int:
     """Bytes currently held in the native engine's idle temporary scratch pool."""
     rt = getattr(state, "runtime", None) if state is not None else None
@@ -28952,6 +29836,10 @@ def _compressor_episode(state: Any) -> Any:
         return episode
 
 
+#: The lines a check can cross by so many bytes; the others say that the Mac is losing ground.
+_LINES_WITH_A_SIZE = ("engine_limit", "under_abort_floor")
+
+
 class _PrefillSystemGuard:
     """What the Mac and the engine have left, read at the prefill's own abort site.
 
@@ -29054,9 +29942,11 @@ class _PrefillSystemGuard:
         self._episode_growth_max: int | None = None
         self.last_read_s: float | None = None
         self.tripped: dict[str, Any] | None = None
-        # What the engine gave back before deciding to stop this request
-        # (at most once per request), and whether the request then went on.
+        # What the engine gave back last before deciding to stop this request, and
+        # whether the request then went on. Once, and again when somebody has ended.
         self.shed: dict[str, Any] | None = None
+        # Everybody seen under way since then: whoever has ended meanwhile can make room.
+        self._seen_under_way: set[str] = set()
         self.checks = 0
         caps = getattr(state, "metal_memory_caps", None)
         limit = caps.get("memory_limit_bytes") if isinstance(caps, dict) else None
@@ -29135,10 +30025,14 @@ class _PrefillSystemGuard:
         self.last_read_s = now_s
         self.checks += 1
         verdict = self._settled(self._evaluate())
-        if verdict["reason"] is not None and self.shed is None:
+        under_way = _in_flight_session_ids(self.state)
+        somebody_ended = bool(self._seen_under_way - under_way)
+        self._seen_under_way |= under_way
+        if verdict["reason"] is not None and (self.shed is None or somebody_ended):
             # The engine's own reusable memory goes back before a request is
             # refused, and the Mac is read again once it has left the
             # footprint.
+            self._seen_under_way = under_way
             self.shed = self._shed_reusable_memory(verdict)
             if self.shed.get("released_bytes") or self.shed.get("pool_bytes"):
                 verdict = self._settled(self._evaluate())
@@ -29152,6 +30046,8 @@ class _PrefillSystemGuard:
                 )
             except Exception:
                 pass
+        if verdict["reason"] in _LINES_WITH_A_SIZE and _while_memory_comes_back(partial(self._missing, verdict)) <= 0:
+            verdict = self._evaluate()
         if verdict["reason"] is None:
             return False
         reading = verdict["reading"]
@@ -29192,14 +30088,25 @@ class _PrefillSystemGuard:
         }
         return True
 
+    def _missing(self, verdict: Mapping[str, Any]) -> int:
+        """The bytes short of the two lines that have a size, read this moment."""
+
+        reserve, engine, reading = int(verdict["reserve"]), self.engine_reading(), _read_system_memory()
+        over = 0 if engine is None else engine[0] + reserve - engine[1]
+        if reading is None:
+            return over
+        available = int(reading.available_bytes) + int(verdict["pool"])
+        return max(over, int(_system_reading_floors(reading)[1]) + reserve - available)
+
     def _settled(self, verdict: dict[str, Any]) -> dict[str, Any]:
         """The verdict again, once memory MLX has just given back has left the
-        footprint, where the Mac's supply line is the one crossed and the
+        footprint, where a line with a size is the one crossed and the
         footprint sits above this request's steady overhang
         (``_settle_released_memory``). Counted; at most a quarter second a
-        check."""
+        check. The engine's line counts the footprint too: a pool that has
+        just gone reads as memory outside MLX until it has left."""
 
-        if verdict.get("reason") != "under_abort_floor":
+        if verdict.get("reason") not in _LINES_WITH_A_SIZE:
             return verdict
         waited = _settle_released_memory(self.steady_overhang)
         if waited is None:
@@ -29587,8 +30494,24 @@ def _admission_chunk_bytes(geometry: "_AdmissionGeometry", rows: int, scratch: i
     return max(0, int(rows)) * int(geometry.live_bytes_per_token) + max(0, int(scratch))
 
 
+def _return_points_beyond_one_bytes(state: Any, source: str) -> int:
+    """What the check before each piece leaves out of the bill. A prompt's growth is charged all its return points, eight at
+    most. Those already made stand in memory when the next piece is checked, and a piece adds one. All eight reserved again
+    before every piece broke off prompts that fit: 2.05 GiB, where a piece takes 1.11 at most on an M5, and on an M4 1.6
+    late in a long chat and once 1.71 (60,000 tokens, 8 GB of other programs, 29 December 2026). It is 1.63 now, above the
+    1.2 GiB that stay free in any case. Where that was measured: Qwen4-35B on a 36 GB Mac."""
+
+    runtime, plan = getattr(state, "runtime", None), getattr(state, "memory_plan", None)
+    rams = [int(getattr(plan, name, None) or 0) for name in ("total_ram_bytes", "memory_budget_bytes")]
+    if source != "qsa_itemized" or not _is_qwen4_35b(runtime) or not 0 < min(filter(None, rams), default=0) <= 36 * 1024**3:
+        return 0
+    from mtplx.checkpoint_anchors import default_checkpoint_count
+
+    return (default_checkpoint_count() - 1) * int(one_copy_anchor_nbytes(runtime) or 0)
+
+
 def _prefill_last_chunk_rows(new_tokens: int, width: int | None) -> int:
-    """The rows of the last chunk when it is narrower than the others, else 0.
+    """The rows of the last chunk when it is narrower than ``width``, else 0.
 
     The chunked loops forward every new token but the last (the logits
     forward reads that one alone) in ``width``-row spans, so the last span
@@ -29596,9 +30519,7 @@ def _prefill_last_chunk_rows(new_tokens: int, width: int | None) -> int:
 
     if width is None:
         return 0
-    body = max(0, int(new_tokens) - 1)
-    width = max(1, int(width))
-    return body % width if body > width else 0
+    return max(0, int(new_tokens) - 1) % max(1, int(width))
 
 
 def _prefill_forward_bill(
@@ -29623,9 +30544,9 @@ def _prefill_forward_bill(
     priced too."""
     from mtplx.generation import prefill_max_coalesced_chunk_rows
 
-    def priced(rows: int) -> dict[str, Any]:
+    def priced(rows: int, start: int) -> dict[str, Any]:
         scratch, source = _admission_scratch_bytes(
-            state, rows=rows, prompt_tokens=max(1, int(prompt_tokens)), geometry=geometry
+            state, rows=rows, prompt_tokens=max(1, int(prompt_tokens)), geometry=geometry, start=start
         )
         if (
             source.startswith("geometry_measured")
@@ -29636,7 +30557,7 @@ def _prefill_forward_bill(
             # row per token of context (_ADMISSION_NARROW_PREFILL_WIDTHS).
             scratch += max(1, int(prompt_tokens)) * int(geometry.live_bytes_per_token)
             source += "+context"
-        chunk = _admission_chunk_bytes(geometry, rows, scratch)
+        chunk = _admission_chunk_bytes(geometry, rows, scratch - _return_points_beyond_one_bytes(state, source))
         return {"rows": rows, "scratch": scratch, "source": source, "chunk_bytes": chunk}
 
     full = max(1, int(new_tokens) if width is None else min(int(new_tokens), int(width)))
@@ -29644,11 +30565,11 @@ def _prefill_forward_bill(
         new_tokens, width, explicit_cap=explicit_cap
     )
     effective_full = max(full, coalesced)
-    bill = priced(effective_full)
+    bill = priced(effective_full, prompt_tokens - new_tokens)
     if coalesced <= full:
         last = _prefill_last_chunk_rows(new_tokens, width)
         if last:
-            narrower = priced(last)
+            narrower = priced(last, prompt_tokens - 1 - last)
             if narrower["chunk_bytes"] > bill["chunk_bytes"]:
                 bill = narrower
     bill["full_rows"] = effective_full
@@ -30448,6 +31369,12 @@ def _runtime_has_qsa_indexer(runtime: Any) -> bool:
         return False
 
 
+def _is_qwen4_35b(runtime: Any) -> bool:
+    from mtplx.generation import _default_lossless_block_drafter_family_name as family_name
+
+    return family_name(runtime) == "qwen4_moe"
+
+
 # Layers whose intermediates a chunk forward holds at once under lazy
 # evaluation: the count the QSA indexer transient uses
 # (memory_plan.QSA_TRANSIENT_LIVE_LAYERS), which reproduced #393's measured
@@ -30664,9 +31591,10 @@ def _forward_row_bytes(args: Any) -> int | None:
 
 
 def _admission_scratch_bytes(
-    state: Any, *, rows: int, prompt_tokens: int, geometry: _AdmissionGeometry
+    state: Any, *, rows: int, prompt_tokens: int, geometry: _AdmissionGeometry, start: int = 0
 ) -> tuple[int, str]:
     """The prefill's working memory beyond the KV it writes; never zero.
+    ``start``: the tokens before the first of its forwards.
 
     QSA hybrids (Flash-Next) are charged the bill the wide-chunk gate uses
     (``generation._qwen4_wide_prefill_need``): forward intermediates, the
@@ -30705,6 +31633,7 @@ def _admission_scratch_bytes(
             rows=rows,
             prompt_tokens=max(1, int(prompt_tokens)),
             per_token=geometry.live_bytes_per_token,
+            start=start,
         )
         source = "qsa_itemized" if "forward_bytes" in bill else "qsa_flat_bill"
         return max(1, int(bill["transient_bytes"])), source
@@ -31563,6 +32492,21 @@ def _live_session_prefix_tokens(
     return int(live_tokens)
 
 
+def _tell_last_way_out(state: Any, slot: Any, *, chats: int, unsaved: int, helped: bool) -> None:
+    """A line in the log and an event on the health page: chats left memory so that a request was not refused, or an answer
+    not cut. The store counts them (``last_way_out_chats``)."""
+
+    receipt = {
+        "action": "last_way_out",
+        "chats_left_memory": chats,
+        "chats_the_ssd_could_not_take": unsaved,  # read again when they go on
+        "for_prompt_tokens": int(getattr(slot, "prompt_len", 0) or 0),
+        "room_found": helped,
+    }
+    _record_guard_event(state, receipt)
+    print("[mtplx] memory guard " + json.dumps(receipt), flush=True)
+
+
 def _in_flight_session_ids(state: Any) -> set[str]:
     ids: set[str] = set()
     try:
@@ -32089,6 +33033,15 @@ def _admission_narrow_widths(runtime: Any, widths: Sequence[int | None]) -> list
     ):
         rungs = tuple(w for w in rungs if w >= _DENSE_PREFILL_FLAT_WIDTH)
     return [w for w in rungs if w < int(widths[-1])]
+
+
+def _admission_last_widths(runtime: Any, widths: Sequence[int | None]) -> list[int]:
+    """Shorter pieces for a prompt that would be refused once the saved chats have gone: Qwen4-35B, whose own piece is the
+    fastest. 1,024 tokens take half a GiB less than 2,048, and 512 another quarter."""
+
+    if not widths or widths[-1] is None or not (_is_qwen4_35b(runtime) and _runtime_has_qsa_indexer(runtime)):
+        return []
+    return [rows for rows in _ADMISSION_NARROW_PREFILL_WIDTHS if rows < int(widths[-1])]
 
 
 def _run_prefill_admission(
@@ -32700,6 +33653,19 @@ def _run_prefill_admission(
                     reused_tokens = live_tokens
                     reused_mode = "live_session"
                     source_entry = None
+            # The restore takes a whole saved state from the SSD when it reaches further than memory does. Without that
+            # question a chat that had made way for its helpers was priced as one to be read again, and refused.
+            on_ssd = getattr(session_bank, "cold_exact_prefix_metadata", None)
+            if callable(on_ssd) and identity.get("model_path") and reused_tokens < prompt_tokens:
+                try:
+                    saved = on_ssd(probe_ids, min_prefix_len=reused_tokens + 1, **identity) or {}
+                except Exception:
+                    saved = {}
+                saved_tokens = int(saved.get("prefix_len") or 0)
+                if reused_tokens < saved_tokens and not _Qwen4BatchedExecutionDriver._v3_boundary_inside_image(
+                    probe_ids, saved_tokens
+                ):
+                    reused_tokens, reused_mode, source_entry, keys = saved_tokens, "ssd", None, set()
         copies = (
             _admission_restore_copies_prefix(
                 source_entry,
@@ -32736,6 +33702,10 @@ def _run_prefill_admission(
     reused_mode = restore["reused_mode"]
     copies = restore["copies"]
     miss_tokens = max(0, prompt_tokens - reused_tokens)
+
+    def still_read() -> Sequence[int] | None:
+        # The chats whose beginning this prompt takes from memory stay. A restore from the SSD takes nothing from them.
+        return None if restore["reused_mode"] == "ssd" else probe_ids
 
     def price() -> dict[Any, dict[str, Any]]:
         return {
@@ -33147,6 +34117,8 @@ def _run_prefill_admission(
     # Sessions generating, finalizing or being released: no step takes
     # their state.
     in_flight_ids = _in_flight_session_ids(state)
+    if session_id and hasattr(session_bank, "note_answer"):
+        session_bank.note_answer(session_id, final=False)  # an agent that reported is asked again
 
     if chosen is not _ADMISSION_NO_FIT:
         # A narrower chunk fits without taking anything from anyone: its
@@ -33323,7 +34295,7 @@ def _run_prefill_admission(
                         try:
                             chain_evicted, terminal_evicted = chain_fn(
                                 max(0, bank_bytes_now - remaining),
-                                protect_tokens=probe_ids,
+                                protect_tokens=still_read(),
                                 reason="prefill_admission_chain",
                                 protect_keys=set(restore["keys"]) | kept_keys,
                                 protect_session_ids=in_flight_ids,
@@ -33355,8 +34327,19 @@ def _run_prefill_admission(
     if session_id:
         keep_ids.add(str(session_id))
     sessions = getattr(state, "sessions", None)
-    release_fn = getattr(sessions, "release_idle_sessions", None)
-    if chosen is _ADMISSION_NO_FIT and callable(release_fn) and deficit(now) > 0:
+    release_idle_fn = getattr(sessions, "release_idle_sessions", None)
+
+    def let_idle_chats_go(target: int | None, *, save: bool) -> dict[str, Any]:
+        return release_idle_fn(
+            target,
+            keep_session_ids=keep_ids,
+            protect_tokens=still_read(),
+            restore_identity=identity,
+            reason="prefill_admission_idle_release",
+            write_out_before_release=save,
+        )
+
+    if chosen is _ADMISSION_NO_FIT and callable(release_idle_fn) and deficit(now) > 0:
         rounds: list[dict[str, Any]] = []
         try:
             # First round sized to the deficit (the bank's own byte count);
@@ -33367,14 +34350,7 @@ def _run_prefill_admission(
                 if target is not None and target <= 0:
                     continue
                 rounds.append(
-                    release_fn(
-                        target,
-                        keep_session_ids=keep_ids,
-                        protect_tokens=probe_ids,
-                        restore_identity=identity,
-                        reason="prefill_admission_idle_release",
-                        write_out_before_release=_should_write_out_before_release(reading=now["system"]),
-                    )
+                    let_idle_chats_go(target, save=_should_write_out_before_release(reading=now["system"]))
                 )
                 clear_pool()
                 now = measure()
@@ -33395,6 +34371,16 @@ def _run_prefill_admission(
         if rounds:
             receipt["idle_release"] = _merge_release_receipts(rounds)
 
+    if chosen is _ADMISSION_NO_FIT and not prompt_scoring and refusal_deficit(now, current) > 0:
+        for rows in _admission_last_widths(runtime, widths):
+            widths.append(rows)
+            models = price()
+            narrow, current = rows, models[rows]
+            receipt["growth_by_chunk"][str(rows)] = int(current["growth_bytes"])
+            if refusal_deficit(now, current) <= 0:
+                steps.append("shorter_pieces")
+                break
+
     # 7. Before refusing: the incoming conversation's own entries other
     # than its restore sources (a sibling branch with a live cache, the
     # other half of a generation-final/postcommit pair).
@@ -33412,7 +34398,7 @@ def _run_prefill_admission(
             # No ownership hold: this request holds the session's slot.
             own_release_kwargs: dict[str, Any] = {
                 "only_session_ids": {str(session_id)},
-                "protect_tokens": probe_ids,
+                "protect_tokens": still_read(),
                 "restore_identity": identity,
                 "reason": "prefill_admission_own_session",
                 "write_out_before_release": _should_write_out_before_release(reading=now["system"]),
@@ -33437,9 +34423,11 @@ def _run_prefill_admission(
                 clear_pool()
                 now = measure()
 
-    # 8. Before refusing: the same-conversation entries the SSD cache has
-    # published leave RAM (a later restore reads them from disk). One not on
-    # disk yet stays where it is, priced, and its write is never cancelled.
+    # 8. Before refusing: the same-conversation entries leave RAM for the SSD
+    # cache (a later restore reads them from disk). One whose write still
+    # waits is written now, about a second per GB: a client that is refused
+    # does not ask again. One the disk does not take stays where it is,
+    # priced, and its write is never cancelled.
     move_fn = getattr(session_bank, "move_durable_entries_to_ssd", None)
     if (
         chosen is _ADMISSION_NO_FIT
@@ -33448,7 +34436,9 @@ def _run_prefill_admission(
         and refusal_deficit(now, current) > 0
     ):
         try:
-            moved = move_fn(kept_keys, reason="prefill_admission_moved_to_ssd")
+            moved = move_fn(
+                kept_keys, reason="prefill_admission_moved_to_ssd", write_first=True
+            )
             receipt["kept_session_entries_moved_to_ssd"] = moved
             if int((moved or {}).get("entries") or 0) > 0:
                 clear_pool()
@@ -33611,6 +34601,27 @@ def _run_prefill_admission(
         except Exception as exc:
             receipt["restore_source_release_error"] = repr(exc)
             step_errors.append(exc)
+
+    if chosen is _ADMISSION_NO_FIT and refusal_deficit(now, current) > 0:
+
+        def missing() -> int:
+            nonlocal now
+            ended = keep_ids - _in_flight_session_ids(state) - {str(session_id)}
+            if ended and callable(release_idle_fn):
+                # Their answers were under way when the idle chats went, and are over now.
+                keep_ids.difference_update(ended)
+                try:
+                    receipt["ended_meanwhile"] = let_idle_chats_go(None, save=True)
+                except Exception as exc:
+                    receipt["idle_release_error"] = repr(exc)
+                    step_errors.append(exc)
+                clear_pool()
+            now = measure()
+            return refusal_deficit(now, current)
+
+        began = time.monotonic()
+        _while_memory_comes_back(missing)
+        receipt["waited_for_memory_s"] = round(time.monotonic() - began, 3)
 
     if chosen is _ADMISSION_NO_FIT:
         # Re-priced on what reclamation left: the widest chunk that now fits
@@ -34098,6 +35109,8 @@ async def _memory_pressure_loop(
             # freed bank buffers return to the allocator pool and get
             # reused by the growing KV, which is exactly the point.
             bank = getattr(getattr(state, "sessions", None), "bank", None)
+            if callable(hurry := getattr(bank, "hurry_saves", None)):
+                hurry(mac_is_short=level >= 2)
             if bank is not None and getattr(bank, "dynamic_ceiling_fn", None):
                 try:
                     # Re-stamp the activity pin for live requests first: the
@@ -34407,10 +35420,44 @@ async def _idle_persistence_pump_loop(
             raise
 
 
-# How long a stopping server waits for open streams before it closes them.
-# With the flush below this is what whoever stops a server has to wait for:
-# daemon_client.DEFAULT_STOP_GRACE_S, and the app's own stop.
-SHUTDOWN_STREAMS_CLOSE_S = 5
+# How long a stopping server waits for open streams before it closes them: time for an answer's last words, no more.
+# With the flush below this is what whoever stops a server has to wait for: daemon_client.DEFAULT_STOP_GRACE_S, and the
+# app's own stop.
+SHUTDOWN_STREAMS_CLOSE_S = 1
+
+
+def _notice_the_stop(state: Any) -> None:
+    """Have the server know at the signal that it stops, not only when its open answers are closed. Rounds that practise
+    for later give way at once, and the chats only memory has begin to go to the SSD. On 29 December 2026 a quit took 18
+    seconds: five for an answer nobody read any more, then rounds were practised on the thread the save needed, and one
+    of three chats did not get there in time. Called where uvicorn has set its handlers already."""
+
+    import signal
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+    loop = asyncio.get_running_loop()
+
+    def after(before: Callable[..., Any]) -> Callable[..., None]:
+        def stopping(signum: int, frame: Any) -> None:
+            state.stopping = True
+            loop.call_soon_threadsafe(loop.run_in_executor, None, _save_all_chats, state)
+            before(signum, frame)
+
+        return stopping
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        if callable(before := signal.getsignal(signum)):
+            signal.signal(signum, after(before))
+
+
+def _save_all_chats(state: Any) -> int:
+    """Every chat only memory has is due now. Returns how many are left to write (``SessionBank.save_all``)."""
+
+    if _shutdown_flush_timeout_s() <= 0.0 or getattr(state, "session_bank_cold_tier", None) is None:
+        return 0
+    save_all = getattr(getattr(getattr(state, "sessions", None), "bank", None), "save_all", None)
+    return int(save_all()) if callable(save_all) else 0
 
 
 def _shutdown_flush_timeout_s() -> float:
@@ -34497,7 +35544,8 @@ def _shutdown_v3_scheduler(state: Any, *, timeout_s: float = 5.0) -> Any:
 
 
 def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
-    """Best-effort, bounded flush of pending SSD session-cache writes.
+    """Best-effort, bounded save of the chats only memory has
+    (``SessionBank.save_all``), and of the SSD writes under way.
 
     Issue #290 (secondary): lifespan shutdown used to go straight to
     ``scheduler.shutdown(cancel_futures=True)`` — queued persistence
@@ -34510,6 +35558,7 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
     how many writes flushed and how many remained.
     """
     outcome = {"pending_before": 0, "flushed": 0, "remained": 0, "elapsed_s": 0.0}
+    state.stopping = True
     budget_s = _shutdown_flush_timeout_s()
     scheduler = getattr(state, "model_scheduler", None)
     cold_tier = getattr(state, "session_bank_cold_tier", None)
@@ -34538,11 +35587,13 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
         except BaseException:
             return 0
 
-    def _persistence_pending() -> int:
-        if scheduler is None or not hasattr(scheduler, "persistence_pending"):
-            return 0
+    def _unsaved() -> int:
+        # The one under way included.
+        save_all = getattr(getattr(sessions, "bank", None), "save_all", None)
         try:
-            return int(scheduler.persistence_pending())
+            if callable(save_all):
+                return int(save_all())
+            return int(scheduler.persistence_pending()) + _persistence_active()
         except BaseException:
             return 0
 
@@ -34562,12 +35613,9 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
 
     started = time.monotonic()
     deadline = started + budget_s
-    pending = _persistence_pending() + _writer_outstanding()
-    if pending <= 0 and not _persistence_active():
+    pending = _unsaved() + _writer_outstanding()
+    if pending <= 0:
         return outcome
-    if _persistence_active():
-        # The running encode is real outstanding work too.
-        pending += 1
     outcome["pending_before"] = pending
     print(
         f"[mtplx] shutdown: flushing {pending} pending SSD session-cache "
@@ -34577,9 +35625,7 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
     # Drain the un-run encodes first: each needs an owner-thread slot, and
     # during shutdown the only possible idle-band occupants are background
     # chains — exactly what the pump bridges.
-    while (
-        _persistence_pending() > 0 or _persistence_active()
-    ) and time.monotonic() < deadline:
+    while _unsaved() > 0 and time.monotonic() < deadline:
         try:
             if scheduler is not None and hasattr(scheduler, "pump_persistence"):
                 scheduler.pump_persistence(budget=4)
@@ -34596,7 +35642,7 @@ def _shutdown_flush_cold_writes(state: "ServerState") -> dict[str, Any]:
             cold_tier.flush(timeout_s=remaining_s)
     except BaseException:
         pass
-    remained = _persistence_pending() + _writer_outstanding() + _persistence_active()
+    remained = _unsaved() + _writer_outstanding()
     outcome["remained"] = remained
     outcome["flushed"] = max(0, pending - remained)
     outcome["elapsed_s"] = round(time.monotonic() - started, 2)
@@ -38387,6 +39433,7 @@ class _Qwen4BatchedExecutionDriver:
     WORTH_A_MOVE_BYTES = 24 << 20
     _spare_since: float | None = None
     _pages_asked: bool = False  # the store dropped chats because memory is short
+    _bring_their_rows: frozenset[int] = frozenset()  # prompts for which no pages are kept ready any more
     _asked_at: float = float("-inf")
     #: For so long after that no pool grows for agents whose prompts are not read yet.
     MEMORY_IS_SHORT_S = 10.0
@@ -39139,6 +40186,27 @@ class _Qwen4BatchedExecutionDriver:
         saved = int((plan or {}).get("reuse_tokens") or 0)
         return 0 if self._v3_boundary_inside_image(keys, saved) else saved
 
+    def _could_leave_bytes(self, slot: Any) -> int:
+        """What the saved chats would give back if all went that nobody writes in or reads this moment."""
+        bank, state = self._resolve_session_bank(slot), self.state
+        price = getattr(bank, "reclaimable_nbytes", None)
+        if not callable(price):
+            return int(getattr(bank, "total_nbytes", 0) or 0)
+        scheduler = getattr(getattr(state, "v3_scheduler", None), "scheduler", None)
+        waiting = self._other_waiting_only_session_ids(scheduler, self._v3_slot_session_id(slot)) if scheduler is not None else set()
+        return int(price(keep_session_ids=_in_flight_session_ids(state) - waiting) or 0)
+
+    def its_chat_is_in_memory(self, slot: Any) -> bool:
+        """Whether ``slot`` is the next turn of a chat the store still holds in memory."""
+        sid, entries = self._v3_slot_session_id(slot), getattr(self._resolve_session_bank(slot), "_entries", None) or {}
+        return bool(sid) and any(entry.session_id == sid for entry in list(entries.values()))
+
+    def a_chat_is_put_away(self) -> bool:
+        """Whether a request is under way that the scheduler does not know: its answer has ended and its chat is on its way
+        to the store, where it can make room for whoever waits."""
+        scheduler = getattr(getattr(self.state, "v3_scheduler", None), "scheduler", None)
+        return bool(_in_flight_session_ids(self.state) - self._other_waiting_only_session_ids(scheduler, None))
+
     def _resolve_slot_validated_donor_keys(
         self, bank: Any, slot: Any, *, slot_state: Any = None
     ) -> set[tuple[int, ...]]:
@@ -39450,6 +40518,30 @@ class _Qwen4BatchedExecutionDriver:
             room if any(pool._held for bank in banks for _, pool in bank[:1]) else None,
         )
 
+    def has_pages(self, active: Sequence[Any], streams: Sequence[Any], *, last_way_out: bool = False) -> bool:
+        """Whether all who write in the pools, and ``streams`` that are about to join them, find the rows they reserved in
+        pages that are there: then no layer moves, and nothing is asked of the Mac. The pools know who shares a page.
+
+        Over its limit MLX waits at every step, so there whatever can leave has to leave first. When the other way is to
+        cut an answer (``last_way_out``), slowly is better than not at all."""
+        over = int(_mlx_memory_stats_live().get("active_memory_bytes") or 0) > int(self.state.metal_memory_caps["memory_limit_bytes"])
+        if over and not last_way_out:
+            return False
+        (trunk, draft, ids), (beside, _, plain) = self._groups()
+        slots = {int(s.slot_id): s for s in active}
+        joining = [s for s in streams if int(s.slot_id) not in {*ids, *plain}]
+        if not ids or not {*ids, *plain} <= slots.keys() or any(int(s.verify_width) <= 1 for s in joining):
+            return False
+        written = lambda s: int(s.reserved_tokens)  # noqa: E731
+        drafted = lambda s: max(0, written(s) - self.draft_base(s))  # noqa: E731
+        for cache, who, more, rows in ((trunk, ids, joining, written), (draft, ids, joining, drafted), (beside, plain, (), written)):
+            pool = next((entry for entry in cache or () if hasattr(entry, "is_paged")), None)  # its layers are alike
+            if pool is None and cache is not trunk:
+                continue
+            if not getattr(pool, "is_paged", False) or not pool.has_pages([rows(slots[i]) for i in who], [rows(s) for s in more]):
+                return False
+        return True
+
     def draft_base(self, slot: Any) -> int:
         """Tokens at the start of ``slot``'s conversation that its draft head does not hold.
 
@@ -39522,6 +40614,15 @@ class _Qwen4BatchedExecutionDriver:
     def ask_pages_back(self) -> None:
         """The store dropped a chat because memory is short, and it may have lived in a pool."""
         self._pages_asked, self._asked_at = True, time.monotonic()
+
+    def _keep_no_pages_ready(self) -> None:
+        """A request would be refused or an answer cut, so the pages kept ready for the prompts being read go back as well.
+        Those prompts have rows of their own until they join, and ask for pages then."""
+        if pools := self._pools():
+            self._bring_their_rows = frozenset(int(slot.slot_id) for slot in self._being_read())
+            self._ready_pools = self._ready_pools[0], ()
+        for pool in pools:
+            pool._awaited = 0
 
     def give_pages_back(self) -> None:
         """What was asked for goes back now, or a first part of it now and the rest between the next rounds."""
@@ -39641,12 +40742,21 @@ class _Qwen4BatchedExecutionDriver:
         return 0
 
     def growth_fits(
-        self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0, saved_room: Callable[[], int] = lambda: 0
+        self, peak_bytes: int, slot: Any, *, checkpoint_bytes: int = 0, saved_room: Callable[[], int] = lambda: 0,
+        last_way_out: bool = False, later_bytes: int = 0,
     ) -> bool:
         """Owner only, at admission and page boundaries. Never charge held KV twice.
 
         ``saved_room`` is what chats that left cost a group whose pools they live in. It is asked again whenever
         the store dropped some, because the pages of those are free.
+
+        ``last_way_out``: the other way is to refuse ``slot`` or to cut an answer. The chats that waiting requests begin
+        like leave too then, after everything else and saved first: three helpers of the only chat in memory were told
+        "insufficient memory" because that chat was kept for them. Those of the others go before the one ``slot`` begins
+        like. None goes that is writing, and for a newcomer none that has a turn of its own in the line.
+
+        ``later_bytes``: what answers under way may still need. It has to be free or in chats that could leave. Nobody
+        leaves for it now.
         """
         state = self.state
         if getattr(state, "allow_swap", False):
@@ -39683,7 +40793,7 @@ class _Qwen4BatchedExecutionDriver:
             )
             return line - (live - cache)
 
-        def shortfall() -> int:
+        def shortfall(later: int = 0) -> int:
             stats = _mlx_memory_stats_live()
             if failure := _allocator_reading_failure(stats):
                 raise _AllocatorReadingError(failure)
@@ -39691,11 +40801,12 @@ class _Qwen4BatchedExecutionDriver:
             live, _ = _footprint_floor(
                 state, limit=limit, allocator_bytes=int(stats["active_memory_bytes"]) + cache
             )
-            growth = need + saved_room()
-            return max(
-                live - cache + growth - line,
-                _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=growth, floor="abort"),
-            )
+            growth = need + saved_room() + later
+            engine = live - cache + growth - line
+            mac = _system_admission_shortfall_bytes(_read_system_memory(), growth_bytes=growth, floor="abort")
+            if not later and isinstance(told := getattr(slot, "metadata", None), dict):  # what a refusal says (``_group_admission_refusal``)
+                told["live_room"] = {"needed_bytes": growth, "free_bytes": max(0, growth - max(engine, mac)), "other_apps": mac > engine}
+            return max(engine, mac)
 
         try:
             deficit = shortfall()
@@ -39708,16 +40819,23 @@ class _Qwen4BatchedExecutionDriver:
 
             def _pool_gave_room() -> None:
                 nonlocal deficit
+                if last_way_out:
+                    self._keep_no_pages_ready()
                 reclaimable_pool, max_layer_compact = self._reclaimable_paged_pool_bytes()
+                # A layer that shrinks is there twice for a moment. When the other way is a refusal, that may go over the
+                # line: the first layer gives back more than it takes.
                 if (
-                    reclaimable_pool > 0
-                    and max_layer_compact <= max(0, _live_room_bytes())
-                    and _system_admission_shortfall_bytes(
-                        _read_system_memory(),
-                        growth_bytes=max_layer_compact,
-                        floor="abort",
+                    reclaimable_pool > (max_layer_compact if last_way_out else 0)
+                    and (
+                        last_way_out
+                        or max_layer_compact <= max(0, _live_room_bytes())
+                        and _system_admission_shortfall_bytes(
+                            _read_system_memory(),
+                            growth_bytes=max_layer_compact,
+                            floor="abort",
+                        )
+                        == 0
                     )
-                    == 0
                     and self.compact_active_paged_pool() > 0
                 ):
                     # The need stays: a group's own pool shrinks in ``peak_bytes`` and in ``held`` alike, and one
@@ -39726,6 +40844,8 @@ class _Qwen4BatchedExecutionDriver:
 
             if deficit > 0:
                 _pool_gave_room()
+            if later_bytes and (short := shortfall(later_bytes)) > 0 and short > self._could_leave_bytes(slot):
+                return False
             if deficit > 0:
                 bank = self._resolve_session_bank(slot)
                 if callable(getattr(bank, "shrink_for_admission", None)) and bank.total_nbytes >= deficit:
@@ -39753,6 +40873,7 @@ class _Qwen4BatchedExecutionDriver:
                     protect_toks = (
                         self._v3_slot_prompt_bank_keys(slot) if still_reads is not None else None
                     )
+                    go_last: tuple[set[tuple[int, ...]], ...] = ()
                     price = getattr(bank, "reclaimable_nbytes", None)
 
                     def _bank_gave_room() -> bool:
@@ -39801,7 +40922,8 @@ class _Qwen4BatchedExecutionDriver:
                             can_reclaim = reclaimable >= deficit
                         if not can_reclaim:
                             return False
-                        save = _should_write_out_before_release(reading=_read_system_memory())
+                        # On the last way out there is time to save: nothing grows, and what is written would stay in memory.
+                        save = _should_write_out_before_release(reading=None if go_last else _read_system_memory())
                         shrink_kw: dict[str, Any] = {
                             "protect_tokens": protect_toks,
                             "protect_session_ids": keep_sids,
@@ -39813,6 +40935,8 @@ class _Qwen4BatchedExecutionDriver:
                         }
                         if _callable_accepts_keyword(bank.shrink_for_admission, "protect_keys"):
                             shrink_kw["protect_keys"] = donor_keys
+                        if go_last:
+                            shrink_kw["last"] = go_last
                         bank.shrink_for_admission(held_before - deficit, **shrink_kw)
                         _release_allocator_pool()
                         deficit = shortfall()
@@ -39824,12 +40948,29 @@ class _Qwen4BatchedExecutionDriver:
                     # what a pass frees: go on while the Mac is still short.
                     while deficit > 0 and _bank_gave_room():
                         pass
+                    if deficit > 0 and last_way_out and _callable_accepts_keyword(bank.shrink_for_admission, "last"):
+                        own = self._resolve_slot_validated_donor_keys(bank, still_reads)
+                        go_last = donor_keys - own, own
+                        donor_keys = set().union(*self._active_donor_holds.values())  # read this moment
+                        protect_toks = None
+                        keep_sids = _in_flight_session_ids(state) - writing - {candidate_sid}
+                        if int(getattr(slot, "slot_id", 0) or 0) or self.its_chat_is_in_memory(slot):
+                            # An answer under way, or a chat that goes on. Others whose turn comes later may wait on the SSD.
+                            keep_sids -= other_waiting
+                        gone, unsaved = bank.last_way_out_chats, bank.last_way_out_unsaved
+                        while deficit > 0 and _bank_gave_room():
+                            pass
+                        if gone := bank.last_way_out_chats - gone:
+                            _tell_last_way_out(state, slot, chats=gone, unsaved=bank.last_way_out_unsaved - unsaved, helped=deficit <= 0)
+            if deficit > 0 and last_way_out:
+                deficit = _while_memory_comes_back(shortfall)
         except Exception as exc:
             _note_guard_health(state, where="qwen4_batch_growth", error=exc)
             LOGGER.warning("Qwen4 cache growth check failed: %s", exc)
             return False
         _note_guard_health(state, where="qwen4_batch_growth", error=None)
-        return deficit <= 0
+        # An answer that goes on in the pages it has is not stopped because the engine is over its line.
+        return deficit <= 0 or not (need + saved_room())
 
     @staticmethod
     def _materialize_module_constants(root: Any) -> None:
@@ -40040,8 +41181,9 @@ class _Qwen4BatchedExecutionDriver:
         rows += _live_cache_nbytes(self._slot_single_mtp_caches.get(sid) or ())
         pending = [cost for other, cost in self._pending_retries.items() if other != sid]
         pending += self._queued_final_checkpoints.values()
-        room = int(bank.effective_max_bytes()) - int(bank.total_nbytes) - rows
-        room -= sum(cost.entry_bytes for cost in pending if cost.bank is bank)
+        # What is on its way into the store lowers the store's limit as long as an answer holds it: it counts once.
+        coming = rows + sum(cost.entry_bytes for cost in pending if cost.bank is bank)
+        room = min(int(bank.max_bytes) - coming, int(bank.effective_max_bytes())) - int(bank.total_nbytes)
         if room < wanted and hasattr(bank, "room_a_next_state_makes"):
             room += bank.room_a_next_state_makes(self._v3_slot_session_id(slot), _in_flight_session_ids(self.state))
         cap = getattr(bank, "per_session_max_bytes", None)
@@ -42455,7 +43597,8 @@ class _Qwen4BatchedExecutionDriver:
         capacity = getattr(self._scheduler_obj(), "qwen4_capacity", None)
         if not hasattr(capacity, "pool_pages") or self._memory_is_short():
             return 0, 0
-        soon, early, reading = 2 * len(self._active_slot_ids), self._pages_early(), self._being_read()
+        soon, early = 2 * len(self._active_slot_ids), self._pages_early()
+        reading = [slot for slot in self._being_read() if int(slot.slot_id) not in self._bring_their_rows]
         group, beside, drafts = capacity.pool_pages(reading) if reading else (0, 0, 0)
         if soon + group + beside <= early:
             return soon + group + beside, soon + drafts
@@ -46824,6 +47967,18 @@ class _ServerV3SchedulerHooks:
     def saved_prefix_tokens(self, slot: Any) -> int:
         return self.qwen4_driver.saved_prefix_tokens(slot) if self.qwen4_driver is not None else 0
 
+    def growth_fits(self, peak_bytes: int, slot: Any, **how: Any) -> bool:
+        return self.qwen4_driver.growth_fits(peak_bytes, slot, **how)
+
+    def its_chat_is_in_memory(self, slot: Any) -> bool:
+        return self.qwen4_driver is not None and self.qwen4_driver.its_chat_is_in_memory(slot)
+
+    def a_chat_is_put_away(self) -> bool:
+        return self.qwen4_driver is not None and self.qwen4_driver.a_chat_is_put_away()
+
+    def has_pages(self, active: Sequence[Any], streams: Sequence[Any], **how: Any) -> bool:
+        return self.qwen4_driver is not None and self.qwen4_driver.has_pages(active, streams, **how)
+
     def will_read_from(self, slot: Any, start: int) -> None:
         if self.qwen4_driver is not None:
             self.qwen4_driver.will_read_from(slot, start)
@@ -49204,6 +50359,10 @@ def _public_mtplx_stats(generated: dict[str, Any]) -> dict[str, Any]:
             **memory_stop,
             "message": _memory_stop_message(memory_stop),
         }
+    if stats.get("tool_call_left_open"):
+        # A "length" finish that is no token limit: a call began to leave and
+        # was never ended. Holds how the model itself finished.
+        public["tool_call_left_open"] = str(stats["tool_call_left_open"])
     # #414 telemetry: same quiet-envelope rule. finish_stop_origin is None
     # on every length/aborted finish, so it joins the envelope only when a
     # stop actually named its commit path; without this the origin exists
@@ -49287,6 +50446,9 @@ def _merge_final_bridge_stats_into_latest_metrics(
     ):
         if key in stats:
             latest[key] = stats[key]
+    bank = getattr(getattr(state, "sessions", None), "bank", None)
+    if callable(note := getattr(bank, "note_answer", None)):
+        note(latest.get("session_id"), final=latest.get("finish_reason") == "stop" and not latest.get("tool_call_count"))
 
 
 def _add_qwen4_prefill_fields(fields: dict[str, Any], metadata: Mapping[str, Any]) -> None:
@@ -57572,11 +58734,16 @@ def _group_admission_refusal(
         numbers = getattr(refusal, "detail", None) or (told.to_dict() if told is not None else {})
         need = int(numbers.get("required_bytes") or 0)
         room = int(numbers.get("remaining_budget_bytes") or 0)
+        has = f"there is room for {_gib_text(room)}"
+        if live := numbers.get("live_room"):  # refused for what is free this moment, not for the plan
+            need, room = int(live["needed_bytes"]), int(live["free_bytes"])
+            has = f"the other apps on this Mac leave {_gib_text(room)} free"
+            if not live["other_apps"]:
+                has, when = f"the engine has {_gib_text(room)} free", "after_background_work_finishes"
         detail["code"] = "insufficient_memory"
         detail["message"] = (
             f"insufficient memory: this conversation ({prompt_tokens} tokens) needs "
-            f"{_gib_text(need)} beside the model, and there is room for {_gib_text(room)}. "
-            f"{_RETRY_SENTENCES[when]}"
+            f"{_gib_text(need)} beside the model, and {has}. {_RETRY_SENTENCES[when]}"
         )
         detail["memory"] = {
             "refusal_reason": reason,
@@ -58042,13 +59209,17 @@ def _run_v3_scheduler_generation_dispatched(
     envelope.update(_mlx_allocator_public_stats())
     clock = request_spans.clock_from_observability(request_observability)
     if clock is not None:
-        # The scheduler stamps time.monotonic(). In line behind others until ``admission``; from there to the
-        # first token this chat's own reading (``prompt_eval_time_s``) and what the others ran in between.
+        # The scheduler uses monotonic. A request waits until admission, then shares the engine with other reads.
+        # Emissions already use perf_counter and can reach the stream before the scheduler finishes the batch.
         ahead = time.perf_counter() - time.monotonic()
         queued_s = getattr(slot, "submitted_s", None)
-        for name, stamp in (("scheduler_queue", queued_s), ("admission", admitted_s), ("engine_first_token", first_token_s)):
+        for name, stamp in (("scheduler_queue", queued_s), ("admission", admitted_s)):
             if stamp is not None:
                 clock.mark(name, float(stamp) + ahead)
+        if token_times:
+            clock.mark("engine_first_token", token_times[0])
+        elif first_token_s is not None:
+            clock.mark("engine_first_token", float(first_token_s) + ahead)
         request_spans.publish(clock, envelope, stats=stats)
     if request_observability:
         envelope.update(request_observability)
@@ -60295,9 +61466,10 @@ def _warmup_ladder_contexts(state: Any) -> list[int]:
 
 
 def _request_waiting(state: Any) -> bool:
-    """A request is in the server: from its arrival, before its prompt or picture is read."""
+    """A request is in the server: from its arrival, before its prompt or picture is read. Or the server stops: what
+    runs for later has to end then, too."""
 
-    if int(getattr(state, "_http_active_generation_requests", 0) or 0) > 0:
+    if getattr(state, "stopping", False) or int(getattr(state, "_http_active_generation_requests", 0) or 0) > 0:
         return True
     return _foreground_model_work_pending(state)
 
@@ -60721,6 +61893,12 @@ def _idle_generation(
     )
 
 
+def _mac_is_hot() -> bool:
+    """Whether macOS reports Heavy or worse now: it holds the GPU's clock down (``mtplx/thermal_pressure.py``)."""
+
+    return _thermal_pressure.is_throttling(_thermal_pressure.current_level())
+
+
 class _BackgroundWarmup:
     """Silent post-ready warming plan executed on the idle model lane.
 
@@ -60745,6 +61923,7 @@ class _BackgroundWarmup:
     SAMPLERS = 4
     #: Copied words in one answer that tell a chat which writes files back.
     MANY_COPIED = 100
+    WAITING = "pending", "waiting_idle", "yielded"
     NO_ROOM = "the Mac has no room for a chat of this size now"
     NO_DRAFTS = "nothing drafts here now"
 
@@ -60802,6 +61981,8 @@ class _BackgroundWarmup:
             self.steps += [{**step, "sampler": greedy} for step in chats if step["kind"] == "rehearsal"]
             if _copies_wide(state):
                 self.steps += [{**step, "wide": True} for step in chats]
+        for step in self.steps:  # what any next answer can meet: on a hot Mac only this goes on
+            step["needed"] = 1
         # The other groups take most of a minute, and somebody who reads an answer pauses for seconds.
         self.steps += lanes[early:]
         # Few chats open this long, and each size takes gigabytes for a moment: after all the rest.
@@ -60822,6 +62003,7 @@ class _BackgroundWarmup:
         self.started_at_s: float | None = None
         self.finished_at_s: float | None = None
         self._ready_at = time.time()
+        self._held_by_heat = False
         self._draft_prewarm_done = False
         self._publish()
 
@@ -60838,6 +62020,7 @@ class _BackgroundWarmup:
             "finished_at_s": self.finished_at_s,
             "elapsed_s": elapsed_s,
             "resubmits": int(self.resubmits),
+            "held_by_heat": self._held_by_heat,
         }
 
     def _publish(self) -> None:
@@ -60943,33 +62126,41 @@ class _BackgroundWarmup:
             self._publish()
 
     def _run_step_inner(self, index: int) -> None:
-        if index >= len(self.steps):
+        # (A chat may have put its sizes in front since this was handed in, and on a hot Mac steps run out of their order.)
+        index, rest, self._held_by_heat = self._next(), 0.0, False
+        if index == len(self.steps):
             self._finish()
             return
-        kind = str(self.steps[index].get("kind"))
+        if _mac_is_hot():
+            # The next answer lacks what this takes from a clock that is held down. So only what that answer can meet, and what
+            # a chat that is here needs first of all. The remainder waits until macOS lets go. (No rests between these steps:
+            # they left the next answer no more clock, and it came before the steps it needed.)
+            needed = [(-step["needed"], i) for i, step in enumerate(self.steps) if step.get("needed") and step["state"] in self.WAITING]
+            self._held_by_heat = not needed
+            index, rest = (min(needed)[1], 0.0) if needed else (index, _thermal_pressure.DEFAULT_INTERVAL_S)
+        step = self.steps[index]
+        kind = str(step.get("kind"))
         grace = self._idle_grace_s(kind)
         busy = self._foreground_busy()
         quiet = 0.0 if busy else self._foreground_quiet_for_s()
         if kind != "ladder":
             # Who has just seen "ready" is about to write, and a message must not wait for a rehearsal's prompt.
             quiet = min(quiet, time.time() - self._ready_at)
-        if busy or quiet < grace:
+        if busy or quiet < grace or rest > 0.0:
             # Live or recently-served traffic: hold the plan without burning
             # GPU or the resubmit budget, and re-check when the grace can be
             # met. Busy is its own branch, not a zero folded into the grace
             # comparison: MTPLX_WARMUP_IDLE_GRACE_S=0 is how an operator says
             # "do not wait between turns", and it must not also hand a warm
             # rung a request that is still generating.
-            step = self.steps[index]
-            if step.get("state") in ("pending", "yielded", "waiting_idle"):
+            if step.get("state") in self.WAITING:
                 step["state"] = "waiting_idle"
             self._publish()
-            self._defer_step(index, grace - quiet)
+            self._defer_step(index, max(grace - quiet, rest))
             return
         if self.started_at_s is None:
             self.started_at_s = time.time()
         self.state_label = "running"
-        step = self.steps[index]
         step["state"] = "running"
         self._publish()
         started = time.perf_counter()
@@ -60998,7 +62189,7 @@ class _BackgroundWarmup:
                 self.submit(index)
                 return
             self._publish()
-            self.submit(index + 1) if index + 1 < len(self.steps) else self._finish()
+            self._go_on()
             return
         if not self._draft_prewarm_done:
             try:
@@ -61065,16 +62256,16 @@ class _BackgroundWarmup:
             self._finish(abandoned=True)
             return
         self._publish()
-        if index + 1 < len(self.steps):
-            self.submit(index + 1)
-        else:
-            self._finish()
+        self._go_on()
+
+    def _go_on(self) -> None:
+        at = self._next()
+        self.submit(at) if at < len(self.steps) else self._finish()
 
     def _next(self, kind: str | None = None) -> int:
         """Where the first step (of this kind) stands that has not run yet: the plan's end when all have."""
 
-        return next((i for i, s in enumerate(self.steps) if s["state"] in ("pending", "waiting_idle", "yielded")
-                     and kind in (None, s["kind"])), len(self.steps))
+        return next((i for i, s in enumerate(self.steps) if s["state"] in self.WAITING and kind in (None, s["kind"])), len(self.steps))
 
     def _shifted(self) -> bool:
         """Whether a round of a chat with a picture is a program of its own: its shift is an input there. It is proved on
@@ -61128,12 +62319,13 @@ class _BackgroundWarmup:
             at == ladder < len(self.steps) and self.steps[at]["state"] != "pending")
         self.steps[ladder:ladder] = steps[near:]  # the prompt ladder waits for a much longer pause
         self.steps[at:at] = steps[:near]  # this chat is here: before a group that may never come
+        here = lambda s: s["kind"] == kind and s.get("sampler") == own and s["rows"] in sizes[:2]  # noqa: E731
+        for step in filter(here, self.steps):
+            step["needed"] = 2
         if sizes[0] > 32768:  # few chats open this long, so the plan may hold these two already, behind all the rest
-            here = lambda s: s["kind"] == kind and s.get("sampler") == own and s["rows"] in sizes[:2]  # noqa: E731
             rest = slice(at, self._next("ladder"))
             self.steps[rest] = sorted(self.steps[rest], key=lambda s: s["rows"] if here(s) and not s.get("wide") else math.inf)
         if own is None and copied >= self.MANY_COPIED:
-            here = lambda s: s["kind"] == kind and "sampler" not in s and s["rows"] in sizes[:2]  # noqa: E731
             rest = slice(at + near, self._next("ladder"))  # nothing in it has run yet
             self.steps[rest] = sorted(self.steps[rest], key=lambda s: s.get("wide", False) if here(s) else 2)
         if resting and steps:
@@ -61147,7 +62339,12 @@ class _BackgroundWarmup:
         step["asked"] = self._asked()
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
-            return bool(lane.run(self.state, stop.is_set))
+            too_hot = lambda: not step.get("needed") and _mac_is_hot()  # noqa: E731  (several agents take a minute)
+            if lane.run(self.state, lambda: stop.is_set() or too_hot()):
+                return True
+            if too_hot():
+                raise _StreamCancelled()
+            return False
         if _effective_generation_mode(self.state) == "ar":  # a slider switched drafting off since the plan was made
             step["error"] = self.NO_DRAFTS
             return False
@@ -61584,6 +62781,14 @@ _MTPLX_FOOTER_UI_HINTS = {
 }
 
 
+def _is_own_chat(headers: Mapping[str, str], metadata: Mapping[str, Any]) -> bool:
+    """A person reads the answer in a chat of MTPLX's own, the app's or the browser's."""
+    hint = _app_managed_client_hint(headers, metadata)
+    return hint is not None and (
+        hint in _MTPLX_FOOTER_UI_HINTS or hint.startswith("mtplx_")
+    )
+
+
 def _stats_footer_allowed(
     state: ServerState,
     headers: Mapping[str, str],
@@ -61606,10 +62811,7 @@ def _stats_footer_allowed(
     scope = str(os.environ.get("MTPLX_STATS_FOOTER_SCOPE", "owned")).strip().lower()
     if scope == "all":
         return True
-    hint = _app_managed_client_hint(headers, metadata)
-    if hint is None:
-        return False
-    return hint in _MTPLX_FOOTER_UI_HINTS or hint.startswith("mtplx_")
+    return _is_own_chat(headers, metadata)
 
 
 def _stats_footer_text(state: ServerState, generated: dict[str, Any]) -> str:
@@ -61697,7 +62899,7 @@ def _build_timings(generated: dict[str, Any]) -> dict[str, Any]:
 def _strip_generated_chat_template_sentinels(text: str) -> str:
     if not text:
         return ""
-    return CHAT_TEMPLATE_SENTINEL_RE.sub("", text)
+    return show_arguments(CHAT_TEMPLATE_SENTINEL_RE.sub("", hide_arguments(text)))
 
 
 def _clean_generated_assistant_text(text: str) -> str:
@@ -61861,7 +63063,10 @@ def _tool_extraction_text_parts(
             part for field, part in pieces if field == "content"
         )
         return reasoning_text, content_text
-    return omlx_extract_thinking(text)
+    reasoning_text, content_text = omlx_extract_thinking(
+        hide_arguments(text, behind_thinking=thinking_enabled)
+    )
+    return show_arguments(reasoning_text), show_arguments(content_text)
 
 
 class _IncrementalTokenDecoder:
@@ -61896,7 +63101,7 @@ class _IncrementalTokenDecoder:
         if getattr(tokenizer, "inkling_protocol", False) is True:
             from mtplx.models.inkling.protocol import Channels
 
-            self._inkling_channels = Channels(tokenizer)
+            self._inkling_channels = Channels(tokenizer, live=True)
 
     def _decode(self, tokens: list[int]) -> str:
         try:
@@ -62027,6 +63232,14 @@ class _ThinkingContentStreamSplitter:
     # about the protocol) must not leave the thinking state (2.11.3 leak:
     # the rest of the think block streamed as visible chat text).
     _THINKING_EXIT_OPENERS = ("<tool_call", "<function=")
+    # In a call, everything between these two is the value of an argument, a
+    # file for instance. No tag in it is the model's own (see feed).
+    _ARGUMENT_OPEN_RE = re.compile(r"<parameter=[^<>\n]+>", re.IGNORECASE)
+    _ARGUMENT_CLOSE = "</parameter>"
+    _ARGUMENT_OF_A_CALL_RE = re.compile(
+        r"(?:<function=[^<>]+>|</parameter>)\s*<parameter=[^<>\n]+>\Z", re.IGNORECASE
+    )
+    _ARGUMENT_TAIL = 320
     # Lookahead bounds for deciding whether an opener is a real call.
     _CALL_LOOKAHEAD_WHITESPACE_MAX = 64
     _CALL_FUNCTION_NAME_MAX = 128
@@ -62041,7 +63254,6 @@ class _ThinkingContentStreamSplitter:
         trim_visible_content_edges: bool = False,
         tool_names: Iterable[str] | None = None,
         no_tools_declared: bool = False,
-        tool_markup_is_content: bool = False,
         allow_midline_tool_call_exit: bool = False,
     ) -> None:
         # Live-SSE lanes only (stream/non-stream text parity): the
@@ -62071,26 +63283,19 @@ class _ThinkingContentStreamSplitter:
         # streaming raw XML to the user (#160).
         self._suppress_orphan_tool_markup = bool(suppress_orphan_tool_markup)
         # No tools declared: nothing the model writes can be a call, whether
-        # its markup is stripped or kept as the client's text (#674).
+        # its markup is stripped or kept as the client's text (#674). What
+        # reaches the content is content, and gets no tool-marker trimming.
         self._no_tools_declared = bool(no_tools_declared) or self._suppress_orphan_tool_markup
-        # Kept markup is ordinary content: it gets no tool-marker trimming.
-        self._tool_markup_is_content = bool(tool_markup_is_content)
         self.suppressed_tool_markup_chars = 0
-        self._orphan_in_span = False
+        self.suppressed_tool_markup_blocks = 0
+        self._orphan_position = (
+            _PositionWithoutTools() if self._suppress_orphan_tool_markup else None
+        )
+        # The answer from the first tag on that is not judged yet, and what
+        # closes the block that is open there, looked for up to here.
         self._orphan_hold = ""
-        # Span interior is buffered, not discarded: finish() re-derives the
-        # non-stream stripper's result from it so an unclosed opener cannot
-        # eat the rest of the turn (2.7.1 known issue).
-        self._orphan_span_buffer = ""
-        self._orphan_span_search_from = 0
-        # The closer the open span waits for. A `<tool_call>` span wraps a
-        # `<function=...>...</function>` body, so closing on the first closer
-        # of either kind ended the span at `</function>` and streamed the
-        # block's own `</tool_call>` to the user as visible text.
-        self._orphan_span_closer: str | None = None
-        # Code-fence exemption state: content inside ``` fences streams
-        # through unfiltered, mirroring _strip_orphan_tool_markup.
-        self._orphan_fence_open = False
+        self._orphan_closer: re.Pattern[str] | None = None
+        self._orphan_search_from = 0
         self._inside_thinking = thinking_enabled and start_inside_thinking
         self._started_inside_thinking = bool(self._inside_thinking)
         # Tool names the request declared, as the stream lane knows them.
@@ -62111,6 +63316,10 @@ class _ThinkingContentStreamSplitter:
         self._inside_tool_call = False
         self._tool_call_tail = ""
         self._pending = ""
+        # Whether the text stands in the value of a call's argument, and the
+        # last of the text read before it, where that value was opened.
+        self._in_argument = False
+        self._read_tail = ""
         self._disabled_inside_reasoning = False
         self._disabled_visible_started = False
         # Interior of a disabled-thinking reasoning span is buffered, not
@@ -62162,13 +63371,52 @@ class _ThinkingContentStreamSplitter:
         return []
 
     def feed(self, text: str) -> list[tuple[str, str]]:
-        if not text:
-            return []
-        if not self._thinking_enabled:
-            self._pending += text
-            return self._trim_visible_edges(self._drain_disabled(final=False))
-        self._pending += text
-        return self._trim_visible_edges(self._drain(final=False))
+        """The text of one step, split. What the model writes into an argument
+        of a call passes as it is: a file may hold "<think>", "</think>" or
+        "<|im_end|>" of its own. Read as the model's, the first one swallowed
+        the whole call, and the others were cut out of the file."""
+        chunks: list[tuple[str, str]] = []
+        while text:
+            if self._in_argument:
+                text, self._pending = self._pending + text, ""
+                end = text.lower().find(self._ARGUMENT_CLOSE)
+                self._in_argument = end < 0
+                if end < 0:
+                    end = len(text) - self._partial_marker_tail_len(
+                        text, (self._ARGUMENT_CLOSE,)
+                    )
+                    self._pending = text[end:]
+                if end:
+                    chunks.append(("content", text[:end]))
+                if self._in_argument:
+                    break
+                text = text[end:]
+            # An opening tag may have begun in the text before.
+            tail = self._read_tail
+            begun = tail.rfind("<")
+            if begun < 0 or ">" in tail[begun:]:
+                begun = len(tail)
+            opened = self._ARGUMENT_OPEN_RE.search(tail + text, begun)
+            here = opened.end() - len(tail) if opened else len(text)
+            self._read_tail = (tail + text[:here])[-self._ARGUMENT_TAIL :]
+            self._pending += text[:here]
+            text = text[here:]
+            pieces = (
+                self._drain(final=False)
+                if self._thinking_enabled
+                else self._drain_disabled(final=False)
+            )
+            if (
+                opened
+                and not self._inside_thinking
+                and not self._disabled_inside_reasoning
+                and not self._no_tools_declared
+                and self._ARGUMENT_OF_A_CALL_RE.search(self._read_tail)
+            ):
+                self._append_chunk(pieces, "content", self._pending, visible=False)
+                self._pending, self._in_argument = "", True
+            chunks.extend(self._trim_visible_edges(pieces))
+        return chunks
 
     # A call opens at "<tool_call" and closes at "</tool_call" (whatever
     # follows the name: ">", "s>", ":name>").
@@ -62234,7 +63482,7 @@ class _ThinkingContentStreamSplitter:
                 out.append((channel, text))
                 continue
             hold_trailing = True
-            if not self._tool_markup_is_content:
+            if not self._no_tools_declared:
                 started_inside = self._trim_inside_tool_call
                 close_end = (
                     self._advance_tool_call_scan(text)
@@ -62288,7 +63536,7 @@ class _ThinkingContentStreamSplitter:
             else self._drain_disabled(final=True)
         )
         if self._suppress_orphan_tool_markup:
-            held = self.flush_orphan_hold()
+            held = self._filter_orphan_tool_markup("", final=True)
             if held:
                 cleaned_hold = _clean_generated_assistant_text(held)
                 if cleaned_hold:
@@ -62339,139 +63587,71 @@ class _ThinkingContentStreamSplitter:
         self._inside_thinking = False
         return self._trim_visible_edges(chunks, final=True)
 
-    _ORPHAN_OPENERS = ("<tool_call", "<function=")
-    _ORPHAN_CLOSERS = ("</tool_call>", "</function>")
-    _ORPHAN_FENCE = "```"
+    _ORPHAN_OPENER_RE = re.compile("|".join(_THINKING_EXIT_OPENERS), re.IGNORECASE)
 
-    @classmethod
-    def _marker_tail_hold(cls, s: str, markers: tuple[str, ...]) -> int:
-        """Length of a trailing fragment that could still become a marker."""
-        max_hold = max(len(marker) for marker in markers) - 1
-        lower = s.lower()
-        for k in range(min(max_hold, len(s)), 0, -1):
-            fragment = lower[-k:]
-            if any(marker.startswith(fragment) for marker in markers):
-                return k
-        return 0
+    def _filter_orphan_tool_markup(self, text: str, *, final: bool = False) -> str:
+        """Drop the calls from the content of a request without tools (#160).
 
-    def _orphan_consume_span(self, s: str) -> str:
-        """Buffer span text until a closer arrives; return the remainder.
-
-        The interior is retained (not dropped): if the closer never comes,
-        flush_orphan_hold() re-derives the non-stream stripper's result at
-        finish so prose after a stray opener survives the turn.
-        """
-        self._orphan_span_buffer += s
-        lower = self._orphan_span_buffer.lower()
-        # Only the closer that matches the opener ends the span: a
-        # `<tool_call>` span runs through `</tool_call>` even though the
-        # `</function>` of its body arrives first (the non-stream
-        # _ORPHAN_TOOL_MARKUP_RE contract).
-        closers = (
-            (self._orphan_span_closer,)
-            if self._orphan_span_closer
-            else self._ORPHAN_CLOSERS
-        )
-        close_at = -1
-        close_len = 0
-        for closer in closers:
-            at = lower.find(closer, self._orphan_span_search_from)
-            if at >= 0 and (close_at < 0 or at < close_at):
-                close_at, close_len = at, len(closer)
-        if close_at < 0:
-            max_closer = max(len(closer) for closer in closers)
-            self._orphan_span_search_from = max(
-                0, len(self._orphan_span_buffer) - (max_closer - 1)
-            )
-            return ""
-        consumed = close_at + close_len
-        self.suppressed_tool_markup_chars += consumed
-        remainder = self._orphan_span_buffer[consumed:]
-        self._orphan_span_buffer = ""
-        self._orphan_span_search_from = 0
-        self._orphan_in_span = False
-        self._orphan_span_closer = None
-        return remainder
-
-    def _filter_orphan_tool_markup(self, text: str) -> str:
-        """Drop tool-call protocol spans from no-tools content (#160).
-
-        Stateful across chunks, converging on _strip_orphan_tool_markup's
-        non-stream contract: code-fenced examples pass through untouched, a
-        held-back tail covers markers split over stream deltas, and span
-        interiors are buffered for a sanitized finish-flush instead of being
-        destroyed.
+        Only what _is_orphan_call takes for a call goes; the answer keeps every
+        tag it talks about and all of its code. The result does not depend on
+        how the text was cut: an undecided tag waits, and a block is judged when
+        it is closed or, with ``final``, when the answer ends. A block that
+        never closed loses its structure, not the prose behind it (2.7.1).
         """
         s = self._orphan_hold + text
         self._orphan_hold = ""
+        position = self._orphan_position
         out: list[str] = []
+
+        def say(words: str) -> None:
+            position.note(words)
+            out.append(words)
+
         while s:
-            if self._orphan_in_span:
-                s = self._orphan_consume_span(s)
-                continue
-            if self._orphan_fence_open:
-                at = s.find(self._ORPHAN_FENCE)
-                if at < 0:
-                    hold = self._marker_tail_hold(s, (self._ORPHAN_FENCE,))
-                    if hold:
-                        self._orphan_hold = s[-hold:]
-                        s = s[:-hold]
-                    out.append(s)
+            if self._orphan_closer is None:
+                tag = self._ORPHAN_OPENER_RE.search(s)
+                if tag is None:
+                    keep = (
+                        0
+                        if final
+                        else self._partial_marker_tail_len(s, self._THINKING_EXIT_OPENERS)
+                    )
+                    self._orphan_hold = s[len(s) - keep :]
+                    say(s[: len(s) - keep])
                     break
-                out.append(s[: at + len(self._ORPHAN_FENCE)])
-                self._orphan_fence_open = False
-                s = s[at + len(self._ORPHAN_FENCE) :]
+                say(s[: tag.start()])
+                s = s[tag.start() :]
+                verdict = _orphan_tag_verdict(s, position, final=final)
+                if verdict == "hold":
+                    self._orphan_hold = s
+                    break
+                if verdict == "text":
+                    say(tag[0])
+                    s = s[len(tag[0]) :]
+                    continue
+                # A call's own closer ends it: the `</function>` in the body of
+                # a `<tool_call>` arrives first.
+                name = re.match(r"<([\w.:-]+)", s)[1]
+                self._orphan_closer = re.compile(re.escape(f"</{name}>"), re.IGNORECASE)
+                self._orphan_search_from = 0
+            closer = self._orphan_closer.search(s, self._orphan_search_from)
+            if closer is None and not final:
+                self._orphan_hold = s
+                self._orphan_search_from = max(0, len(s) - len(self._orphan_closer.pattern))
+                break
+            end = closer.end() if closer else len(s)
+            self._orphan_closer = None
+            if not _is_orphan_call(s[:end], position, closed=closer is not None):
+                tag = self._ORPHAN_OPENER_RE.match(s)
+                say(tag[0])
+                s = s[tag.end() :]
                 continue
-            fence_at = s.find(self._ORPHAN_FENCE)
-            lower = s.lower()
-            open_at = -1
-            open_closer: str | None = None
-            for opener, closer in zip(self._ORPHAN_OPENERS, self._ORPHAN_CLOSERS):
-                at = lower.find(opener)
-                if at >= 0 and (open_at < 0 or at < open_at):
-                    open_at = at
-                    open_closer = closer
-            if fence_at >= 0 and (open_at < 0 or fence_at < open_at):
-                out.append(s[: fence_at + len(self._ORPHAN_FENCE)])
-                self._orphan_fence_open = True
-                s = s[fence_at + len(self._ORPHAN_FENCE) :]
-                continue
-            if open_at >= 0:
-                out.append(s[:open_at])
-                self._orphan_in_span = True
-                self._orphan_span_buffer = ""
-                self._orphan_span_search_from = 0
-                self._orphan_span_closer = open_closer
-                s = s[open_at:]
-                continue
-            hold = self._marker_tail_hold(
-                s, self._ORPHAN_OPENERS + (self._ORPHAN_FENCE,)
-            )
-            if hold:
-                self._orphan_hold = s[-hold:]
-                s = s[:-hold]
-            out.append(s)
-            break
+            prose = "" if closer else _sanitize_orphan_span_interior(s)
+            self.suppressed_tool_markup_chars += end - len(prose)
+            self.suppressed_tool_markup_blocks += 1
+            say(prose)
+            s = s[end:]
         return "".join(out)
-
-    def flush_orphan_hold(self) -> str:
-        """End-of-stream: release held text that never became dead markup.
-
-        An unclosed span emits its sanitized interior instead of being
-        discarded: the structural payload stays hidden, but prose the model
-        wrote after a stray opener survives the turn.
-        """
-        if self._orphan_in_span:
-            buffered = self._orphan_span_buffer
-            self._orphan_span_buffer = ""
-            self._orphan_span_search_from = 0
-            self._orphan_in_span = False
-            self._orphan_span_closer = None
-            salvaged = _sanitize_orphan_span_interior(buffered)
-            self.suppressed_tool_markup_chars += len(buffered) - len(salvaged)
-            return salvaged
-        held, self._orphan_hold = self._orphan_hold, ""
-        return held
 
     def _append_chunk(
         self,
@@ -63150,7 +64330,6 @@ def _stream_splitter_for_state(
     start_inside_thinking: bool = True,
     suppress_orphan_tool_markup: bool = False,
     no_tools_declared: bool = False,
-    tool_markup_is_content: bool = False,
     tool_names: Iterable[str] | None = None,
 ) -> Any:
     parser = _reasoning_parser_for_state(state)
@@ -63162,7 +64341,6 @@ def _stream_splitter_for_state(
         start_inside_thinking=start_inside_thinking,
         suppress_orphan_tool_markup=suppress_orphan_tool_markup,
         no_tools_declared=no_tools_declared,
-        tool_markup_is_content=tool_markup_is_content,
         trim_visible_content_edges=True,
         tool_names=tool_names,
         allow_midline_tool_call_exit=bool(
@@ -67351,6 +68529,7 @@ def create_app(state: ServerState) -> FastAPI:
         retrieval = getattr(state, "retrieval", None)
         if retrieval is not None and retrieval.idle_timeout_s > 0:
             bg_tasks.append(asyncio.create_task(_retrieval_idle_loop(state)))
+        _notice_the_stop(state)
         try:
             yield
         finally:
@@ -70778,6 +71957,10 @@ def create_app(state: ServerState) -> FastAPI:
             session = acquired_session
             session_id = session.session_id
             session_keep_live_ref = False
+            # Its entry among the running requests moves along. Left under the chat's name it kept that chat busy: a summary
+            # by OpenCode was refused for memory only the chat it reads held, ten times in a row (#832).
+            if (handle := state.dashboard.in_flight.get(response_id)) is not None:
+                handle.session_id = session_id
             request_observability["request_session_forked_busy"] = True
             request_observability["request_session_keep_live_ref"] = False
             request_observability["request_session_keep_live_ref_reason"] = (
@@ -71831,7 +73014,6 @@ def create_app(state: ServerState) -> FastAPI:
                         # declared nothing ends thinking, and the markup is
                         # the client's own text, whitespace included (#674).
                         no_tools_declared=not tools_active,
-                        tool_markup_is_content=keep_tool_markup,
                         # Declared names let the splitter tell a real call
                         # from tool markup the model is only quoting in its
                         # thinking.
@@ -71884,8 +73066,8 @@ def create_app(state: ServerState) -> FastAPI:
                 allow_early_tool_cancel_timer = bool(
                     single_tool_call_stream or request_parallel_tool_calls is False
                 )
-                content_tool_translator = (
-                    _ToolAwareContentStreamTranslator(
+                def new_tool_translator() -> _ToolAwareContentStreamTranslator:
+                    return _ToolAwareContentStreamTranslator(
                         tools=tool_specs,
                         argument_chunk_chars=stream_interval,
                         tokenizer=state.runtime.tokenizer,
@@ -71897,7 +73079,15 @@ def create_app(state: ServerState) -> FastAPI:
                         mistral_tool_codec=_is_mistral_tool_codec(
                             state.runtime.tokenizer, state=state
                         ),
+                        untrimmed_answer=lambda: getattr(
+                            splitter, "_content_history_tail", ""
+                        ),
+                        # A stop sequence may end the answer inside a call.
+                        live_arguments=stop_monitor is None,
                     )
+
+                content_tool_translator = (
+                    new_tool_translator()
                     # Forced final-answer turns stream sanitized visible text
                     # through the buffered marker path; the tool-call
                     # translator must not interleave with that buffer even
@@ -71926,8 +73116,34 @@ def create_app(state: ServerState) -> FastAPI:
                     and request.seed is None
                     and _steering_retries_allowed()
                 )
+
+                def held_call_may_leave(held: str) -> bool:
+                    """Whether the text the guard holds is a call that leaves
+                    while it is written, of an answer that stands."""
+                    if (
+                        content_tool_translator is None
+                        or stop_monitor is not None
+                        or cancel_event.is_set()
+                    ):
+                        return False
+                    if (
+                        request.seed is None
+                        and _steering_retries_allowed()
+                        and not streamed_assistant_tool_calls
+                        and not _attempt_stands("".join(history_reasoning_chunks) + held)
+                    ):
+                        return False
+                    probe = new_tool_translator()
+                    probe.feed("content", held)
+                    if not probe.call_part_sent:
+                        return False
+                    content_tool_translator.continue_after(streamed_assistant_tool_calls)
+                    return True
+
                 orphan_reasoning_stream_guard = _InitialOrphanToolControlStreamGuard()
-                orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard()
+                orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard(
+                    held_call_may_leave
+                )
                 stream_orphan_tool_markup_suppressed = False
                 # (field, stripped remainder) from orphan-mode guards, held
                 # until tool extraction decides their fate (#249).
@@ -73038,23 +74254,15 @@ def create_app(state: ServerState) -> FastAPI:
                             if status_code == 507
                             else type(exc).__name__
                         )
-                    elif _is_non_finite_logits(exc):
+                    else:
                         try:
                             _failed_session = session_id
                         except NameError:  # lane without a session binding
                             _failed_session = None
-                        message = _non_finite_logits_failure(
-                            state,
-                            exc,
-                            request_id=response_id,
-                            session_id=_failed_session,
-                        )
+                        message, error_code = _broken_answer(
+                            state, exc, request_id=response_id, session_id=_failed_session
+                        ) or (str(exc), type(exc).__name__)
                         status_code = 500
-                        error_code = "non_finite_logits"
-                    else:
-                        message = str(exc)
-                        status_code = 500
-                        error_code = type(exc).__name__
                     payload = {
                         "id": response_id,
                         "object": "chat.completion.chunk",
@@ -73175,7 +74383,9 @@ def create_app(state: ServerState) -> FastAPI:
                     orphan_reasoning_stream_guard = (
                         _InitialOrphanToolControlStreamGuard()
                     )
-                    orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard()
+                    orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard(
+                        held_call_may_leave
+                    )
                     deferred_orphan_stream_remainders.clear()
 
                 def apply_orphan_stream_guard(field: str, text: str) -> str:
@@ -73822,11 +75032,18 @@ def create_app(state: ServerState) -> FastAPI:
                                             else pacer_gap_ema_s * 0.7 + gap * 0.3
                                         )
                                     pacer_last_batch_s = token_timestamp_s
+                                # The text of a call leaves once a round: a file is
+                                # not read letter by letter, and every write costs.
+                                in_call = (
+                                    content_tool_translator is not None
+                                    and content_tool_translator.call_part_sent
+                                )
                                 pieces = drain_stream_tokens(
-                                    stream_tokens, coalesce=not pacer_enabled
+                                    stream_tokens,
+                                    coalesce=in_call or not pacer_enabled,
                                 )
                                 pace_dt = 0.0
-                                if pacer_enabled:
+                                if pacer_enabled and not in_call:
                                     if len(pieces) >= pacer_min_tokens:
                                         pieces = _paced_pieces(pieces, pacer_gap_ema_s)
                                         pace_dt = _stream_pacer_interval(
@@ -74140,10 +75357,26 @@ def create_app(state: ServerState) -> FastAPI:
                                 else None
                             )
                             missing_trailing_tool_calls: list[dict[str, Any]] = []
+                            call_left_open = (
+                                content_tool_translator is not None
+                                and content_tool_translator.call_left_open
+                            )
+                            if call_left_open:
+                                # The client has the beginning of a call the
+                                # model never ended. "length" is how the
+                                # protocol says so: no client runs such a call,
+                                # and the model is told to write it again.
+                                left_open_stats = generated.setdefault("stats", {})
+                                left_open_stats["tool_call_left_open"] = (
+                                    generated.get("finish_reason") or "stop"
+                                )
+                                left_open_stats["finish_reason"] = "length"
+                                generated["finish_reason"] = "length"
                             if streamed_assistant_tool_calls:
                                 assistant_tool_calls = list(streamed_assistant_tool_calls)
                                 if (
                                     not single_tool_call_stream
+                                    and not call_left_open
                                     and not early_tool_cancel_used
                                     and extraction is not None
                                     and extraction.tool_calls
@@ -74190,7 +75423,7 @@ def create_app(state: ServerState) -> FastAPI:
                             else:
                                 assistant_tool_calls = (
                                     extraction.tool_calls
-                                    if extraction is not None
+                                    if extraction is not None and not call_left_open
                                     else None
                                 )
                                 if (
@@ -74228,7 +75461,9 @@ def create_app(state: ServerState) -> FastAPI:
                                 for (
                                     delta
                                 ) in content_tool_translator.resolve_deferred_content(
-                                    has_tool_calls=bool(assistant_tool_calls),
+                                    has_tool_calls=bool(
+                                        assistant_tool_calls or call_left_open
+                                    ),
                                 ):
                                     remember_stream_delta(delta)
                                     yield mark_sse_sent(delta_payload_chunk(delta))
@@ -74266,6 +75501,15 @@ def create_app(state: ServerState) -> FastAPI:
                                 )
                                 if (
                                     extraction.status == "malformed_as_content"
+                                    and not call_left_open
+                                    # Not when the stream has read every call: a
+                                    # file with "</tool_call>" in it only looks
+                                    # malformed here, and its rest is no answer.
+                                    and not (
+                                        streamed_assistant_tool_calls
+                                        and content_tool_translator is not None
+                                        and not content_tool_translator.fallback_reason
+                                    )
                                     and extraction.cleaned_text
                                     and (
                                         fallback_visible_text
@@ -74329,12 +75573,15 @@ def create_app(state: ServerState) -> FastAPI:
                                 # session bank byte-identical with what the
                                 # client replays next turn.
                                 no_tools_notice = _no_tools_unexecuted_call_notice(
-                                    _tool_markup_call_names(raw_generated_text)
+                                    _tool_markup_call_names(raw_generated_text),
+                                    own_chat=_is_own_chat(headers, metadata),
                                 )
-                                if no_tools_notice not in "".join(
-                                    history_content_chunks
-                                ):
-                                    delta = {"content": no_tools_notice}
+                                said = "".join(history_content_chunks)
+                                if no_tools_notice not in said:
+                                    delta = {
+                                        "content": ("\n\n" if said else "")
+                                        + no_tools_notice
+                                    }
                                     remember_stream_delta(delta)
                                     yield mark_sse_sent(delta_payload_chunk(delta))
                                     stats["unexecuted_tool_call_notice"] = True
@@ -75362,6 +76609,32 @@ def create_app(state: ServerState) -> FastAPI:
                     mode="nonstream",
                 )
             raise
+        except Exception as exc:
+            broken = None if _is_allocation_failure(exc) else _broken_answer(
+                state, exc, request_id=response_id, session_id=session_id
+            )
+            if broken is None:
+                raise
+            logging.getLogger("mtplx.server").exception(
+                "broken answer request_id=%s session_id=%s", response_id, session_id or "-"
+            )
+            _record_stream_error_metric(
+                state,
+                response_id=response_id,
+                session_id=session_id,
+                prompt_tokens=len(prompt_ids),
+                streamed_completion_tokens=nonstream_completion_tokens,
+                stream_started_s=nonstream_started_s,
+                error=exc,
+                request_observability=request_observability,
+                client_disconnected=nonstream_client_disconnected,
+                progress=nonstream_progress,
+                mode="nonstream",
+            )
+            return JSONResponse(
+                status_code=500,
+                content=_openai_error_content(broken[0], status_code=500, code=broken[1]),
+            )
         finally:
             disconnect_monitor_task.cancel()
             with suppress(asyncio.CancelledError, TimeoutError):
@@ -75577,7 +76850,8 @@ def create_app(state: ServerState) -> FastAPI:
                         display_text = _append_unexecuted_tool_notice(
                             display_text,
                             _no_tools_unexecuted_call_notice(
-                                _tool_markup_call_names(pre_strip_text)
+                                _tool_markup_call_names(pre_strip_text),
+                                own_chat=_is_own_chat(headers, metadata),
                             ),
                         )
                         generated["stats"]["unexecuted_tool_call_notice"] = True
@@ -76290,9 +77564,10 @@ def create_app(state: ServerState) -> FastAPI:
                             else type(exc).__name__
                         )
                     else:
-                        message = str(exc)
+                        message, error_code = _broken_answer(
+                            state, exc, request_id=response_id
+                        ) or (str(exc), type(exc).__name__)
                         status_code = 500
-                        error_code = type(exc).__name__
                     payload = {
                         "id": response_id,
                         "object": "text_completion",
@@ -76974,16 +78249,6 @@ def create_app(state: ServerState) -> FastAPI:
                 ),
             )
         request_id = uuid.uuid4().hex[:12]
-        if _is_non_finite_logits(exc):
-            # Non-streaming lanes: the same truthful failure the streaming
-            # error frame reports (session id is not known here).
-            message = _non_finite_logits_failure(state, exc, request_id=request_id)
-            return JSONResponse(
-                status_code=500,
-                content=_openai_error_content(
-                    message, status_code=500, code="non_finite_logits"
-                ),
-            )
         # Full detail belongs in the server log, not the wire: exception
         # class + repr in client bodies got quoted verbatim by external
         # endpoint probes as "MTPLX python errors" (2026-08-05 showdown).
@@ -76993,6 +78258,14 @@ def create_app(state: ServerState) -> FastAPI:
             getattr(getattr(request, "url", None), "path", "?"),
             exc,
         )
+        broken = _broken_answer(state, exc, request_id=request_id)
+        if broken is not None:
+            # Non-streaming lanes: the same truthful failure the streaming
+            # error frame reports (session id is not known here).
+            return JSONResponse(
+                status_code=500,
+                content=_openai_error_content(broken[0], status_code=500, code=broken[1]),
+            )
         if str(os.environ.get("MTPLX_DEBUG_ERRORS", "")).strip().lower() in (
             "1",
             "true",
@@ -78633,6 +79906,23 @@ def _expert_stream_report(state: Any) -> dict[str, Any] | None:
     return stream.report() if stream is not None else None
 
 
+def _stop_when_the_window_closes() -> None:
+    """A closed Terminal window is a stop like any other, and the chats only memory has are saved. macOS sends SIGHUP then,
+    which ended the process on the spot."""
+
+    import signal
+
+    def closed(*_: Any) -> None:
+        # Nobody reads what is printed from here on, and a print to a closed window raises: it ended the saving.
+        sink = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(sink, 1)
+        os.dup2(sink, 2)
+        signal.raise_signal(signal.SIGTERM)
+
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # under nohup it stays ignored
+        signal.signal(signal.SIGHUP, closed)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     validate_server_security_args(args)
@@ -78837,6 +80127,7 @@ def main(argv: list[str] | None = None) -> None:
     # every few seconds of writing, and everybody who wrote stood still for 200 ms.
     gc.collect()
     gc.freeze()
+    _stop_when_the_window_closes()
     # Graceful-with-deadline shutdown (#124): a browser tab holding an
     # infinite SSE stream (chat, dashboard, /metrics) otherwise makes
     # uvicorn wait forever on Ctrl-C. The deadline lets in-flight requests

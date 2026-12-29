@@ -97,6 +97,35 @@ final class ServerErrorChunkTests: XCTestCase {
 
     // MARK: View model
 
+    /// What to do stands at the end of a refusal, and with many chats open its
+    /// body is longer than 4 KB. The chat showed `HTTP 507: {"error":{"mess...`,
+    /// cut after 160 letters.
+    @MainActor
+    func testARefusalIsShownToItsLastWord() async throws {
+        let sentence = "insufficient memory: this prompt projects 41.3 GiB against the engine's 38.0 GiB limit (3.3 GiB over). "
+            + "A retry can succeed once other apps give memory back: close some apps and try again, or shorten the prompt."
+        let daemon = try await ChatFakeDaemon.start(chatHandler: "pass", refusal: """
+        {"message": "\(sentence)", "code": "insufficient_memory", "type": "server_error", "param": None,
+         "detail": {"memory": {"retry_when": "after_other_apps_free_memory",
+                               "holders": {"sessions": [{"session_id": "chat-%d" % n, "held_because": "in_flight"} for n in range(200)]}}}}
+        """)
+        defer { daemon.terminate() }
+        let (viewModel, _) = try makeChatViewModel(daemon: daemon)
+        viewModel.send("hello")
+        try await pollUntil("the refusal arrives") { !viewModel.isStreaming && viewModel.lastError != nil }
+        XCTAssertEqual(viewModel.lastError?.errorDescription, "Reply failed: " + sentence)
+        XCTAssertTrue(viewModel.canRetryLastUserMessage)
+    }
+
+    /// A proxy's page, another program on the port, an empty answer: the status
+    /// and at most one line of words, never code.
+    func testAnErrorThatIsNotTheEnginesShowsNoCode() {
+        for body in ["", "<html>\n<h1>502 Bad Gateway</h1>", #"{"detail":"Not Found"}"#] {
+            XCTAssertEqual(ChatError.http(502, body).errorDescription, "HTTP 502: " + HTTPURLResponse.localizedString(forStatusCode: 502), body)
+        }
+        XCTAssertEqual(ChatError.http(500, "temporary failure\nTraceback").errorDescription, "HTTP 500: temporary failure")
+    }
+
     @MainActor
     func testServerFailureMidStreamRecordsErrorOffersRetryAndPersistsMessage() async throws {
         let daemon = try await ChatFakeDaemon.start(chatHandler: """

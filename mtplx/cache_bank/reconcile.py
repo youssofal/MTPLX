@@ -108,8 +108,19 @@ class ReconcileReport:
         return payload
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
+class _ClosesAfterWith(sqlite3.Connection):
+    """``with`` commits or rolls back, and then closes. sqlite3 leaves the closing to Python's garbage collector, which
+    comes up to a thousand look-ups later."""
+
+    def __exit__(self, *error):
+        try:
+            return super().__exit__(*error)
+        finally:
+            self.close()
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=30.0, factory=_ClosesAfterWith)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -137,7 +148,7 @@ def manifest_entry_dirs(base_dir: Path) -> set[str]:
     db_path = base_dir / MANIFEST_FILENAME
     if not db_path.exists():
         return set()
-    with _connect(db_path) as conn:
+    with connect(db_path) as conn:
         rows = conn.execute("SELECT entry_dir FROM entries").fetchall()
     return {str(row["entry_dir"]) for row in rows}
 

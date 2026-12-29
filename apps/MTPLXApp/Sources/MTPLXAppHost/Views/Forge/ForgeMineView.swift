@@ -8,7 +8,8 @@ import MTPLXAppCore
 // Two-column layout in the same dashboard rhythm as Cache + Sessions:
 // list of cards on the left, detail panel on the right: a summary of
 // the model, then the full mtplx_runtime.json (RuntimeMetadataTable)
-// behind a disclosure.
+// behind a disclosure. A narrow window has one column: the details open
+// under the card they belong to.
 //
 // Per-entry actions: Use, Open in Finder, Publish to HF, Remove.
 
@@ -54,32 +55,50 @@ struct ForgeMineView: View {
 
     // MARK: - Layout
 
+    /// Below this width there is one column: list and details side by side
+    /// pushed each other out of a narrow window.
+    private static let twoColumnWidth: CGFloat = 720
+
     private var splitView: some View {
-        HStack(alignment: .top, spacing: 0) {
-            entriesList
-                .frame(width: 360)
-                .frame(maxHeight: .infinity, alignment: .top)
-            Divider().overlay(Brand.separator)
-            detailPanel
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        GeometryReader { space in
+            if space.size.width < Self.twoColumnWidth {
+                ScrollViewReader { page in
+                    ScrollView { entriesList(withDetails: true) }
+                        // The details that close above the picked card pull
+                        // it up, out of sight in a long list.
+                        .onChange(of: selectedID) { _, picked in page.scrollTo(picked, anchor: .top) }
+                }
+            } else {
+                HStack(alignment: .top, spacing: 0) {
+                    ScrollView { entriesList(withDetails: false) }
+                        .frame(width: 360)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                    Divider().overlay(Brand.separator)
+                    ScrollView { detailPanel.padding(20) }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+            }
         }
     }
 
-    @ViewBuilder
-    private var entriesList: some View {
-        ScrollView {
-            VStack(spacing: 8) {
-                ForEach(entries) { entry in
+    private func entriesList(withDetails: Bool) -> some View {
+        VStack(spacing: 8) {
+            ForEach(entries) { entry in
+                VStack(spacing: 0) {
                     Button {
                         selectedID = entry.id
                     } label: {
                         entryRow(entry, selected: selectedID == entry.id)
                     }
                     .buttonStyle(.plain)
+                    if withDetails, selectedID == entry.id {
+                        detailPanel.padding(.horizontal, 4).padding(.vertical, 16)
+                    }
                 }
+                .id(entry.id)
             }
-            .padding(16)
         }
+        .padding(16)
     }
 
     @ViewBuilder
@@ -132,25 +151,18 @@ struct ForgeMineView: View {
     @ViewBuilder
     private var detailPanel: some View {
         if let entry = selectedEntry {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    detailHeader(entry: entry)
-                    actionRow(entry: entry)
-                    if let metadata = entry.metadata {
-                        metadataCard(entry: entry, metadata: metadata)
-                    } else {
-                        Text(tr("mtplx_runtime.json missing or unreadable."))
-                            .font(.caption)
-                            .foregroundStyle(Brand.typeTertiary)
-                    }
+            VStack(alignment: .leading, spacing: 16) {
+                detailHeader(entry: entry)
+                actionRow(entry: entry)
+                if let metadata = entry.metadata {
+                    metadataCard(entry: entry, metadata: metadata)
+                } else {
+                    Text(tr("mtplx_runtime.json missing or unreadable."))
+                        .font(.caption)
+                        .foregroundStyle(Brand.typeTertiary)
                 }
-                .padding(20)
             }
-        } else if let first = entries.first {
-            // Auto-select the first entry on first render.
-            Color.clear.onAppear { selectedID = first.id }
-        } else {
-            Color.clear
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -172,19 +184,35 @@ struct ForgeMineView: View {
         }
     }
 
+    /// One row, or two where one does not fit.
     private func actionRow(entry: ForgeLocalEntry) -> some View {
-        HStack(spacing: 10) {
-            actionButton(tr("Use"), icon: "play.fill", emphasis: true) { useNow(entry) }
-            actionButton(tr("Open in Finder"), icon: "folder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.localPath)])
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                openActions(entry: entry)
+                fileActions(entry: entry)
             }
-            actionButton(entry.publishedToHF ? tr("Re-publish") : tr("Publish to HF"), icon: "arrow.up.circle.fill") {
-                publish(entry)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) { openActions(entry: entry) }
+                HStack(spacing: 10) { fileActions(entry: entry) }
             }
-            actionButton(tr("Remove"), icon: "trash", emphasis: false, destructive: true) {
-                pendingRemoveID = entry.id
-            }
-            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder
+    private func openActions(entry: ForgeLocalEntry) -> some View {
+        actionButton(tr("Use"), icon: "play.fill", emphasis: true) { useNow(entry) }
+        actionButton(tr("Open in Finder"), icon: "folder") {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.localPath)])
+        }
+    }
+
+    @ViewBuilder
+    private func fileActions(entry: ForgeLocalEntry) -> some View {
+        actionButton(entry.publishedToHF ? tr("Re-publish") : tr("Publish to HF"), icon: "arrow.up.circle.fill") {
+            publish(entry)
+        }
+        actionButton(tr("Remove"), icon: "trash", emphasis: false, destructive: true) {
+            pendingRemoveID = entry.id
         }
     }
 
@@ -222,11 +250,13 @@ struct ForgeMineView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(panelBackground)
             }
-            runtimeFileToggle
-            if showsRuntimeFile {
-                RuntimeMetadataTable(json: metadata.rawJSON)
-                    .padding(12)
-                    .background(panelBackground)
+            if !metadata.rawJSON.isEmpty {
+                runtimeFileToggle
+                if showsRuntimeFile {
+                    RuntimeMetadataTable(json: metadata.rawJSON)
+                        .padding(12)
+                        .background(panelBackground)
+                }
             }
         }
     }
@@ -341,6 +371,7 @@ struct ForgeMineView: View {
                     .font(.system(size: 11, weight: .semibold))
                 Text(title)
                     .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
             }
             .foregroundStyle(emphasis ? Brand.bgOuter : (destructive ? Brand.danger : Brand.typeBody))
             .padding(.horizontal, 12)

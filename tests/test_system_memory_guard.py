@@ -10,6 +10,7 @@ guard loop's level.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -118,6 +119,56 @@ class TestReading:
             assert getattr(layout, name).offset == offset, name
         # host_statistics64 is told the buffer size in 32-bit words.
         assert ctypes_sizeof(layout) // 4 == 40
+
+    @pytest.mark.parametrize("wired", [b"vm.page_wire_count", b"vm.page_wired_count"])  # macOS 12 to 26, and 27
+    def test_memory_given_back_shows_while_macos_repeats_its_last_answer(self, monkeypatch, caplog, wired):
+        """macOS answers two to ten questions a second afresh, then repeats its last answer until the second is over. On 29
+        December 2026 1.5 GB were given back: the kernel's counters showed them at once, the answer 900 ms later."""
+
+        page = 16384
+
+        def pages(gib):
+            return int(gib * GIB) // page
+
+        counters = {
+            b"vm.page_free_count": pages(2), b"vm.page_speculative_count": pages(1), b"vm.page_purgeable_count": pages(0.5),
+            b"vm.page_pageable_external_count": pages(8), wired: pages(80),
+        }  # fmt: skip
+        monkeypatch.setattr(sm, "_sysctl_int", lambda name, width: counters.get(name))
+        monkeypatch.setattr(sm, "_uncounted_free_pages", 0)
+        monkeypatch.setattr(sm, "_last_answer", b"")
+        monkeypatch.setattr(sm, "live_counters", None)
+
+        def supply():
+            answer = sm._VMStatistics64()  # as the counters stood at first; "free" also holds 0.25 GiB no counter shows
+            answer.free_count, answer.speculative_count, answer.purgeable_count = pages(3.25), pages(1), pages(0.5)
+            answer.external_page_count, answer.wire_count = pages(8), pages(80)
+            sm._use_live_counters(answer)
+            return *sm._supply_from_statistics(answer, page), answer.wire_count * page
+
+        assert supply() == (3.75 * GIB, 7 * GIB, 80 * GIB)
+        counters[b"vm.page_free_count"] += pages(4)
+        counters[wired] -= pages(4)
+        assert supply() == (7.75 * GIB, 7 * GIB, 76 * GIB)
+        counters[b"vm.page_free_count"] -= pages(5)  # and what other programs take shows as soon
+        assert supply()[0] == 2.75 * GIB
+        counters[wired] += pages(4)  # also where neither the wired nor the file pages have moved since the answer
+        counters[b"vm.page_free_count"] += pages(3)
+        assert supply()[0] == 5.75 * GIB
+        assert sm.live_counters is True and not caplog.records
+        del counters[b"vm.page_purgeable_count"]  # a macOS without one of them: its answer as it is, and the log says so once
+        assert supply() == supply() == (3.75 * GIB, 7 * GIB, 80 * GIB)
+        assert sm.live_counters is False and len(caplog.records) == 1
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS's own counters")
+    def test_this_macos_tells_every_counter(self):
+        """Their width differs: on macOS 27 the purgeable pages have eight bytes, and asked for four it said nothing."""
+
+        info, page = sm._read_vm_statistics()
+        assert sm.live_counters is True
+        free, ahead, purgeable, files, wired = live = sm._live_pages()
+        assert min(live) >= 0 and free + files + wired > 0
+        assert abs(info.external_page_count - files) * page < 2 * GIB and abs(info.wire_count - wired) * page < 8 * GIB
 
     def test_speculative_pages_count_once(self):
         """The 2026-09-27 review: free_count and external_page_count both

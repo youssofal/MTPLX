@@ -112,7 +112,9 @@ final class BoundedLogStorePersistenceTests: XCTestCase {
             healthWaitProbe: { _, _ in nil }
         )
 
-        let err1 = try await runFailingStart(supervisor, script: "exit 17")
+        // Half a second: a child that ends within the first milliseconds counts
+        // as a broken program, which is another case.
+        let err1 = try await runFailingStart(supervisor, script: "sleep 0.5; exit 17")
         XCTAssertFalse(MTPLXBackendStore.failureIndicatesPortConflict(err1) || MTPLXBackendStore.failureIndicatesRuntimeDeathBeforeReady(err1))
         XCTAssertFalse(try String(contentsOf: reportURL, encoding: .utf8).contains("Errno 48"))
         let history = await logs.snapshot()
@@ -121,7 +123,7 @@ final class BoundedLogStorePersistenceTests: XCTestCase {
         let err2 = try await runFailingStart(supervisor, script: "echo \"ModuleNotFoundError: No module named 'mlx'\" >&2; exit 19")
         XCTAssertTrue(MTPLXBackendStore.failureIndicatesRuntimeDeathBeforeReady(err2))
 
-        let err3 = try await runFailingStart(supervisor, script: "exit 23")
+        let err3 = try await runFailingStart(supervisor, script: "sleep 0.5; exit 23")
         XCTAssertFalse(MTPLXBackendStore.failureIndicatesRuntimeDeathBeforeReady(err3))
         XCTAssertFalse(try String(contentsOf: reportURL, encoding: .utf8).contains("ModuleNotFoundError"))
 

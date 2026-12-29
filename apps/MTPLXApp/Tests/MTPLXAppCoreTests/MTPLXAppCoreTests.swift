@@ -104,7 +104,8 @@ final class MTPLXAppCoreTests: XCTestCase {
           "cold_tier": {
             "restore_hits": 4,
             "restore_misses": 1,
-            "restore_failures": 0
+            "restore_failures": 0,
+            "written_bytes_since_start": 1200000000
           }
         }
         """.data(using: .utf8)!
@@ -113,6 +114,7 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         XCTAssertEqual(bank.lastEffectiveCachedTokens, 2304)
         XCTAssertEqual(bank.restoreHitCount, 4)
+        XCTAssertEqual(bank.coldTier?.writtenBytesSinceStart, 1_200_000_000)
         XCTAssertEqual(bank.lastEffectiveCacheSource, "ram")
         XCTAssertTrue(bank.hasEffectiveCacheHit)
     }
@@ -6642,7 +6644,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let notice = ClientHandoffNotice.hermes(result: result)
 
         XCTAssertEqual(notice?.target, .hermes)
-        XCTAssertEqual(notice?.status, "Hermes unavailable")
+        XCTAssertEqual(notice?.status, "Hermes did not start")
         XCTAssertTrue(notice?.detail.contains("not installed") == true)
         XCTAssertEqual(notice?.isWarning, true)
     }

@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 CUT = "prompt_seen"
 _DIM = 256
 #: Below this many rows a check's attention serves; MLX reads up to 4,096 keys with another softmax, and its table is small there.
-MIN_ROWS, MIN_KEYS = 32, 4096
+MIN_ROWS, MIN_KEYS, MAX_KEYS = 32, 4096, 65536
 #: Query heads that share a key head and one SIMD group: their sums fill the registers.
 TOGETHER = 2
 
@@ -54,12 +54,18 @@ def _kernels():
     )  # fmt: skip
 
 
+def _width(most_blocks: int) -> int:
+    """Seats of a row in both tables: its blocks, in steps of eight."""
+
+    return -(-int(most_blocks) // 8) * 8
+
+
 def attend(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.array, most_blocks: int) -> mx.array:
     """``mx.fast.scaled_dot_product_attention`` for the calls ``fits`` accepts, bit for bit. No row may see more than
     ``most_blocks`` blocks of four keys."""
 
     heads, rows, keys = int(q.shape[1]), int(q.shape[2]), int(k.shape[2])
-    repeat, width, real = heads // int(k.shape[1]), -(-int(most_blocks) // 8) * 8, q.dtype
+    repeat, width, real = heads // int(k.shape[1]), _width(most_blocks), q.dtype
     tiles, blocks, groups = -(-rows // 16), -(-keys // 4), heads // TOGETHER
     lists, scores, chances, values = _kernels()
     seen_mask = mx.contiguous(mask.reshape(rows, keys))
@@ -94,7 +100,7 @@ def fits(q: mx.array, k: mx.array, v: mx.array, mask) -> bool:
     return (
         one == 1 and dim == _DIM and tuple(k.shape) == tuple(v.shape) == (1, shared, keys, _DIM) and q.dtype == k.dtype == v.dtype
         and heads % shared == 0 and heads // shared % TOGETHER == 0 and tuple(mask.shape) == (1, 1, rows, keys)
-        and rows >= MIN_ROWS and MIN_KEYS < keys <= 65536 and mlx_before_fused_masked_256()
+        and rows >= MIN_ROWS and MIN_KEYS < keys <= MAX_KEYS and mlx_before_fused_masked_256()
     )  # fmt: skip
 
 
@@ -153,6 +159,15 @@ def ready(repeat: int, dtype: mx.Dtype) -> bool:
     if CUT not in launch_cuts.CUTS:  # a Mac without tensor units never lists it
         launch_cuts.register(CUT, "A", "M5: a short read's masked attention multiplies only what its rows see", None, replay_markers=("mtplx_prompt_seen_",))
     return launch_cuts.requested(CUT) and proven(repeat, dtype)
+
+
+def table_bytes(heads: int, shared: int, rows: int, keys: int, most_blocks: int, dtype: mx.Dtype) -> int | None:
+    """What one of ``rows`` rows holds in both tables, or None where MLX serves with one table as wide as the chat. Asks what
+    the load has proven and starts nothing: a memory bill reads this before a prompt."""
+
+    if rows < MIN_ROWS or not MIN_KEYS < keys <= MAX_KEYS or not _PROVEN.get((heads // shared, dtype)):
+        return None
+    return 4 * heads * 4 * _width(most_blocks)
 
 
 def prompt(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask, most_blocks: int) -> mx.array | None:

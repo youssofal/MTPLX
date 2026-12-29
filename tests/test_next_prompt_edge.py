@@ -27,7 +27,7 @@ import mtplx.block_draft as block_draft
 from mtplx import checkpoint_anchors, generation, session_bank, token_ids
 from mtplx.block_draft.runtime import FastBlockDrafterRuntime
 from mtplx.block_draft.serve_loop import TargetHead
-from mtplx.checkpoint_anchors import AnchorPlan, next_prompt_leaves_at, retain_checkpoints
+from mtplx.checkpoint_anchors import AnchorPlan, last_prompt_left_at, next_prompt_leaves_at, retain_checkpoints
 from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime
 from mtplx.sampling import SamplerConfig
@@ -152,6 +152,27 @@ def test_a_long_chat_over_its_budget_keeps_the_edge_in_the_bank():
         )
         assert len(entry.gdn_boundaries) == 8
         assert entry.recurrent_boundary_at_or_below(edge)[0] == edge
+
+
+def test_a_chat_keeps_where_its_last_prompt_ended():
+    """OpenCode has its chat summed up from where it stood a prompt ago, when the chat has gone on already. That place
+    shares its grid cell with others and went first: 16,500 tokens again for one summary (29 December 2026)."""
+
+    from tests.test_checkpoint_anchors import _boundary, _KV, _Recurrent, _runtime
+
+    before = _words(60_000, 1) + OPEN_ANSWER
+    left = len(before) - len(OPEN_ANSWER) + 1
+    prompt = before + _words(150, 2) + [END, NEWLINE, START, USER, NEWLINE, TOOL] + _words(4_000, 3) + [END, NEWLINE] + OPEN_ANSWER
+    edge, bank = len(prompt) - len(OPEN_ANSWER) + 1, SessionBank()
+    assert next_prompt_leaves_at(before) == last_prompt_left_at(prompt) == last_prompt_left_at(prompt + _words(90, 4)) == left
+    assert last_prompt_left_at(before) is None
+    entry = bank.put(
+        runtime=_runtime(), token_ids=prompt, cache=[_KV(len(prompt)), _Recurrent(len(prompt))],
+        logits=mx.zeros((1, 4)), hidden=None, mtp_history_policy="cycle",
+        gdn_boundaries=[_boundary(p) for p in (*range(8192, 60_000, 8192), left, len(before), len(before) + 150, edge, len(prompt))],
+    )
+    kept = [record[0] for record in entry.gdn_boundaries]
+    assert len(kept) == 8 and {left, edge, len(prompt)} <= set(kept)
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +356,33 @@ def test_a_new_session_goes_on_from_where_the_last_one_left_the_others(chat, mon
     chat.bank._entries = {ids: e for ids, e in chat.bank._entries.items() if ids[: len(prompt)] == tuple(prompt)}
     answer, read = chat.ask(session(9, _words(20, 60)), session="s9")
     assert read == reads[3]
+
+
+def test_only_a_full_clear_forgets_where_waiting_prompts_part():
+    from tests.test_checkpoint_anchors import _boundary, _KV, _Recurrent, _runtime
+
+    bank = SessionBank()
+    shared = _words(1024, 1)
+    prompt = _message(USER, shared + [2]) + OPEN_ANSWER
+    other = _message(USER, shared + [3]) + OPEN_ANSWER
+
+    # Two waiting prompts can teach the bank a boundary before it stores any entry.
+    places = bank.learn_parting_place(prompt, 0, [other])
+    assert places
+    assert bank.clear() == 0
+    assert bank.parting_places(prompt) == ()
+    assert bank.learn_parting_place(prompt, 0, [other]) == places
+
+    for name, tokens in (("a", prompt), ("b", other)):
+        assert bank.put(
+            runtime=_runtime(), token_ids=tokens, cache=[_KV(len(tokens)), _Recurrent(len(tokens))],
+            logits=mx.zeros((1, 4)), hidden=None, mtp_history_policy="cycle", session_id=name,
+            gdn_boundaries=[_boundary(places[0])],
+        )
+    assert bank.clear(session_id="a") == 1
+    assert bank.parting_places(other) == places
+    assert bank.clear() == 1
+    assert bank.parting_places(other) == ()
 
 
 def test_a_place_is_remembered_only_where_it_saves_something(monkeypatch):

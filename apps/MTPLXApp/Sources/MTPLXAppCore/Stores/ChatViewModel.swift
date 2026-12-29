@@ -40,8 +40,10 @@ public enum ChatError: LocalizedError, Equatable {
         case .streamLost: return tr("Connection dropped mid-reply. Try again.")
         case .unauthorized: return tr("The model rejected the request. Set an API key in Settings.")
         case .http(let code, let body):
-            let truncated = body.prefix(160)
-            return tr("HTTP %@: %@", String(code), String(truncated))
+            // Not the engine's words: one line of them, and never code.
+            let line = body.split(whereSeparator: \.isNewline).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            let isCode = line.first.map("<{[".contains) ?? true
+            return tr("HTTP %@: %@", String(code), isCode ? HTTPURLResponse.localizedString(forStatusCode: code) : String(line.prefix(160)))
         case .malformedRequest: return tr("Couldn't send the message.")
         case .daemonStopped: return tr("MTPLX isn't running. Hit the play button to start a model.")
         case .server(let message): return tr("Reply failed: %@", message)
@@ -1046,7 +1048,9 @@ public final class ChatViewModel: ObservableObject {
                 finishReason: finishReason,
                 usage: finalUsage,
                 stats: finalStats,
-                toolCalls: accumulatedToolCalls,
+                // A call of an answer that was cut never ran and may be half
+                // written: the engine refuses every later request with one.
+                toolCalls: finishReason == "tool_calls" ? accumulatedToolCalls : [],
                 traces: [],
                 publishImmediately: false,
                 reasoningOverride: currentRoundReasoning(of: stream),
@@ -2139,7 +2143,7 @@ public final class ChatViewModel: ObservableObject {
                 onDaemonUnreachable()
                 reportedError = .daemonStopped
             case .httpStatus(let code, let body): reportedError = .http(code, body)
-            case .tooLong(let message): reportedError = .server(message)
+            case .tooLong(let message), .refused(let message): reportedError = .server(message)
             case .bodyEncodingFailed: reportedError = .malformedRequest
             case .invalidResponse: reportedError = .streamLost
             }

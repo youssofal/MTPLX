@@ -162,6 +162,27 @@ def test_a_bank_restored_into_a_buffer_of_its_own_size_stays_on_the_engine():
     assert int(site.counters["inputs_grown"]) == 0
 
 
+def test_a_step_leaves_a_small_input_as_it_got_it():
+    """Nano's draft history went on from a position that a recorded step had used as working memory (#823).
+
+    Nobody but the call holds the position here, so MLX would add in place and the recording would write over it."""
+    site = ReplaySite("small.input", engine=runtime.engine(), log=lambda line: None)
+    for n in range(8):
+        position, rows = mx.full((4,), n, dtype=mx.int32), mx.full((512, 512), float(n))
+        mx.eval(position, rows)
+        mx.synchronize()
+        inputs, held = [position, rows], position if n > 5 else None
+        del position
+        ticket = site.begin("k", inputs)
+        outputs = ticket.outputs if ticket.native else [inputs[0] + 7, inputs[1] @ inputs[1]]
+        del inputs
+        ticket.finish(outputs)
+        assert outputs[0].tolist() == [n + 7] * 4
+        if held is not None:
+            assert ticket.native and held.tolist() == [n] * 4
+    assert [entry.clobbered for entry in site._entries.values()] == [()]
+
+
 def test_without_the_room_check_a_restored_bank_leaves_the_engine(monkeypatch):
     """The same conversation with the relaxation switched off: what the
     engine did before (every round after the restore on MLX's path)."""

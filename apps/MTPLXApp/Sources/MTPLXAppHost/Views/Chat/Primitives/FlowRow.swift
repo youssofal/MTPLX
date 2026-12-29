@@ -67,7 +67,11 @@ struct FlowRow: Layout {
         var widestRow: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            var size = subview.sizeThatFits(.unspecified)
+            if size.width > maxWidth {
+                // Wider than a whole row: it may only take the row.
+                size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            }
             if x > 0, x + size.width > maxWidth {
                 rowY += rowMaxHeight + verticalSpacing
                 rowMaxHeight = 0
