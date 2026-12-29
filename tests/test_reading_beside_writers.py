@@ -542,7 +542,27 @@ def test_a_watched_chat_keeps_its_pace_however_many_wait(_virtual_time, writers,
     _assert_smooth(_gaps(gpu.round_ends["writer0"], arrived, new[0].first_token_s))
 
 
-@pytest.mark.parametrize("writers", [1, 4])
+@pytest.mark.parametrize("tokens", [900, 5_200])
+@pytest.mark.parametrize("writers", [3, 7, 15])
+def test_who_comes_back_to_a_crowd_of_chats_is_read_most_of_the_time(_virtual_time, writers, tokens):
+    """A benchmark with a Pi in every pane: 4, 8, 16 chats for the server, and nobody watches them all. One came back with
+    a tool's 900 tokens, or the 5,200 of the guide they all read first, and got a third of the GPU."""
+    hot = {"tokens_per_s": 2430.0}
+    undisturbed = _alone_s(tokens, **hot)
+    layer_slices.time.perf_counter = _virtual_time
+    gpu = Gpu(_virtual_time, **hot)
+    gpu.round_s = lambda _writers: 0.045
+    sched = _scheduler(_virtual_time, gpu)
+    _chats_that_write(sched, writers)
+    back = _submit(sched, "back", tokens, chat="back")
+    while back.first_token_s is None:
+        assert sched.step()
+    assert back.first_token_s - back.submitted_s <= 1.7 * undisturbed + 0.1  # it was three times
+    gaps = _gaps(gpu.round_ends["writer0"], back.submitted_s, back.first_token_s)
+    assert gaps[-1] <= 0.225
+
+
+@pytest.mark.parametrize("writers", [1, 2])
 def test_a_few_newcomers_do_not_slow_the_chats_that_write(_virtual_time, writers):
     gpu = Gpu(_virtual_time)
     gpu.round_s = lambda _writers: 0.030

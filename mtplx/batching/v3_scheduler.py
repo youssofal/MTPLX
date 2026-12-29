@@ -119,10 +119,13 @@ DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 1024
 #: Longest pause a writing stream may see while someone else reads a prompt. The product limit
 #: is 80 ms at the 95th percentile and never 250 ms; 5 ms are left for the host.
 _WRITER_GAP_S: float = 0.075
-#: The same while only agents write. Nobody watches those streams, and the whole job ends sooner
-#: when prompts that wait are read first: a round for five costs hardly more than one for two. The
-#: 70 ms up to the limit are left for a join, or a layer that takes longer than expected.
+#: The same while only agents write, or more chats at once than anybody watches. The whole job ends
+#: sooner when prompts that wait are read first: a round for five costs hardly more than one for two.
+#: The 70 ms up to the limit are left for a join, or a layer that takes longer than expected.
 _AGENTS_GAP_S: float = 0.180
+#: So many chats that write at once are a program's, even if its client does not say so: a benchmark
+#: with a Pi in every pane. Whoever came back with a tool's answer waited three times as long as alone.
+_A_CROWD_OF_CHATS: int = 3
 #: With many writers one round alone nears that pause. Reading still gets this much GPU time per
 #: second of writing, so a newcomer never waits for the others to finish.
 _READ_PER_ROUND: float = 0.6
@@ -4138,7 +4141,8 @@ class V3ContinuousScheduler:
             return 0.0, 0.0
         round_s = sum(self._group_round_s if who == "group" else self._solo_round_s for who in writers)
         chats = self._chats_that_write_locked()
-        gap, share = _WRITER_GAP_S if chats else _AGENTS_GAP_S, _READ_PER_ROUND * round_s
+        watched = 0 < len(chats) < _A_CROWD_OF_CHATS
+        gap, share = _WRITER_GAP_S if watched else _AGENTS_GAP_S, _READ_PER_ROUND * round_s
         if any(len(self._recent_rounds_s if who == "group" else self._recent_solo_rounds_s) < 3 for who in writers):
             share = min(gap, share)  # The first rounds record their steps, and there is no median yet.
         pause = max(gap - round_s, share)
