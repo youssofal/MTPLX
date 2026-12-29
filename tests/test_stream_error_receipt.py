@@ -388,26 +388,27 @@ class TestMidStreamLoggingAndTelemetry:
         (NonFiniteLogitsError("non-finite logits in accept[row=1]", nan_count=262144), "invalid numbers", "non_finite_logits"),
         (ReplayLost("failed:command_buffer: Caused GPU Address Fault Error"), "a step with an error", "gpu_error"),
     ])
-    @pytest.mark.parametrize("route", ["chat", "chat at once", "completions", "messages"])
+    @pytest.mark.parametrize("route", ["chat", "chat at once", "completions", "messages", "responses"])
     def test_an_answer_the_engine_broke_says_so_in_words_and_leaves_its_cause_in_the_log(
         self, monkeypatch, route, error, says, code
     ):
         """#823: the person read an exception's text or "internal server error", and an answer that was not streamed left no row."""
         client, rows = self._streaming_error_app(monkeypatch, error, sessions=srv.EngineSessionManager())
         body = {"model": "mtplx-test-model", "max_tokens": 32, "stream": route != "chat at once"}
-        body.update({"prompt": "hello"} if route == "completions" else {"messages": [{"role": "user", "content": "hello"}]})
-        path = {"completions": "/v1/completions", "messages": "/v1/messages"}.get(route, "/v1/chat/completions")
+        body.update({"completions": {"prompt": "hello"}, "responses": {"input": "hello"}}.get(
+            route, {"messages": [{"role": "user", "content": "hello"}]}))
+        path = f"/v1/{'chat/completions' if route.startswith('chat') else route}"
         response = client.post(path, headers={"x-session-id": "chat-1"}, json=body)
         if route == "chat at once":
             assert response.status_code == 500
             told = response.json()["error"]
         else:
             frames = [json.loads(data) for _, data in self._parse_sse(response.text) if data != "[DONE]"]
-            told = frames[-1]["error"]
+            told = frames[-1]["response"]["error"] if route == "responses" else frames[-1]["error"]
         (row,) = rows
         assert told["message"].startswith("This answer broke off: the GPU ")
         assert says in told["message"] and "Please send it again." in told["message"]
-        assert str(error) in told["message"] and row["request_id"] in told["message"]
+        assert told["message"].endswith(f"Cause: {error}") and f"request {row['request_id']} in " in told["message"]
         assert route == "messages" or told["code"] == code
         assert row["stream_error"] is True and row["error_detail"] == str(error)
         assert route == "completions" or row["session_id"] == "chat-1"

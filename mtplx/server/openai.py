@@ -28341,9 +28341,10 @@ def _broken_answer(
     else:
         return None
     log = (_request_log_path(state) or "").replace(os.path.expanduser("~"), "~", 1)
+    # The app shows three lines of it: the cause, the longest part, stands last.
     return (
         f"This answer broke off: {what}. Please send it again. If it happens again, restart the model. "
-        f"Cause: {exc} (request {request_id}{f' in {log}' if log else ''})"
+        f"Details: request {request_id}{f' in {log}' if log else ''}. Cause: {exc}"
     ), code
 
 
