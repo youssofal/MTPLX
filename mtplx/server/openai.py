@@ -61833,10 +61833,6 @@ class _BackgroundWarmup:
     SAMPLERS = 4
     #: Copied words in one answer that tell a chat which writes files back.
     MANY_COPIED = 100
-    #: While macOS holds the Mac's clock down for its heat, each step is followed by a rest this many times as long, but not in
-    #: the first minute after a start. What the first answers meet is 40 s of work. With rests most of them came before it,
-    #: and their clock was no higher for it.
-    HOT_REST, RESTS_AFTER_S = 2.0, 60.0
     WAITING = "pending", "waiting_idle", "yielded"
     NO_ROOM = "the Mac has no room for a chat of this size now"
     NO_DRAFTS = "nothing drafts here now"
@@ -61917,7 +61913,6 @@ class _BackgroundWarmup:
         self.started_at_s: float | None = None
         self.finished_at_s: float | None = None
         self._ready_at = time.time()
-        self._rest_until = 0.0
         self._held_by_heat = False
         self._draft_prewarm_done = False
         self._publish()
@@ -62047,16 +62042,12 @@ class _BackgroundWarmup:
             self._finish()
             return
         if _mac_is_hot():
-            # The next answer lacks what this takes from a clock that is held down. So only what that answer can meet, what
-            # a chat that is here needs first of all, and a rest after each. The remainder waits until macOS lets go.
+            # The next answer lacks what this takes from a clock that is held down. So only what that answer can meet, and what
+            # a chat that is here needs first of all. The remainder waits until macOS lets go. (No rests between these steps:
+            # they left the next answer no more clock, and it came before the steps it needed.)
             needed = [(-step["needed"], i) for i, step in enumerate(self.steps) if step.get("needed") and step["state"] in self.WAITING]
             self._held_by_heat = not needed
-            if not needed:
-                rest = _thermal_pressure.DEFAULT_INTERVAL_S
-            else:
-                index = min(needed)[1]
-                if time.time() - self._ready_at > self.RESTS_AFTER_S:
-                    rest = self._rest_until - time.time()
+            index, rest = (min(needed)[1], 0.0) if needed else (index, _thermal_pressure.DEFAULT_INTERVAL_S)
         step = self.steps[index]
         kind = str(step.get("kind"))
         grace = self._idle_grace_s(kind)
@@ -62100,8 +62091,7 @@ class _BackgroundWarmup:
                     self._publish()
                     self._defer_step(index, self.IDLE_GRACE_S)
                     return
-            took = time.perf_counter() - started
-            step["elapsed_s"], self._rest_until = round(float(step["elapsed_s"]) + took, 3), time.time() + self.HOT_REST * took
+            step["elapsed_s"] = round(float(step["elapsed_s"]) + time.perf_counter() - started, 3)
             if yielded or (step["kind"] == "lane" and step["state"] == "incomplete" and self._foreground_busy()):
                 # A request came. What was proved stays proved; the rest waits for the next pause.
                 step["state"], step["yields"] = "yielded", int(step["yields"]) + 1

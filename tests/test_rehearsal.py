@@ -821,16 +821,19 @@ def test_a_mac_that_is_not_hot_runs_its_plan_without_rests(day, level):
 
 
 @pytest.mark.parametrize("level", ["heavy", "trapping"])
-def test_a_hot_mac_proves_what_the_next_answer_can_meet_and_rests_after_each(day, level):
+def test_a_hot_mac_proves_what_the_next_answer_can_meet_at_once_and_nothing_else(day, level):
     """The plan took a minute of full clock after every start. Four agents who came next on a hot Mac wrote 245 words a
-    second instead of 300. Most of that minute goes into groups of agents and long chats nobody has yet."""
+    second instead of 300. Most of that minute goes into groups of agents and long chats nobody has yet.
+    With rests between the other steps four agents who came 9 s after a start found two sizes ready and not their own, and
+    somebody who had said hello met 14 rounds nobody had proved in the next two questions."""
 
-    day.level = level
+    day.level, day.warming.state.last_request_at = level, day.now - 5.0  # the hello
     plan = [day.name(s) for s in day.warming.steps]
-    day.later(600)
+    day.later(60)
     assert [step for _, step, _ in day.ran] == plan[: -len(CAN_WAIT)]
-    began = [at for at, *_ in day.ran]
-    assert {b - a for a, b in zip(began, began[1:])} == {3.0}  # a second of work, two of rest
+    assert [at for at, *_ in day.ran] == [1000.0 + n for n in range(len(day.ran))]
+    day.later(600)
+    assert len(day.ran) == len(plan) - len(CAN_WAIT)
     assert day.warming.state_label == "running" and day.warming.snapshot()["held_by_heat"]
     day.level = "moderate"
     day.later(60)
@@ -838,33 +841,14 @@ def test_a_hot_mac_proves_what_the_next_answer_can_meet_and_rests_after_each(day
     assert not day.warming.snapshot()["held_by_heat"]
 
 
-def test_the_first_minute_after_a_start_has_no_rests_on_a_hot_mac_either(day):
-    """Four agents came 9 s after a start and found two sizes ready: the third step rested, their own was behind it. Somebody
-    who had said hello first met 14 rounds nobody had proved in the two questions after it."""
-
-    day.warming._ready_at, day.level = day.now - 1.0, "heavy"  # (elsewhere in this file a server has long been ready)
-    day.warming.state.last_request_at = day.now - 5.0  # the hello
-    plan = [day.name(s) for s in day.warming.steps]
-    day.later(50)
-    assert [step for _, step, _ in day.ran] == plan[: -len(CAN_WAIT)]
-    assert [at for at, *_ in day.ran] == [1000.0 + n for n in range(len(day.ran))]
-    assert day.warming.snapshot()["held_by_heat"]  # what no next answer needs waits all the same
-    day.later(20)
-    day.warming.follow(66_000)
-    day.later(20)
-    late = [at for at, *_ in day.ran[len(plan) - len(CAN_WAIT) :]]
-    assert len(late) == 4 and {b - a for a, b in zip(late, late[1:])} == {3.0}  # its own sizes, with rests again
-
-
 def test_on_a_hot_mac_a_chat_that_is_here_comes_first(day):
     day.level = "heavy"
-    day.later(4)
+    day.warming.state.model_scheduler.drain(2)
     assert [step[1] for _, step, _ in day.ran] == [2048, 16384]
     day.warming.follow(40_000)
-    day.later(12)
     here = [("rehearsal", 49152, False, None), ("rehearsal", 65536, False, None), ("rehearsal", 49152, True, None), ("rehearsal", 65536, True, None)]
-    assert [step for _, step, _ in day.ran[2:6]] == here
     day.later(600)
+    assert [step for _, step, _ in day.ran[2:6]] == here
     assert [step[1] for _, step, _ in day.ran[6:8]] == [32768, None]  # and on with the plan
     assert ("several agents", None, False, None) not in [step for _, step, _ in day.ran]
     # Its next size, once it has grown into it, does not wait for a cooler Mac either.
@@ -894,7 +878,7 @@ def test_heat_stops_the_long_step_for_groups_and_none_of_it_is_lost(day, monkeyp
     monkeypatch.setattr(server._BackgroundWarmup, "_rehearse", lambda self, step: (day.real if step["kind"] == "lane" else stand_in)(self, step))
     day.level = "heavy"
     day.later(40)
-    assert left["a first group"] == 0 and not stops  # a next answer can meet it: the heat only gives it a rest
+    assert left["a first group"] == 0 and not stops  # a next answer can meet it: the heat does not stop it
     day.level = "nominal"
     day.later(40)
     assert stops == [("several agents", 30)]
@@ -907,18 +891,25 @@ def test_heat_stops_the_long_step_for_groups_and_none_of_it_is_lost(day, monkeyp
     assert left["several agents"] == 0 and step["state"] == "ok" and day.warming.state_label == "done"
 
 
-def test_a_chat_that_comes_while_a_step_rests_moves_the_plan_under_it(day):
+def test_a_chat_that_comes_while_a_step_waits_moves_the_plan_under_it(day, monkeypatch):
     """The step that waits is remembered by its place. Two sizes put in front of it left a finished one there."""
 
+    scheduler, stand_in = day.warming.state.model_scheduler, server._BackgroundWarmup._rehearse
+
+    def rehearse(self, step):  # somebody writes while the second of the chat's four steps runs
+        scheduler.foreground_busy = day.name(step) == ("rehearsal", 131072, False, None)
+        return stand_in(self, step)
+
+    monkeypatch.setattr(server._BackgroundWarmup, "_rehearse", rehearse)
     day.level = "heavy"
     day.later(600)
     day.warming.follow(66_000)
     day.later(12)
     day.warming.follow(100_000)
-    day.later(5)
+    day.later(12)
     assert next(s["state"] for s in day.warming.steps if day.name(s) == ("rehearsal", 114688, True, None)) == "waiting_idle"
     day.warming.follow(66_000, sampler=(0.0, 0.95, 20))
-    day.level = "nominal"
+    scheduler.foreground_busy, day.level = False, "nominal"
     day.later(100)
     ran = [step for _, step, _ in day.ran]
     assert len(set(ran)) == len(ran) == len(day.warming.steps) and day.warming.state_label == "done"
@@ -947,9 +938,7 @@ def test_no_step_is_lost_or_run_twice_whatever_the_heat_and_the_chats_do(day):
             hot = day.level in ("heavy", "trapping")
             before = len(day.ran)
             day.later(dice.choice((0, 2, 5)))
-            began = [at for at, *_ in day.ran[before:]]
             assert not hot or all(needed for *_, needed in day.ran[before:]), seed
-            assert not hot or all(b - a >= 3.0 for a, b in zip(began, began[1:])), seed
         day.level = "nominal"
         day.later(10_000)
         ran = [step for _, step, _ in day.ran]
