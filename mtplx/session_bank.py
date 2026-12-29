@@ -4610,13 +4610,17 @@ class SessionBank:
                     default=None,
                 )
             )
+            goes_on_at = next_prompt_leaves_at(tokens)
+            if img_spans and goes_on_at is not None:
+                # A read with pictures is not cut there: the next turn goes on from the end of
+                # the prompt, the first place behind. A short answer left it unprotected.
+                goes_on_at = min((int(r[0]) for r in normalized_boundaries if int(r[0]) >= goes_on_at), default=None)
             anchor_plan = AnchorPlan(
                 budget_bytes=self.checkpoint_budget_bytes,
                 prompt_end=prompt_end_pos,
                 tail_backoff=tail_backoff,
                 restore_point=resumed_at or None,
-                # An image prompt records nothing between its forwards.
-                stable_prefix=None if img_spans else next_prompt_leaves_at(tokens),
+                stable_prefix=goes_on_at,
                 image_spans=img_spans,
                 system_end=detected_sys_end,
                 turn_start=user_turn_start(tokens),

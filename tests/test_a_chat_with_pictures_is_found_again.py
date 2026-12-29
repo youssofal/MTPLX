@@ -14,7 +14,7 @@ from typing import Any, NamedTuple
 import mlx.core as mx
 import pytest
 
-from mtplx import generation
+from mtplx import checkpoint_anchors, generation
 from mtplx.sampling import SamplerConfig
 from mtplx.server import openai
 from mtplx.vision.mrope import build_mrope_positions
@@ -124,6 +124,26 @@ def test_the_chat_goes_on_from_the_last_place_it_shares(chat, pictures, way):  #
     found, reached = _ask(chat, parts)
     assert least <= reached <= most, (way, reached)
     assert found == fresh
+
+
+@pytest.mark.parametrize("behind", [40, 120, 200])
+def test_the_next_turn_goes_on_from_the_end_of_the_last_prompt(chat, pictures, monkeypatch, behind):  # noqa: F811
+    """An agent's short call and its result, three times, with as many places as the engine keeps and two pieces to a cell
+    of the grid, as in a long chat. The places before the pictures took the one at the prompt's end away."""
+    levels = checkpoint_anchors._grid_levels
+    monkeypatch.setattr(checkpoint_anchors, "_grid_levels", lambda positions, _grid: levels(positions, 2 * CHUNK))
+    monkeypatch.setenv("MTPLX_GDN_BOUNDARY_MAX", str(checkpoint_anchors.DEFAULT_CHECKPOINT_COUNT))
+    parts, opened, end = _question(*pictures[:2], behind=_words(behind, 4)), 0, 0
+    for turn in range(3):
+        fresh, _ = _ask(chat, parts, bank=False)
+        found, reached = _ask(chat, parts)
+        assert found == fresh and opened <= reached <= end, (turn, opened, reached, end)
+        assert START not in found  # a real model never opens a message itself
+        end = len(_prompt(parts)[0])
+        opened = end - len(OPEN_ANSWER) + 1  # where a chat without pictures goes on
+        parts = [*parts, _words(2, 60 + turn), [END, NEWLINE, START, USER, NEWLINE], _words(5, 50 + turn), [END, NEWLINE], OPEN_ANSWER]
+    _, back = _ask(chat, [RULES, _message(USER, _words(50, 8)), OPEN_ANSWER])
+    assert back > len(RULES) - CHUNK  # and the shorter chat after a compaction still finds its rules
 
 
 def test_the_pictures_decide_the_answers(chat, pictures):  # noqa: F811
