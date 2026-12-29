@@ -676,7 +676,6 @@
 "Hermes returned a malformed response." = "Hermes 返回了格式错误的响应。";
 "Hermes root .env has invalid UTF-8; some Hermes status/tools commands may fail." = "Hermes 根目录 .env 包含无效 UTF-8；部分 Hermes 状态/工具命令可能会失败。";
 "Hermes RPC failed." = "Hermes RPC 失败。";
-"Hermes Terminal did not report its launch receipt." = "Hermes Terminal 未报告启动回执。";
 "HF" = "HF";
 "HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HF 下载镜像";
@@ -1061,11 +1060,9 @@
 "Pi" = "Pi";
 "Pi and Hermes terminal tools start in this folder." = "Pi 和 Hermes 终端工具将在此文件夹中启动。";
 "Pi handoff cancelled because the daemon lifecycle changed." = "因守护进程生命周期发生变化，Pi 交接已取消。";
-"Pi handoff unavailable" = "Pi 交接不可用";
 "Pi not detected" = "未检测到 Pi";
 "Pi running" = "Pi 正在运行";
 "Pi Terminal" = "Pi Terminal";
-"Pi Terminal did not report its launch receipt." = "Pi Terminal 未报告启动回执。";
 "Pick a model" = "选取模型";
 "Pick how you want to use it, then start" = "选取你的使用方式，然后启动";
 "Pick the next available name so Forge does not collide with an existing build." = "选取下一个可用名称，以避免 Forge 与现有构建冲突。";

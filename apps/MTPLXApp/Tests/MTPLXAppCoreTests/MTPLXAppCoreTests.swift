@@ -6644,7 +6644,7 @@ final class MTPLXAppCoreTests: XCTestCase {
         let notice = ClientHandoffNotice.hermes(result: result)
 
         XCTAssertEqual(notice?.target, .hermes)
-        XCTAssertEqual(notice?.status, "Hermes unavailable")
+        XCTAssertEqual(notice?.status, "Hermes did not start")
         XCTAssertTrue(notice?.detail.contains("not installed") == true)
         XCTAssertEqual(notice?.isWarning, true)
     }

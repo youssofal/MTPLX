@@ -676,7 +676,6 @@
 "Hermes returned a malformed response." = "Hermes hat eine fehlerhafte Antwort zurückgegeben.";
 "Hermes root .env has invalid UTF-8; some Hermes status/tools commands may fail." = "Die root-.env von Hermes enthält ungültiges UTF-8; einige Hermes-Befehle für Status/Tools schlagen möglicherweise fehl.";
 "Hermes RPC failed." = "Hermes-RPC fehlgeschlagen.";
-"Hermes Terminal did not report its launch receipt." = "Hermes-Terminal hat keine Startbestätigung gemeldet.";
 "HF" = "HF";
 "HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HF-Download-Mirror";
@@ -1061,11 +1060,9 @@
 "Pi" = "Pi";
 "Pi and Hermes terminal tools start in this folder." = "Terminal-Tools für Pi und Hermes starten in diesem Ordner.";
 "Pi handoff cancelled because the daemon lifecycle changed." = "Pi-Übergabe abgebrochen, da sich der Daemon-Lebenszyklus geändert hat.";
-"Pi handoff unavailable" = "Pi-Übergabe nicht verfügbar";
 "Pi not detected" = "Pi nicht erkannt";
 "Pi running" = "Pi läuft";
 "Pi Terminal" = "Pi-Terminal";
-"Pi Terminal did not report its launch receipt." = "Pi-Terminal hat keine Startbestätigung gemeldet.";
 "Pick a model" = "Modell auswählen";
 "Pick how you want to use it, then start" = "Wähle, wie du es verwenden möchtest, und starte dann";
 "Pick the next available name so Forge does not collide with an existing build." = "Wähle den nächsten verfügbaren Namen, damit Forge nicht mit einem vorhandenen Build kollidiert.";

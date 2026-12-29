@@ -189,14 +189,14 @@ public struct PiIntegration: Sendable {
                     command: command,
                     detail: stale
                         ? tr("Pi handoff cancelled because the daemon lifecycle changed.")
-                        : tr("Pi Terminal did not report its launch receipt.")
+                        : MTPLXTerminalHandoffLease.didNotStart("Pi")
                 )
             }
             guard let lease = receipt.lease else {
                 return PiLaunchResult(
                     action: .unavailable,
                     command: command,
-                    detail: tr("Pi Terminal did not report its launch receipt.")
+                    detail: MTPLXTerminalHandoffLease.didNotStart("Pi")
                 )
             }
             guard isCurrent?() ?? true else {

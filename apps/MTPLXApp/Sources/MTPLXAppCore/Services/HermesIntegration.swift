@@ -51,6 +51,14 @@ struct MTPLXTerminalHandoffReceiptResult: Sendable {
 extension MTPLXTerminalHandoffLease {
     static let environmentVariable = "MTPLX_APP_HANDOFF_ID"
 
+    /// What to do about a client whose window opened and never reported.
+    static func didNotStart(_ client: String) -> String {
+        tr(
+            "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again.",
+            client
+        )
+    }
+
     /// How long a client's window has to report. A Mac that has just loaded a
     /// model can need more than ten seconds to open a Terminal.
     static let openingSeconds: TimeInterval = 20
@@ -1456,14 +1464,14 @@ public struct HermesIntegration: Sendable {
                     command: command,
                     detail: stale
                         ? tr("Hermes handoff cancelled because the daemon lifecycle changed.")
-                        : tr("Hermes Terminal did not report its launch receipt.")
+                        : MTPLXTerminalHandoffLease.didNotStart("Hermes")
                 )
             }
             guard let lease = receipt.lease else {
                 return HermesLaunchResult(
                     action: .unavailable,
                     command: command,
-                    detail: tr("Hermes Terminal did not report its launch receipt.")
+                    detail: MTPLXTerminalHandoffLease.didNotStart("Hermes")
                 )
             }
             guard isCurrent?() ?? true else {

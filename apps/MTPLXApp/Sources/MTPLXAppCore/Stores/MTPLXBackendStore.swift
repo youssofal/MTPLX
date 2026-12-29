@@ -217,7 +217,7 @@ public struct ClientHandoffNotice: Equatable, Sendable {
             : tr("MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again.")
         return ClientHandoffNotice(
             target: .pi,
-            status: result.action == .unavailable ? tr("Pi handoff unavailable") : tr("Pi not detected"),
+            status: result.action == .unavailable ? tr("%@ did not start", "Pi") : tr("Pi not detected"),
             detail: detail,
             isWarning: true
         )
@@ -227,7 +227,7 @@ public struct ClientHandoffNotice: Equatable, Sendable {
         guard result.action == .unavailable else { return nil }
         return ClientHandoffNotice(
             target: .hermes,
-            status: "Hermes unavailable",
+            status: tr("%@ did not start", "Hermes"),
             detail: result.detail,
             isWarning: true
         )

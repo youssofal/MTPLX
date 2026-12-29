@@ -548,10 +548,7 @@ public struct AgentCLIIntegration: Sendable {
             commandURL: commandURL,
             isCurrent: isCurrent
         )
-        let didNotStart = tr(
-            "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again.",
-            client.displayName
-        )
+        let didNotStart = MTPLXTerminalHandoffLease.didNotStart(client.displayName)
         if receipt.cancellationRequested {
             if let lease = receipt.lease { _ = cancelTerminalHandoff(lease) }
             return result(.unavailable, (isCurrent?() ?? true) ? didNotStart : stale)
