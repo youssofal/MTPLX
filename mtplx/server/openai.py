@@ -70305,7 +70305,9 @@ def create_app(state: ServerState) -> FastAPI:
 
         async def event_stream():
             try:
-                yield snapshot_frame()
+                # On a worker thread, as GET /v1/mtplx/snapshot builds it: a snapshot takes locks and encodes up to
+                # about a megabyte, and on the event loop every other response stands still for as long.
+                yield await asyncio.to_thread(snapshot_frame)
                 last_snapshot_s = time.perf_counter()
                 while True:
                     effective_interval_s = _dashboard_snapshot_interval_for_activity_s(
@@ -70329,7 +70331,7 @@ def create_app(state: ServerState) -> FastAPI:
                         active_requests=_dashboard_in_flight_count(state),
                     )
                     if (time.perf_counter() - last_snapshot_s) >= effective_interval_s:
-                        yield snapshot_frame()
+                        yield await asyncio.to_thread(snapshot_frame)
                         last_snapshot_s = time.perf_counter()
             except asyncio.CancelledError:
                 raise
