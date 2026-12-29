@@ -3503,6 +3503,10 @@ class SessionBank:
         # moment.
         self.cold_enqueue_hurry: Callable[..., None] | None = None
         self._server_stops = False
+        # Agents whose last answer called no tool: it was their report, and as a rule nobody goes on from there.
+        self._reported: set[str] = set()
+        # The beginnings agents share that the SSD has (``SessionBankEntry._pinned_prefix_digests``).
+        self._beginnings_saved: set[str] = set()
         # The entry each coalesce key's PENDING persistence job was filed
         # for (the dispatcher keeps only the newest job per key). A release
         # cancels a key only when this entry is among the ones it frees, so
@@ -4199,6 +4203,7 @@ class SessionBank:
         """
         for session_id in session_ids or ():
             self._touch_session(str(session_id))
+            self._reported.discard(str(session_id))  # it was asked again
 
     @contextmanager
     def maintenance_reads(self) -> Iterator[None]:
@@ -7310,6 +7315,7 @@ class SessionBank:
         # takes the arrays rather than copying them (restore_entry_prefix_cache).
         setattr(entry, "decoded_for_request", True)
         setattr(entry, "_cold_entry_id", str(getattr(record, "entry_id", "") or ""))
+        self._beginnings_saved.update(entry._pinned_prefix_digests.values())
         setattr(
             entry,
             "_cold_hit_deferred",
@@ -8731,6 +8737,8 @@ class SessionBank:
         key = cold_persistence_key(entry)
         if not self._persistence_generation_current(key, generation) or self._is_being_saved(entry):
             return
+        if self._needs_no_copy(entry):
+            return
         if entry.cold_encode_completed_at is not None and self.entry_is_durable(entry):
             return  # it was written beside other work
         # The tier serializes only MATERIALIZED boundary records. An entry
@@ -8771,9 +8779,7 @@ class SessionBank:
                 # doubles) take no raise_on_yield kwarg.
                 stored = put_entry(entry, capabilities=capabilities)
             if stored:
-                # On the exact entry object — never a hash-keyed map (a
-                # replaced entry with the same token hash must stay lazy).
-                entry.cold_encode_completed_at = time.monotonic()
+                self._note_saved(entry)
         except ColdEncodeInterrupted:
             # A foreground request arrived mid-encode; the encode aborted at a
             # tensor boundary. Re-dispatch the same job ONLY if no newer
@@ -9035,7 +9041,7 @@ class SessionBank:
         entry = self._entries.get(as_token_tuple(token_ids))
         if entry is None or not entry.live_ref_only or entry.cache_ref is None:
             return False
-        if self._is_being_saved(entry):
+        if self._is_being_saved(entry) or self._needs_no_copy(entry):
             return False
         key = cold_persistence_key(entry)
         if not self._persistence_generation_current(key, generation):
@@ -9157,7 +9163,7 @@ class SessionBank:
             mtp_snapshot = None
             view = None
         if stored:
-            entry.cold_encode_completed_at = time.monotonic()
+            self._note_saved(entry)
         return bool(stored)
 
     def save_between_rounds(self, busy: Callable[[], set[str]], clear: Callable[[], bool] = lambda: True) -> None:
@@ -9211,6 +9217,7 @@ class SessionBank:
                 and entry.session_id not in busy
                 and entry.cold_encode_completed_at is None
                 and not entry.save_refused
+                and not self._needs_no_copy(entry)
                 and entry.prefix_len >= tier.min_prefix_tokens
                 and (entry.cache_ref is not None or not entry.live_ref_only)
             )
@@ -9291,7 +9298,7 @@ class SessionBank:
         """The SSD has ``entry``, or cannot have it. If it only waited for that to leave memory, it goes now."""
 
         if stored:
-            entry.cold_encode_completed_at = time.monotonic()
+            self._note_saved(entry)
             self._persistence_pending_since.pop(cold_persistence_key(entry), None)
         else:
             entry.save_refused = True
@@ -9302,6 +9309,12 @@ class SessionBank:
             if short:
                 self._give_pages_back()
             _clear_mlx_cache_after_lease_eviction(held_nbytes)
+
+    def _note_saved(self, entry: SessionBankEntry) -> None:
+        # On the exact entry object, never a hash-keyed map (a
+        # replaced entry with the same token hash must stay lazy).
+        entry.cold_encode_completed_at = time.monotonic()
+        self._beginnings_saved.update(entry._pinned_prefix_digests.values())
 
     def _wake_saver(self) -> None:
         """Have the model's thread look after the save as soon as it has nothing else to do. A busy one does so between
@@ -9696,6 +9709,7 @@ class SessionBank:
             )
             if rec_id:
                 setattr(entry, "_cold_entry_id", rec_id)
+            self._beginnings_saved.update(entry._pinned_prefix_digests.values())
             if (
                 cold_mtp_ok
                 and entry.mtp_snapshot_epoch is not None
@@ -11040,11 +11054,12 @@ class SessionBank:
         return used
 
     def finished_agents(self) -> list[str]:
-        """The chats of agents that are done and that the SSD has. Any thread may ask.
+        """The chats of agents that are done, once the SSD has them or need not have them. Any thread may ask.
 
         Each takes 1 to 4 GB on the 35B, and a client starts agent after agent: until 3.2 they stayed until the store
         was full or the Mac short of memory. An agent that is called again after all comes back from the SSD, in about a
-        second at 60,000 tokens. The last chat that holds what every new agent begins with stays."""
+        second at 60,000 tokens; one that gave its report is not written, and stays longer instead (``LONG_REST_S``).
+        The last chat that holds what every new agent begins with stays."""
 
         staying, now, held = list(self._entries.values()), time.time(), self.protected_donor_keys()
         used, done = self._last_used(staying), []
@@ -11060,7 +11075,12 @@ class SessionBank:
                 for entry in chat
             ):
                 continue
-            if all(self._has_a_newer_state(entry) or self.entry_is_durable(entry) for entry in chat):
+            if all(
+                self._has_a_newer_state(entry)
+                or self.entry_is_durable(entry)
+                or now - used[sid] >= LONG_REST_S and self._needs_no_copy(entry)
+                for entry in chat
+            ):
                 done.append(sid)
                 staying = [entry for entry in staying if entry.session_id != sid]
         return done
@@ -11097,8 +11117,21 @@ class SessionBank:
             and entry.prefix_len >= tier.min_prefix_tokens
             and (not entry.live_ref_only or self._live_ref_can_spill(entry))
             and not self._has_a_newer_state(entry)
+            and not self._needs_no_copy(entry)
             and not self.entry_is_durable(entry)
         )
+
+    def note_answer(self, session_id: str | None, *, final: bool) -> None:
+        """A chat's answer has ended. ``final``: it calls no tool. For an agent that is its report."""
+
+        if session_id and _main_session(session_id) != session_id:
+            (self._reported.add if final else self._reported.discard)(session_id)
+
+    def _needs_no_copy(self, entry: SessionBankEntry) -> bool:
+        """Whether the SSD need not have this chat: an agent's that gave its report, once the SSD has what the next agent
+        begins with. On the 35B such a chat is 0.3 to 1.3 GB, and nobody goes on from it as a rule."""
+
+        return entry.session_id in self._reported and self._beginnings_saved.issuperset(entry._pinned_prefix_digests.values())
 
     def _let_go(self, entry: SessionBankEntry, *, reason: str, cancel_queued_persistence: bool = False) -> bool:
         """Take ``entry`` out of memory, and return whether it is gone. The only copy of a chat goes once the SSD has
@@ -11715,6 +11748,7 @@ class SessionBank:
         if self.has_session_entries(sid):
             return
         self._session_hits.pop(sid, None)
+        self._reported.discard(sid)
         self._oversized_skips.pop(sid, None)
         self._oversized_warned_sessions.discard(sid)
         self._session_last_active.pop(sid, None)
@@ -11952,7 +11986,7 @@ class SessionBank:
         writing, and either a snapshot or an unadvanced live-reference lease
         whose live cache can still be spilled."""
 
-        if self._persistence_active_for(entry):
+        if self._persistence_active_for(entry) or self._needs_no_copy(entry):
             return False
         waits = self._persistence_pending_for(entry) or self._is_being_saved(entry)
         if not waits or self.entry_is_durable(entry):
@@ -12043,7 +12077,7 @@ class SessionBank:
             mtp_snapshot = None
             target = None
         if stored:
-            entry.cold_encode_completed_at = time.monotonic()
+            self._note_saved(entry)
             stored = self.entry_is_durable(entry)
         if not stored and outcome == "written":
             outcome = "refused"

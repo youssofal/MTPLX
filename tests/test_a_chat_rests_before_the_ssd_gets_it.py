@@ -168,3 +168,61 @@ def test_a_chat_that_has_to_make_room_for_its_own_next_prompt_is_written_first(d
     assert desk.on_the_models_thread(lambda: move([chat.token_ids], write_first=True))["entries"] == 1
     assert on_the_ssd(desk, chat) == [True] and chat.token_ids not in desk.bank._entries
     assert cold_persistence_key(chat) in desk.bank._persistence_pending or not desk.bank._persistence_pending
+
+
+# ---- helpers: a client starts one after the other, and nobody goes on from the chat of one that gave its report
+
+RULES = 32  # tokens every helper begins with
+
+
+def helper(desk, number, *, reported=True, begins="helpers"):
+    session = f"main:agent:{number}"
+    entry = turn(desk, session, [*range(500, 500 + RULES), *range(1000 * number, 1000 * number + 64)])
+    entry.pinned_boundary_positions, entry._pinned_prefix_digests = {RULES}, {RULES: begins}
+    desk.bank.note_answer(session, final=reported)
+    return entry
+
+
+def test_of_helpers_that_reported_the_ssd_gets_only_what_the_next_one_begins_with(desk):
+    first, second, at_work = helper(desk, 1), helper(desk, 2), helper(desk, 3, reported=False)
+    other_kind = helper(desk, 4, begins="reviewers")
+    srv._shutdown_flush_cold_writes(desk.state)
+    saved = on_the_ssd(desk, first, second, at_work, other_kind)
+    assert saved[2:] == [True, True] and sum(saved[:2]) <= 1  # the beginning of 1 and 2 came with 3, or with one of them
+    assert desk.bank._beginnings_saved == {"helpers", "reviewers"}
+
+
+def test_memory_lets_go_of_a_helper_that_reported_without_a_save(desk):
+    main, one, at_work = turn(desk, "main", MAIN), helper(desk, 1), helper(desk, 2, reported=False)
+    desk.bank._beginnings_saved.add("helpers")
+    assert desk.bank.shrink_to_bytes(0) == 1 and one.token_ids not in desk.bank._entries
+    assert main.leaves and at_work.leaves  # they go once the SSD has them
+    desk.wait(lambda: not desk.bank._entries)
+    assert on_the_ssd(desk, main, one, at_work) == [True, False, True]
+
+
+def test_a_helper_that_reported_leaves_memory_after_a_long_rest(desk):
+    one, at_work = helper(desk, 1), helper(desk, 2, reported=False)
+    desk.bank._beginnings_saved.add("helpers")
+    turn(desk, "main", MAIN)
+    desk.rest(long=200)
+
+    def silent(entry, seconds):
+        entry.last_access_s = time.time() - seconds
+        desk.bank._session_last_active[entry.session_id] = time.monotonic() - seconds
+
+    silent(one, 150), silent(at_work, 250)
+    assert desk.bank.finished_agents() == []  # somebody may still ask the first one; the second has to be saved
+    silent(one, 250)
+    assert desk.bank.finished_agents() == [one.session_id]
+    helper(desk, 1, reported=False)  # it was asked after all
+    assert desk.bank.finished_agents() == []
+
+
+@pytest.mark.parametrize("answer", ["a report", "a tool call", "cut off", "of the main chat"])
+def test_the_server_says_which_answer_was_a_report(desk, monkeypatch, answer):
+    session = "main" if answer == "of the main chat" else "main:agent:1"
+    monkeypatch.setattr(srv, "_metric_for_request", lambda *_: {"session_id": session})
+    finish = {"a tool call": "tool_calls", "cut off": "length"}.get(answer, "stop")
+    srv._merge_final_bridge_stats_into_latest_metrics(desk.state, {"request_id": "r", "finish_reason": finish})
+    assert desk.bank._reported == ({session} if answer == "a report" else set())

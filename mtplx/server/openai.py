@@ -34051,6 +34051,8 @@ def _run_prefill_admission(
     # Sessions generating, finalizing or being released: no step takes
     # their state.
     in_flight_ids = _in_flight_session_ids(state)
+    if session_id and hasattr(session_bank, "note_answer"):
+        session_bank.note_answer(session_id, final=False)  # an agent that reported is asked again
 
     if chosen is not _ADMISSION_NO_FIT:
         # A narrower chunk fits without taking anything from anyone: its
@@ -50322,6 +50324,9 @@ def _merge_final_bridge_stats_into_latest_metrics(
     ):
         if key in stats:
             latest[key] = stats[key]
+    bank = getattr(getattr(state, "sessions", None), "bank", None)
+    if callable(note := getattr(bank, "note_answer", None)):
+        note(latest.get("session_id"), final=latest.get("finish_reason") == "stop" and not latest.get("tool_call_count"))
 
 
 def _add_qwen4_prefill_fields(fields: dict[str, Any], metadata: Mapping[str, Any]) -> None:
