@@ -467,45 +467,21 @@ struct ChatErrorNotice: View {
     let onRetry: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Brand.warning)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(error.errorDescription ?? tr("Something went wrong."))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Brand.typeHi)
-                    // Whole: what to do stands at the end of the engine's sentence.
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if case .daemonStopped = error {
-                    Text(tr("Hit the play button to start a model, then send again."))
-                        .font(.system(size: 11))
-                        .foregroundStyle(Brand.typeSecondary)
-                }
+        // Beside the open list of chats a narrow window left the words a strip
+        // of 36 points next to the button. There it stands above them.
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 10) {
+                icon
+                words.frame(idealWidth: 180, maxWidth: .infinity, alignment: .leading)
+                retry
             }
-            if Self.offersRetry(for: error) {
-                Button(action: onRetry) {
-                    Label(tr("Retry"), systemImage: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
-                        .labelStyle(.titleAndIcon)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Brand.wash.opacity(0.08))
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(Brand.separator, lineWidth: 1)
-                        )
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    icon
+                    Spacer(minLength: 0)
+                    retry
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(Brand.typeHi)
-                .disabled(!canRetry)
-                .help(tr("Retry the last message"))
-                .accessibilityLabel(tr("Retry last message"))
+                words
             }
         }
         .padding(12)
@@ -518,6 +494,55 @@ struct ChatErrorNotice: View {
                 )
         )
         .frame(maxWidth: 768)
+    }
+
+    private var icon: some View {
+        Image(systemName: "exclamationmark.triangle")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(Brand.warning)
+    }
+
+    private var words: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(error.errorDescription ?? tr("Something went wrong."))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Brand.typeHi)
+                // Whole: what to do stands at the end of the engine's sentence.
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if case .daemonStopped = error {
+                Text(tr("Hit the play button to start a model, then send again."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Brand.typeSecondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var retry: some View {
+        if Self.offersRetry(for: error) {
+            Button(action: onRetry) {
+                Label(tr("Retry"), systemImage: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .semibold))
+                    .labelStyle(.titleAndIcon)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Brand.wash.opacity(0.08))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(Brand.separator, lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Brand.typeHi)
+            .disabled(!canRetry)
+            .help(tr("Retry the last message"))
+            .accessibilityLabel(tr("Retry last message"))
+        }
     }
 
     static func offersRetry(for error: ChatError) -> Bool {
