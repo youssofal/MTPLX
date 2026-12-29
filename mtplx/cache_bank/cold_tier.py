@@ -56,6 +56,7 @@ from .disk_budget import DISK_FLOOR_BYTES, DISK_FULL, DiskBudget, disk_budget
 from .reconcile import (
     DEFAULT_COLD_TIER_DIR,
     ReconcileReport,
+    connect,
     entry_blob_hashes as _entry_blob_hashes_of,
     manifest_blob_hashes as _manifest_blob_hashes_of,
     manifest_entry_dirs as _manifest_entry_dirs_of,
@@ -7035,9 +7036,7 @@ class SessionBankColdTier:
         return self.base_dir / "manifest.sqlite"
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._manifest_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect(self._manifest_path)
 
     @staticmethod
     def _ensure_column(

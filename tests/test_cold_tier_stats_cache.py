@@ -6,6 +6,8 @@ cached row and only a store mutation (or the staleness TTL) may trigger a
 fresh sqlite connection.
 """
 
+import gc
+import os
 import time
 
 from mtplx.cache_bank import SessionBankColdTier
@@ -65,4 +67,21 @@ def test_store_mutation_invalidates_stats_snapshot(tmp_path, monkeypatch):
         tier.stats()
         assert len(calls) > baseline
     finally:
+        tier.close()
+
+
+def test_a_look_into_the_store_leaves_no_file_open(tmp_path):
+    """sqlite3 closes a connection only when Python's garbage collector comes by: up to 1,250 files were open in one test
+    run. A server may hold 2,048, and a look that is refused means that a saved chat is read again."""
+
+    tier = _tier(tmp_path)
+    try:
+        tier._current_bytes(), gc.collect()
+        gc.disable()
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(50):
+            tier._current_bytes()
+        assert len(os.listdir("/dev/fd")) <= before + 2  # the census of the start may be at work beside it
+    finally:
+        gc.enable()
         tier.close()
