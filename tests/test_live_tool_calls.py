@@ -503,6 +503,16 @@ def test_a_call_written_down_in_the_thinking_ends_no_thinking():
     assert "".join(t for kind, t in pieces if kind == "content") == "Done: <b>.</b>"
 
 
+def test_a_chat_that_holds_half_a_call_goes_on():
+    """The five coding agents drop a call that broke off. Frameworks that keep the letters as they came send them back."""
+    half = '{"path":"a.html","content":"<html>\\n  <p>one'
+    for sent, shown in ((half, {"raw": half}), (half + '"}', json.loads(half + '"}')), ("", {})):
+        call = {"id": "c1", "type": "function", "function": {"name": "write", "arguments": sent}}
+        message = oa.ChatMessage(role="assistant", content="", tool_calls=[call])
+        turn = oa._message_to_template_dict(message, strip_assistant_reasoning_history=False)
+        assert turn["tool_calls"][0]["function"] == {"name": "write", "arguments": shown}
+
+
 def test_a_second_long_call_after_a_tool_goes_on_with_the_numbering(monkeypatch):
     short, long = _call("write", ("path", "a"), ("content", "one")), _call("write", ("path", "b"), ("content", PAGE))
     text = "I plan.\nTwo files.</think>\n" + short + "\n" + long

@@ -17950,9 +17950,17 @@ def _template_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(
             status_code=400, detail="assistant tool_call is missing a name"
         )
-    arguments_text = _json_object_string(
-        arguments, context=f"assistant tool_call '{name}'"
-    )
+    try:
+        arguments_text = _json_object_string(
+            arguments, context=f"assistant tool_call '{name}'"
+        )
+    except HTTPException:
+        if not isinstance(arguments, str):
+            raise
+        # A call that was cut: the arguments leave while they are written, so
+        # a client can hold their beginning. The model is shown just that, as
+        # Qwen 4's encoder does. Refused, the chat could never go on.
+        arguments_text = json.dumps({"raw": arguments})
     normalized = {
         "type": "function",
         "function": {
