@@ -17301,6 +17301,10 @@ class Qwen4ExpTextModel(nn.Module):
                 else:
                     ple.ple_embedding.stage(inputs, cache[ple_idx], ple.NGRAM_IDX)
         h = mx.tile(h, (1, 1, self.args.hc_count))
+        decensor_plan = getattr(self, "_mtplx_decensor_plan", None)
+        decensor_capturing = bool(
+            decensor_plan is not None and getattr(decensor_plan, "is_capturing", False)
+        )
         try:
             if (
                 # S<=4 covers AR decode (S=1) and MTP verify widths (S=2..4,
@@ -17312,6 +17316,7 @@ class Qwen4ExpTextModel(nn.Module):
                 1 <= h.shape[1] <= 4
                 and 1 <= h.shape[0] <= 64
                 and taps is None
+                and not decensor_capturing
                 and ssm_mask is None
                 and _DEFERRED_GDN_PREV_KEEP.get() is None
                 and not self._gdn_compile_explicit_off
@@ -17377,6 +17382,9 @@ class Qwen4ExpTextModel(nn.Module):
                         midloop and index < last and (index + 1) % midloop == 0
                     )
                     layer_is_base = _layer_supports_deferred_combine(layer)
+                    decensor_here = (
+                        decensor_plan is not None and decensor_plan.needs_layer(index)
+                    )
                     can_defer = (
                         defer_active
                         and layer_is_base
@@ -17385,6 +17393,7 @@ class Qwen4ExpTextModel(nn.Module):
                         and not next_has_ple
                         and not capture_needed
                         and not midloop_flush
+                        and not decensor_here
                         and (index + 1) not in pending_ple_handles
                     )
                     if defer_active and layer_is_base and not can_defer and index < last:
@@ -17437,6 +17446,8 @@ class Qwen4ExpTextModel(nn.Module):
                     else:
                         h = layer(h, input_ids=inputs, ssm_mask=ssm_mask, cache=c)
                         pending = None
+                    if decensor_here:
+                        h = decensor_plan.apply_or_capture(h, index)
                     if (index + 1) in pending_ple_handles:
                         # Kick Layer 0's work onto Metal now so GPU computes while
                         # the host finishes joining Layer 1's SSD PLE pread.
@@ -17547,6 +17558,7 @@ class Qwen4ExpTextModel(nn.Module):
             and 1 <= t_total <= 8192
         )
         pending = None
+        decensor_plan = getattr(self, "_mtplx_decensor_plan", None)
         start = handed = 0  # as in the forward of one chat
         for index, layer in enumerate(self.layers):
             layer_caches = [c[index] for c in caches]
@@ -17566,6 +17578,9 @@ class Qwen4ExpTextModel(nn.Module):
                 midloop and index < last and (index + 1) % midloop == 0
             )
             layer_is_base = _layer_supports_deferred_combine(layer)
+            decensor_here = (
+                decensor_plan is not None and decensor_plan.needs_layer(index)
+            )
             can_defer = (
                 defer_active
                 and layer_is_base
@@ -17573,6 +17588,7 @@ class Qwen4ExpTextModel(nn.Module):
                 and _layer_supports_deferred_combine(next_layer)
                 and not next_has_ple
                 and not midloop_flush
+                and not decensor_here
             )
             out_l = layer.forward_packed(
                 h,
@@ -17587,6 +17603,8 @@ class Qwen4ExpTextModel(nn.Module):
                 h, pending = out_l
             else:
                 h, pending = out_l, None
+            if decensor_here:
+                h = decensor_plan.apply_or_capture(h, index)
             hand_over = early and index < last and (index - start) % early == 0 and not midloop_flush
             if midloop_flush or hand_over:
                 first = handed if hand_over else slices.first if pause else index + 1 - midloop
@@ -17643,6 +17661,7 @@ class Qwen4ExpTextModel(nn.Module):
         defer_active: bool = False,
         has_pending_in: bool = False,
         defer_out: bool = False,
+        decensor_plan: Any = None,
     ):
         layers = [self.layers[i] for i in idxs]
         last_li = len(layers) - 1
@@ -17662,9 +17681,13 @@ class Qwen4ExpTextModel(nn.Module):
                 c[0], c[1] = flat[k], flat[k + 1]
                 k += 2
                 layer_is_base = _layer_supports_deferred_combine(layer)
+                decensor_here = (
+                    decensor_plan is not None and decensor_plan.needs_layer(idxs[li])
+                )
                 can_defer = (
                     defer_active
                     and layer_is_base
+                    and not decensor_here
                     and (
                         (li < last_li and _layer_supports_deferred_combine(layers[li + 1]))
                         or (li == last_li and defer_out)
@@ -17692,6 +17715,8 @@ class Qwen4ExpTextModel(nn.Module):
                             h = _hyper_residual_write(h, *pending)
                             pending = None
                         h = layer(h, input_ids=None, ssm_mask=None, cache=c)
+                    if decensor_here:
+                        h = decensor_plan.apply_layer(h, idxs[li])
                 out_states.extend((c[0], c[1]))
                 if capture:
                     # __call__ ran under the capture scope during THIS trace,
@@ -17715,7 +17740,11 @@ class Qwen4ExpTextModel(nn.Module):
         defer_active: bool = False,
         has_pending_in: bool = False,
         defer_out: bool = False,
+        decensor_plan: Any = None,
     ):
+        decensor_version = (
+            int(getattr(decensor_plan, "version", 0)) if decensor_plan is not None else 0
+        )
         key = (
             idxs,
             bool(capture),
@@ -17723,6 +17752,7 @@ class Qwen4ExpTextModel(nn.Module):
             bool(defer_active),
             bool(has_pending_in),
             bool(defer_out),
+            decensor_version,
         )
         fn = self._decode_run_fns.pop(key, None)
         if fn is not None:
@@ -17734,6 +17764,7 @@ class Qwen4ExpTextModel(nn.Module):
             defer_active=defer_active,
             has_pending_in=has_pending_in,
             defer_out=defer_out,
+            decensor_plan=decensor_plan,
         )
         cap = int(getattr(self, "_decode_run_fns_max", 64) or 64)
         if len(self._decode_run_fns) >= cap:
@@ -17750,6 +17781,7 @@ class Qwen4ExpTextModel(nn.Module):
         capture = _VERIFY_CAPTURE.get()
         batch_size = int(h.shape[0])
         last_layer_idx = len(self.layers) - 1
+        decensor_plan = getattr(self, "_mtplx_decensor_plan", None)
         defer_active = (
             _deferred_combine_enabled()
             and _is_gpu_metal_context()
@@ -17758,6 +17790,8 @@ class Qwen4ExpTextModel(nn.Module):
 
         def _next_accepts_pending(layer_idx: int) -> bool:
             if not defer_active or layer_idx >= last_layer_idx:
+                return False
+            if decensor_plan is not None and decensor_plan.needs_layer(layer_idx):
                 return False
             if pending_ple_handles and (layer_idx + 1) in pending_ple_handles:
                 return False
@@ -17782,6 +17816,9 @@ class Qwen4ExpTextModel(nn.Module):
                     )
                 if capture and layer_has_ple:
                     cache[i]._mtplx_verify_ple = (h, inputs)
+                decensor_here = (
+                    decensor_plan is not None and decensor_plan.needs_layer(i)
+                )
                 if _layer_supports_deferred_combine(layer):
                     can_defer = _next_accepts_pending(i)
                     out_l = layer(
@@ -17799,6 +17836,8 @@ class Qwen4ExpTextModel(nn.Module):
                 else:
                     h = layer(h, input_ids=inputs, ssm_mask=None, cache=cache[i])
                     pending = None
+                if decensor_here:
+                    h = decensor_plan.apply_layer(h, i)
                 if pending_ple_handles and (i + 1) in pending_ple_handles:
                     mx.async_eval(h)
                 continue
@@ -17814,6 +17853,9 @@ class Qwen4ExpTextModel(nn.Module):
             if not usable:
                 for i in idxs:
                     layer = self.layers[i]
+                    decensor_here = (
+                        decensor_plan is not None and decensor_plan.needs_layer(i)
+                    )
                     if _layer_supports_deferred_combine(layer):
                         can_defer = _next_accepts_pending(i)
                         out_l = layer(
@@ -17835,6 +17877,8 @@ class Qwen4ExpTextModel(nn.Module):
                             _record_deferred_combine_event("flushes_boundary")
                         h = layer(h, input_ids=inputs, ssm_mask=None, cache=cache[i])
                         pending = None
+                    if decensor_here:
+                        h = decensor_plan.apply_layer(h, i)
                 if pending_ple_handles and (idxs[-1] + 1) in pending_ple_handles:
                     mx.async_eval(h)
                 continue
@@ -17855,6 +17899,7 @@ class Qwen4ExpTextModel(nn.Module):
                 defer_active=defer_active,
                 has_pending_in=has_pending_in,
                 defer_out=defer_out,
+                decensor_plan=decensor_plan,
             )
             call_args = (pending[0], pending[1], *flat) if has_pending_in else tuple(flat)
             out = fn(h, *call_args)

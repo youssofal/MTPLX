@@ -14271,6 +14271,33 @@ def _cmd_serve_public_impl(args: Any) -> int:
     ]
     if getattr(args, "precision", None):
         cmd.extend(["--precision", str(args.precision)])
+    from mtplx.decensor import decensor_params_from_args_env
+
+    decensor_params = decensor_params_from_args_env(args, env=child_env_base)
+    if getattr(args, "decensor", None) is not None or decensor_params is not None:
+        raw_decensor = getattr(args, "decensor", None)
+        if decensor_params is not None:
+            cmd.extend([f"--decensor={decensor_params.spec}"])
+            child_env_base["MTPLX_DECENSOR"] = decensor_params.spec
+            if decensor_params.cache_dir:
+                cmd.extend(["--decensor-dir", decensor_params.cache_dir])
+                child_env_base["MTPLX_DECENSOR_CACHE"] = decensor_params.cache_dir
+            if decensor_params.hf_repo:
+                cmd.extend(["--decensor-repo", decensor_params.hf_repo])
+                child_env_base["MTPLX_DECENSOR_REPO"] = decensor_params.hf_repo
+            if decensor_params.strength != 1.0:
+                cmd.extend(["--decensor-strength", str(decensor_params.strength)])
+            if decensor_params.mode != "project":
+                cmd.extend(["--decensor-mode", decensor_params.mode])
+            if decensor_params.layer_range is not None:
+                cmd.extend([
+                    "--decensor-layer-range",
+                    str(decensor_params.layer_range[0]),
+                    str(decensor_params.layer_range[1]),
+                ])
+        elif raw_decensor is not None:
+            cmd.append("--decensor=off")
+            child_env_base.pop("MTPLX_DECENSOR", None)
     for attr, flag in (
         ("max_active_requests", "--max-active-requests"),
         ("decode_batch_max", "--decode-batch-max"),
@@ -15228,7 +15255,22 @@ def _load_in_process(
     placement = expert_placement_of(runtime_model)
     if placement is not None and placement.mode == "stream":
         print(placement.describe(), file=sys.stderr)
-    rt = load(runtime_model, mtp=getattr(args, "load_mtp", True) is not False, defer_draft_lm_head=True)
+    rt = load(
+        runtime_model,
+        mtp=getattr(args, "load_mtp", True) is not False,
+        defer_draft_lm_head=True,
+        decensor=getattr(args, "decensor", None),
+        decensor_dir=getattr(args, "decensor_dir", None),
+        decensor_repo=getattr(args, "decensor_repo", None),
+        decensor_strength=float(getattr(args, "decensor_strength", 1.0)),
+        decensor_mode=str(getattr(args, "decensor_mode", "project")),
+        decensor_layer_range=(
+            (int(args.decensor_layer_range[0]), int(args.decensor_layer_range[1]))
+            if getattr(args, "decensor_layer_range", None) is not None
+            else None
+        ),
+        offline=bool(getattr(args, "offline", False)),
+    )
     if on_load is not None:
         on_load(rt)
     return rt
@@ -16704,6 +16746,20 @@ def _batching_command_suffix(
         parts.extend(["--ngram-table", shlex.quote(ngram_table)])
     if getattr(args, "precision", None):
         parts.extend(["--precision", shlex.quote(str(args.precision))])
+    raw_decensor = getattr(args, "decensor", None)
+    if raw_decensor is not None:
+        parts.append(f"--decensor={shlex.quote(str(raw_decensor))}")
+    if getattr(args, "decensor_dir", None):
+        parts.extend(["--decensor-dir", shlex.quote(str(args.decensor_dir))])
+    if getattr(args, "decensor_repo", None):
+        parts.extend(["--decensor-repo", shlex.quote(str(args.decensor_repo))])
+    if getattr(args, "decensor_strength", 1.0) != 1.0:
+        parts.extend(["--decensor-strength", shlex.quote(str(args.decensor_strength))])
+    if getattr(args, "decensor_mode", "project") != "project":
+        parts.extend(["--decensor-mode", shlex.quote(str(args.decensor_mode))])
+    raw_lr = getattr(args, "decensor_layer_range", None)
+    if raw_lr is not None:
+        parts.extend(["--decensor-layer-range", shlex.quote(str(raw_lr[0])), shlex.quote(str(raw_lr[1]))])
     return (" " + " ".join(parts)) if parts else ""
 
 

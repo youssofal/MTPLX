@@ -971,9 +971,14 @@ def inject_mtp_support(
             fa_mask = create_attention_mask(hidden_states, cache[inner.fa_idx])
             ssm_mask = create_ssm_mask(hidden_states, cache[inner.ssm_idx])
             checkpoint = prefill_yield_callback() if hidden_states.shape[1] >= 64 else None
+            decensor_plan = getattr(inner, "_mtplx_decensor_plan", None) or getattr(
+                self, "_mtplx_decensor_plan", None
+            )
             for layer_idx, (layer, layer_cache) in enumerate(zip(inner.layers, cache)):
                 mask = ssm_mask if layer.is_linear else fa_mask
                 hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
+                if decensor_plan is not None:
+                    hidden_states = decensor_plan.apply_or_capture(hidden_states, layer_idx)
                 if taps is not None and layer_idx in taps:
                     taps[layer_idx] = hidden_states
                 if checkpoint is not None and (layer_idx + 1) % 2 == 0:

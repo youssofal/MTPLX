@@ -442,9 +442,12 @@ class LagunaModel(nn.Module):
         # every layer, so the batched-rope fix costs one tiny array and not one
         # per attention block.  See `_rope_offset` for why the vector is needed.
         rope_memo: dict[int, mx.array] = {}
-        for layer, layer_cache in zip(self.layers, cache):
+        decensor_plan = getattr(self, "_mtplx_decensor_plan", None)
+        for layer_idx, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             mask = sliding_mask if layer.self_attn.is_sliding else full_mask
             hidden = layer(hidden, mask, layer_cache, rope_memo)
+            if decensor_plan is not None:
+                hidden = decensor_plan.apply_or_capture(hidden, layer_idx)
 
         return self.norm(hidden)
 

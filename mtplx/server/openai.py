@@ -6231,6 +6231,19 @@ class ServerState:
             load, "ple_pin_decision"
         ):
             _load_extra_kw["ple_pin_decision"] = self.ple_pin_decision
+        if _callable_accepts_keyword(load, "decensor"):
+            raw_lr = getattr(args, "decensor_layer_range", None)
+            _load_extra_kw.update(
+                decensor=getattr(args, "decensor", None),
+                decensor_dir=getattr(args, "decensor_dir", None),
+                decensor_repo=getattr(args, "decensor_repo", None),
+                decensor_strength=float(getattr(args, "decensor_strength", 1.0)),
+                decensor_mode=str(getattr(args, "decensor_mode", "project")),
+                decensor_layer_range=(
+                    (int(raw_lr[0]), int(raw_lr[1])) if raw_lr is not None else None
+                ),
+                offline=bool(getattr(args, "offline", False)),
+            )
         try:
             self.runtime = self.model_scheduler.submit_foreground(
                 load,
@@ -77539,7 +77552,10 @@ def _normalize_server_s_mode_argv(raw_args: list[str]) -> list[str]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    from mtplx.decensor import normalize_decensor_argv
+
     raw_args = _normalize_server_s_mode_argv(list(sys.argv[1:] if argv is None else argv))
+    raw_args = normalize_decensor_argv(raw_args)
     parser = argparse.ArgumentParser(description=__doc__)
     postcommit_default = os.environ.get("MTPLX_SESSION_POSTCOMMIT_MODE", "async")
     if postcommit_default not in {"inline", "async"}:
@@ -77854,6 +77870,68 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "ssd (default: streamed from SSD without wiring RAM), "
             "auto (RAM on high-RAM Macs, SSD on tight-RAM Macs), or gpu (alias: ram)."
         ),
+    )
+    def _decensor_spec_cli_arg(value: str) -> str:
+        from mtplx.decensor import parse_decensor_spec
+
+        try:
+            parsed = parse_decensor_spec(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+        return parsed or "off"
+
+    parser.add_argument(
+        "--decensor",
+        "--auto-decensor",
+        dest="decensor",
+        nargs="?",
+        const="auto",
+        default=None,
+        type=_decensor_spec_cli_arg,
+        metavar="SPEC",
+        help=(
+            "Runtime orthogonal-projection decensoring: off (default), auto, "
+            "pull[:FAMILY], hf:REPO:FILE, or PATH.gguf (bare --decensor = auto; "
+            "env: MTPLX_DECENSOR)."
+        ),
+    )
+    parser.add_argument(
+        "--decensor-dir",
+        dest="decensor_dir",
+        default=None,
+        metavar="DIR",
+        help="Cache directory for --decensor maps (env: MTPLX_DECENSOR_CACHE).",
+    )
+    parser.add_argument(
+        "--decensor-repo",
+        dest="decensor_repo",
+        default=None,
+        metavar="REPO",
+        help="Hugging Face repo (owner/repo) for --decensor pull (env: MTPLX_DECENSOR_REPO).",
+    )
+    parser.add_argument(
+        "--decensor-strength",
+        dest="decensor_strength",
+        type=float,
+        default=1.0,
+        metavar="SCALE",
+        help="Linear projection strength for --decensor (default: 1.0).",
+    )
+    parser.add_argument(
+        "--decensor-mode",
+        dest="decensor_mode",
+        choices=("project", "project-pos"),
+        default="project",
+        help="Projection mode: project (symmetric, default) or project-pos (positive half-space).",
+    )
+    parser.add_argument(
+        "--decensor-layer-range",
+        dest="decensor_layer_range",
+        type=int,
+        nargs=2,
+        default=None,
+        metavar=("START", "END"),
+        help="Optional 1-based inclusive layer range override for --decensor.",
     )
     parser.add_argument(
         "--warmup-tokens",

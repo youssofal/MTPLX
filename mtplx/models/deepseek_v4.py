@@ -3411,8 +3411,11 @@ class DeepseekV4Model(nn.Module):
         # (it needs the compressed-position columns), so no mask is threaded here.
         if cache is None:
             cache = [None] * len(self.layers)
-        for layer, c in zip(self.layers, cache):
+        decensor_plan = getattr(self, "_mtplx_decensor_plan", None)
+        for layer_idx, (layer, c) in enumerate(zip(self.layers, cache)):
             h = layer(h, mask=None, cache=c, input_ids=input_ids)
+            if decensor_plan is not None:
+                h = decensor_plan.apply_or_capture(h, layer_idx)
         return h
 
     def collapse(self, h: mx.array) -> mx.array:

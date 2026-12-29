@@ -89,6 +89,9 @@ def weight_tables() -> list:
         for array in arrays:
             if array is not None:
                 tables.append(array)
+    from mtplx.decensor import decensor_weight_tables
+
+    tables.extend(decensor_weight_tables())
     return tables
 
 

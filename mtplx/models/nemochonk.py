@@ -4350,10 +4350,18 @@ class NemoChonkModel(nn.Module):
 
         states: list[tuple] = [(streams[:, step], None, None) for step in steps]
         boundaries = _BOUNDARY_ROWS.get()
+        decensor_plan = getattr(self, "_mtplx_decensor_plan", None)
         for idx, (layer, cache) in enumerate(zip(self.layers, caches)):
+            decensor_here = (
+                decensor_plan is not None and decensor_plan.needs_layer(idx)
+            )
             following = self.layers[idx + 1] if idx + 1 < len(self.layers) else None
-            readout = following.attention_wide_residual if following else self.wide_residual_readout
-            norm = following.input_layernorm if following else self.norm
+            readout = (
+                None
+                if decensor_here
+                else (following.attention_wide_residual if following else self.wide_residual_readout)
+            )
+            norm = None if decensor_here else (following.input_layernorm if following else self.norm)
             experts = getattr(layer.mlp, "stream", None)
             kept: dict[int, tuple] = {}
             with experts.shared_by_steps() if experts is not None else contextlib.nullcontext():
@@ -4365,6 +4373,8 @@ class NemoChonkModel(nn.Module):
                             shared_topk_indices=topk if layer.spec.mixer_type == "dsa" else None,
                             next_readout=readout, next_norm=norm,
                         )
+                    if decensor_here:
+                        streams = decensor_plan.apply_or_capture(streams, idx)
                     states[n] = (streams, topk, attn_in)
                     if boundaries and isinstance(cache, NemoChonkGDPCache):
                         kept.update((step.start + row, state) for row, state in cache.boundaries.items())
@@ -4373,11 +4383,17 @@ class NemoChonkModel(nn.Module):
             if kept:
                 cache.boundaries = kept
             if taps is not None and idx in taps:
-                if tap_mode in ("block_readout", "readout_norm", "next_attn_hc"):
+                if (
+                    tap_mode in ("block_readout", "readout_norm", "next_attn_hc")
+                    and all(state[2] is not None for state in states)
+                ):
                     taps[idx] = mx.concatenate([state[2] for state in states], axis=1)
                 else:
                     whole = mx.concatenate([state[0] for state in states], axis=1)
                     taps[idx] = self._block_tap_readout(idx, whole, tap_mode)
+        if any(state[2] is None for state in states):
+            whole = mx.concatenate([state[0] for state in states], axis=1)
+            return self.wide_residual_readout.read_normed(whole, self.norm)
         return mx.concatenate([state[2] for state in states], axis=1)
 
     def _block_tap_readout(
@@ -4445,9 +4461,18 @@ class NemoChonkModel(nn.Module):
         early = _HAND_OVER_LAYERS if reading and self.expert_stream is None else 0
         start = handed = 0  # the first layer of this stretch, and the first one the GPU has not been given
 
+        decensor_plan = getattr(self, "_mtplx_decensor_plan", None)
         for idx, (layer, layer_cache) in enumerate(zip(self.layers, layer_caches)):
+            decensor_here = (
+                decensor_plan is not None and decensor_plan.needs_layer(idx)
+            )
             nxt_shortcut = None
-            if idx + 1 < num_layers:
+            if decensor_here:
+                # Skip fused write_read_norm into the next block so the projection
+                # runs on the completed wide residual before any subsequent read.
+                nxt_readout = None
+                nxt_norm = None
+            elif idx + 1 < num_layers:
                 nxt_layer = self.layers[idx + 1]
                 nxt_readout: WideResidualReadout = nxt_layer.attention_wide_residual
                 nxt_norm: nn.RMSNorm = nxt_layer.input_layernorm
@@ -4467,6 +4492,8 @@ class NemoChonkModel(nn.Module):
                 next_norm=nxt_norm,
                 next_shortcut=nxt_shortcut,
             )
+            if decensor_here:
+                streams = decensor_plan.apply_or_capture(streams, idx)
             if idx + 1 < num_layers:
                 next_attn_in = fused_next
             else:

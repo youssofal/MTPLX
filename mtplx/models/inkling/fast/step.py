@@ -865,6 +865,7 @@ def decode_hidden(model, ids, state, *, embeddings=None, capture_ids=(), stages=
     closed, captured, deltas = [], {}, []
     x = embed(model, ids.reshape(1, rows)) if embeddings is None else embeddings
     stack = entry = entry_blocks = pass_reads = None
+    decensor_plan = getattr(model, "_mtplx_decensor_plan", None)
     for visit, index in enumerate(model.visit_order):
         if index == model.start:
             if visit == model.start:
@@ -885,6 +886,8 @@ def decode_hidden(model, ids, state, *, embeddings=None, capture_ids=(), stages=
             if pass_reads is not None:
                 attach_message(message, pass_reads[index - model.start])
         x, delta = visit_step(model.layers[index], x, closed, message, state, visit, panel, stages, record)
+        if decensor_plan is not None:
+            x = decensor_plan.apply_layer(x, index)
         deltas.append(delta)
     def reference_hidden():
         last = row_stable_read(panel, closed, x, model.final_query, model.eps,
