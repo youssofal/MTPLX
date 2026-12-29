@@ -70,16 +70,16 @@ def test_who_starts_while_another_one_reads_does_not_read_the_same(server, monke
 LINE = "The cart keeps its prices in cents and a discount is rounded down once. "  # 15 tokens
 
 
-def _chat_with_helpers(server, tokens, helpers, room=None):
+def _chat_with_helpers(server, tokens, helpers, room=None, strangers=False):
     """A chat of so many tokens answers, sends out helpers that share its first 9,400, and goes on when they are done.
-    What its helpers needed at most, in tokens, and the rows."""
+    ``strangers`` share nothing with it. What the helpers needed at most, in tokens, and the rows."""
     rules, read = LINE * (9_400 // 15), "Read this. " + LINE * ((tokens - 9_400) // 15)
     turn = [{"role": "system", "content": rules}, {"role": "user", "content": read}]
     server.play([Talk("chat", ("long", turn, "Read.</think>It is about a cart.", []))])
     server.room_for(room)
     held = server.tokens_in_memory()
     server.play([
-        Talk(f"helper-{k}", ("side", [{"role": "system", "content": rules}, {"role": "user", "content": f"Helper {k}. " + LINE * 400}], "Done.</think>" + LINE * 20, []))
+        Talk(f"helper-{k}", ("side", [{"role": "system", "content": f"You are helper {k}. " * strangers + rules}, {"role": "user", "content": f"Helper {k}. " + LINE * 400}], "Done.</think>" + LINE * 20, []))
         for k in range(helpers)
     ])
     took = server.tokens_in_memory(peak=True) - held
@@ -96,7 +96,9 @@ def test_helpers_of_a_long_chat_do_not_copy_it(server, helpers, most):
     assert took < most
 
 
-def test_a_long_chat_that_makes_room_for_its_helpers_is_not_read_again(server):
-    """They start a second after its answer, before it is on the SSD, on a Mac that has no room for all of them."""
-    _took, rows = _chat_with_helpers(server, 60_000, 3, room=30_000)
+def test_a_long_chat_that_makes_room_for_others_is_not_read_again(server):
+    """They start a second after its answer, when it is in memory only, on a Mac that has no room for one of them. It goes
+    to the SSD before it leaves: 60,026 tokens. Helpers that begin like the chat do not show it, the engine keeps the
+    chat they take their beginning from."""
+    _took, rows = _chat_with_helpers(server, 60_000, 3, room=10_000, strangers=True)
     assert lost(rows) < 100, report(rows)

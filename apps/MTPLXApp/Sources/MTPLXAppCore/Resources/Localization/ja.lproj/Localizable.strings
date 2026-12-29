@@ -517,7 +517,7 @@
 "Drop this session's cached prefix" = "このセッションのキャッシュ済みプレフィックスを破棄";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "非量子化の重みのdtypeです。ネイティブBF16のないM1/M2 Macでは、FP16の方がプロンプト処理が高速です。";
 "DURATION" = "所要時間";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "8ビットアテンション付きの動的4ビット量子化。より高品質でわずかに低速。";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "動的4ビット量子化、重要部分は8ビット。より高品質でわずかに低速。";
 "Earlier heavy history hidden" = "以前の大きな履歴は非表示";
 "Edit" = "編集";
 "effective %@" = "有効 %@";

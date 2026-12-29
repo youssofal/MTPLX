@@ -12333,6 +12333,8 @@ def _visible_malformed_tool_content(text: str, tokenizer: Any | None) -> str:
 
     if not text:
         return ""
+    if words := _words_before_a_call(text, tokenizer):
+        return text[:words] + _visible_malformed_tool_content(text[words:], tokenizer)
     tool_filter = OMLXToolCallStreamFilter(tokenizer)
     filtered = tool_filter.feed(text) + tool_filter.finish()
     visible = _strip_orphan_tool_control_markup(filtered).strip()
@@ -12381,15 +12383,18 @@ _ORPHAN_TOOL_CONTROL_INITIAL_BARE_RE = re.compile(
 )
 
 
-def _strip_orphan_tool_control_markup(text: str) -> str:
+def _strip_orphan_tool_control_markup(text: str, *, keep_tool_tags: bool = False) -> str:
     if not text:
         return text
-    text = _ORPHAN_TOOL_CONTROL_BARE_TAG_RE.sub(lambda match: match.group(1), text)
+    if not keep_tool_tags:
+        text = _ORPHAN_TOOL_CONTROL_BARE_TAG_RE.sub(lambda match: match.group(1), text)
     if "<" in text:
-        text = _ORPHAN_TOOL_EXEC_BLOCK_RE.sub("", text)
+        if not keep_tool_tags:
+            text = _ORPHAN_TOOL_EXEC_BLOCK_RE.sub("", text)
         text = _MTPLX_TOOL_RESULT_CONTINUATION_BLOCK_RE.sub("", text)
         text = _MTPLX_TOOL_RESULT_CONTINUATION_TAG_RE.sub("", text)
-        text = _ORPHAN_TOOL_CONTROL_TAG_RE.sub("", text)
+        if not keep_tool_tags:
+            text = _ORPHAN_TOOL_CONTROL_TAG_RE.sub("", text)
         text = _REASONING_CONTROL_TAG_RE.sub("", text)
     return text
 
@@ -12625,6 +12630,13 @@ class _InitialOrphanToolControlStreamGuard:
             self._close_pending = True
         self._close_tail = window[-self._CLOSE_TAIL_LEN :]
 
+    def _hold_as_orphan(self) -> None:
+        self._mode = "orphan"
+        self.suppressed = True
+        buffered = self._buffer
+        self._buffer = ""
+        self._reset_orphan_state(buffered, close_pending=(self._CLOSE in buffered))
+
     @property
     def has_closed_tool_call(self) -> bool:
         return self._close_pending
@@ -12640,16 +12652,15 @@ class _InitialOrphanToolControlStreamGuard:
             return ""
         self._buffer += text
         state = _initial_orphan_tool_control_state(self._buffer)
+        if state == "orphan" and self._buffer.lstrip().startswith("<tool_call"):
+            # An answer may begin by talking about the tag.
+            state = _tool_tag_verdict(
+                self._buffer.lstrip(), _AnswerPosition(), final=False
+            )
         if state == "hold":
             return ""
-        if state == "orphan":
-            self._mode = "orphan"
-            self.suppressed = True
-            buffered = self._buffer
-            self._buffer = ""
-            self._reset_orphan_state(
-                buffered, close_pending=(self._CLOSE in buffered)
-            )
+        if state in ("orphan", "call"):
+            self._hold_as_orphan()
             return ""
         self._mode = "pass"
         emitted = self._buffer
@@ -12718,6 +12729,11 @@ class _InitialOrphanToolControlStreamGuard:
         return calls
 
     def finish(self) -> str:
+        if (
+            self._mode == "undecided"
+            and _initial_orphan_tool_control_state(self._buffer) == "orphan"
+        ):
+            self._hold_as_orphan()
         if self._mode == "orphan":
             buffered = "".join(self._orphan_parts)
             self._reset_orphan_state("", close_pending=False)
@@ -15308,6 +15324,120 @@ def _normalize_mistral_parsed_tool_calls(
     return calls
 
 
+# --- An answer that only talks about a tool-call tag ------------------------
+#
+# What stands behind the tag when a call begins there, in every dialect the
+# parsers here take: a JSON object or a list of them, a <function=NAME> or
+# <invoke> element, a second opener, or a tool's name and its arguments.
+_TOOL_TAG_RE = re.compile(
+    r"<tool_calls?(?::[\w.-]+|\s+[\w-]+\s*=[^<>]*)?(?:>|(?=\s*<))|"
+    + re.escape(MISTRAL_TOOL_CALLS),
+    re.IGNORECASE,
+)
+_TOOL_TAG_SO_FAR_RE = re.compile(
+    r"<tool_calls?(?::[\w.-]*|\s+(?:[\w-]+\s*(?:=[^<>]*)?)?)?", re.IGNORECASE
+)
+_CALLED_NAME = r"[\w-][\w./:-]*\s*"
+_CALL_BODY_RE = re.compile(
+    r"\s*(?:\{\s*[\"}]|\[\s*\{|<tool_call|<(?:function|invoke)\b[^<>]*>\s*[<{]|"
+    + _CALLED_NAME
+    + r"(?:\(|:?\s*\{|<(?:arg_key|tool_sep|/tool_call)|\[(?:ARGS|CALL_ID)\]))",
+    re.IGNORECASE,
+)
+_CALL_BODY_SO_FAR_RE = re.compile(
+    r"\s*(?:[{\[]\s*|</?\w*|<(?:function|invoke)\b[^<>]*(?:>\s*)?|"
+    + _CALLED_NAME
+    + r"(?::\s*|</?\w*|\[\w*)?)?",
+    re.IGNORECASE,
+)
+# The sentence goes on behind the tag: punctuation, or a space and more words.
+_SENTENCE_GOES_ON_RE = re.compile(r"[ \t]+[^\s{\[<]|[^\s\w{\[<]|[^\x00-\x7f]")
+_MORE_MARKUP_RE = re.compile(r"</?[A-Za-z]|\[(?:ARGS|CALL_ID)\]|\A\s*[{\[<]")
+
+
+class _AnswerPosition:
+    """Where the answer stands: inside code, inside a sentence, or neither."""
+
+    def __init__(self) -> None:
+        # Lines, code spans and fences, followed as in the thinking part.
+        self._lines = _ThinkingContentStreamSplitter(thinking_enabled=True)
+        self._tail = ""
+
+    def note(self, text: str) -> None:
+        self._lines._note_thinking_text(text)
+        self._tail = (self._tail + text)[-16:]
+
+    @property
+    def after_space(self) -> bool:
+        return not self._tail or self._tail[-1].isspace()
+
+    @property
+    def in_code(self) -> bool:
+        lines = self._lines
+        if lines._think_fence_open and lines._think_line_prefix.startswith(("```", "~~~")):
+            return False  # this line closes the block; its newline waits ahead of the tag
+        return lines._in_thinking_code_span()
+
+    @property
+    def in_sentence(self) -> bool:
+        return self.in_code or bool(re.search(r"[\w,;][ \t\"'(]+\Z", self._tail))
+
+
+def _tool_tag_verdict(text: str, position: _AnswerPosition, *, final: bool) -> str:
+    """Judge the tool-call tag that begins ``text``, as _thinking_exit_verdict
+    judges one in the thinking.
+
+    Returns "call" (a call may begin here, or a garbled one: the parsers
+    decide), "text" (no dialect goes on like this: the answer only talks about
+    the tag) or "hold" (not decidable until more text arrives).
+    """
+    undecided = "call" if final else "hold"
+    tag = _TOOL_TAG_RE.match(text)
+    if tag is None:
+        if text.startswith("<tool_call|"):
+            return "call"  # another dialect's closing tag
+        return undecided if _TOOL_TAG_SO_FAR_RE.fullmatch(text) else "text"
+    body = text[tag.end() :]
+    if _CALL_BODY_RE.match(body):
+        return "call"
+    if _CALL_BODY_SO_FAR_RE.fullmatch(body):
+        return undecided
+    if _SENTENCE_GOES_ON_RE.match(body) or (
+        position.in_sentence and not position.in_code
+    ):
+        return "text"
+    # Something else follows where a call would stand. With more markup it is a
+    # garbled call or an example of one, without any it was only the tag.
+    if position.in_code:
+        body, fence, _ = body.partition("```")
+        final = final or bool(fence)
+    if _MORE_MARKUP_RE.search(body):
+        return "call"
+    return "text" if final else "hold"
+
+
+def _words_before_a_call(
+    text: str, tokenizer: Any | None, *, mistral: bool | None = None
+) -> int:
+    """How far a finished answer only talks about tool-call tags: up to the
+    first one that may begin a call, or to the end. 0 if it mentions none."""
+    scan = _ToolAwareContentStreamTranslator(
+        tools=[],
+        argument_chunk_chars=1,
+        tokenizer=tokenizer,
+        mistral_tool_codec=mistral,
+    )
+    at = words = 0
+    while (found := scan._find_tool_start(text[at:])) >= 0:
+        scan._position.note(text[at : at + found])
+        at += found
+        if not scan._only_said(text[at:]):
+            return at if words else 0
+        words = len(text)
+        at += 1
+    return words
+
+
 def _extract_mistral_tool_calls_from_text(
     text: str,
     tools: list[dict[str, Any]] | None,
@@ -15315,6 +15445,9 @@ def _extract_mistral_tool_calls_from_text(
     """Single schema-validating Mistral ``[TOOL_CALLS]`` extractor for batch, stream, and retries."""
     raw = str(text or "")
     tool_list = list(tools or [])
+    if tool_list and (words := _words_before_a_call(raw, None, mistral=True)):
+        rest = _extract_mistral_tool_calls_from_text(raw[words:], tools)
+        return replace(rest, cleaned_text=raw[:words] + rest.cleaned_text)
     if not tool_list or MISTRAL_TOOL_CALLS not in raw:
         return ToolCallExtraction(
             cleaned_text=raw,
@@ -15410,11 +15543,24 @@ def _extract_tool_calls_with_thinking(
             malformed_reason=malformed,
             raw_tool_markup_suppressed=raw_suppressed,
         )
-    return omlx_extract_tool_calls_with_thinking(
+    result = omlx_extract_tool_calls_with_thinking(
         thinking_content,
         regular_content,
         tokenizer,
         tools,
+    )
+    words = _words_before_a_call(regular_content, tokenizer)
+    if not words:
+        return result
+    # What the answer says about the tag stays; only the rest is read for
+    # calls. A call found in the whole text is never given up for that.
+    rest = _parse_stream_tool_calls(regular_content[words:], tokenizer, tools)
+    if len(rest.tool_calls or ()) < len(result.tool_calls or ()):
+        return result
+    return replace(
+        rest,
+        cleaned_text=regular_content[:words] + rest.cleaned_text,
+        cleaned_thinking=result.cleaned_thinking,
     )
 
 
@@ -16465,8 +16611,10 @@ class _ToolAwareContentStreamTranslator:
         suppress_tool_call_preamble: bool = False,
         allow_inter_call_prose: bool = False,
         mistral_tool_codec: bool | None = None,
+        untrimmed_answer: Callable[[], str] = str,
     ) -> None:
         self._tools = tools
+        self._untrimmed_answer = untrimmed_answer
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
         self._mistral_tool_codec = (
@@ -16496,6 +16644,10 @@ class _ToolAwareContentStreamTranslator:
         self._emitted_tool_deltas = False
         self._suppressed_tool_markup = False
         self._deferred_content = ""
+        self._position = _AnswerPosition()
+        self._judges_tags = True
+        # The answer from the first tag on that it only talks about.
+        self._since_said_tag: list[str] = []
 
     @property
     def has_tool_calls(self) -> bool:
@@ -16555,10 +16707,13 @@ class _ToolAwareContentStreamTranslator:
         raw_text: str,
         *,
         emitted_tool_deltas: bool,
+        tail: str = "",
     ) -> list[dict[str, Any]]:
         """Preserve visible prose around malformed tool attempts, never markup."""
         self._tool_parser = None
         self._non_xml_close_scan_from = 0
+        if not emitted_tool_deltas and self._only_said(raw_text):
+            return self._say_tag(raw_text + tail)
         visible_text = _visible_malformed_tool_content(raw_text, self._tokenizer)
         if visible_text != raw_text:
             self._suppressed_tool_markup = True
@@ -16572,8 +16727,62 @@ class _ToolAwareContentStreamTranslator:
             return []
         return [{"content": visible_text}] if visible_text else []
 
+    def _judges(self, text: str) -> bool:
+        """Whether ``text`` begins with a tag that may be mere talk."""
+        return (
+            self._judges_tags
+            and not self.tool_calls
+            and text[:12].lower().startswith(("<tool_call", "[tool_calls]"))
+        )
+
+    def _only_said(self, text: str) -> bool:
+        """True when the tag that begins ``text`` opens no call and belongs to
+        what the answer says: no dialect goes on like this, or no parser made a
+        call of it and it stands in code or inside a sentence."""
+        if not self._judges(text):
+            return False
+        if _tool_tag_verdict(text, self._position, final=True) == "text":
+            return True
+        tag = _TOOL_TAG_RE.match(text)
+        if tag is None or not self._position.in_sentence:
+            return False
+        if not self._position.in_code and re.match(r"\s*[{\[<]", text[tag.end() :]):
+            return False
+        if text.startswith(MISTRAL_TOOL_CALLS):
+            return not parse_mistral_tool_calls(text).tool_calls
+        close = self._CLOSE_MARKER_SEARCH_RE.search(text)
+        block = text[: close.end()] if close else text
+        calls = (
+            _parse_stream_tool_calls(block, self._tokenizer, self._tools).tool_calls
+            or _parse_generated_tool_calls_or_content(
+                block, tools=self._tools, tokenizer=self._tokenizer
+            )[0]
+            or ()
+        )
+        return not any(
+            re.fullmatch(_CALLED_NAME, call["function"]["name"]) for call in calls
+        )
+
+    def _say_tag(self, text: str) -> list[dict[str, Any]]:
+        """Send the tag that begins ``text`` as the answer's own words; what
+        follows it is content again, still to be read."""
+        tag = _TOOL_TAG_RE.match(text)
+        end = tag.end() if tag else len(self._START_MARKER)
+        self._since_said_tag = self._since_said_tag or [text]
+        self._pending = text[end:]
+        self._mode = "content"
+        self.fallback_reason = None
+        # The splitter drops whitespace ahead of what may be a call.
+        ahead = self._untrimmed_answer().rpartition(text)[0]
+        space = "" if self._position.after_space else ahead[len(ahead.rstrip()) :]
+        return self._content_delta(space + text[:end])
+
     def _content_delta(self, text: str) -> list[dict[str, Any]]:
-        visible_text = _strip_orphan_tool_control_markup(text)
+        self._position.note(text)
+        # An answer that talks about tool calling keeps its tags.
+        visible_text = _strip_orphan_tool_control_markup(
+            text, keep_tool_tags=bool(self._since_said_tag)
+        )
         if visible_text != text:
             self._suppressed_tool_markup = True
         if self._suppress_tool_call_preamble:
@@ -16623,8 +16832,14 @@ class _ToolAwareContentStreamTranslator:
             return []
 
         self._pending += text
+        if self._since_said_tag:
+            self._since_said_tag.append(text)
+        return self._read_pending()
+
+    def _read_pending(self) -> list[dict[str, Any]]:
+        deltas: list[dict[str, Any]] = []
         if self._mode == "tool":
-            return self._tool_deltas_if_complete(final=False)
+            deltas.extend(self._tool_deltas_if_complete(final=False))
 
         # Modes "undecided" and "content" both need to scan the pending buffer
         # for `<tool_call>` markers. Previously "content" mode locked in on the
@@ -16635,11 +16850,13 @@ class _ToolAwareContentStreamTranslator:
         # saw zero `delta.tool_calls` and the agent loop exited with no work
         # done. Now both modes look for the marker; "content" mode also holds
         # any trailing partial-marker bytes so the marker can complete on a
-        # later chunk.
+        # later chunk. Behind a marker the answer only talks about, the mode is
+        # "content" again and the scan goes on.
 
-        idx = self._find_tool_start(self._pending)
-        if idx >= 0:
-            deltas: list[dict[str, Any]] = []
+        while self._mode not in ("tool", "done"):
+            idx = self._find_tool_start(self._pending)
+            if idx < 0:
+                break
             if idx > 0:
                 pre = self._sanitize_prefix_before_tool(self._pending[:idx])
                 # In undecided mode, leading whitespace before the marker is
@@ -16652,6 +16869,7 @@ class _ToolAwareContentStreamTranslator:
             self._pending = self._pending[idx:]
             self._mode = "tool"
             deltas.extend(self._tool_deltas_if_complete(final=False))
+        if self._mode in ("tool", "done"):
             return deltas
 
         # No complete marker found in the pending buffer. We may still have a
@@ -16675,15 +16893,15 @@ class _ToolAwareContentStreamTranslator:
             # Either no partial marker (emit all) or pending is entirely a
             # partial marker (hold all, wait for more).
             if held >= len(self._pending):
-                return []
+                return deltas
             content = self._pending
             self._pending = ""
-            return self._content_delta(content)
+            return deltas + self._content_delta(content)
 
         # Emit everything up to the partial-marker tail; hold the tail.
         pre = self._pending[:-held]
         self._pending = self._pending[-held:]
-        return self._content_delta(pre)
+        return deltas + self._content_delta(pre)
 
     def _find_tool_start(self, text: str) -> int:
         candidates: list[int] = []
@@ -16818,8 +17036,41 @@ class _ToolAwareContentStreamTranslator:
         *,
         defer_content_resolution: bool = False,
     ) -> list[dict[str, Any]]:
+        deltas = self._finish_reading(defer_content_resolution=defer_content_resolution)
+        if self._since_said_tag and not self.tool_calls:
+            deltas.extend(self._calls_with_words_ahead())
+        return deltas
+
+    def _calls_with_words_ahead(self) -> list[dict[str, Any]]:
+        """The calls of an answer whose tags were all taken for talk. The parsers
+        also accept a call with words ahead of it in its envelope; it stays one."""
+        plain = _ToolAwareContentStreamTranslator(
+            tools=self._tools,
+            argument_chunk_chars=self._argument_chunk_chars,
+            tokenizer=self._tokenizer,
+            repair_unclosed_complete=self._repair_unclosed_complete,
+            mistral_tool_codec=self._mistral_tool_codec,
+        )
+        plain._judges_tags = False
+        deltas = plain.feed("content", "".join(self._since_said_tag)) + plain.finish()
+        self.tool_calls = plain.tool_calls
+        self._emitted_tool_deltas = plain._emitted_tool_deltas
+        return [delta for delta in deltas if self.tool_calls and "tool_calls" in delta]
+
+    def _finish_reading(
+        self,
+        *,
+        defer_content_resolution: bool,
+    ) -> list[dict[str, Any]]:
         if self._mode == "tool":
-            return self._tool_deltas_if_complete(final=True)
+            deltas = self._tool_deltas_if_complete(final=True)
+            if self._mode != "content":
+                return deltas
+            # The answer only talked about the tag: read on behind it.
+            deltas.extend(self._read_pending())
+            return deltas + self._finish_reading(
+                defer_content_resolution=defer_content_resolution
+            )
         if self._mode == "done":
             if self._suppress_tool_call_preamble and self.tool_calls:
                 self._deferred_content = ""
@@ -16899,6 +17150,19 @@ class _ToolAwareContentStreamTranslator:
             lowered_pending = stripped_pending.lower()
             if lowered_pending in {"<tool_call", "<tool_calls"} and not final:
                 return []
+            if self._judges(stripped_pending):
+                verdict = _tool_tag_verdict(stripped_pending, self._position, final=final)
+                if verdict == "hold":
+                    return []
+                block = self._CLOSE_MARKER_SEARCH_RE.split(stripped_pending, 1)[0]
+                if verdict == "text" or (
+                    # An example that arrives with the text behind it: the XML
+                    # parser would look for its function in that text.
+                    len(block) < len(stripped_pending)
+                    and not self._FUNCTION_OPEN_SEARCH_RE.search(block)
+                    and self._only_said(stripped_pending)
+                ):
+                    return self._say_tag(stripped_pending)
             self._tool_parser = self._make_tool_parser(self._pending)
             self.tool_parser_dialect = self._tool_parser.dialect
         chunk = self._pending
@@ -16913,6 +17177,14 @@ class _ToolAwareContentStreamTranslator:
             deltas.extend(fed_deltas)
             chunk = ""
             if self._tool_parser.fallback_reason:
+                if (
+                    not final
+                    and self._position.in_code
+                    and self._judges(self._tool_parser.raw_text)
+                    and not self._CLOSE_MARKER_SEARCH_RE.search(self._tool_parser.raw_text)
+                ):
+                    # An example in code is judged when its block is complete.
+                    return deltas
                 self.fallback_reason = self._tool_parser.fallback_reason
                 return self._fallback_raw_tool_text_as_content(
                     self._tool_parser.raw_text,
@@ -17134,6 +17406,7 @@ class _ToolAwareContentStreamTranslator:
         return self._fallback_raw_tool_text_as_content(
             parsed_raw,
             emitted_tool_deltas=emitted_tool_deltas,
+            tail=tail,
         )
 
 
@@ -60719,6 +60992,12 @@ def _idle_generation(
     )
 
 
+def _mac_is_hot() -> bool:
+    """Whether macOS reports Heavy or worse now: it holds the GPU's clock down (``mtplx/thermal_pressure.py``)."""
+
+    return _thermal_pressure.is_throttling(_thermal_pressure.current_level())
+
+
 class _BackgroundWarmup:
     """Silent post-ready warming plan executed on the idle model lane.
 
@@ -60743,6 +61022,9 @@ class _BackgroundWarmup:
     SAMPLERS = 4
     #: Copied words in one answer that tell a chat which writes files back.
     MANY_COPIED = 100
+    #: While macOS holds the Mac's clock down for its heat, each step is followed by a rest this many times as long.
+    HOT_REST = 2.0
+    WAITING = "pending", "waiting_idle", "yielded"
     NO_ROOM = "the Mac has no room for a chat of this size now"
     NO_DRAFTS = "nothing drafts here now"
 
@@ -60800,6 +61082,8 @@ class _BackgroundWarmup:
             self.steps += [{**step, "sampler": greedy} for step in chats if step["kind"] == "rehearsal"]
             if _copies_wide(state):
                 self.steps += [{**step, "wide": True} for step in chats]
+        for step in self.steps:  # what any next answer can meet: on a hot Mac only this goes on
+            step["needed"] = 1
         # The other groups take most of a minute, and somebody who reads an answer pauses for seconds.
         self.steps += lanes[early:]
         # Few chats open this long, and each size takes gigabytes for a moment: after all the rest.
@@ -60820,6 +61104,8 @@ class _BackgroundWarmup:
         self.started_at_s: float | None = None
         self.finished_at_s: float | None = None
         self._ready_at = time.time()
+        self._rest_until = 0.0
+        self._held_by_heat = False
         self._draft_prewarm_done = False
         self._publish()
 
@@ -60836,6 +61122,7 @@ class _BackgroundWarmup:
             "finished_at_s": self.finished_at_s,
             "elapsed_s": elapsed_s,
             "resubmits": int(self.resubmits),
+            "held_by_heat": self._held_by_heat,
         }
 
     def _publish(self) -> None:
@@ -60941,33 +61228,40 @@ class _BackgroundWarmup:
             self._publish()
 
     def _run_step_inner(self, index: int) -> None:
-        if index >= len(self.steps):
+        # (A chat may have put its sizes in front since this was handed in, and on a hot Mac steps run out of their order.)
+        index, rest, self._held_by_heat = self._next(), 0.0, False
+        if index == len(self.steps):
             self._finish()
             return
-        kind = str(self.steps[index].get("kind"))
+        if _mac_is_hot():
+            # The next answer lacks what this takes from a clock that is held down. So only what that answer can meet, what
+            # a chat that is here needs first of all, and a rest after each. The remainder waits until macOS lets go.
+            needed = [(-step["needed"], i) for i, step in enumerate(self.steps) if step.get("needed") and step["state"] in self.WAITING]
+            self._held_by_heat = not needed
+            index, rest = (min(needed)[1], self._rest_until - time.time()) if needed else (index, _thermal_pressure.DEFAULT_INTERVAL_S)
+        step = self.steps[index]
+        kind = str(step.get("kind"))
         grace = self._idle_grace_s(kind)
         busy = self._foreground_busy()
         quiet = 0.0 if busy else self._foreground_quiet_for_s()
         if kind != "ladder":
             # Who has just seen "ready" is about to write, and a message must not wait for a rehearsal's prompt.
             quiet = min(quiet, time.time() - self._ready_at)
-        if busy or quiet < grace:
+        if busy or quiet < grace or rest > 0.0:
             # Live or recently-served traffic: hold the plan without burning
             # GPU or the resubmit budget, and re-check when the grace can be
             # met. Busy is its own branch, not a zero folded into the grace
             # comparison: MTPLX_WARMUP_IDLE_GRACE_S=0 is how an operator says
             # "do not wait between turns", and it must not also hand a warm
             # rung a request that is still generating.
-            step = self.steps[index]
-            if step.get("state") in ("pending", "yielded", "waiting_idle"):
+            if step.get("state") in self.WAITING:
                 step["state"] = "waiting_idle"
             self._publish()
-            self._defer_step(index, grace - quiet)
+            self._defer_step(index, max(grace - quiet, rest))
             return
         if self.started_at_s is None:
             self.started_at_s = time.time()
         self.state_label = "running"
-        step = self.steps[index]
         step["state"] = "running"
         self._publish()
         started = time.perf_counter()
@@ -60988,7 +61282,8 @@ class _BackgroundWarmup:
                     self._publish()
                     self._defer_step(index, self.IDLE_GRACE_S)
                     return
-            step["elapsed_s"] = round(float(step["elapsed_s"]) + time.perf_counter() - started, 3)
+            took = time.perf_counter() - started
+            step["elapsed_s"], self._rest_until = round(float(step["elapsed_s"]) + took, 3), time.time() + self.HOT_REST * took
             if yielded or (step["kind"] == "lane" and step["state"] == "incomplete" and self._foreground_busy()):
                 # A request came. What was proved stays proved; the rest waits for the next pause.
                 step["state"], step["yields"] = "yielded", int(step["yields"]) + 1
@@ -60996,7 +61291,7 @@ class _BackgroundWarmup:
                 self.submit(index)
                 return
             self._publish()
-            self.submit(index + 1) if index + 1 < len(self.steps) else self._finish()
+            self._go_on()
             return
         if not self._draft_prewarm_done:
             try:
@@ -61063,16 +61358,16 @@ class _BackgroundWarmup:
             self._finish(abandoned=True)
             return
         self._publish()
-        if index + 1 < len(self.steps):
-            self.submit(index + 1)
-        else:
-            self._finish()
+        self._go_on()
+
+    def _go_on(self) -> None:
+        at = self._next()
+        self.submit(at) if at < len(self.steps) else self._finish()
 
     def _next(self, kind: str | None = None) -> int:
         """Where the first step (of this kind) stands that has not run yet: the plan's end when all have."""
 
-        return next((i for i, s in enumerate(self.steps) if s["state"] in ("pending", "waiting_idle", "yielded")
-                     and kind in (None, s["kind"])), len(self.steps))
+        return next((i for i, s in enumerate(self.steps) if s["state"] in self.WAITING and kind in (None, s["kind"])), len(self.steps))
 
     def _shifted(self) -> bool:
         """Whether a round of a chat with a picture is a program of its own: its shift is an input there. It is proved on
@@ -61126,12 +61421,13 @@ class _BackgroundWarmup:
             at == ladder < len(self.steps) and self.steps[at]["state"] != "pending")
         self.steps[ladder:ladder] = steps[near:]  # the prompt ladder waits for a much longer pause
         self.steps[at:at] = steps[:near]  # this chat is here: before a group that may never come
+        here = lambda s: s["kind"] == kind and s.get("sampler") == own and s["rows"] in sizes[:2]  # noqa: E731
+        for step in filter(here, self.steps):
+            step["needed"] = 2
         if sizes[0] > 32768:  # few chats open this long, so the plan may hold these two already, behind all the rest
-            here = lambda s: s["kind"] == kind and s.get("sampler") == own and s["rows"] in sizes[:2]  # noqa: E731
             rest = slice(at, self._next("ladder"))
             self.steps[rest] = sorted(self.steps[rest], key=lambda s: s["rows"] if here(s) and not s.get("wide") else math.inf)
         if own is None and copied >= self.MANY_COPIED:
-            here = lambda s: s["kind"] == kind and "sampler" not in s and s["rows"] in sizes[:2]  # noqa: E731
             rest = slice(at + near, self._next("ladder"))  # nothing in it has run yet
             self.steps[rest] = sorted(self.steps[rest], key=lambda s: s.get("wide", False) if here(s) else 2)
         if resting and steps:
@@ -61145,7 +61441,12 @@ class _BackgroundWarmup:
         step["asked"] = self._asked()
         if step["kind"] == "lane":
             lane = next(s for s in _rehearsal.STEPS if s.name == step["name"])
-            return bool(lane.run(self.state, stop.is_set))
+            too_hot = lambda: not step.get("needed") and _mac_is_hot()  # noqa: E731  (several agents take a minute)
+            if lane.run(self.state, lambda: stop.is_set() or too_hot()):
+                return True
+            if too_hot():
+                raise _StreamCancelled()
+            return False
         if _effective_generation_mode(self.state) == "ar":  # a slider switched drafting off since the plan was made
             step["error"] = self.NO_DRAFTS
             return False
@@ -71894,6 +72195,9 @@ def create_app(state: ServerState) -> FastAPI:
                         allow_inter_call_prose=parallel_tool_calls_explicit,
                         mistral_tool_codec=_is_mistral_tool_codec(
                             state.runtime.tokenizer, state=state
+                        ),
+                        untrimmed_answer=lambda: getattr(
+                            splitter, "_content_history_tail", ""
                         ),
                     )
                     # Forced final-answer turns stream sanitized visible text

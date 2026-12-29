@@ -81,7 +81,9 @@ ATTEND_NAX_TILED_FROM = 0
 LONG_GLOBAL_CHUNK = fast_attend.CHUNK
 NAME = "inkling.dflash2_verify"
 _ATTRIBUTE = "_mtplx_inkling_dflash2_verify_site"
-_REPLAY_BUCKETS = (4, 5, 6, 8, 10, 12, 16, 32)
+#: Rows a check is compiled for. One between two sizes, as when an answer has five words left, fills up with idle rows:
+#: ``prove`` makes these sizes ready before a chat needs them, and no others.
+_REPLAY_BUCKETS = (4, 8, 12, 16, 32)
 _WARM_TRIES = 10
 _OFF_VALUES = ("0", "off", "false", "no")
 _METAL_DTYPES = (mx.bfloat16, mx.float16, mx.float32)

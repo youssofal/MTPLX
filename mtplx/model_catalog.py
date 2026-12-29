@@ -606,8 +606,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         id="flash-next-optimized-speed",
         display_name="Qwen 3.8 Flash-Next Optimized Speed",
         detail=(
-            "Dynamic 4-bit quant with 8-bit attention. Higher quality and "
-            "slightly slower."
+            "Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality "
+            "and slightly slower."
         ),
         hf_model_id="Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
         # Exact byte sum of the published HF repo (2026-08-28 audit); includes

@@ -1272,25 +1272,52 @@ def test_tree_rel_attend_fp32_order_invariant_to_masked_siblings(window_mode: bo
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("units", [False, True], ids=["M1 to M4", "M5"])
+def test_every_check_a_round_asks_for_has_a_size_that_is_ready(units, monkeypatch):
+    """Near the end of an answer a check has as many rows as words are left. It runs in a size the idle server has
+    proved, or the last words of every answer that ends at its limit leave the compiled engine."""
+    from mtplx.models.inkling.dflash2 import fast_verify as fv
+    from mtplx.models.inkling.dflash2.tree import AdaptiveTreeBudget, max_tree_width_for_context
+
+    ready = set()
+
+    class Proves:
+        native_rounds = w1_native_rounds = 0
+
+        def __init__(self, _rt):
+            pass
+
+        def verify_decode_state(self, tree, _cache, **_options):
+            ready.add(tree.width)
+            self.native_rounds += 1
+            return mx.zeros((1,)), [], None
+
+    budget = AdaptiveTreeBudget(max_width=16, nax=units)
+    rt = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=mx.zeros((64, 4)))),
+        dflash2=SimpleNamespace(budget=budget, capture_ids=(0,)),
+    )
+    monkeypatch.setattr(fv, "FastTreeVerifier", Proves)
+    monkeypatch.setattr(fv.engine_site, "_synthetic_cache", lambda *_args: [])
+    assert fv.prove(rt, 8192, lambda: False)
+
+    widest = max_tree_width_for_context(100, max_width=budget.max_width, nax=units)
+    assert {fv._replay_bucket(rows) for rows in range(2, widest + 1)} <= ready
+
+
 def test_dflash2_native_replay_bucket_selection_and_padding():
     """Verify _replay_bucket(1..32), _row_group_layout, _pad_tree_inputs safety invariants, and ReplaySite config."""
     from mtplx.models.inkling.dflash2 import fast_verify as fv
     from mtplx.models.inkling.fast import engine_site
 
-    # 1. Fixed bucket selection for every width 1..32: (4, 5, 6, 8, 10, 12, 16, 32).
-    assert fv._REPLAY_BUCKETS == (4, 5, 6, 8, 10, 12, 16, 32)
+    # 1. Fixed bucket selection for every width 1..32: (4, 8, 12, 16, 32).
+    assert fv._REPLAY_BUCKETS == (4, 8, 12, 16, 32)
     for r in range(1, 33):
         got = fv._replay_bucket(r)
         if r <= 4:
             assert got == 4
-        elif r <= 5:
-            assert got == 5
-        elif r <= 6:
-            assert got == 6
         elif r <= 8:
             assert got == 8
-        elif r <= 10:
-            assert got == 10
         elif r <= 12:
             assert got == 12
         elif r <= 16:
@@ -1810,43 +1837,43 @@ def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
     ref_logits, ref_caps, ref_commit = verifier.verify_reference(tree6, cache_ref)
     mx.eval(ref_logits, *ref_caps)
 
-    # 1. Warming round: plan() returns False -> runs _run_verify_body at exact W_pad=6!
+    # 1. Warming round: plan() returns False -> runs _run_verify_body at W_pad=8, two idle rows behind the six.
     cache_w = _prefilled_cache()
     w_logits, w_caps, w_commit = verifier.verify_decode_state(tree6, cache_w, use_metal=True)
     mx.eval(w_logits, *w_caps)
     assert tuple(w_logits.shape) == (6, model.config["vocab_size"])
     assert len(mock_site.plan_calls) == 1
     assert len(mock_site.begin_calls) == 0
-    geom6 = (6, 1, 1, tuple(model.capture_ids), engine_site.identity(rt))
-    assert mock_site.plan_calls[0] == (geom6, geom6)
+    geom8 = (8, 1, 1, tuple(model.capture_ids), engine_site.identity(rt))
+    assert mock_site.plan_calls[0] == (geom8, geom8)
     assert verifier.mlx_replay_rounds == 1
     assert verifier.native_rounds == 0
     assert verifier.last_route == "fast_replay_mlx:warming"
-    assert verifier.replay_buckets[6] == 1
+    assert verifier.replay_buckets[8] == 1
     assert float(mx.max(mx.abs(w_logits - ref_logits)).item()) < 1e-4
 
-    # 2. Recording round: plan() True, begin() returns record ticket, finish() captures W_pad=6 outputs.
+    # 2. Recording round: plan() True, begin() returns record ticket, finish() captures W_pad=8 outputs.
     mock_site.plan_mode = "record"
     cache_rec = _prefilled_cache()
     rec_logits, rec_caps, _ = verifier.verify_decode_state(tree6, cache_rec, use_metal=True)
     mx.eval(rec_logits, *rec_caps)
     assert len(mock_site.begin_calls) == 1
     b_geom, b_inputs, b_planned = mock_site.begin_calls[0]
-    assert b_geom == geom6 and b_planned is True
+    assert b_geom == geom8 and b_planned is True
     # Inputs layout: [ids_pad, hist_idx_pad, anc_masks_pad, depths_pad, params_win, params_glob, pos, *kv_and_tails]
     # Unused newest_a/count_a scalars are omitted so every input is bound (prevents site._dump KeyError(-1)).
     assert len(b_inputs) == 7 + 6 * num_visits
-    assert tuple(b_inputs[0].shape) == (6,) and b_inputs[0].dtype == mx.int32
-    assert tuple(b_inputs[1].shape) == (6, 4) and b_inputs[1].dtype == mx.int32
-    assert tuple(b_inputs[2].shape) == (6,) and b_inputs[2].dtype == mx.uint32
-    assert tuple(b_inputs[3].shape) == (6,) and b_inputs[3].dtype == mx.int32
+    assert tuple(b_inputs[0].shape) == (8,) and b_inputs[0].dtype == mx.int32
+    assert tuple(b_inputs[1].shape) == (8, 4) and b_inputs[1].dtype == mx.int32
+    assert tuple(b_inputs[2].shape) == (8,) and b_inputs[2].dtype == mx.uint32
+    assert tuple(b_inputs[3].shape) == (8,) and b_inputs[3].dtype == mx.int32
     assert tuple(b_inputs[4].shape) == (5,) and b_inputs[4].dtype == mx.uint32
     assert tuple(b_inputs[5].shape) == (5,) and b_inputs[5].dtype == mx.uint32
     assert b_inputs[6].dtype == mx.uint32
     rec_ticket = mock_site.tickets[-1]
     assert rec_ticket.finished_outputs is not None
     assert len(rec_ticket.finished_outputs) == 1 + n_cap + 6 * num_visits
-    mock_site.recorded_outputs[geom6] = rec_ticket.finished_outputs
+    mock_site.recorded_outputs[geom8] = rec_ticket.finished_outputs
     assert verifier.mlx_replay_rounds == 2
     assert verifier.last_route == "fast_replay_record"
     np.testing.assert_array_equal(np.asarray(rec_logits).view(np.uint32), np.asarray(w_logits).view(np.uint32))
@@ -1866,7 +1893,7 @@ def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
     mx.eval(nat_logits, *nat_caps)
     assert body_calls["n"] == 0  # Native replay never built an MLX graph!
     assert verifier.native_rounds == 1
-    assert verifier.last_route == "fast_native_w6"
+    assert verifier.last_route == "fast_native_w8"
     assert verifier.last_decline is None
     assert mock_site.tickets[-1].finished_outputs is not None
     assert tuple(nat_logits.shape) == (6, model.config["vocab_size"])
@@ -1962,7 +1989,7 @@ def test_dflash2_mock_replay_site_integration_and_fallbacks(monkeypatch):
     assert st["mlx_replay_rounds"] == 2
     assert st["fast_rounds"] == 3
     assert st["reference_rounds"] == 1
-    assert st["replay_buckets"] == {6: 3}
+    assert st["replay_buckets"] == {8: 3}
 
     # 8. warm() skips cleanly when disabled or on CPU, and measures verify_ms across (4, 8, 12, 16) when live.
     monkeypatch.setenv(fv.NATIVE_REPLAY_ENV, "0")
