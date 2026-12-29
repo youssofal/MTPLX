@@ -25,7 +25,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from mtplx.server.omlx_bridge.tool_calling import _XML_ENTITY_RE
+from mtplx.server.omlx_bridge.tool_calling import _XML_ENTITY_RE, decode_escaped_tool_text
 
 # Of one argument: about a second of one agent's writing.
 ENOUGH_LETTERS = 64
@@ -38,6 +38,15 @@ _ENTITY_SO_FAR_RE = re.compile(r"&(?:[a-z]{0,4}|#[0-9]*|#[xX][0-9a-fA-F]*)\Z")
 
 def as_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _reads_as(text: str, whole: str) -> bool:
+    """Whether every reader of JSON has ``whole`` when it has ``text``: of a name written twice it takes the later one,
+    as the finished call does."""
+    try:
+        return as_json(json.loads(text)) == whole
+    except ValueError:
+        return False
 
 
 class _AsWritten:
@@ -68,6 +77,11 @@ class _AsWritten:
         self._held = held[first:]
         self._read = max(0, self._read - first)
         return held[:first]
+
+    def rest(self) -> str:
+        """What is held at the end of the value, as the finished call has it."""
+        held, self._held = self._held, ""
+        return decode_escaped_tool_text(held)
 
 
 class _Text:
@@ -198,9 +212,19 @@ class _ListOrObject:
     def __init__(self) -> None:
         self._as_written = _AsWritten()
         self._json = JsonText()
+        self._begun = False
 
     def feed(self, text: str) -> str:
-        return self._json.feed(self._as_written.feed(text))
+        text = self._as_written.feed(text)
+        if not self._begun:
+            text = text.lstrip()
+            if text and text[0] not in "[{":  # in quotes: a text, or a list that is read a second time
+                self._json.broken = True
+            self._begun = bool(text)
+        return self._json.feed(text)
+
+    def rest(self) -> str:
+        return self._json.feed(self._as_written.rest())
 
 
 class _AsItIs:
@@ -267,11 +291,17 @@ class LiveArguments:
         whole = as_json(value)
         part = "".join(self._pieces[self._value_at :])
         if not whole.startswith(part):
-            if self._sent > self._value_at:
+            if isinstance(self._reader, _ListOrObject):
+                self._pieces.append(self._reader.rest())
+                part += self._pieces[-1]
+            if _reads_as(part, whole):
+                whole = part
+            elif self._sent > self._value_at:
                 self._waits = True
                 return
-            del self._pieces[self._value_at :]
-            part = ""
+            else:
+                del self._pieces[self._value_at :]
+                part = ""
         self._pieces.append(whole[len(part) :])
         if self._reader is not None:
             self._letters += len(whole) - len(part)
@@ -288,10 +318,8 @@ class LiveArguments:
         sent = "".join(self._pieces[: self._sent])
         if arguments.startswith(sent):
             return arguments[len(sent) :]
-        if self._waits or len(set(self.names)) == len(self.names):
-            return None
-        # An argument written twice: every reader of JSON takes the later one, as the finished call does.
-        return "".join(self._pieces[self._sent :]) + "}"
+        rest = "".join(self._pieces[self._sent :]) + "}"
+        return rest if _reads_as(sent + rest, arguments) else None
 
 
 class JsonArguments:

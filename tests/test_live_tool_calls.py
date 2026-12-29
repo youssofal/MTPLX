@@ -82,6 +82,7 @@ def _read(text, live=True, step=5, **more):
         _call("write", ("path", "a.py"), ("content", "\n\n" + "    x = 1\n" * 20 + "\n\n")),
         _call("run", ("command", "cd /a && " + "echo b; " * 20), ("timeout", 2.50), ("note", "no\n")),
         _call("edit", ("path", "a"), ("edits", [{"oldText": PAGE, "newText": "ü\u2028\x07/"}, {"n": [1, 2.0, None, {}]}] * 2)),
+        _call("edit", ("path", "a"), ("edits", json.dumps(json.dumps([{"oldText": PAGE}])))),
         _call("write", ("path", "a"), ("content", "text </tool_call> and </function> and <parameter=path> " * 4)),
         _call("run", ("command", "a &amp;&amp; b " * 20)),
         _call("run", ("command", "a &amp;&amp; b " * 20 + "&& c")),
@@ -188,6 +189,26 @@ def test_inklings_calls_flow_through_its_channels(cut):
     want = oa._json_object_string({"path": "a", "content": PAGE.encode().decode("latin-1")}, context="")
     assert first < 200 and want.startswith("".join(pieces))
     assert reader.call_left_open == bool(cut) and ("".join(pieces) == want) == (not cut)
+
+
+@pytest.mark.parametrize("step", [1, 7, 5000])
+@pytest.mark.parametrize(
+    "call",
+    [
+        _call("edit", ("path", "a"), ("edits", '[{"newText": "' + "one " * 30 + '", "newText": "' + "two " * 30 + '"}]')),
+        _call("edit", ("path", "a"), ("edits", '[{"newText": "' + "one " * 30 + '", "newText": "two &lt;b&gt; &amp;&amp;"}]')),
+        _call("edit", ("path", "a" * 70), ("edits", [{"oldText": PAGE}]), ("path", "b")),
+        _call("write", ("content", "one " * 30), ("content", "two " * 30), ("path", "a")),
+        '<tool_call>{"name": "edit", "arguments": {"path": "a", "edits": [{"n": "' + "one " * 30 + '", "n": "two"}]}}</tool_call>',
+    ],
+)
+def test_a_name_written_twice_stands_twice_and_means_the_later_one(call, step):
+    """The first one has left when the second comes. Every reader of JSON takes the later one, as the finished call does."""
+    whole, _, _, _ = _read(call, live=False, step=step)
+    reader, pieces, _, _ = _read(call, step=step)
+    assert whole.tool_calls and not reader.call_left_open
+    assert json.loads("".join(pieces[0])) == json.loads(whole.tool_calls[0]["function"]["arguments"])
+    assert [c["function"] for c in reader.tool_calls] == [c["function"] for c in whole.tool_calls]
 
 
 def _left_after(call, **more):
