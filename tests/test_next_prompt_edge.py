@@ -27,7 +27,7 @@ import mtplx.block_draft as block_draft
 from mtplx import checkpoint_anchors, generation, session_bank, token_ids
 from mtplx.block_draft.runtime import FastBlockDrafterRuntime
 from mtplx.block_draft.serve_loop import TargetHead
-from mtplx.checkpoint_anchors import AnchorPlan, next_prompt_leaves_at, retain_checkpoints
+from mtplx.checkpoint_anchors import AnchorPlan, last_prompt_left_at, next_prompt_leaves_at, retain_checkpoints
 from mtplx.mtp_patch import MTPContract
 from mtplx.runtime import MTPLXRuntime
 from mtplx.sampling import SamplerConfig
@@ -152,6 +152,27 @@ def test_a_long_chat_over_its_budget_keeps_the_edge_in_the_bank():
         )
         assert len(entry.gdn_boundaries) == 8
         assert entry.recurrent_boundary_at_or_below(edge)[0] == edge
+
+
+def test_a_chat_keeps_where_its_last_prompt_ended():
+    """OpenCode has its chat summed up from where it stood a prompt ago, when the chat has gone on already. That place
+    shares its grid cell with others and went first: 16,500 tokens again for one summary (29 December 2026)."""
+
+    from tests.test_checkpoint_anchors import _boundary, _KV, _Recurrent, _runtime
+
+    before = _words(60_000, 1) + OPEN_ANSWER
+    left = len(before) - len(OPEN_ANSWER) + 1
+    prompt = before + _words(150, 2) + [END, NEWLINE, START, USER, NEWLINE, TOOL] + _words(4_000, 3) + [END, NEWLINE] + OPEN_ANSWER
+    edge, bank = len(prompt) - len(OPEN_ANSWER) + 1, SessionBank()
+    assert next_prompt_leaves_at(before) == last_prompt_left_at(prompt) == last_prompt_left_at(prompt + _words(90, 4)) == left
+    assert last_prompt_left_at(before) is None
+    entry = bank.put(
+        runtime=_runtime(), token_ids=prompt, cache=[_KV(len(prompt)), _Recurrent(len(prompt))],
+        logits=mx.zeros((1, 4)), hidden=None, mtp_history_policy="cycle",
+        gdn_boundaries=[_boundary(p) for p in (*range(8192, 60_000, 8192), left, len(before), len(before) + 150, edge, len(prompt))],
+    )
+    kept = [record[0] for record in entry.gdn_boundaries]
+    assert len(kept) == 8 and {left, edge, len(prompt)} <= set(kept)
 
 
 # ---------------------------------------------------------------------------

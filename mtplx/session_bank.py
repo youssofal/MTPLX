@@ -42,11 +42,13 @@ from .cache_state import (
 from .cache_bank.chat_save import REST_S, ChatSave, point_for_writing
 from .cache_bank.codec import ColdEncodeInterrupted
 from .checkpoint_anchors import (
+    NEIGHBOUR_TOKENS,
     PARTING_MIN_TOKENS,
     AnchorPlan,
     budget_bytes_for,
     default_tail_backoff,
     first_answer_start,
+    last_prompt_left_at,
     next_prompt_leaves_at,
     record_nbytes,
     retain_checkpoints,
@@ -4801,14 +4803,14 @@ class SessionBank:
                         + boundaries_nbytes
                         > lease_budget
                     ):
-                        spare = pinned_set | rollback_positions
-                        drop_idx = next(
-                            (
-                                idx
-                                for idx, rec in enumerate(lease_boundaries)
-                                if int(rec[0]) not in spare
-                            ),
-                            0,
+                        # First whoever stands right behind another point, the closest first, then the oldest.
+                        places = [int(rec[0]) for rec in lease_boundaries]
+                        spare = pinned_set | rollback_positions | {next_prompt_leaves_at(tokens), places[-1]}
+                        behind = [place - before for before, place in zip([0, *places], places)]
+                        drop_idx = min(
+                            (idx for idx, place in enumerate(places) if place not in spare),
+                            key=lambda idx: (min(behind[idx], NEIGHBOUR_TOKENS + 1), idx),
+                            default=0,
                         )
                         dropped = lease_boundaries.pop(drop_idx)
                         boundaries_nbytes -= _snapshot_nbytes(
@@ -5750,12 +5752,13 @@ class SessionBank:
         return self.parting_places(token_ids)
 
     def parting_places(self, token_ids: list[int] | tuple[int, ...], *, last: int = 2) -> tuple[int, ...]:
-        """Where conversations that begin like this prompt have left each other: the ``last`` such places in it."""
-        if not self._parting_places:
-            return ()
-        ids = token_numbers(token_ids)
+        """Where conversations that begin like this prompt have left each other: the ``last`` such places in it, and where
+        its own last prompt ended. OpenCode has its chat summed up from there, when the chat is a turn further already:
+        16,500 to 21,000 tokens were read again for each summary on a Mac of up to 48 GB."""
+        before = last_prompt_left_at(token_ids)
+        ids = token_numbers(token_ids) if self._parting_places else ()
         found = {len(p) for p in self._parting_places if len(p) < len(ids) and (ids[: len(p)] == p).all()}
-        return tuple(sorted(found)[-last:])
+        return tuple(sorted({*sorted(found)[-last:], *(() if before is None else (before,))}))
 
     def iter_prefixes(
         self,

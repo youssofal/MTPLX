@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from test_chat_rows_held_once import Agents, _on_the_processor  # noqa: F401
 
+from mtplx.checkpoint_anchors import record_nbytes
 from mtplx.server import openai as server
 
 
@@ -43,9 +44,12 @@ def test_a_chat_that_fits_keeps_every_point(chat):
     assert _points(_ends(chat, chat.whole)) == chat.points
 
 
-def test_points_that_do_not_fit_beside_the_rows_go_the_oldest_first(chat):
-    kept = _points(_ends(chat, chat.rows + (chat.whole - chat.rows) // 2))
-    assert 0 < len(kept) < len(chat.points) and kept == chat.points[-len(kept):]
+def test_of_points_that_do_not_fit_beside_the_rows_those_behind_another_go_first(chat):
+    """The closest first, and never the end of the chat; losing one costs its client the few tokens between the two."""
+
+    assert chat.points == [600, 634, 668]
+    for gone, kept in ((1, [600, 668]), (2, [668])):
+        assert _points(_ends(chat, chat.whole - gone * record_nbytes(chat.checkpoints[0]))) == kept
 
 
 @pytest.mark.parametrize("saved", [0, 30])
