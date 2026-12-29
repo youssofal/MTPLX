@@ -357,7 +357,7 @@ def test_runtime_installs_moe_grouped_verify_without_env_and_warns_on_decline(
 
 @pytest.mark.parametrize(
     ("ram_gib", "expected"),
-    [(8, False), (16, False), (24, False), (32, False), (36, False), (47, False), (48, True), (64, True), (128, True)],
+    [(8, False), (16, False), (24, False), (32, False), (36, False), (48, False), (63, False), (64, True), (128, True)],
 )
 def test_pin_metadata_enabled_auto_off_on_small_macs(
     monkeypatch: pytest.MonkeyPatch,

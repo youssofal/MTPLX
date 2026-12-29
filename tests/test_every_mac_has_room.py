@@ -18,7 +18,7 @@ from scripts.pack_memory import MACS, rooms
 
 ROOT = Path(__file__).resolve().parents[1]
 # The longest chat with the first pick, in tokens. From 96 GB on it is the 35B's whole window.
-FIRST_PICK = {8: 32_768, 16: 20_480, 18: 45_056, 24: 28_672, 32: 143_360, 36: 65_536, 48: 208_896, 64: 679_936}
+FIRST_PICK = {8: 32_768, 16: 20_480, 18: 45_056, 24: 28_672, 32: 143_360, 36: 65_536, 48: 303_104, 64: 679_936}
 # Terms of the server's plan that say nothing about a Mac nobody has configured, in Default mode with our own packs.
 NOT_ASKED = {
     "ngram_table_streamed_bytes",  # a note for the log
