@@ -1121,6 +1121,7 @@
 "published" = "veröffentlicht";
 "Python" = "Python";
 "Python 3.11 or newer was not found, so MTPLX could not prepare its command-line runtime. Install Homebrew from brew.sh, then press Retry." = "Python 3.11 oder neuer wurde nicht gefunden, daher konnte MTPLX seine Befehlszeilen-Runtime nicht vorbereiten. Installiere Homebrew von brew.sh und klicke dann auf „Erneut versuchen“.";
+"MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry." = "MTPLX braucht einmal das Internet, für etwa 110 MB. Prüfe deine Verbindung und klicke dann auf „Erneut versuchen“.";
 "Q%lld · %@ #%lld" = "Q%lld · %@ #%lld";
 "Querying DuckDuckGo + Brave…" = "Abfrage von DuckDuckGo + Brave …";
 "Quick Check" = "Schnellprüfung";

@@ -1112,6 +1112,7 @@
 "Publish to Hugging Face" = "Publicar en Hugging Face";
 "Python" = "Python";
 "Python 3.11 or newer was not found, so MTPLX could not prepare its command-line runtime. Install Homebrew from brew.sh, then press Retry." = "No se encontró Python 3.11 o posterior, así que MTPLX no pudo preparar su runtime de línea de comandos. Instala Homebrew desde brew.sh y pulsa Reintentar.";
+"MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry." = "MTPLX necesita internet una sola vez, para unos 110 MB. Comprueba tu conexión y pulsa Reintentar.";
 "Q%lld · %@ #%lld" = "P%lld · %@ n.º %lld";
 "Querying DuckDuckGo + Brave…" = "Consultando DuckDuckGo + Brave…";
 "Quick Check" = "Comprobación rápida";

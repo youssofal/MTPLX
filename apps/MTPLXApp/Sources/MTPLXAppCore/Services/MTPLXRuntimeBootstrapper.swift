@@ -18,6 +18,9 @@ public enum MTPLXRuntimeBootstrapperError: Error, LocalizedError, Sendable {
         case .pythonNotFound:
             return tr("Python 3.11 or newer was not found, so MTPLX could not prepare its command-line runtime. Install Homebrew from brew.sh, then press Retry.")
         case .commandFailed(let command, let exitCode, let output):
+            if Self.lacksTheInternet(output) {
+                return tr("MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry.")
+            }
             let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
             if detail.isEmpty {
                 return tr("%@ failed with exit code %@.", command, String(exitCode))
@@ -32,6 +35,19 @@ public enum MTPLXRuntimeBootstrapperError: Error, LocalizedError, Sendable {
         case .bundledRuntimeUnusable(let detail):
             return detail
         }
+    }
+
+    /// Without a network pip tries again and again, then says that it found no
+    /// such package. A network that came back does not excuse a later error.
+    private static func lacksTheInternet(_ output: String) -> Bool {
+        func unreachable(_ text: some StringProtocol) -> Bool {
+            ["Failed to resolve", "Failed to establish a new connection", "timed out. ("]
+                .contains { text.contains($0) }
+        }
+        guard let last = output.split(separator: "\n").last(where: { $0.hasPrefix("ERROR: ") }) else {
+            return unreachable(output)
+        }
+        return unreachable(last) || (last.contains("No matching distribution") && unreachable(output))
     }
 }
 
