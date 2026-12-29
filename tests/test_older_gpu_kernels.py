@@ -245,8 +245,15 @@ def test_m1_checks_read_the_weights_once_with_the_library_bits():
     assert len(out["sharp_read"]) == 4
     assert len(out["plain_experts"]) == 6 and not any(refused for refused, _why in out["plain_experts"].values()), out["plain_experts"]
     assert all((launches == 0) is name.endswith("bf16") for name, launches in out["grouped"].items()), out["grouped"]
-    assert out["together"] == [3, 4, 4, 4, 4, 4]
+    assert out["together"] == [2, 4, 4, 4, 4, 4]
     assert len(out["experts"]) == 8 and all(all(v) for v in out["experts"].values()), out["experts"]
+
+
+def test_the_walks_of_a_check_run_in_a_loop():
+    """An M1 or M2 keeps 12 KB of instructions: two copies of a walk of four rows took a real M2 Pro three times as long as one."""
+
+    rows = one_read_rows.HEADER.split("inline void product_rows", 1)[1]
+    assert "unroll(disable)\n    for (int r = 0;" in rows and "product_rows<" not in rows
 
 
 def test_the_read_between_two_layers_can_load_ahead():

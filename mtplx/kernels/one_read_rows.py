@@ -167,7 +167,7 @@ def _differs(bits: int, group: int, fast: bool, dtype: mx.Dtype) -> str | None:
     from mtplx.kernels.expert_block import products  # it builds on this module
     from mtplx.kernels.expert_block.geometry import Packing, Product
 
-    k, n, rows = 1024, 64 if fast else 60, 13  # full walks, of three rows or of four, and a walk of one
+    k, n, rows = 1024, 64 if fast else 60, 13  # full walks, of two rows or of four, and a walk of one
     keys = mx.random.split(mx.random.key(97 * bits + group), 4)
     w = mx.random.randint(0, 2**32 - 1, (n, k * bits // 32), dtype=mx.uint32, key=keys[0])
     s = (mx.random.normal((n, k // group), key=keys[1]) * 0.01).astype(dtype)
