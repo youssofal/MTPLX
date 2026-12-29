@@ -158,6 +158,16 @@ def test_the_pages_kept_for_a_prompt_go_back_before_an_answer_is_cut(line: Any, 
     assert pool._awaited == 0 and drv._awaited_pages() == (2, 2)  # two for the writer, and none for the reader again
 
 
+def test_a_helper_is_served_when_a_closed_program_gives_its_memory_back(desk: Any, line: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """Nothing of the engine's own is left to go, and 1.5 GiB come back while the refusal looks once more."""
+    helper, missing = _slot("helper", 0), [3 * GIB // 2]
+    drv = line(-1, helper)
+    monkeypatch.setattr(srv, "_system_admission_shortfall_bytes", lambda *_a, **_k: missing[0])
+    monkeypatch.setattr(srv.time, "sleep", lambda _s: missing.__setitem__(0, max(0, missing[0] - GIB // 4)))
+    assert drv.growth_fits(GROWTH, helper) is False and missing == [3 * GIB // 2]  # in the second before, the line asks again by itself
+    assert drv.growth_fits(GROWTH, helper, last_way_out=True) is True
+
+
 def test_a_newcomer_waits_when_the_answers_under_way_could_not_be_finished(desk: Any, line: Any) -> None:  # noqa: F811
     """What they may need later is asked for, and nobody leaves for it now."""
     desk.save("idle", 100, at=NOW - 30)

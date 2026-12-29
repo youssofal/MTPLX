@@ -222,6 +222,33 @@ class TestWhenBothCannotFit:
         assert manager.bank.eviction_log[-1]["reason"] == "prefill_admission_moved_to_ssd"
         assert manager.bank.eviction_log[-1]["persistence_cancelled"] == 0
 
+    def test_a_save_that_still_waits_is_written_now_and_nobody_is_refused(self, monkeypatch):
+        """The write waits for the engine to rest, and the turn that does not fit beside the chat is why it does not. The
+        refusal said "a retry can succeed in a few seconds"; an agent does not retry."""
+
+        class Disk(_Tier):
+            SUPPORTS_SPILL_DEADLINE = True
+
+            def spill_entry(self, entry, *, capabilities=(), raise_on_yield=False, give_up_at_s=None):
+                self.published.add(entry.token_ids)
+                return True
+
+        manager, lane = _world(ssd=True)
+        manager.bank.cold_tier = Disk()
+        entry = _flash_next_entry(manager.bank, CONV)
+
+        receipt, _state = _admit(
+            monkeypatch, manager, lane, TEXT_PROMPT,
+            base_gib=_base_for(1.0, entry.nbytes),
+        )
+
+        assert "refused" not in receipt
+        moved = receipt["kept_session_entries_moved_to_ssd"]
+        assert (moved["entries"], moved["written_out"]) == (1, 1)
+        assert entry.token_ids in manager.bank.cold_tier.published
+        assert entry.token_ids not in manager.bank._entries
+        assert "ssd_cold:pi" not in lane.pending  # a second write would hold what has just been given back
+
     def test_without_an_ssd_copy_the_entry_gives_way_and_the_request_runs(self, monkeypatch):
         """Nothing will put the entry on disk (the SSD cache is off), so
         keeping it would refuse this conversation on every turn that does not
@@ -241,6 +268,25 @@ class TestWhenBothCannotFit:
         assert "same_conversation_released_no_ssd" in receipt["reclamation_steps"]
         assert entry.token_ids not in manager.bank._entries
         assert manager.bank.eviction_log[-1]["reason"] == "prefill_admission_released_no_ssd"
+
+
+class TestTheLastLook:
+    def test_a_prompt_is_read_when_memory_comes_back_at_the_last_moment(self, monkeypatch):
+        """Everything the engine could let go is gone and 1 GiB is missing. What comes back while the refusal looks once more
+        counts; when nothing comes, the refusal follows after half a second."""
+
+        for comes_back in (True, False):
+            manager, _lane = _world(ssd=False)
+            machine = _Machine(manager.bank, base_gib=_base_for(1.0, 0), cache_gib=0.0, host_gib=0.0)
+            _install(monkeypatch, machine)
+            monkeypatch.setattr(srv, "_COMING_BACK_SIGN_S", 0.05)
+            step = GIB // 2 if comes_back else 0
+            monkeypatch.setattr(srv.time, "sleep", lambda _s, m=machine, step=step: setattr(m, "base", m.base - step))
+            receipt = srv._prefill_admission_shed(
+                _flash_next_state(manager), prompt_ids=TEXT_PROMPT, session_bank=manager.bank, session_id="pi", vision_splice=None
+            )
+            assert bool(receipt.get("refused")) is not comes_back
+            assert receipt["waited_for_memory_s"] < 1
 
 
 class TestStillReclaimable:

@@ -1446,6 +1446,49 @@ class TestReleasedMemoryLeavesTheFootprint:
         # What stayed is this process's: later checks do not wait for it again.
         assert guard.steady_overhang >= self.HOST + int(1.6 * GIB) - srv._RELEASE_SETTLE_SLACK_BYTES
 
+    def test_a_pool_that_has_just_left_is_not_memory_outside_mlx(self, monkeypatch):
+        # The engine's own line counts the footprint past the allowance. Right after a pool of 2.5 GiB was given back between
+        # two pieces that line read 1.6 GiB too much, and the second time a request was stopped for it.
+        state, _ = self._mac(monkeypatch, [0] + [int(2.5 * GIB)] * 4 + [0])
+        state.metal_memory_caps["memory_limit_bytes"] = int(16.8 * GIB)
+        monkeypatch.setattr(srv, "_host_memory_allowance_bytes", lambda state: int(1.0 * GIB))
+        guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=int(0.4 * GIB))
+        assert guard._evaluate()["reason"] == "engine_limit"
+        assert guard() is False
+        assert guard.settles == 1 and guard.shed is None
+
+    def test_a_prompt_goes_on_when_a_closed_program_gives_its_memory_back(self, monkeypatch):
+        # 0.9 GiB short, and it comes back in steps after everything of the engine's own has gone.
+        state, _ = self._mac(monkeypatch, [])
+        others, looks = [int(6.4 * GIB)], []
+
+        def reader():
+            looks.append(1)
+            if len(looks) > 3:
+                others[0] = max(self.OTHER_APPS, others[0] - 200 * 1024**2)
+            available = self.RAM - self.ACTIVE - self.HOST - others[0]
+            return sm.SystemMemory(
+                available_bytes=available, total_bytes=self.RAM, level_percent=10, free_bytes=available,
+                file_backed_bytes=0, wired_bytes=18 * GIB, compressor_bytes=GIB, swap_used_bytes=0,
+                monotonic_s=len(looks),
+            )
+
+        monkeypatch.setattr(sm, "_reader", reader)
+        guard = srv._PrefillSystemGuard(state, chunk_reserve_bytes=int(0.81 * GIB))
+        assert guard() is False
+        assert guard.tripped is None
+
+    def test_nobody_waits_for_memory_that_does_not_come(self, monkeypatch):
+        monkeypatch.setattr(srv, "_RELEASE_SETTLE_POLL_S", 0.001)
+        monkeypatch.setattr(srv, "_COMING_BACK_SIGN_S", 0.05)
+        still = [5 * GIB] * 10_000
+        assert srv._while_memory_comes_back(lambda: still.pop() if still else 0) == 5 * GIB
+        falls = [3 * GIB, 3 * GIB, 2 * GIB, 2 * GIB, GIB, 0]
+        assert srv._while_memory_comes_back(lambda: falls.pop(0)) == 0
+        monkeypatch.setattr(srv, "_COMING_BACK_MAX_S", 0.1)  # and nobody waits without end
+        drops = iter(range(10**6, 0, -1))
+        assert srv._while_memory_comes_back(lambda: next(drops) * GIB) > 0
+
     def test_a_steady_footprint_is_read_once(self, monkeypatch):
         # Nothing on its way out: the check reads once, as before.
         state, reads = self._mac(monkeypatch, [])

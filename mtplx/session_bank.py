@@ -12001,24 +12001,42 @@ class SessionBank:
         return stored
 
     def move_durable_entries_to_ssd(
-        self, keys: Any, *, reason: str = "moved_to_ssd"
+        self, keys: Any, *, reason: str = "moved_to_ssd", write_first: bool = False
     ) -> dict[str, Any]:
         """Let RAM go of each of these entries the cold tier has published:
         a restore reads it back from disk. An entry not on disk yet stays, and
-        no queued write is cancelled. Returns what left RAM."""
+        no queued write is cancelled. Returns what left RAM.
+
+        ``write_first``: one whose own write still waits is written now. That
+        write runs when the engine rests; the request that asks is the reason
+        it does not."""
 
         moved = 0
         held = 0
         longest = 0
+        written_out = 0
         for key in keys or ():
             entry = self._entries.get(tuple(key))
-            if entry is None or not self.entry_is_durable(entry):
+            if entry is None:
+                continue
+            written = (
+                write_first
+                and self._awaits_queued_write(entry)
+                and self._write_out_before_release(entry, reason=reason)
+            )
+            if not written and not self.entry_is_durable(entry):
                 continue
             held += int(entry.held_nbytes)
             longest = max(longest, len(entry.token_ids))
-            self._evict_entry(entry, reason=reason, cancel_queued_persistence=False)
+            self._evict_entry(entry, reason=reason, cancel_queued_persistence=written)
             moved += 1
-        return {"entries": moved, "held_bytes": held, "longest_prefix_tokens": longest}
+            written_out += bool(written)
+        return {
+            "entries": moved,
+            "held_bytes": held,
+            "written_out": written_out,
+            "longest_prefix_tokens": longest,
+        }
 
     def entries_no_disk_can_take_bytes(self, keys: Any) -> int:
         """RAM bytes held by ``keys`` that ``release_entries_no_disk_can_take`` would free."""

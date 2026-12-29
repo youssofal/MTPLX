@@ -29641,6 +29641,28 @@ def _wait_until_gone(before: int | None, freed: int) -> dict[str, Any]:
     return receipt
 
 
+#: Memory on its way back shows a first sign within this time, and the next one within as much again.
+_COMING_BACK_SIGN_S = 0.5
+_COMING_BACK_SIGN_BYTES = 64 * 1024**2
+_COMING_BACK_MAX_S = 10.0
+
+
+def _while_memory_comes_back(missing: Callable[[], int]) -> int:
+    """``missing()``, the bytes that are short, asked again as long as it falls: the last step before a refusal.
+
+    What a step has just let go, or a program that has just been closed, comes back over some tenths of a second, and an
+    agent that is refused does not ask again. Without a sign for half a second nothing is coming, and nobody waits on."""
+
+    began = sign = time.monotonic()
+    least = missing()
+    while least > 0 and (now := time.monotonic()) - sign < _COMING_BACK_SIGN_S and now - began < _COMING_BACK_MAX_S:
+        time.sleep(_RELEASE_SETTLE_POLL_S * 5)
+        short = missing()
+        if short <= max(0, least - _COMING_BACK_SIGN_BYTES):
+            least, sign = short, time.monotonic()
+    return least
+
+
 def _engine_idle_temporaries_bytes(state: Any | None = None) -> int:
     """Bytes currently held in the native engine's idle temporary scratch pool."""
     rt = getattr(state, "runtime", None) if state is not None else None
@@ -29771,6 +29793,10 @@ def _compressor_episode(state: Any) -> Any:
             except Exception:
                 pass
         return episode
+
+
+#: The lines a check can cross by so many bytes; the others say that the Mac is losing ground.
+_LINES_WITH_A_SIZE = ("engine_limit", "under_abort_floor")
 
 
 class _PrefillSystemGuard:
@@ -29973,6 +29999,8 @@ class _PrefillSystemGuard:
                 )
             except Exception:
                 pass
+        if verdict["reason"] in _LINES_WITH_A_SIZE and _while_memory_comes_back(partial(self._missing, verdict)) <= 0:
+            verdict = self._evaluate()
         if verdict["reason"] is None:
             return False
         reading = verdict["reading"]
@@ -30013,14 +30041,25 @@ class _PrefillSystemGuard:
         }
         return True
 
+    def _missing(self, verdict: Mapping[str, Any]) -> int:
+        """The bytes short of the two lines that have a size, read this moment."""
+
+        reserve, engine, reading = int(verdict["reserve"]), self.engine_reading(), _read_system_memory()
+        over = 0 if engine is None else engine[0] + reserve - engine[1]
+        if reading is None:
+            return over
+        available = int(reading.available_bytes) + int(verdict["pool"])
+        return max(over, int(_system_reading_floors(reading)[1]) + reserve - available)
+
     def _settled(self, verdict: dict[str, Any]) -> dict[str, Any]:
         """The verdict again, once memory MLX has just given back has left the
-        footprint, where the Mac's supply line is the one crossed and the
+        footprint, where a line with a size is the one crossed and the
         footprint sits above this request's steady overhang
         (``_settle_released_memory``). Counted; at most a quarter second a
-        check."""
+        check. The engine's line counts the footprint too: a pool that has
+        just gone reads as memory outside MLX until it has left."""
 
-        if verdict.get("reason") != "under_abort_floor":
+        if verdict.get("reason") not in _LINES_WITH_A_SIZE:
             return verdict
         waited = _settle_released_memory(self.steady_overhang)
         if waited is None:
@@ -34290,9 +34329,11 @@ def _run_prefill_admission(
                 clear_pool()
                 now = measure()
 
-    # 8. Before refusing: the same-conversation entries the SSD cache has
-    # published leave RAM (a later restore reads them from disk). One not on
-    # disk yet stays where it is, priced, and its write is never cancelled.
+    # 8. Before refusing: the same-conversation entries leave RAM for the SSD
+    # cache (a later restore reads them from disk). One whose write still
+    # waits is written now, about a second per GB: a client that is refused
+    # does not ask again. One the disk does not take stays where it is,
+    # priced, and its write is never cancelled.
     move_fn = getattr(session_bank, "move_durable_entries_to_ssd", None)
     if (
         chosen is _ADMISSION_NO_FIT
@@ -34301,7 +34342,9 @@ def _run_prefill_admission(
         and refusal_deficit(now, current) > 0
     ):
         try:
-            moved = move_fn(kept_keys, reason="prefill_admission_moved_to_ssd")
+            moved = move_fn(
+                kept_keys, reason="prefill_admission_moved_to_ssd", write_first=True
+            )
             receipt["kept_session_entries_moved_to_ssd"] = moved
             if int((moved or {}).get("entries") or 0) > 0:
                 clear_pool()
@@ -34464,6 +34507,17 @@ def _run_prefill_admission(
         except Exception as exc:
             receipt["restore_source_release_error"] = repr(exc)
             step_errors.append(exc)
+
+    if chosen is _ADMISSION_NO_FIT and refusal_deficit(now, current) > 0:
+
+        def missing() -> int:
+            nonlocal now
+            now = measure()
+            return refusal_deficit(now, current)
+
+        began = time.monotonic()
+        _while_memory_comes_back(missing)
+        receipt["waited_for_memory_s"] = round(time.monotonic() - began, 3)
 
     if chosen is _ADMISSION_NO_FIT:
         # Re-priced on what reclamation left: the widest chunk that now fits
@@ -40769,6 +40823,8 @@ class _Qwen4BatchedExecutionDriver:
                             pass
                         if gone := bank.last_way_out_chats - gone:
                             _tell_last_way_out(state, slot, chats=gone, unsaved=bank.last_way_out_unsaved - unsaved, helped=deficit <= 0)
+            if deficit > 0 and last_way_out:
+                deficit = _while_memory_comes_back(shortfall)
         except Exception as exc:
             _note_guard_health(state, where="qwen4_batch_growth", error=exc)
             LOGGER.warning("Qwen4 cache growth check failed: %s", exc)
