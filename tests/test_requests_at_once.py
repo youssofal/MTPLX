@@ -244,3 +244,29 @@ def test_a_short_question_is_answered_while_a_chat_writes(serve, header, status)
     words = [{"role": "system", "content": "Answer with one word."}, {"role": "user", "content": "Is it safe?"}]
     *_, answer = serve(chat, _ask(2, words, header, stream=False, max_tokens=16))
     assert answer.status_code == status
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole answer"])
+def test_a_summary_does_not_keep_the_chat_it_reads_busy(monkeypatch, stream):
+    """It runs in a session of its own. Under the chat's name it made the chat count as busy, whose memory nobody may take:
+    where the chat and its copy did not both fit, the summary was refused for memory the chat held (PR #832)."""
+    engine, state = _Engine(hold=SUMMARY), _fake_streaming_session_state()
+    monkeypatch.setattr(openai, "_run_generation_dispatched", engine)
+    turn, summary = _turn_and_summary(PLUGIN)
+    answers: dict[str, object] = {}
+    with TestClient(openai.create_app(state)) as client:
+        for ask in (turn, summary):
+            ask["json"]["stream"] = stream
+        assert _served(client.post("/v1/chat/completions", **turn), stream=stream)
+        asking = threading.Thread(target=lambda: answers.setdefault("summary", client.post("/v1/chat/completions", **summary)))
+        asking.start()
+        try:
+            assert engine.writing.wait(10.0)
+            busy = openai._in_flight_session_ids(state)
+            assert CHAT not in busy and engine.calls[SUMMARY]["session_id"] in busy
+        finally:
+            engine.gate.set()
+            asking.join(10.0)
+        for session in state.sessions._sessions_snapshot():
+            session.wait_for_response_tail(5.0)
+    assert _served(answers["summary"], stream=stream)

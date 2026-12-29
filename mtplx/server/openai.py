@@ -71955,6 +71955,10 @@ def create_app(state: ServerState) -> FastAPI:
             session = acquired_session
             session_id = session.session_id
             session_keep_live_ref = False
+            # Its entry among the running requests moves along. Left under the chat's name it kept that chat busy: a summary
+            # by OpenCode was refused for memory only the chat it reads held, ten times in a row (#832).
+            if (handle := state.dashboard.in_flight.get(response_id)) is not None:
+                handle.session_id = session_id
             request_observability["request_session_forked_busy"] = True
             request_observability["request_session_keep_live_ref"] = False
             request_observability["request_session_keep_live_ref_reason"] = (
