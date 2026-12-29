@@ -324,11 +324,16 @@ public struct ModelLibrary: Equatable, Sendable {
         return reference.split(separator: "/").last.map(String.init)
     }
 
+    /// The name a pack gives itself. `mtplx forge inkling` gives every pack of
+    /// a recipe the catalog pack's name: one somebody built goes by its folder,
+    /// or it stands beside the catalog's row as a second of the same name (#763).
     static func packDisplayName(in directory: URL) -> String? {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("mtplx-pack.json")),
               let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let name = metadata["display_name"] as? String,
-              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              MTPLXModelOption.option(matching: name).flatMap({ MTPLXModelOption.packIdentities[$0.id] }) == nil
+        else { return nil }
         return name
     }
 

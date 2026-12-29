@@ -222,11 +222,13 @@ struct ForgeMineView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(panelBackground)
             }
-            runtimeFileToggle
-            if showsRuntimeFile {
-                RuntimeMetadataTable(json: metadata.rawJSON)
-                    .padding(12)
-                    .background(panelBackground)
+            if !metadata.rawJSON.isEmpty {
+                runtimeFileToggle
+                if showsRuntimeFile {
+                    RuntimeMetadataTable(json: metadata.rawJSON)
+                        .padding(12)
+                        .background(panelBackground)
+                }
             }
         }
     }

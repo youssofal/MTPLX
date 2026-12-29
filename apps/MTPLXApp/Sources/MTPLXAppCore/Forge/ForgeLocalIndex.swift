@@ -3,13 +3,15 @@ import Foundation
 // MARK: - ForgeLocalIndex
 //
 // Read-only filesystem scanner that surfaces every locally-installed
-// MTPLX model so the Forge "My Models" browser can render it. Two
+// MTPLX model so the Forge "My Models" browser can render it. Three
 // admission rules, OR'd:
 //
 //   • The model dir contains an `mtplx_runtime.json` with
 //     `forge_provenance.forged_locally == true` - the canonical
 //     forged-locally signal stamped by the Python agent on every
 //     `mtplx forge build` artifact.
+//   • It has no such stamp but the recipe Forge built it by
+//     (`mtplx-pack.json`), and was not downloaded.
 //   • The model is registered in `customModels` via
 //     `AppConfiguration.rememberForgedModel` (covers the case where
 //     the file wasn't stamped yet but the user just clicked
@@ -61,13 +63,19 @@ public struct ForgeLocalIndex {
                 let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                 guard isDir else { continue }
                 let runtimeJSON = url.appendingPathComponent("mtplx_runtime.json")
-                guard fileManager.fileExists(atPath: runtimeJSON.path) else { continue }
+                let recipe = Self.recipe(of: url)
+                guard recipe != nil || fileManager.fileExists(atPath: runtimeJSON.path) else { continue }
                 directoryEnumerator.skipDescendants() // don't recurse into the model
 
                 let metadata = MTPLXRuntimeMetadata.read(at: runtimeJSON.path)
+                    ?? recipe.map { MTPLXRuntimeMetadata(baseTrunk: $0["source"] as? String) }
                 let canonicalURL = ModelLibrary.canonicalURL(for: url.path, fileManager: fileManager)
-                let isForgedLocal = metadata?.forgeProvenance?.forgedLocally == true
-                    && !Self.isCatalogPack(metadata, folder: canonicalURL)
+                // `mtplx forge inkling` leaves its recipe and no stamp. The stamp comes
+                // from a verification, which not everybody runs and not every Mac
+                // passes: such a pack was never listed (#763).
+                let isForgedLocal = metadata?.forgeProvenance?.forgedLocally
+                    ?? (recipe != nil && !Self.isDownload(canonicalURL, fileManager: fileManager))
+                let isOwnBuild = isForgedLocal && !Self.isCatalogPack(metadata, folder: canonicalURL)
                 let matchedOption = registered.first {
                     $0.localCandidates.contains {
                         ModelLibrary.canonicalURL(for: $0, fileManager: fileManager).path
@@ -75,7 +83,7 @@ public struct ForgeLocalIndex {
                     }
                 }
 
-                if isForgedLocal || matchedOption != nil {
+                if isOwnBuild || matchedOption != nil {
                     if !seen.insert(canonicalURL.path).inserted { continue }
                     entries.append(ForgeLocalEntry(
                         localPath: canonicalURL.path,
@@ -112,6 +120,19 @@ public struct ForgeLocalIndex {
         }
 
         return entries.sorted { ($0.forgedAt ?? .distantPast) > ($1.forgedAt ?? .distantPast) }
+    }
+
+    /// What Forge wrote about a pack it built, nil without its `mtplx-pack.json`.
+    private static func recipe(of folder: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("mtplx-pack.json")) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// Somebody else's build: MTPLX leaves a marker in what it downloads, and
+    /// the Hugging Face cache names its folders by repo.
+    private static func isDownload(_ folder: URL, fileManager: FileManager) -> Bool {
+        fileManager.fileExists(atPath: folder.appendingPathComponent(".mtplx-source.json").path)
+            || MTPLXModelOption.hfCacheRepoID(fromPath: folder.path) != nil
     }
 
     /// A pack of MTPLX's catalog: its public model id names a catalog entry
