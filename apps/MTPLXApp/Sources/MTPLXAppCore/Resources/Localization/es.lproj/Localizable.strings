@@ -839,6 +839,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "Profundidad MTP";
 "MTP did not accelerate this model." = "MTP no aceleró este modelo.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP no aceleró este modelo; casi ningún borrador fue aceptado.";
+"MTP did not accelerate this model; AR was faster." = "MTP no aceleró este modelo; sin MTP fue más rápido.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "Con MTP fue más rápido, pero la profundidad rápida no pasó el control de calidad.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "La calibración de MTP falló; el sidecar no coincide con el modelo principal.";
+"Forge could not produce an accelerated MTPLX model." = "Forge no pudo crear un modelo MTPLX acelerado.";
 "MTP HEADS" = "CABEZAS MTP";
 "MTP heads detected. Ready to download." = "Cabezas MTP detectadas. Listo para descargar.";
 "MTP off" = "MTP desactivado";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "Las fuentes precuantizadas conservan pesos afines estándar.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "Las compilaciones de 8 bits usan cuantización afín estándar. La rotación de Hadamard solo se aplica a 4 bits.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "La rotación de Hadamard reparte los valores atípicos antes de cuantizar a 4 bits para lograr mayor precisión a velocidad Metal nativa.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Afín es el valor predeterminado para este modelo. Los núcleos Metal nativos para modelos rotados fuera de Qwen4 llegan en 3.0.1.";
+"Affine is the default for this model." = "Afín es el valor predeterminado para este modelo.";
 "%lld-bit %@, group size %lld" = "%lld bits %@, tamaño de grupo %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · %.0f%% de aceptación · Block Drafter · verificado en %@";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · verificado en %@";

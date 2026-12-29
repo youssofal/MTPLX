@@ -845,6 +845,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP深度";
 "MTP did not accelerate this model." = "このモデルではMTPによる高速化は見られませんでした。";
+"MTP did not accelerate this model; draft acceptance collapsed." = "このモデルではMTPによる高速化は見られませんでした。ドラフトがほとんど受理されませんでした。";
+"MTP did not accelerate this model; AR was faster." = "このモデルではMTPによる高速化は見られませんでした。MTPなしの方が高速でした。";
+"MTP measured faster, but the quality gate rejected the fast depth." = "MTPありの方が高速でしたが、その深さは品質チェックを通過しませんでした。";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "MTPのキャリブレーションに失敗しました。サイドカーが本体のモデルと一致しませんでした。";
+"Forge could not produce an accelerated MTPLX model." = "Forgeは高速化されたMTPLXモデルを作成できませんでした。";
 "MTP HEADS" = "MTPヘッド";
 "MTP heads detected. Ready to download." = "MTPヘッドが検出されました。ダウンロード準備完了。";
 "MTP off" = "MTPオフ";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "量子化済みソースは標準のアフィン重みを維持します。";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8ビットビルドは標準のアフィン量子化を使用します。アダマール回転は4ビットビルドのみに適用されます。";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "アダマール回転により4ビット量子化前に重みの外れ値を分散し、ネイティブMetalのフル速度で精度を高めます。";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "このモデルの既定はアフィンです。Qwen4以外の回転モデル向けネイティブMetalカーネルは3.0.1で追加されます。";
+"Affine is the default for this model." = "このモデルの既定はアフィンです。";
 "%lld-bit %@, group size %lld" = "%lldビット %@、グループサイズ %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · 受理率%.0f%% · Block Drafter · %@で検証済み";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · %@で検証済み";

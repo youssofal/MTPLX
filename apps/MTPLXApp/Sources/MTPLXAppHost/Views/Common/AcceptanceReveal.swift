@@ -138,7 +138,7 @@ public struct AcceptanceRevealTPSPanel: View {
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(String(format: "%.1f", data.bestTokS))
+                    Text(String(format: "%.1f", locale: L10n.language.locale, data.bestTokS))
                         .font(.system(size: 32, weight: .heavy, design: .rounded))
                         .foregroundStyle(Brand.typeHi)
                         .monospacedDigit()
@@ -169,7 +169,7 @@ public struct AcceptanceRevealTPSPanel: View {
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
                 .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeTertiary)
-            Text(String(format: "%.1f", data.arTokS))
+            Text(String(format: "%.1f", locale: L10n.language.locale, data.arTokS))
                 .font(.system(size: 22, weight: .medium, design: .rounded))
                 .foregroundStyle(Brand.typeTertiary)
                 .monospacedDigit()
@@ -189,7 +189,7 @@ public struct AcceptanceRevealTPSPanel: View {
                 .font(.system(size: 9, weight: .heavy, design: .monospaced))
                 .tracking(letterSpacing(1.2))
                 .foregroundStyle(Brand.typeBody)
-            Text(String(format: "%.1f", data.bestTokS))
+            Text(String(format: "%.1f", locale: L10n.language.locale, data.bestTokS))
                 .font(.system(size: 32, weight: .heavy, design: .rounded))
                 .foregroundStyle(Brand.typeHi)
                 .monospacedDigit()

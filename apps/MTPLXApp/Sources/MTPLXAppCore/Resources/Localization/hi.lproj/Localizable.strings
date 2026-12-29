@@ -845,6 +845,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP गहराई";
 "MTP did not accelerate this model." = "MTP ने इस मॉडल को त्वरित नहीं किया।";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP ने इस मॉडल को त्वरित नहीं किया; लगभग कोई ड्राफ़्ट स्वीकार नहीं हुआ।";
+"MTP did not accelerate this model; AR was faster." = "MTP ने इस मॉडल को त्वरित नहीं किया; MTP के बिना यह ज़्यादा तेज़ था।";
+"MTP measured faster, but the quality gate rejected the fast depth." = "MTP के साथ यह ज़्यादा तेज़ था, लेकिन वह गहराई गुणवत्ता जाँच में पास नहीं हुई।";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "MTP का कैलिब्रेशन विफल रहा; साइडकार मुख्य मॉडल से मेल नहीं खाता।";
+"Forge could not produce an accelerated MTPLX model." = "Forge त्वरित MTPLX मॉडल नहीं बना सका।";
 "MTP HEADS" = "MTP हेड";
 "MTP heads detected. Ready to download." = "MTP हेड का पता चला। डाउनलोड के लिए तैयार।";
 "MTP off" = "MTP बंद";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "पहले से क्वांटाइज्ड स्रोत मानक अफाइन वेट रखते हैं।";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8-बिट बिल्ड मानक अफाइन क्वांटाइजेशन का उपयोग करते हैं। हैडामार्ड रोटेशन केवल 4-बिट बिल्ड पर लागू होता है।";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "हैडामार्ड रोटेशन 4-बिट क्वांटाइजेशन से पहले वेट आउटलायर को फैलाता है ताकि पूरी नेटिव Metal गति पर बेहतर सटीकता मिले।";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "इस मॉडल के लिए अफाइन डिफ़ॉल्ट है। रोटेटेड गैर-Qwen4 मॉडल के लिए नेटिव Metal कर्नेल 3.0.1 में आएंगे।";
+"Affine is the default for this model." = "इस मॉडल के लिए अफाइन डिफ़ॉल्ट है।";
 "%lld-bit %@, group size %lld" = "%lld-बिट %@, ग्रुप आकार %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · %.0f%% स्वीकृति · Block Drafter · %@ पर सत्यापित";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · %@ पर सत्यापित";

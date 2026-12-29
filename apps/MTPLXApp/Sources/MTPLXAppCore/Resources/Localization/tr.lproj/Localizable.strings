@@ -845,6 +845,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP derinliği";
 "MTP did not accelerate this model." = "MTP bu modeli hızlandırmadı.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP bu modeli hızlandırmadı; taslakların neredeyse hiçbiri kabul edilmedi.";
+"MTP did not accelerate this model; AR was faster." = "MTP bu modeli hızlandırmadı; MTP olmadan daha hızlıydı.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "MTP ile daha hızlıydı, ancak hızlı derinlik kalite kontrolünü geçemedi.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "MTP kalibrasyonu başarısız oldu; yan dosya ana modelle uyuşmadı.";
+"Forge could not produce an accelerated MTPLX model." = "Forge hızlandırılmış bir MTPLX modeli oluşturamadı.";
 "MTP HEADS" = "MTP BAŞLIKLARI";
 "MTP heads detected. Ready to download." = "MTP başlıkları algılandı. İndirmeye hazır.";
 "MTP off" = "MTP kapalı";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "Önceden nicelenmiş kaynaklar standart afin ağırlıkları korur.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8-bit derlemeler standart afin niceleme kullanır. Hadamard döndürme yalnızca 4-bit derlemeler için geçerlidir.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "Hadamard döndürme, 4-bit niceleme öncesinde uç ağırlıkları dağıtarak tam yerel Metal hızında daha yüksek doğruluk sağlar.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Bu model için varsayılan afin modudur. Döndürülmüş Qwen4 dışı modeller için yerel Metal çekirdekleri 3.0.1 ile gelir.";
+"Affine is the default for this model." = "Bu model için varsayılan afin modudur.";
 "%lld-bit %@, group size %lld" = "%lld-bit %@, grup boyutu %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · %.0f%% kabul · Block Drafter · %@ üzerinde doğrulandı";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · %@ üzerinde doğrulandı";

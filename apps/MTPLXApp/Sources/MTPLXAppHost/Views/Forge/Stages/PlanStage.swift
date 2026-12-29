@@ -658,7 +658,7 @@ struct RecipeAdvancedEditor: View {
         if isQwen4Exp {
             return tr("Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed.")
         }
-        return tr("Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1.")
+        return tr("Affine is the default for this model.")
     }
 
     var body: some View {

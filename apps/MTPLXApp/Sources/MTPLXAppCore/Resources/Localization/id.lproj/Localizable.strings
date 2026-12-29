@@ -845,6 +845,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "Kedalaman MTP";
 "MTP did not accelerate this model." = "MTP tidak mempercepat model ini.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP tidak mempercepat model ini; hampir tidak ada draf yang diterima.";
+"MTP did not accelerate this model; AR was faster." = "MTP tidak mempercepat model ini; tanpa MTP lebih cepat.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "Dengan MTP lebih cepat, tetapi kedalaman yang cepat tidak lolos pemeriksaan kualitas.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "Kalibrasi MTP gagal; sidecar tidak cocok dengan model utama.";
+"Forge could not produce an accelerated MTPLX model." = "Forge tidak dapat membuat model MTPLX yang dipercepat.";
 "MTP HEADS" = "HEAD MTP";
 "MTP heads detected. Ready to download." = "Head MTP terdeteksi. Siap untuk diunduh.";
 "MTP off" = "MTP nonaktif";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "Sumber yang sudah dikuantisasi tetap menggunakan bobot affine standar.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "Build 8-bit menggunakan kuantisasi affine standar. Rotasi Hadamard hanya berlaku untuk build 4-bit.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "Rotasi Hadamard menyebarkan pencilan bobot sebelum kuantisasi 4-bit untuk akurasi lebih tinggi pada kecepatan penuh Metal native.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Affine adalah default untuk model ini. Kernel Metal native untuk model non-Qwen4 yang dirotasi hadir di 3.0.1.";
+"Affine is the default for this model." = "Affine adalah default untuk model ini.";
 "%lld-bit %@, group size %lld" = "%lld-bit %@, ukuran grup %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · penerimaan %.0f%% · Block Drafter · diverifikasi di %@";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · diverifikasi di %@";

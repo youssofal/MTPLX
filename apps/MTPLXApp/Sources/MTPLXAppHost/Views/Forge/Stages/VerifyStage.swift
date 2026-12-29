@@ -316,7 +316,7 @@ struct VerifyStage: View {
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Brand.typeBody)
                         .frame(minWidth: 96, alignment: .leading)
-                    Text(String(format: "%.2fx", row.multiplierVsAr))
+                    Text(String(format: "%.2fx", locale: L10n.language.locale, row.multiplierVsAr))
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(row.multiplierVsAr > 1.0 ? Brand.success : Brand.typeSecondary)
                         .frame(minWidth: 56, alignment: .leading)

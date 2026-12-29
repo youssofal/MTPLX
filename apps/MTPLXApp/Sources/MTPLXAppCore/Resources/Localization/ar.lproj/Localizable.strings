@@ -845,6 +845,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "عمق MTP";
 "MTP did not accelerate this model." = "لم يسرّع MTP هذا النموذج.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "لم يسرّع MTP هذا النموذج؛ لم تُقبل أي مسودة تقريبًا.";
+"MTP did not accelerate this model; AR was faster." = "لم يسرّع MTP هذا النموذج؛ كان أسرع بدون MTP.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "كان أسرع مع MTP، لكن العمق السريع لم يجتز فحص الجودة.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "فشلت معايرة MTP؛ الملحق الجانبي لا يتوافق مع النموذج الرئيسي.";
+"Forge could not produce an accelerated MTPLX model." = "لم يتمكن Forge من إنشاء نموذج MTPLX مُسرَّع.";
 "MTP HEADS" = "رؤوس MTP";
 "MTP heads detected. Ready to download." = "تم اكتشاف رؤوس MTP. جاهز للتنزيل.";
 "MTP off" = "إيقاف MTP";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "تحتفظ المصادر المكممة مسبقا بأوزان أفين القياسية.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "تستخدم إصدارات 8-بت تكميم أفين القياسي. ينطبق تدوير هادامارد على إصدارات 4-بت فقط.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "يوزع تدوير هادامارد القيم المتطرفة للأوزان قبل تكميم 4-بت لدقة أفضل بكامل سرعة Metal الأصلية.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "أفين هو الافتراضي لهذا النموذج. ستصل نوى Metal الأصلية للنماذج المدورة غير Qwen4 في 3.0.1.";
+"Affine is the default for this model." = "أفين هو الافتراضي لهذا النموذج.";
 "%lld-bit %@, group size %lld" = "%lld-بت %@، حجم المجموعة %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · قبول %.0f%% · Block Drafter · تم التحقق على %@";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · تم التحقق على %@";

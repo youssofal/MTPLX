@@ -845,6 +845,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "Глубина MTP";
 "MTP did not accelerate this model." = "MTP не ускорил эту модель.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP не ускорил эту модель: почти ни один черновик не был принят.";
+"MTP did not accelerate this model; AR was faster." = "MTP не ускорил эту модель: без MTP она работала быстрее.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "С MTP было быстрее, но быстрая глубина не прошла проверку качества.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "Калибровка MTP не удалась: сайдкар не согласуется с основной моделью.";
+"Forge could not produce an accelerated MTPLX model." = "Forge не смог создать ускоренную модель MTPLX.";
 "MTP HEADS" = "ГОЛОВЫ MTP";
 "MTP heads detected. Ready to download." = "Обнаружены головы MTP. Готово к загрузке.";
 "MTP off" = "MTP выкл.";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "Предварительно квантизированные источники сохраняют стандартные аффинные веса.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8-битные сборки используют стандартную аффинную квантизацию. Поворот Адамара применяется только для 4-битных сборок.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "Поворот Адамара распределяет выбросы весов перед 4-битной квантизацией для большей точности на полной нативной скорости Metal.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Для этой модели по умолчанию используется аффинный режим. Нативные ядра Metal для повернутых моделей вне Qwen4 появятся в 3.0.1.";
+"Affine is the default for this model." = "Для этой модели по умолчанию используется аффинный режим.";
 "%lld-bit %@, group size %lld" = "%lld-бит %@, размер группы %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · принятие %.0f%% · Block Drafter · проверено на %@";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · проверено на %@";

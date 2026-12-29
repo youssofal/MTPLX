@@ -845,6 +845,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "Profondeur MTP";
 "MTP did not accelerate this model." = "MTP n'a pas accéléré ce modèle.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP n'a pas accéléré ce modèle ; presque aucune ébauche n'a été acceptée.";
+"MTP did not accelerate this model; AR was faster." = "MTP n'a pas accéléré ce modèle ; il était plus rapide sans MTP.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "Avec MTP, le modèle était plus rapide, mais la profondeur rapide n'a pas passé le contrôle qualité.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "L'étalonnage de MTP a échoué ; le conteneur annexe ne correspond pas au modèle principal.";
+"Forge could not produce an accelerated MTPLX model." = "Forge n'a pas pu créer de modèle MTPLX accéléré.";
 "MTP HEADS" = "TÊTES MTP";
 "MTP heads detected. Ready to download." = "Têtes MTP détectées. Prêt pour le téléchargement.";
 "MTP off" = "MTP désactivé";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "Les sources préquantifiées conservent des poids affines standard.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "Les builds 8 bits utilisent la quantification affine standard. La rotation de Hadamard ne s'applique qu'aux builds 4 bits.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "La rotation de Hadamard répartit les valeurs extrêmes avant la quantification 4 bits pour une meilleure précision à pleine vitesse Metal native.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Affine est le mode par défaut pour ce modèle. Les noyaux Metal natifs pour les modèles rotatifs hors Qwen4 arrivent en 3.0.1.";
+"Affine is the default for this model." = "Affine est le mode par défaut pour ce modèle.";
 "%lld-bit %@, group size %lld" = "%lld bits %@, taille de groupe %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · acceptation de %.0f%% · Block Drafter · vérifié sur %@";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · vérifié sur %@";

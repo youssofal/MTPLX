@@ -845,6 +845,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP 深度";
 "MTP did not accelerate this model." = "MTP 未能加速此模型。";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP 未能加速此模型；草稿几乎都未被接受。";
+"MTP did not accelerate this model; AR was faster." = "MTP 未能加速此模型；不使用 MTP 时更快。";
+"MTP measured faster, but the quality gate rejected the fast depth." = "使用 MTP 时更快，但该深度未通过质量检查。";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "MTP 校准失败；边车与主模型不一致。";
+"Forge could not produce an accelerated MTPLX model." = "Forge 未能生成加速的 MTPLX 模型。";
 "MTP HEADS" = "MTP 头";
 "MTP heads detected. Ready to download." = "检测到 MTP 头。准备下载。";
 "MTP off" = "关闭 MTP";
@@ -2096,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "预量化源保持标准仿射权重。";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8 位构建使用标准仿射量化。Hadamard 旋转仅适用于 4 位构建。";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "Hadamard 旋转在 4 位量化前分散权重异常值，在原生 Metal 全速下提供更高精度。";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "此模型默认使用仿射量化。非 Qwen4 旋转模型的原生 Metal 内核将在 3.0.1 中推出。";
+"Affine is the default for this model." = "此模型默认使用仿射量化。";
 "%lld-bit %@, group size %lld" = "%lld 位 %@，分组大小 %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · 接受率 %.0f%% · Block Drafter · 已在 %@ 上验证";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · 已在 %@ 上验证";
