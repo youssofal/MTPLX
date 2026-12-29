@@ -58311,7 +58311,10 @@ def _nano_turn_steps(
     while not chat.done:
         yield StreamRound(chat)
     if chat.error is not None:
-        raise chat.error
+        try:
+            raise chat.error
+        finally:
+            chat.error = None  # its traceback holds this chat, and the chat holds the answer's caches
     yield StreamFinish(chat)
     return chat.out
 

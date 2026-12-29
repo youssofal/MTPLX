@@ -260,6 +260,7 @@ class StreamHub:
             cancel_event=cancel_event,
             cancel_error=cancel_error,
         )
+        future = job.future  # a job that failed no longer has it
         schedule = False
         with self._condition:
             if self._shutdown:
@@ -274,7 +275,7 @@ class StreamHub:
             self._condition.notify_all()
         if schedule:
             self._schedule_pump()
-        return job.future
+        return future
 
     def run_inline(self, body: Iterator[Any]) -> Any:
         """Drive one body to its end right here (a caller already on the owner thread): the one-stream case."""
@@ -639,8 +640,12 @@ class StreamHub:
             return
         except BaseException as exc:  # noqa: BLE001 - one request's failure is that request's only
             self._leave(job, failed=True)
-            if not job.future.done():
-                job.future.set_exception(exc)
+            # The error's traceback holds this frame, and the frame holds the job. A job that still led to the error
+            # would keep the body's frames, and the caches in them, until Python's collector runs.
+            future, job.future = job.future, Future()
+            if not future.done():
+                future.set_exception(exc)
+            future = None
             if not isinstance(exc, Exception):
                 raise
             return
@@ -694,6 +699,9 @@ class StreamHub:
                 self._finished += 1
         job.gen = None
         job.context = None
+        # The reserve closes over the stream, and a stream may point back at its job (a Nano chat does): a cycle that
+        # keeps the answer's memory until Python's collector runs, which does not see how large MLX's arrays are.
+        job.reserve = None
 
     def _round(self, jobs: list[StreamJob], *, nested: bool) -> None:
         streams = [job.pending.stream for job in jobs]
