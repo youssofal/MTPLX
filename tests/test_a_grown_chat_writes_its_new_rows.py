@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mtplx.cache_bank import codec
 from mtplx.cache_bank.codec import decode_payload, decode_payload_prefix, encode_payload, encode_staged_payload, stage_payload
 from mtplx.cache_bank.cold_tier import SessionBankColdTier
 from mtplx.cache_state import CacheSnapshot
@@ -116,3 +117,39 @@ def test_the_beginning_of_a_chat_comes_back_without_the_rest():
     assert _same(k, keys[:, :, :5_000]) and _same(r, raw[:, :5_000])
     assert p.shape[1] >= 5_000 // 4 and _same(p[:, : 5_000 // 4], pooled[:, : 5_000 // 4])  # the layer takes the rows its keys cover
     assert sum(read) < 0.45 * sum(map(len, saved.tensors.values()))
+
+
+T = 2_600  # tokens
+FAMILIES = {  # what one layer of each kind hands to the store, read off the real models: the rows of the tokens, then the states that do not grow
+    "Qwen4 35B": ([(1, 2, T, 256), (1, T, 128), (1, T // 4, 128)], [(1, 3, 8192), (1, 9, 8192), (1, 32, 128, 128)]),
+    "Flash-Next": ([(1, 2, T, 256), (1, T, 128), (1, T // 4, 128)], [(1, 3, 10240), (1, 48, 128, 128)]),
+    "Qwen 27B": ([(1, 4, T, 256)], [(1, 3, 10240), (1, 48, 128, 128)]),
+    "Qwen 4B": ([(1, 4, T, 256)], [(1, 3, 8192), (1, 32, 128, 128)]),
+    "Nano": ([(1, T, 528), (1, T, 132), (1, T, 512)], [(1, 3, 16896), (1, 24, 64, 128)]),
+    "Inkling": ([(1, 8, T, 128)], [(1, 3, 3072), (1, 3, 2304), (1, 3, 1024)]),
+}
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("family", FAMILIES)
+def test_only_tokens_are_cut_into_files(monkeypatch, family, staged):
+    """The convolution states of the 35B's 30 recurrent layers, at every saved place of a chat, were cut along their 8,192 channels, and the word scores
+    along the words: 13,000 of a chat's 17,500 files, for 20 MB. Whoever quit the app waited for them. A chat saved that way comes back all the same."""
+
+    draw, (tokens, states) = np.random.default_rng(7), FAMILIES[family]
+    leaves = [mx.array(draw.standard_normal(shape).astype(np.float32)).astype(mx.bfloat16) for shape in [*tokens, *states, (1, 1, 8192), (1, 248_320)]]
+    chat = _chat(T)
+    chat.cache_snapshot, chat.gdn_boundaries, chat.hidden, chat.logits = CacheSnapshot(states=(tuple(leaves[:-2]),), meta_states=(None,)), [], leaves[-2], leaves[-1]
+
+    def comes_back(saved):
+        back = decode_payload(saved.spec, saved.tensors.__getitem__)
+        return all(mx.array_equal(a, b).item() for a, b in zip([*back.cache_snapshot.states[0], back.hidden, back.logits], leaves, strict=True))
+
+    saved = _encode(chat, staged=staged)
+    files = [-(-T // 256) if len(shape) == 4 else -(-shape[1] // 2048) for shape in tokens]
+    assert len(saved.tensors) == sum(files) + len(states) + 2 and comes_back(saved)
+
+    cut = codec.tokens_per_file
+    monkeypatch.setattr(codec, "tokens_per_file", lambda shape, block, axis=None: cut(shape, block, axis) or ((2, block) if len(shape) == 3 and shape[2] >= 2 * block else None))
+    before = _encode(chat, staged=staged)
+    assert len(before.tensors) > len(saved.tensors) + 30 and comes_back(before)

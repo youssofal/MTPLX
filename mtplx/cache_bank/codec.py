@@ -162,13 +162,16 @@ _UINT_VIEW_BY_ITEMSIZE: dict[int, Any] = {1: mx.uint8, 2: mx.uint16, 4: mx.uint3
 
 def tokens_per_file(shape: list[int], block_size: int, axis: int | None = None) -> tuple[int, int] | None:
     """On which axis a tensor has its tokens, and how many of them go into one file, so that a chat that went on writes
-    its new rows and finds the others there. None: the whole tensor is one file. ``axis``: the caller knows it."""
+    its new rows and finds the others there. None: the whole tensor is one file. ``axis``: the caller knows it.
+
+    Rows of several heads have their tokens on axis 2, all others on axis 1. The last axis of a recurrent state or of
+    the word scores is channels or words: cut there, 20 MB of a chat became 13,000 files."""
 
     if axis is not None:
         return (axis, block_size) if axis < len(shape) and shape[axis] >= block_size * 2 else None
     if len(shape) == 3 and shape[1] > block_size * AXIS_1_FILE_BLOCKS:
         return 1, block_size * AXIS_1_FILE_BLOCKS
-    if len(shape) >= 3 and shape[2] >= block_size * 2:
+    if len(shape) >= 4 and shape[2] >= block_size * 2:
         return 2, block_size
     return None
 
