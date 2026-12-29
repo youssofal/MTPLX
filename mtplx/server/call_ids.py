@@ -10,13 +10,18 @@ The id comes back whatever the client does, after a restart too. Behind its
 last ``_`` stands one letter for each argument, in the model's order: ``a`` for
 the first name in the alphabet. No words are kept here: the prompt gets what
 the client sent, only in that order.
+
+A call that leaves while the model writes it (mtplx/server/live_calls.py) has
+its id before all its arguments are known. Capital letters then name the ones
+that are, ``A`` for the first name the tool declares; what follows them keeps
+the client's order.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
-from string import ascii_lowercase
+from string import ascii_lowercase, ascii_uppercase
 from typing import Any
 
 
@@ -28,12 +33,22 @@ def id_with_argument_order(call_id: str, arguments: Mapping[str, Any]) -> str:
     return call_id + "_" + "".join(ascii_lowercase[names.index(name)] for name in arguments)
 
 
+def id_with_first_arguments(call_id: str, names: Iterable[str], declared: Iterable[str]) -> str:
+    """The id of a call whose first arguments are ``names``, of a tool that declares ``declared``."""
+    names, declared = list(dict.fromkeys(names)), sorted(declared)
+    if len(names) == len(declared):  # nothing can follow
+        return id_with_argument_order(call_id, dict.fromkeys(names))
+    if not 0 < len(names) <= min(len(ascii_uppercase), 39 - len(call_id)) or len(declared) > len(ascii_uppercase):
+        return call_id
+    return call_id + "_" + "".join(ascii_uppercase[declared.index(name)] for name in names)
+
+
 def begun_before_orders(calls: Iterable[tuple[str, Mapping[str, Any]]]) -> bool:
     """Whether 3.1 or another server began the chat with these ``calls`` (id, arguments): the first id that could tell an
     order tells none."""
     for call_id, arguments in calls:
         order = call_id.rpartition("_")[2]
-        if order and sorted(order) == list(ascii_lowercase[: len(order)]):
+        if order and (sorted(order) == list(ascii_lowercase[: len(order)]) or set(order) <= set(ascii_uppercase)):
             return False
         if id_with_argument_order(call_id, arguments) != call_id:
             return True
@@ -55,6 +70,12 @@ def arguments_as_written(
     }
     added = {name for name in defaults.keys() & sent.keys() if json.dumps(sent[name]) == defaults[name]}
     order = call_id.rpartition("_")[2]
+    if order and set(order) <= set(ascii_uppercase) and isinstance(properties, dict):
+        declared = dict(zip(ascii_uppercase, sorted(properties)))
+        first = [declared.get(letter) for letter in order]
+        if not set(first) <= sent.keys():
+            return sent
+        return {name: sent[name] for name in (*first, *(name for name in sent if name not in added))}
     for names in (sorted(sent.keys() - added), sorted(sent)):
         if names and sorted(order) == list(ascii_lowercase[: len(names)]):
             written = (names[ascii_lowercase.index(letter)] for letter in order)

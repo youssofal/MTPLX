@@ -126,8 +126,11 @@ def test_final_tool_argument_batching_avoids_one_char_sse_burst(monkeypatch, ext
         for ch in f.get("choices", ())
         for tc in (ch.get("delta") or {}).get("tool_calls") or ()
     ]
-    assert len(deltas) == 2 and deltas[0]["id"] and deltas[0]["function"] == {"name": "write", "arguments": ""}
-    assert json.loads(deltas[1]["function"]["arguments"]) == {"filePath": "report.txt", "content": body}
+    assert deltas[0]["id"] and deltas[0]["function"] == {"name": "write", "arguments": ""}
+    pieces = [delta["function"]["arguments"] for delta in deltas[1:]]
+    assert json.loads("".join(pieces)) == {"filePath": "report.txt", "content": body}
+    # The call leaves while it is written, in one write a round of the model (8 letters here), never one a letter.
+    assert 1 < len(pieces) <= len(_write_xml("report.txt", body)) / 8 + 1
     assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
 
 

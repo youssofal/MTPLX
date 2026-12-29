@@ -472,8 +472,8 @@ def test_a_turn_held_behind_other_work_opens_its_stream(served, monkeypatch):
 
 @pytest.mark.parametrize("opening", ["Write it.</think>I write the file.", "Write it.</think>", "</think>"])
 def test_a_long_file_is_not_written_in_silence(served, monkeypatch, opening):
-    """A tool call goes out once it is complete and checked. Claude Code must
-    hear something before that, or it hangs up and asks for the file again."""
+    """Whatever a tool call still waits for, Claude Code must hear something
+    meanwhile, or it hangs up and asks for the file again."""
     client, *_ = served
     file = "total = total + 1\n" * 120
     calls = _call("Bash", command="ls", description="Look") + _call("Edit", file_path="/p/a.py", old_string="a", new_string=file)

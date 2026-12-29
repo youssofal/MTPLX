@@ -1169,6 +1169,36 @@ def _usage(chat_usage: Any) -> dict[str, Any]:
     }
 
 
+class _CustomInput:
+    """The text of a custom tool's one argument, ``{"input": "..."}``, while its JSON arrives."""
+
+    _BEGIN = '{"input":"'
+    _TEXT_RE = re.compile(r'(?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')
+
+    def __init__(self) -> None:
+        self._held = ""  # what comes ahead of the text, then an escape that is not complete
+        self._begun = False
+        self.sent = ""
+
+    def feed(self, arguments: str) -> str:
+        held = self._held + arguments
+        if not self._begun and held.startswith(self._BEGIN):
+            self._begun, held = True, held[len(self._BEGIN) :]
+        text = self._TEXT_RE.match(held)[0] if self._begun else ""
+        self._held = held[len(text) :]
+        text = json.loads(f'"{text}"')
+        self.sent += text
+        return text
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
 def _custom_input(arguments: Any) -> str:
     text = str(arguments or "")
     try:
@@ -1629,6 +1659,7 @@ async def stream_from_chat_sse(
                         "arguments": "",
                         "raw_arguments": "",
                         "custom": False,
+                        "input": _CustomInput(),
                         "output_index": None,
                     },
                 )
@@ -1701,6 +1732,17 @@ async def stream_from_chat_sse(
                 elif item["custom"]:
                     if item["arguments"]:
                         emitted_delta_chunks += 1
+                        written = item["input"].feed(item["arguments"])
+                        if written:
+                            yield _sse(
+                                "response.custom_tool_call_input.delta",
+                                event_payload(
+                                    "response.custom_tool_call_input.delta",
+                                    item_id=item["id"],
+                                    output_index=item["output_index"],
+                                    delta=written,
+                                ),
+                            )
                     item["arguments"] = ""
     except (asyncio.CancelledError, GeneratorExit):
         raise
@@ -1802,16 +1844,23 @@ async def stream_from_chat_sse(
             if output_index is None:
                 continue
             output_item = output[int(output_index)]
+            if terminal_status == "incomplete" and not _is_json(item["raw_arguments"]):
+                # The answer ended inside this call. A client runs a call that
+                # is done, so this one is not; the response says "incomplete".
+                if not item["custom"]:
+                    output_item["status"] = terminal_status
+                continue
             if item["custom"]:
                 custom_input = _custom_input(item["raw_arguments"])
-                if custom_input:
+                unsent = custom_input.removeprefix(item["input"].sent)
+                if unsent:
                     yield _sse(
                         "response.custom_tool_call_input.delta",
                         event_payload(
                             "response.custom_tool_call_input.delta",
                             item_id=item["id"],
                             output_index=output_index,
-                            delta=custom_input,
+                            delta=unsent,
                         ),
                     )
                 output_item["input"] = custom_input

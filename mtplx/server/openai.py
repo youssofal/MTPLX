@@ -143,7 +143,7 @@ from mtplx.chat_encoding import (
     tekken_v15_tokenizer,
 )
 from mtplx.token_prefix import common_prefix_len
-from mtplx.server.call_ids import arguments_as_written, begun_before_orders, id_with_argument_order
+from mtplx.server.call_ids import arguments_as_written, begun_before_orders, id_with_argument_order, id_with_first_arguments
 from mtplx.server.stream_recovery import (
     _ATTEMPT_PROMPT_IDS_KEY,
     _append_metrics_row,
@@ -303,6 +303,11 @@ from mtplx.server.mtp_batch import (
 )
 from mtplx.server import request_spans
 from mtplx.server import responses as responses_api
+from mtplx.server.live_calls import (
+    ENOUGH_LETTERS as LIVE_CALL_LETTERS,
+    LiveArguments,
+    live_arguments_for,
+)
 from mtplx.server.omlx_bridge import (
     ToolCallStreamFilter as OMLXToolCallStreamFilter,
     extract_thinking as omlx_extract_thinking,
@@ -11561,8 +11566,8 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                 payload.get("mtplx_progress") is not None
                 and time.perf_counter() - quiet_since >= SSE_KEEPALIVE_DEFAULT_INTERVAL_S
             ):
-                # A tool call is checked whole before it is sent. A long file
-                # written through one would be minutes of silence.
+                # The text of a call that may still change waits for its end
+                # (mtplx/server/live_calls.py): minutes of silence, if long.
                 quiet_since = time.perf_counter()
                 for event in sign_of_life():
                     yield event
@@ -12636,13 +12641,33 @@ def _initial_orphan_tool_control_state(text: str) -> str:
     return "normal"
 
 
+def _attempt_stands(text: str) -> bool:
+    """Whether an answer that begins with ``text`` can no longer be thrown
+    away and asked for again (_tool_fed_degenerate_completion_reason),
+    whatever follows. A tag that is still to come takes nothing away but words
+    of the line it closes on, or of one of the two blocks named here."""
+    if re.search(r"toolExec|mtplx_tool_result", text, re.IGNORECASE):
+        return False
+    lines, _, last = text.rpartition("\n")
+    if not re.match(
+        rf"[ \t]*/?(?:{'|'.join(_ORPHAN_TOOL_CONTROL_BARE_NAMES)})\b", last, re.IGNORECASE
+    ):
+        lines += "\n" + last.partition("<")[0]
+    return _tool_fed_degenerate_completion_reason(lines) is None
+
+
 class _InitialOrphanToolControlStreamGuard:
     """Hold an initial dangling tool fragment until it is safe to emit or drop."""
 
     _CLOSE = "</tool_call>"
     _CLOSE_TAIL_LEN = len(_CLOSE) - 1
 
-    def __init__(self) -> None:
+    def __init__(self, may_leave: Callable[[str], bool] | None = None) -> None:
+        # Whether held text is a call that leaves while it is written. Asked
+        # each time the text has grown by a quarter, so a long one is read
+        # five times in all.
+        self._may_leave = may_leave
+        self._ask_at = LIVE_CALL_LETTERS
         self._buffer = ""
         self._orphan_parts: list[str] = []
         self._close_tail = ""
@@ -12653,11 +12678,13 @@ class _InitialOrphanToolControlStreamGuard:
 
     def _reset_orphan_state(self, text: str, *, close_pending: bool) -> None:
         self._orphan_parts = [text] if text else []
+        self._orphan_letters = len(text)
         self._close_tail = text[-self._CLOSE_TAIL_LEN :] if text else ""
         self._close_pending = close_pending
 
     def _append_orphan(self, text: str) -> None:
         self._orphan_parts.append(text)
+        self._orphan_letters += len(text)
         window = self._close_tail + text
         if not self._close_pending and self._CLOSE in window:
             self._close_pending = True
@@ -12682,7 +12709,7 @@ class _InitialOrphanToolControlStreamGuard:
         if self._mode == "orphan":
             self.suppressed = True
             self._append_orphan(text)
-            return ""
+            return self._hand_over()
         self._buffer += text
         state = _initial_orphan_tool_control_state(self._buffer)
         if state == "orphan" and self._buffer.lstrip().startswith("<tool_call"):
@@ -12694,11 +12721,25 @@ class _InitialOrphanToolControlStreamGuard:
             return ""
         if state in ("orphan", "call"):
             self._hold_as_orphan()
-            return ""
+            return self._hand_over()
         self._mode = "pass"
         emitted = self._buffer
         self._buffer = ""
         return emitted
+
+    def _hand_over(self) -> str:
+        """The held text, once it is a long call: the stream's reader sends it
+        from here on while the model writes it, as on a first turn."""
+        if self._may_leave is None or self._orphan_letters < self._ask_at:
+            return ""
+        self._ask_at = self._orphan_letters + max(32, self._orphan_letters // 4)
+        held = "".join(self._orphan_parts)
+        if not self._may_leave(held):
+            self._orphan_parts = [held]
+            return ""
+        self._mode = "pass"
+        self._reset_orphan_state("", close_pending=False)
+        return held
 
     def take_qwen_calls(
         self,
@@ -16344,6 +16385,12 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     It deliberately validates only the tool name early. Argument schema
     validation remains the client's job, but malformed XML never blocks the
     stream or gets treated as a successful tool call.
+
+    With ``live`` the arguments of a long call leave while the model writes
+    them (mtplx/server/live_calls.py). From then on the client has the call,
+    and what the stream does with a flaw in it is what the finished answer
+    does: words between the arguments are passed over, and arguments that do
+    not fit the tool are the client's to refuse.
     """
 
     dialect = "qwen_xml"
@@ -16359,6 +16406,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
     _PARAM_CLOSE_SEARCH_RE = re.compile(r"</parameter>", re.IGNORECASE)
     _TOOL_CALL_CLOSE_SEARCH_RE = re.compile(r"</tool_call>", re.IGNORECASE)
     _LEADING_BRACE_RE = re.compile(r"\s*\{")
+    # The end of a value that may be the line break and the tag that close it.
+    _PARAM_CLOSE_SO_FAR_RE = re.compile(r"\n?(?:<(?:/[a-z]{0,9})?)?\Z", re.IGNORECASE)
 
     def __init__(
         self,
@@ -16366,6 +16415,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         tools: list[dict[str, Any]],
         call_index: int = 0,
         repair_unclosed_complete: bool = True,
+        live: bool = False,
     ) -> None:
         self._tools = tools
         self._known = {name for tool in tools if (name := _tool_spec_name(tool))}
@@ -16386,6 +16436,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         self._fallback_reason: str | None = None
         self._started = False
         self._name_delta_emitted = False
+        self._live_allowed = bool(live) and _tool_arguments_exact()
+        self._live: LiveArguments | None = None
         self._remaining_text = ""
         self._finishing = False
 
@@ -16471,6 +16523,28 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         return self._remaining_text
 
     @property
+    def part_sent(self) -> bool:
+        """The client has the beginning of this call and not its end."""
+        return self._name_delta_emitted and not self._done
+
+    def _live_deltas(self) -> list[dict[str, Any]]:
+        """What of the call may leave now."""
+        text = self._live.take() if self._live is not None else ""
+        if not text:
+            return []
+        name = None
+        if not self._name_delta_emitted:
+            self._name_delta_emitted = True
+            name = str(self._name or "")
+            self._call_id = id_with_first_arguments(
+                self._call_id, self._live.names, self._live.declared
+            )
+        begin = [] if name is None else [
+            _tool_delta(self._call_index, call_id=self._call_id, name=name, arguments="")
+        ]
+        return [*begin, _tool_delta(self._call_index, arguments=text)]
+
+    @property
     def in_known_tool_parameter(self) -> bool:
         if not (self._started and self._name and self._name in self._known):
             return False
@@ -16503,9 +16577,20 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 context=f"tool_call[{self._call_index}]",
             )
         except HTTPException as exc:
-            self._fallback_reason = _tool_protocol_reason(exc)
-            return []
-        if not self._name_delta_emitted:
+            if not self._name_delta_emitted:
+                self._fallback_reason = _tool_protocol_reason(exc)
+                return []
+        arguments = _json_object_string(
+            self._params,
+            context=f"tool_call[{self._call_index}]",
+        )
+        unsent: str | None = arguments
+        if self._name_delta_emitted:
+            unsent = self._live.finish(arguments)
+            if unsent is None:
+                self._fallback_reason = f"tool '{self._name}' changed what had left of it"
+                return deltas
+        else:
             self._call_id = id_with_argument_order(self._call_id, self._params)
             deltas.append(
                 _tool_delta(
@@ -16516,11 +16601,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 )
             )
             self._name_delta_emitted = True
-        arguments = _json_object_string(
-            self._params,
-            context=f"tool_call[{self._call_index}]",
-        )
-        deltas.append(_tool_delta(self._call_index, arguments=arguments))
+        deltas.append(_tool_delta(self._call_index, arguments=unsent))
         self._done = True
         self._tool_calls = [
             {
@@ -16535,13 +16616,17 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         return deltas
 
     def feed(self, text: str) -> list[dict[str, Any]]:
-        if self._done or self._fallback_reason:
-            if text:
-                self._raw_parts.append(text)
-            return []
         if text:
             self._raw_parts.append(text)
-            self._buf += text
+        if self._done or self._fallback_reason:
+            return []
+        self._buf += text
+        deltas = self._read()
+        if not (self._done or self._fallback_reason):
+            deltas.extend(self._live_deltas())
+        return deltas
+
+    def _read(self) -> list[dict[str, Any]]:
         deltas: list[dict[str, Any]] = []
         while True:
             if self._stage == "find_function":
@@ -16569,6 +16654,10 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     canonical_name = name
                 self._name = canonical_name
                 self._started = True
+                if self._live_allowed and canonical_name in self._known:
+                    self._live = live_arguments_for(
+                        _tool_schema_for_name(self._tools, tool_name=canonical_name)
+                    )
                 self._buf = self._buf[function_end + 1 :]
                 self._stage = "after_function" if self_closed else "find_parameter"
                 continue
@@ -16597,7 +16686,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     # Contract parity with _parse_xml_tool_call: unwrapped
                     # body text is a loud protocol fallback, never a silent
                     # drop that finishes the call with empty arguments.
-                    if self._buf[:function_close].strip():
+                    if self._buf[:function_close].strip() and not self._name_delta_emitted:
                         self._fallback_reason = f"tool '{self._name}' contains " + (
                             "text outside parameters"
                             if self._params
@@ -16609,7 +16698,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                     continue
                 if param_start < 0:
                     return deltas
-                if self._buf[:param_start].strip():
+                if self._buf[:param_start].strip() and not self._name_delta_emitted:
                     self._fallback_reason = (
                         f"tool '{self._name}' contains text outside parameters"
                     )
@@ -16629,6 +16718,8 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 self._value_lead_newline_pending = True
                 self._buf = self._buf[param_end + 1 :]
                 self._stage = "in_parameter"
+                if self._live is not None:
+                    self._live.begin(key)
                 continue
 
             if self._stage == "in_parameter":
@@ -16641,21 +16732,21 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 close_match = self._PARAM_CLOSE_SEARCH_RE.search(self._buf)
                 close_start = close_match.start() if close_match else -1
                 if close_start < 0:
-                    # Hold a whole closing tag's length: a partial
-                    # "</parameter" plus the formatting newline before it.
-                    # Holding one less let that newline into the value when a
-                    # chunk ended inside the closing tag.
-                    hold = len(self._PARAM_CLOSE)
-                    if len(self._buf) <= hold:
-                        return deltas
-                    value_piece = self._buf[:-hold]
-                    self._buf = self._buf[-hold:]
-                    if self._value_lead_newline_pending:
+                    # Hold what may be a partial "</parameter" and the
+                    # formatting newline before it: that newline is not the
+                    # value's when a chunk ends inside the closing tag.
+                    hold = self._PARAM_CLOSE_SO_FAR_RE.search(
+                        self._buf, max(0, len(self._buf) - len(self._PARAM_CLOSE))
+                    ).start()
+                    value_piece, self._buf = self._buf[:hold], self._buf[hold:]
+                    if value_piece and self._value_lead_newline_pending:
                         self._value_lead_newline_pending = False
                         if value_piece.startswith("\n"):
                             value_piece = value_piece[1:]
                     if value_piece:
                         self._current_value_parts.append(value_piece)
+                        if self._live is not None:
+                            self._live.add(value_piece)
                     return deltas
                 value_piece = self._buf[:close_start]
                 if value_piece.endswith("\n"):
@@ -16667,14 +16758,22 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 if value_piece:
                     self._current_value_parts.append(value_piece)
                 key = str(self._current_key or "")
-                self._params[key] = _decode_tool_parameter_value(
-                    "".join(self._current_value_parts),
-                    schema=_tool_parameter_schema(
-                        self._tools,
-                        tool_name=self._name,
-                        parameter_name=key,
-                    ),
+                schema = _tool_parameter_schema(
+                    self._tools,
+                    tool_name=self._name,
+                    parameter_name=key,
                 )
+                value = _decode_tool_parameter_value(
+                    "".join(self._current_value_parts), schema=schema
+                )
+                self._params[key] = value
+                if self._live is not None:
+                    # As _normalize_tool_arguments_for_schema will have it.
+                    self._live.end(
+                        _decode_tool_parameter_value(value, schema=schema)
+                        if isinstance(value, str)
+                        else value
+                    )
                 self._buf = self._buf[close_start + len(self._PARAM_CLOSE) :]
                 self._stage = "find_parameter"
                 continue
@@ -16684,7 +16783,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
                 tool_close = tool_close_match.start() if tool_close_match else -1
                 if tool_close < 0:
                     return deltas
-                if self._buf[:tool_close].strip():
+                if self._buf[:tool_close].strip() and not self._name_delta_emitted:
                     self._fallback_reason = (
                         f"tool '{self._name}' contains text outside parameters"
                     )
@@ -16701,7 +16800,7 @@ class _QwenXMLToolCallStreamParser(_ToolCallStreamParser):
         if self._done or self._fallback_reason:
             return []
         self._finishing = True
-        deltas = self.feed("")
+        deltas = self._read()
         if self._done or self._fallback_reason:
             return deltas
         if (
@@ -16804,8 +16903,10 @@ class _ToolAwareContentStreamTranslator:
         allow_inter_call_prose: bool = False,
         mistral_tool_codec: bool | None = None,
         untrimmed_answer: Callable[[], str] = str,
+        live_arguments: bool = False,
     ) -> None:
         self._tools = tools
+        self._live_arguments = bool(live_arguments)
         self._untrimmed_answer = untrimmed_answer
         self._argument_chunk_chars = max(1, int(argument_chunk_chars))
         self._tokenizer = tokenizer
@@ -16834,6 +16935,7 @@ class _ToolAwareContentStreamTranslator:
         self.tool_parser_dialect: str | None = None
         self._suppress_remaining_tool_text = False
         self._emitted_tool_deltas = False
+        self.call_left_open = False
         self._suppressed_tool_markup = False
         self._deferred_content = ""
         self._position = _AnswerPosition()
@@ -16860,6 +16962,16 @@ class _ToolAwareContentStreamTranslator:
     @property
     def buffering_tool_call(self) -> bool:
         return self._mode == "tool" or self._tool_parser is not None
+
+    def continue_after(self, calls: list[dict[str, Any]] | None) -> None:
+        """Number the calls that follow behind ``calls``, which have left."""
+        self.tool_calls = self.tool_calls or (list(calls) if calls else None)
+
+    @property
+    def call_part_sent(self) -> bool:
+        """The client has the beginning of a call and not its end. With
+        ``call_left_open`` the model never wrote that end."""
+        return bool(getattr(self._tool_parser, "part_sent", False))
 
     @property
     def tool_argument_in_progress(self) -> bool:
@@ -16906,6 +17018,7 @@ class _ToolAwareContentStreamTranslator:
         tail: str = "",
     ) -> list[dict[str, Any]]:
         """Preserve visible prose around malformed tool attempts, never markup."""
+        self.call_left_open = self.call_left_open or self.call_part_sent
         self._tool_parser = None
         self._non_xml_close_scan_from = 0
         if not emitted_tool_deltas and self._only_said(raw_text):
@@ -17433,6 +17546,8 @@ class _ToolAwareContentStreamTranslator:
             tools=self._tools,
             call_index=len(self.tool_calls or []),
             repair_unclosed_complete=self._repair_unclosed_complete,
+            # In a code block it may be an example, which only its end tells.
+            live=self._live_arguments and not self._position.in_code,
         )
 
     def _tool_deltas_if_complete(self, *, final: bool) -> list[dict[str, Any]]:
@@ -17472,7 +17587,7 @@ class _ToolAwareContentStreamTranslator:
             chunk = ""
             if self._tool_parser.fallback_reason:
                 self.fallback_reason = self._tool_parser.fallback_reason
-                return self._fallback_raw_tool_text_as_content(
+                return deltas + self._fallback_raw_tool_text_as_content(
                     self._tool_parser.raw_text,
                     emitted_tool_deltas=bool(deltas) or self._emitted_tool_deltas,
                 )
@@ -72406,8 +72521,8 @@ def create_app(state: ServerState) -> FastAPI:
                 allow_early_tool_cancel_timer = bool(
                     single_tool_call_stream or request_parallel_tool_calls is False
                 )
-                content_tool_translator = (
-                    _ToolAwareContentStreamTranslator(
+                def new_tool_translator() -> _ToolAwareContentStreamTranslator:
+                    return _ToolAwareContentStreamTranslator(
                         tools=tool_specs,
                         argument_chunk_chars=stream_interval,
                         tokenizer=state.runtime.tokenizer,
@@ -72422,7 +72537,12 @@ def create_app(state: ServerState) -> FastAPI:
                         untrimmed_answer=lambda: getattr(
                             splitter, "_content_history_tail", ""
                         ),
+                        # A stop sequence may end the answer inside a call.
+                        live_arguments=stop_monitor is None,
                     )
+
+                content_tool_translator = (
+                    new_tool_translator()
                     # Forced final-answer turns stream sanitized visible text
                     # through the buffered marker path; the tool-call
                     # translator must not interleave with that buffer even
@@ -72451,8 +72571,34 @@ def create_app(state: ServerState) -> FastAPI:
                     and request.seed is None
                     and _steering_retries_allowed()
                 )
+
+                def held_call_may_leave(held: str) -> bool:
+                    """Whether the text the guard holds is a call that leaves
+                    while it is written, of an answer that stands."""
+                    if (
+                        content_tool_translator is None
+                        or stop_monitor is not None
+                        or cancel_event.is_set()
+                    ):
+                        return False
+                    if (
+                        request.seed is None
+                        and _steering_retries_allowed()
+                        and not streamed_assistant_tool_calls
+                        and not _attempt_stands("".join(history_reasoning_chunks) + held)
+                    ):
+                        return False
+                    probe = new_tool_translator()
+                    probe.feed("content", held)
+                    if not probe.call_part_sent:
+                        return False
+                    content_tool_translator.continue_after(streamed_assistant_tool_calls)
+                    return True
+
                 orphan_reasoning_stream_guard = _InitialOrphanToolControlStreamGuard()
-                orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard()
+                orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard(
+                    held_call_may_leave
+                )
                 stream_orphan_tool_markup_suppressed = False
                 # (field, stripped remainder) from orphan-mode guards, held
                 # until tool extraction decides their fate (#249).
@@ -73692,7 +73838,9 @@ def create_app(state: ServerState) -> FastAPI:
                     orphan_reasoning_stream_guard = (
                         _InitialOrphanToolControlStreamGuard()
                     )
-                    orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard()
+                    orphan_content_stream_guard = _InitialOrphanToolControlStreamGuard(
+                        held_call_may_leave
+                    )
                     deferred_orphan_stream_remainders.clear()
 
                 def apply_orphan_stream_guard(field: str, text: str) -> str:
@@ -74339,11 +74487,18 @@ def create_app(state: ServerState) -> FastAPI:
                                             else pacer_gap_ema_s * 0.7 + gap * 0.3
                                         )
                                     pacer_last_batch_s = token_timestamp_s
+                                # The text of a call leaves once a round: a file is
+                                # not read letter by letter, and every write costs.
+                                in_call = (
+                                    content_tool_translator is not None
+                                    and content_tool_translator.call_part_sent
+                                )
                                 pieces = drain_stream_tokens(
-                                    stream_tokens, coalesce=not pacer_enabled
+                                    stream_tokens,
+                                    coalesce=in_call or not pacer_enabled,
                                 )
                                 pace_dt = 0.0
-                                if pacer_enabled:
+                                if pacer_enabled and not in_call:
                                     if len(pieces) >= pacer_min_tokens:
                                         pieces = _paced_pieces(pieces, pacer_gap_ema_s)
                                         pace_dt = _stream_pacer_interval(
@@ -74657,10 +74812,24 @@ def create_app(state: ServerState) -> FastAPI:
                                 else None
                             )
                             missing_trailing_tool_calls: list[dict[str, Any]] = []
+                            call_left_open = (
+                                content_tool_translator is not None
+                                and content_tool_translator.call_left_open
+                            )
+                            if call_left_open:
+                                # The client has the beginning of a call the
+                                # model never ended. "length" is how the
+                                # protocol says so: no client runs such a call,
+                                # and the model is told to write it again.
+                                generated["finish_reason"] = "length"
+                                left_open_stats = generated.setdefault("stats", {})
+                                left_open_stats["finish_reason"] = "length"
+                                left_open_stats["tool_call_left_open"] = True
                             if streamed_assistant_tool_calls:
                                 assistant_tool_calls = list(streamed_assistant_tool_calls)
                                 if (
                                     not single_tool_call_stream
+                                    and not call_left_open
                                     and not early_tool_cancel_used
                                     and extraction is not None
                                     and extraction.tool_calls
@@ -74707,7 +74876,7 @@ def create_app(state: ServerState) -> FastAPI:
                             else:
                                 assistant_tool_calls = (
                                     extraction.tool_calls
-                                    if extraction is not None
+                                    if extraction is not None and not call_left_open
                                     else None
                                 )
                                 if (
@@ -74745,7 +74914,9 @@ def create_app(state: ServerState) -> FastAPI:
                                 for (
                                     delta
                                 ) in content_tool_translator.resolve_deferred_content(
-                                    has_tool_calls=bool(assistant_tool_calls),
+                                    has_tool_calls=bool(
+                                        assistant_tool_calls or call_left_open
+                                    ),
                                 ):
                                     remember_stream_delta(delta)
                                     yield mark_sse_sent(delta_payload_chunk(delta))
@@ -74783,6 +74954,7 @@ def create_app(state: ServerState) -> FastAPI:
                                 )
                                 if (
                                     extraction.status == "malformed_as_content"
+                                    and not call_left_open
                                     and extraction.cleaned_text
                                     and (
                                         fallback_visible_text
