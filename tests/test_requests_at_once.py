@@ -244,3 +244,42 @@ def test_a_short_question_is_answered_while_a_chat_writes(serve, header, status)
     words = [{"role": "system", "content": "Answer with one word."}, {"role": "user", "content": "Is it safe?"}]
     *_, answer = serve(chat, _ask(2, words, header, stream=False, max_tokens=16))
     assert answer.status_code == status
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole answer"])
+def test_an_opencode_summary_fork_moves_the_in_flight_handle_off_the_named_session(monkeypatch, stream):
+    """The compaction forks onto an anonymous session; the dashboard handle
+    must move with it.  Left on the named conversation, memory admission
+    reads the conversation's own cached tokens as "(in_flight)" and protects
+    them from reclamation, so the summary waits its 20 s for memory its own
+    session holds and refuses with a 507 that blames in-flight requests."""
+    engine = _Engine(hold=SUMMARY)
+    state = _fake_streaming_session_state()
+    monkeypatch.setattr(openai, "_run_generation_dispatched", engine)
+    monkeypatch.setattr(
+        openai,
+        "_store_generation_final_history_snapshot",
+        lambda *_a, **_k: {"stored": True, "mode": "generation_final_exact", "reason": "compatible", "nbytes": 1},
+    )
+    turn, summary = _turn_and_summary(PLUGIN)
+    turn["json"]["stream"] = stream
+    summary["json"]["stream"] = stream
+    answers: dict[str, object] = {}
+    with TestClient(openai.create_app(state)) as client:
+        assert _served(client.post("/v1/chat/completions", **turn), stream=stream)
+        asking = threading.Thread(target=lambda: answers.setdefault("summary", client.post("/v1/chat/completions", **summary)))
+        asking.start()
+        try:
+            assert engine.writing.wait(10.0)
+            live = state.dashboard.in_flight.session_ids()
+            assert live and all(sid != CHAT for sid in live)
+            assert CHAT not in openai._in_flight_session_ids(state)
+            asked = engine.calls[SUMMARY]
+            assert asked["session_id"] != CHAT and asked["session_id"].startswith("anon-")
+            assert asked["request_observability"]["request_session_keep_live_ref_reason"] == "reads_along_side_request"
+        finally:
+            engine.gate.set()
+            asking.join(10.0)
+        for session in state.sessions._sessions_snapshot():
+            session.wait_for_response_tail(5.0)
+    assert _served(answers["summary"], stream=stream)

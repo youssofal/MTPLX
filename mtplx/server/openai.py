@@ -382,6 +382,7 @@ try:
         thinking_guard_config_from_env,
     )
     from mtplx.engine_session import (
+        READS_ALONG_SOURCE,
         EngineSessionManager,
         hash_text,
         is_background_request,
@@ -70993,10 +70994,27 @@ def create_app(state: ServerState) -> FastAPI:
             session = acquired_session
             session_id = session.session_id
             session_keep_live_ref = False
+            # The dashboard handle was stamped with the named session id
+            # before this request forked onto its own session (an OpenCode
+            # reads-along summary, or a second concurrent request).  Keep the
+            # handle on the session the request actually holds: memory
+            # admission reads every handle's session id as an in-flight
+            # session and protects its cached conversation from reclamation,
+            # so a compaction would wait 20 s for the memory its own named
+            # session alone held, refuse with it marked "(in_flight)", and
+            # repeat until the client gave up.
+            try:
+                in_flight_handle = state.dashboard.in_flight.get(response_id)
+                if in_flight_handle is not None:
+                    in_flight_handle.session_id = session_id
+            except Exception:
+                pass
             request_observability["request_session_forked_busy"] = True
             request_observability["request_session_keep_live_ref"] = False
             request_observability["request_session_keep_live_ref_reason"] = (
-                "forked_busy_session"
+                "reads_along_side_request"
+                if session_source == READS_ALONG_SOURCE
+                else "forked_busy_session"
             )
 
         def _reasoning_repair_potentially_eligible() -> bool:
