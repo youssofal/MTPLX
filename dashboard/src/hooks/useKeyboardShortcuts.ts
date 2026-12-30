@@ -10,7 +10,6 @@ const TAB_ORDER: TabId[] = [
   "thermal",
   "requests",
   "forge",
-  "benchmark",
   "settings",
 ];
 
@@ -18,6 +17,8 @@ export function useKeyboardShortcuts(setActive: (tab: TabId) => void): void {
   const cycleTheme = useDashboardStore((s) => s.cycleTheme);
   const togglePause = useDashboardStore((s) => s.togglePauseStream);
   const toggleSound = useDashboardStore((s) => s.toggleSound);
+  const benchmarkOpen = useDashboardStore((s) => s.benchmarkOpen);
+  const setBenchmarkOpen = useDashboardStore((s) => s.setBenchmarkOpen);
 
   useEffect(() => {
     function handler(e: KeyboardEvent) {
@@ -25,6 +26,12 @@ export function useKeyboardShortcuts(setActive: (tab: TabId) => void): void {
       const target = e.target as HTMLElement | null;
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
       if (document.querySelector("dialog[open]") || useDashboardStore.getState().authRequired) return;
+      // Cmd/Ctrl+B toggles the benchmark overlay, like the app's View menu.
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setBenchmarkOpen(!benchmarkOpen);
+        return;
+      }
       if (e.key === " " && target?.closest("button")) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       switch (e.key) {
@@ -52,5 +59,5 @@ export function useKeyboardShortcuts(setActive: (tab: TabId) => void): void {
     }
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [cycleTheme, togglePause, toggleSound, setActive]);
+  }, [cycleTheme, togglePause, toggleSound, setActive, benchmarkOpen, setBenchmarkOpen]);
 }

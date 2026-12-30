@@ -26,7 +26,7 @@ import { SoundToggle } from "./SoundToggle";
 import { ThemeToggle } from "./ThemeToggle";
 import "../styles/panel.css";
 
-export type TabId = "overview" | "speculative" | "cache" | "memory" | "thermal" | "requests" | "settings" | "forge" | "benchmark";
+export type TabId = "overview" | "speculative" | "cache" | "memory" | "thermal" | "requests" | "settings" | "forge";
 
 // The app's bottom tab bar shows exactly these four (AppTab.barTabs);
 // Settings is a destination opened from the gear in the top strip, so it

@@ -1,5 +1,5 @@
 import { ForgeTab } from "./components/ForgeTab";
-import { Benchmark } from "./components/Management";
+import { BenchmarkOverlay } from "./components/BenchmarkOverlay";
 import { useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ActivityTab } from "./components/ActivityTab";
@@ -34,6 +34,7 @@ export default function App() {
     <QueryClientProvider client={queryClient}>
       <DashboardRoot />
       <NewMaxTPSToast />
+      <BenchmarkOverlay />
       <KeyboardShortcutsOverlay />
       <SignInGate />
     </QueryClientProvider>
@@ -69,8 +70,6 @@ function DashboardRoot() {
         <ActivityTab />
       ) : active === "forge" ? (
         <ForgeTab onUseModel={() => setActive("overview")} />
-      ) : active === "benchmark" ? (
-        <Benchmark />
       ) : active === "settings" ? (
         <SettingsTab />
       ) : null}

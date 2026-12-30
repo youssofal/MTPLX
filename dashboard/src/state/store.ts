@@ -65,6 +65,7 @@ export type DashboardStore = {
   theme: ThemeName;
   pauseStream: boolean;
   soundEnabled: boolean;
+  benchmarkOpen: boolean;
 
   // ---- actions ----
   applySnapshot: (snapshot: DashboardSnapshot) => void;
@@ -79,6 +80,7 @@ export type DashboardStore = {
   cycleTheme: () => void;
   togglePauseStream: () => void;
   toggleSound: () => void;
+  setBenchmarkOpen: (open: boolean) => void;
   consumeNewMaxTPS: () => void;
 };
 
@@ -200,6 +202,7 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   theme: readPersistedTheme(),
   pauseStream: false,
   soundEnabled: readPersistedSound(),
+  benchmarkOpen: false,
 
   applySnapshot: (snapshot) => {
     if (get().pauseStream) return;
@@ -370,6 +373,7 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
     }
     return { soundEnabled: !s.soundEnabled };
   }),
+  setBenchmarkOpen: (open) => set({ benchmarkOpen: open }),
   consumeNewMaxTPS: () => set({ newMaxTPSEvent: null }),
 }));
 

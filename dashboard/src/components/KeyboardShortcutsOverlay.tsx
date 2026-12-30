@@ -4,6 +4,7 @@ import { Keyboard, X } from "lucide-react";
 
 const SHORTCUTS: { key: string; label: string }[] = [
   { key: "?", label: "Show / hide this overlay" },
+  { key: "⌘B", label: "Open / close the AIME 2026 benchmark" },
   { key: "t", label: "Cycle theme (jet → cream)" },
   { key: "g", label: "Go to next tab" },
   { key: "space", label: "Pause / resume live updates" },
