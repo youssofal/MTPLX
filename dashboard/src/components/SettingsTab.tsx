@@ -503,6 +503,7 @@ export function SettingsTab() {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const setOnboardingOpen = useDashboardStore((s) => s.setOnboardingOpen);
   const [apiKeyTouched, setApiKeyTouched] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [optimisticFan, setOptimisticFan] = useState<string | null>(null);
@@ -1461,6 +1462,16 @@ export function SettingsTab() {
               <span className="settings-modal-path">
                 {t("Settings file")}: <code>{settings.data.path}</code>
               </span>
+              <button
+                type="button"
+                className="settings-about-rerun"
+                onClick={() => {
+                  setAboutOpen(false);
+                  setOnboardingOpen(true);
+                }}
+              >
+                {t("Set up")}
+              </button>
             </div>
           </div>
         </div>

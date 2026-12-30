@@ -69,6 +69,11 @@ export type DashboardStore = {
   // The chat drawer's open state, persisted like the app's chat primary
   // mode: reopening the panel brings the chat back where it was left.
   chatOpen: boolean;
+  // The first-launch wizard: open while the app's settings.json has no
+  // `onboarding_completed_at`. localStorage only caches the answer so a
+  // returning user never sees a flash; the settings file is the source of
+  // truth and wins over a stale cache.
+  onboardingOpen: boolean;
 
   // ---- actions ----
   applySnapshot: (snapshot: DashboardSnapshot) => void;
@@ -85,12 +90,30 @@ export type DashboardStore = {
   toggleSound: () => void;
   setBenchmarkOpen: (open: boolean) => void;
   setChatOpen: (open: boolean) => void;
+  setOnboardingOpen: (open: boolean) => void;
+  // Reconcile the wizard with the app's settings.json gate: a missing
+  // `onboarding_completed_at` reopens it even when the localStorage cache
+  // says otherwise; a present stamp closes it and refreshes the cache.
+  syncOnboardingGate: (serverOnboarded: boolean | null) => void;
+  // Finishing the wizard writes the cache and closes it.
+  finishOnboarding: () => void;
   consumeNewMaxTPS: () => void;
 };
 
 const THEME_KEY = "mtplx.dashboard.theme";
 const SOUND_KEY = "mtplx.dashboard.sound";
 const CHAT_OPEN_KEY = "mtplx.dashboard.chatOpen";
+const ONBOARDED_KEY = "mtplx.dashboard.onboarded";
+
+function readPersistedOnboarded(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    return window.localStorage.getItem(ONBOARDED_KEY) === "1";
+  } catch {
+    // A store that throws must not trap the user in the wizard.
+    return true;
+  }
+}
 
 function readPersistedChatOpen(): boolean {
   if (typeof window === "undefined") return false;
@@ -218,6 +241,7 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   soundEnabled: readPersistedSound(),
   benchmarkOpen: false,
   chatOpen: readPersistedChatOpen(),
+  onboardingOpen: !readPersistedOnboarded(),
 
   applySnapshot: (snapshot) => {
     if (get().pauseStream) return;
@@ -396,6 +420,28 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
       // ignore
     }
     set({ chatOpen: open });
+  },
+  setOnboardingOpen: (open) => set({ onboardingOpen: open }),
+  syncOnboardingGate: (serverOnboarded) => {
+    if (serverOnboarded === null) return;
+    const open = get().onboardingOpen;
+    if (serverOnboarded && open) {
+      // The settings file says the wizard completed; the open overlay
+      // came from a stale or cleared cache. Close it, refresh the cache.
+      get().finishOnboarding();
+    } else if (!serverOnboarded && !open) {
+      // The settings file says no stamp; a stale cache must not keep the
+      // wizard away from a machine that never finished onboarding.
+      set({ onboardingOpen: true });
+    }
+  },
+  finishOnboarding: () => {
+    try {
+      window.localStorage.setItem(ONBOARDED_KEY, "1");
+    } catch {
+      // ignore
+    }
+    set({ onboardingOpen: false });
   },
   consumeNewMaxTPS: () => set({ newMaxTPSEvent: null }),
 }));
