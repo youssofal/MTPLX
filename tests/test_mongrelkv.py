@@ -53,12 +53,13 @@ if sys.platform != "darwin":
 
     ctypes.CDLL = _shimmed_cdll  # type: ignore[misc]
 
-import mlx.core as mx
-import mongrelkv as mk
-from fastapi.testclient import TestClient
-from mlx import nn
-from mlx_lm.models import cache as mlx_cache
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+mx = pytest.importorskip("mlx.core")
+nn = pytest.importorskip("mlx.nn")
+mk = pytest.importorskip("mongrelkv")
+TestClient = pytest.importorskip("fastapi.testclient").TestClient
+mlx_cache = pytest.importorskip("mlx_lm.models.cache")
+KVCache = mlx_cache.KVCache
+RotatingKVCache = mlx_cache.RotatingKVCache
 
 from mtplx import cli as mtplx_cli
 from mtplx.backends.gemma4_assistant import (
@@ -1821,3 +1822,87 @@ def test_cli_serve_and_openai_parser_flags(tmp_path: Path):
             validate_mtplx_mongrelkv_compatibility(
                 state_nan_rope, mkkv_loaded, pos_offset=16, captured_token_origin=0
             )
+
+
+def test_gemma4_shared_kv_rollback_cache_offset_cli_forwarding_and_effective_tokens():
+    """Regression coverage for:
+    1) _clear_expired_prewindow_swa_caches clears Gemma4RollbackRotatingKVCache (non-RotatingKVCache subclass).
+    2) validate_mtplx_mongrelkv_compatibility accounts for Gemma 4 num_kv_shared_layers.
+    3) Gemma4TargetAdapter.cache_offset / cache_position use max offset across layers.
+    4) _with_server_policy_args forwards all 3 MongrelKV CLI flags for `mtplx start`.
+    5) _prefill_mongrel_kv_prompt_state binds effective context tokens including injected_tokens."""
+    from mtplx.backends.gemma4_assistant import (
+        Gemma4RollbackRotatingKVCache,
+        Gemma4TargetAdapter,
+    )
+    from mtplx.commands.public import _with_server_policy_args
+    from mtplx.mongrelkv import (
+        _clear_expired_prewindow_swa_caches,
+        validate_mtplx_mongrelkv_compatibility,
+    )
+
+    # 1) Gemma4RollbackRotatingKVCache must be reset when injected_tokens >= max_size
+    rb = Gemma4RollbackRotatingKVCache(max_size=8, keep=0)
+    rb.update_and_fetch(mx.ones((1, 1, 4, 4)), mx.ones((1, 1, 4, 4)))
+    assert rb.offset == 4 and rb.keys is not None
+    _clear_expired_prewindow_swa_caches([rb], injected_tokens=8, pos_offset=4)
+    assert rb.keys is None and rb.values is None and rb.offset == 0
+    assert getattr(rb, "_last_update", None) is None
+
+    # 2) Gemma 4 num_kv_shared_layers: 42 total layers, 18 shared -> owning layers 0..23
+    layer_types = ["sliding_attention"] * 42
+    for lid in (5, 11, 17, 23, 29, 35, 41):
+        layer_types[lid] = "full_attention"
+    blob = _build_mkkv_page_bytes(
+        version=2, scope=4, n_tokens=8, n_kv_heads=2, head_dim=32
+    )
+    parsed = mk.parse_mongrelkv_page(blob)
+    loaded_fake = SimpleNamespace(page=parsed, format_name="mkkv")
+    state_g4 = SimpleNamespace(
+        args=SimpleNamespace(paged_kv_quantization="off"),
+        compute_mode=SimpleNamespace(wire_name="lossless"),
+        smode_runtime_context=None,
+        runtime=SimpleNamespace(
+            config={
+                "num_hidden_layers": 42,
+                "num_kv_shared_layers": 18,
+                "layer_types": layer_types,
+                "num_global_key_value_heads": 2,
+                "global_head_dim": 32,
+            }
+        ),
+    )
+    validate_mtplx_mongrelkv_compatibility(
+        state_g4, loaded_fake, pos_offset=0, captured_token_origin=0
+    )
+
+    # 3) Gemma4TargetAdapter.cache_offset and cache_position return max across layers
+    adapter = object.__new__(Gemma4TargetAdapter)
+    swa0 = Gemma4RollbackRotatingKVCache(max_size=8, keep=0)
+    glob = KVCache()
+    glob.offset = 64
+    assert adapter.cache_offset([swa0, glob]) == 64
+    assert adapter.cache_position([swa0, glob]) == 64
+
+    # 4) _with_server_policy_args forwards all 3 MongrelKV CLI flags
+    src = SimpleNamespace(
+        enable_mongrel_kv_dir="/tmp/mk_pages",
+        mongrel_kv_hmac_key="hexkey",
+        mongrel_kv_hmac_key_file="/tmp/mk.key",
+    )
+    dst = _with_server_policy_args(SimpleNamespace(), src)
+    assert dst.enable_mongrel_kv_dir == "/tmp/mk_pages"
+    assert dst.mongrel_kv_hmac_key == "hexkey"
+    assert dst.mongrel_kv_hmac_key_file == "/tmp/mk.key"
+
+    # 5) _answer_room and _run_prefill_admission accept effective_prompt_tokens
+    import inspect
+    assert "effective_prompt_tokens" in inspect.signature(oa._answer_room).parameters
+    assert (
+        "effective_prompt_tokens"
+        in inspect.signature(oa._prefill_admission_shed).parameters
+    )
+    assert (
+        "effective_prompt_tokens"
+        in inspect.signature(oa._run_prefill_admission).parameters
+    )

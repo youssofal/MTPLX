@@ -875,24 +875,34 @@ def validate_mtplx_mongrelkv_compatibility(
         # all covered or completely omitted.
         layer_types = cfg.get("layer_types")
         if isinstance(layer_types, (list, tuple)) and layer_types:
+            num_shared = cfg.get("num_kv_shared_layers", 0)
+            if isinstance(num_shared, int) and 0 < num_shared < len(layer_types):
+                owned_layer_types = layer_types[: len(layer_types) - num_shared]
+            else:
+                owned_layer_types = layer_types
             for layer in inner.layers:
                 lid = int(layer.layer_id)
-                if lid >= len(layer_types):
+                if lid >= len(owned_layer_types):
                     raise MongrelKVCompatibilityError(
-                        f"MKKV layer_id {lid} exceeds model layer_types length {len(layer_types)}"
+                        f"MKKV layer_id {lid} exceeds model cache-owning layer count "
+                        f"{len(owned_layer_types)}"
                     )
-                model_is_global = str(layer_types[lid]) == "full_attention"
+                model_is_global = str(owned_layer_types[lid]) == "full_attention"
                 if bool(layer.is_global) != model_is_global:
                     raise MongrelKVCompatibilityError(
                         f"MKKV layer {lid} is_global={bool(layer.is_global)} conflicts with "
-                        f"model layer_types[{lid}]={layer_types[lid]!r}"
+                        f"model layer_types[{lid}]={owned_layer_types[lid]!r}"
                     )
             page_ids = {int(layer.layer_id) for layer in inner.layers}
             expected_global = {
-                idx for idx, lt in enumerate(layer_types) if str(lt) == "full_attention"
+                idx
+                for idx, lt in enumerate(owned_layer_types)
+                if str(lt) == "full_attention"
             }
             expected_local = {
-                idx for idx, lt in enumerate(layer_types) if str(lt) != "full_attention"
+                idx
+                for idx, lt in enumerate(owned_layer_types)
+                if str(lt) != "full_attention"
             }
             if expected_global and not expected_global.issubset(page_ids):
                 missing = sorted(expected_global - page_ids)
@@ -1193,7 +1203,12 @@ def _clear_expired_prewindow_swa_caches(
     from mlx_lm.models.cache import RotatingKVCache
 
     for layer_cache in cache:
-        if isinstance(layer_cache, RotatingKVCache):
+        if layer_cache is None:
+            continue
+        is_rotating = isinstance(layer_cache, RotatingKVCache) or (
+            hasattr(layer_cache, "max_size") and hasattr(layer_cache, "offset")
+        )
+        if is_rotating:
             max_size = getattr(layer_cache, "max_size", None)
             if isinstance(max_size, int) and max_size > 0 and injected_tokens >= max_size:
                 layer_cache.keys = None
@@ -1201,6 +1216,8 @@ def _clear_expired_prewindow_swa_caches(
                 layer_cache.offset = 0
                 if hasattr(layer_cache, "_idx"):
                     layer_cache._idx = 0
+                if hasattr(layer_cache, "_last_update"):
+                    layer_cache._last_update = None
 
 
 def hydrate_mtplx_prompt_cache(

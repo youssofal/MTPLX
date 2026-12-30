@@ -1265,24 +1265,33 @@ class Gemma4TargetAdapter:
         return caches
 
     def cache_offset(self, cache: Any) -> int:
+        best = 0
         for item in cache or ():
             if item is None:
                 continue
             if hasattr(item, "offset"):
-                return _offset_to_int(item.offset)
-            if hasattr(item, "_idx"):
-                return _offset_to_int(item._idx)
-        return 0
+                best = max(best, _offset_to_int(item.offset))
+            elif hasattr(item, "_idx"):
+                best = max(best, _offset_to_int(item._idx))
+        return best
 
     def cache_position(self, cache: Any) -> Any:
+        best_val: Any = 0
+        best_int = -1
         for item in cache or ():
             if item is None:
                 continue
             if hasattr(item, "offset"):
-                return item.offset
-            if hasattr(item, "_idx"):
-                return item._idx
-        return 0
+                val = item.offset
+            elif hasattr(item, "_idx"):
+                val = item._idx
+            else:
+                continue
+            iv = _offset_to_int(val)
+            if iv > best_int:
+                best_int = iv
+                best_val = val
+        return best_val
 
     def windowed_shared_kv_types(self, cache: Any) -> set[str]:
         """The layer types whose ``shared_kv_states`` entry comes from a cache

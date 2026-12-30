@@ -20043,7 +20043,6 @@ def _maybe_generate_block_draft(
     )
 
 
-@_with_prefill_context_tokens
 @_with_inkling_attention_receipt
 def _prefill_mongrel_kv_prompt_state(
     rt: MTPLXRuntime,
@@ -20055,6 +20054,29 @@ def _prefill_mongrel_kv_prompt_state(
     abort_check: Callable[[], bool] | None = None,
 ) -> PromptState:
     """Hydrate a validated MongrelKV page on the worker thread and prefill continuation."""
+    effective_ctx_tokens = len(prompt_ids) + int(
+        getattr(mongrel_kv, "injected_tokens", 0) or 0
+    )
+    with _prefill_context_tokens_scope(effective_ctx_tokens):
+        return _prefill_mongrel_kv_prompt_state_impl(
+            rt,
+            prompt_ids,
+            mongrel_kv,
+            return_hidden=return_hidden,
+            hidden_variant=hidden_variant,
+            abort_check=abort_check,
+        )
+
+
+def _prefill_mongrel_kv_prompt_state_impl(
+    rt: MTPLXRuntime,
+    prompt_ids: list[int],
+    mongrel_kv: Any,
+    *,
+    return_hidden: bool = False,
+    hidden_variant: str | None = None,
+    abort_check: Callable[[], bool] | None = None,
+) -> PromptState:
     from .mongrelkv import hydrate_mtplx_prompt_cache
 
     _check_postcommit_abort(abort_check)

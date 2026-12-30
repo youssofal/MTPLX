@@ -30849,6 +30849,7 @@ def _answer_room(
     session_id: str | None,
     growth: Mapping[str, Any] | None,
     include_block_draft_ring: bool = True,
+    effective_prompt_tokens: int | None = None,
 ) -> dict[str, Any] | None:
     """Room for the whole answer, checked before the prefill.
 
@@ -30887,7 +30888,11 @@ def _answer_room(
         _qwen4_qsa_layer_count,
     )
 
-    prompt_tokens = len(prompt_ids)
+    prompt_tokens = (
+        int(effective_prompt_tokens)
+        if effective_prompt_tokens is not None
+        else len(prompt_ids)
+    )
     depth = max(0, int(mtp_depth or 0))
     requested = max(0, int(max_new_tokens))
     # The window this server executes (the one Pi and OpenCode are told).
@@ -31919,6 +31924,7 @@ def _prefill_admission_shed(
     prompt_scoring: bool = False,
     wide_prefill_rungs: Sequence[int] = (),
     include_block_draft_ring: bool = True,
+    effective_prompt_tokens: int | None = None,
 ) -> dict[str, Any] | None:
     """Price a request before its prefill; give back idle memory, or refuse.
 
@@ -32012,6 +32018,7 @@ def _prefill_admission_shed(
             prompt_scoring=prompt_scoring,
             wide_prefill_rungs=wide_prefill_rungs,
             include_block_draft_ring=include_block_draft_ring,
+            effective_prompt_tokens=effective_prompt_tokens,
         )
         _note_guard_health(state, where="prefill_admission", error=None)
         return receipt
@@ -32111,6 +32118,7 @@ def _run_prefill_admission(
     prompt_scoring: bool = False,
     wide_prefill_rungs: Sequence[int] = (),
     include_block_draft_ring: bool = True,
+    effective_prompt_tokens: int | None = None,
 ) -> dict[str, Any] | None:
     from mtplx.generation import (
         _store_on_prefill_env_enabled,
@@ -32119,7 +32127,11 @@ def _run_prefill_admission(
     )
     from mtplx.session_bank import QueuedPersistenceCancelError
 
-    prompt_tokens = len(prompt_ids)
+    prompt_tokens = (
+        int(effective_prompt_tokens)
+        if effective_prompt_tokens is not None
+        else len(prompt_ids)
+    )
     if prompt_tokens <= 0:
         return None
     probe_ids = as_token_tuple(prompt_ids)
@@ -59145,6 +59157,7 @@ def _run_generation_steps(
                 pricing=admission_pricing,
                 wide_prefill_rungs=wide_prefill_rungs,
                 include_block_draft_ring=_admission_block_draft_active,
+                effective_prompt_tokens=effective_prompt_tokens,
             )
             if admission_shed is not None and request_observability is not None:
                 request_observability["prefill_admission_shed"] = admission_shed
@@ -59158,7 +59171,7 @@ def _run_generation_steps(
                 _wide_chunk_receipt: dict[str, Any] = {}
                 prefill_chunk_tokens = settle_wide_prefill_chunk(
                     state.runtime,
-                    prompt_tokens=len(prompt_ids),
+                    prompt_tokens=effective_prompt_tokens,
                     rungs=wide_prefill_rungs,
                     pricing=admission_pricing,
                     receipt=_wide_chunk_receipt,
@@ -59210,6 +59223,7 @@ def _run_generation_steps(
                 session_id=session_id,
                 growth=admission_pricing.get("growth"),
                 include_block_draft_ring=_admission_block_draft_active,
+                effective_prompt_tokens=effective_prompt_tokens,
             )
             if answer_room is not None:
                 if request_observability is not None:
@@ -59222,7 +59236,7 @@ def _run_generation_steps(
                     raise _answer_room_refusal(answer_room)
                 response_max = min(int(response_max), int(answer_room["answer_token_cap"]))
             dynamic_kv_reservation = _dynamic_paged_kv_reservation(
-                prompt_tokens=len(prompt_ids),
+                prompt_tokens=effective_prompt_tokens,
                 max_new_tokens=response_max,
                 mtp_depth=effective_depth,
             )
@@ -59239,7 +59253,7 @@ def _run_generation_steps(
                 )
 
             prefill_system_guard = make_prefill_system_guard(
-                state, prompt_tokens=len(prompt_ids), chunk_tokens=prefill_chunk_tokens,
+                state, prompt_tokens=effective_prompt_tokens, chunk_tokens=prefill_chunk_tokens,
                 priced=admission_pricing.get("growth"),
                 own_session_shed=_own_session_shed,
                 include_block_draft_ring=_admission_block_draft_active,
@@ -59255,7 +59269,7 @@ def _run_generation_steps(
             # A wide read re-chooses its width at each chunk boundary (behind
             # its switch); the streaming prefill finds it on the abort check.
             _prefill_abort_check.prefill_width_steps = make_prefill_width_steps(
-                state, prompt_tokens=len(prompt_ids), granted=prefill_chunk_tokens,
+                state, prompt_tokens=effective_prompt_tokens, granted=prefill_chunk_tokens,
                 rungs=wide_prefill_rungs, priced=admission_pricing.get("growth"),
                 guard=prefill_system_guard,
             )
@@ -59444,14 +59458,14 @@ def _run_generation_steps(
 
             def _solo_rows() -> int:
                 generated = len(token_times) if _capacity.growth_guard is not None else response_max
-                return _capacity.solo_rows(len(prompt_ids), generated, _held)
+                return _capacity.solo_rows(effective_prompt_tokens, generated, _held)
 
             _gen_round_ctx = RoundContext(
                 slot_id=0,
                 generation=0,
                 request_id=_rt_rid or str(session_id or "serial"),
                 phase="prefill",
-                prefill_len=len(prompt_ids),
+                prefill_len=effective_prompt_tokens,
                 prefill_done=0,
                 request_width=(
                     1 if effective_mode == "ar" else max(1, int(effective_depth) + 1)
@@ -71853,7 +71867,15 @@ def create_app(state: ServerState) -> FastAPI:
         # After the prologue: the session's pending commit is settled and the
         # previous response's tail is out, so the Mac is read as the
         # admission will read it.
-        _reject_memory_short_before_stream(state, len(prompt_ids))
+        _reject_memory_short_before_stream(
+            state,
+            len(prompt_ids)
+            + (
+                int(prepared_mongrel_kv.injected_tokens)
+                if prepared_mongrel_kv is not None
+                else 0
+            ),
+        )
         ttft_clock.mark("prologue")
         if request.stream:
             stream_token_state = {"completion_tokens": 0}
@@ -76254,7 +76276,15 @@ def create_app(state: ServerState) -> FastAPI:
                 except_session_id=None,
             )
         ttft_clock.mark("postcommit_sweep")
-        _reject_memory_short_before_stream(state, len(prompt_ids))
+        _reject_memory_short_before_stream(
+            state,
+            len(prompt_ids)
+            + (
+                int(prepared_comp_mk.injected_tokens)
+                if prepared_comp_mk is not None
+                else 0
+            ),
+        )
         policy = resolve_request_policy(
             state,
             request,
