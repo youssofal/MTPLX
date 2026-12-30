@@ -1,5 +1,9 @@
 #include "../native/engine/mongrelkv.h"
 
+#if MTPLX_HAS_MONGRELKV
+#include <mongrelkv.h>
+#endif
+
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -404,16 +408,52 @@ void test_two_phase_atomic_sentinel(const fs::path& conf_dir) {
     CHECK(mkkv_slots.size() == 1 && mkkv_slots[5].k_f32 == sentinel.k_f32,
           "MKKV sentinel untouched on failed staging");
 
-    // NaN injected into staged payload must fail commit without touching sentinel.
+    // Corrupted wire bytes (e.g. non-finite scale) fail closed in stage_mkkv_page
+    // leaving sentinel untouched.
+    auto bad_wire = valid_mkkv;
+    bad_wire.back() = 0x7Fu;
+    bad_wire[bad_wire.size() - 2u] = 0xFFu;
+    StagedMkkvPage corrupt_staged;
+    CHECK(stage_mkkv_page(bad_wire, true, 24, 0, 0, std::nullopt, corrupt_staged, err) ==
+              Status::ValidationError,
+          "stage_mkkv_page rejects corrupted non-finite wire scale");
+    CHECK(mkkv_slots.size() == 1 && mkkv_slots[5].k_f32 == sentinel.k_f32,
+          "MKKV sentinel untouched on corrupt wire staging");
+
+    // NaN injected into an untrusted/post-mutated staged payload fails commit when
+    // verify_finite=true OR when validated_by_stage=false, leaving sentinel untouched.
     StagedMkkvPage valid_staged;
     CHECK(stage_mkkv_page(valid_mkkv, true, 24, 0, 0, std::nullopt, valid_staged, err) ==
               Status::Ok,
           "valid MKKV staging succeeds");
     valid_staged.layers.back().v_f32[0] = std::numeric_limits<float>::quiet_NaN();
-    CHECK(commit_staged_mkkv(std::move(valid_staged), mkkv_slots, err) == Status::ValidationError,
-          "commit_staged_mkkv rejects NaN in staged layer");
+    CHECK(commit_staged_mkkv(std::move(valid_staged), mkkv_slots, err, /*verify_finite=*/true) ==
+              Status::ValidationError,
+          "commit_staged_mkkv(verify_finite=true) rejects NaN in staged layer");
     CHECK(mkkv_slots.size() == 1 && mkkv_slots[5].k_f32 == sentinel.k_f32,
-          "MKKV sentinel untouched on failed commit");
+          "MKKV sentinel untouched on failed verified commit");
+
+    // Hand-built untrusted StagedMkkvPage (validated_by_stage == false) still rejects NaN.
+    StagedMkkvPage untrusted;
+    untrusted.n_tokens = 1;
+    untrusted.n_kv_heads = 1;
+    untrusted.layers.push_back(StagedMkkvLayer{
+        5, 4, true, StagingDType::F32, {1.0f, 2.0f, 3.0f, 4.0f},
+        {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f}, {}, {}});
+    CHECK(commit_staged_mkkv(std::move(untrusted), mkkv_slots, err) == Status::ValidationError,
+          "untrusted StagedMkkvPage with NaN rejected by default commit");
+    CHECK(mkkv_slots.size() == 1 && mkkv_slots[5].k_f32 == sentinel.k_f32,
+          "MKKV sentinel untouched on untrusted NaN commit");
+
+    // Duplicate layer_id fails default fast-path commit without touching sentinel.
+    StagedMkkvPage dup_staged;
+    CHECK(stage_mkkv_page(valid_mkkv, true, 24, 0, 0, std::nullopt, dup_staged, err) == Status::Ok,
+          "valid MKKV staging for dup test succeeds");
+    dup_staged.layers.push_back(dup_staged.layers.front());
+    CHECK(commit_staged_mkkv(std::move(dup_staged), mkkv_slots, err) == Status::ValidationError,
+          "commit_staged_mkkv rejects duplicate layer_id");
+    CHECK(mkkv_slots.size() == 1 && mkkv_slots[5].k_f32 == sentinel.k_f32,
+          "MKKV sentinel untouched on duplicate layer_id commit");
 
     // 2) CHSP sentinel untouched on mismatched layer count.
     ChspCacheTarget chsp_target;
@@ -582,6 +622,350 @@ void test_security_confinement_and_bundle(const fs::path& conf_dir) {
     fs::remove_all(tmp_root);
 }
 
+void test_fast_sha256_and_crc32_parity() {
+    // 1) Empty / null edge cases.
+    uint8_t fast_dig[32]{};
+    uint8_t ref_dig[32]{};
+    sha256_fast(nullptr, 0u, fast_dig);
+    mk_sha256(nullptr, 0u, ref_dig);
+    CHECK(std::memcmp(fast_dig, ref_dig, 32u) == 0, "sha256_fast matches mk_sha256 on empty input");
+    CHECK(crc32_fast(nullptr, 0u) == mk_crc32(nullptr, 0u),
+          "crc32_fast matches mk_crc32 on empty input");
+
+    // 2) Every length 0..512 + unaligned offsets 0..15 + multi-block sizes.
+    std::vector<uint8_t> buf(2u * 1024u * 1024u + 32u);
+    for (size_t i = 0; i < buf.size(); ++i) {
+        buf[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 7u));
+    }
+    for (size_t len = 0; len <= 512u; ++len) {
+        const size_t off = len & 15u;
+        sha256_fast(buf.data() + off, len, fast_dig);
+        mk_sha256(buf.data() + off, len, ref_dig);
+        CHECK(std::memcmp(fast_dig, ref_dig, 32u) == 0,
+              "sha256_fast bit-exact vs mk_sha256 at len=" + std::to_string(len));
+        const uint32_t fc = crc32_fast(buf.data() + off, len);
+        const uint32_t rc = mk_crc32(buf.data() + off, len);
+        CHECK(fc == rc, "crc32_fast bit-exact vs mk_crc32 at len=" + std::to_string(len));
+    }
+    for (size_t len : {size_t(1023), size_t(1024), size_t(1025), size_t(4096),
+                       size_t(65537), size_t(2u * 1024u * 1024u)}) {
+        sha256_fast(buf.data() + 3, len, fast_dig);
+        mk_sha256(buf.data() + 3, len, ref_dig);
+        CHECK(std::memcmp(fast_dig, ref_dig, 32u) == 0,
+              "sha256_fast bit-exact vs mk_sha256 at large len=" + std::to_string(len));
+        CHECK(crc32_fast(buf.data() + 3, len) == mk_crc32(buf.data() + 3, len),
+              "crc32_fast bit-exact vs mk_crc32 at large len=" + std::to_string(len));
+    }
+}
+
+void test_direct_dtype_zero_copy_and_parallel_parity(const fs::path& conf_dir) {
+    std::string err;
+
+    // 1) All official positive fixtures via zero-copy load_and_verify_confined ->
+    //    stage_*_page(bundle, ..., F32/F16/Bf16) compared bit-exact against <mongrelkv.h>!
+    for (const auto& entry : fs::directory_iterator(conf_dir / "positive")) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const auto name = entry.path().filename().string();
+        const auto ext = entry.path().extension().string();
+        BundlePolicy pol;
+        pol.allowed_dir = (conf_dir / "positive").string();
+        pol.page_path = name;
+        VerifiedBundle bundle;
+        CHECK(load_and_verify_confined(pol, bundle, err) == Status::Ok,
+              "zero-copy load_and_verify_confined ok: " + name + " (" + err + ")");
+        CHECK(bundle.page_bytes.empty(), "VerifiedBundle avoids redundant page_bytes copy: " + name);
+        CHECK(bundle.page_data() != nullptr && bundle.page_size() > 0u && bundle.parsed_cache != nullptr,
+              "VerifiedBundle exposes zero-copy page_data/parsed_cache: " + name);
+
+        if (ext == ".mkkv") {
+            mk_mkkv_page_t ref{};
+            CHECK(mk_mkkv_parse(bundle.page_data(), bundle.page_size(), 1, &ref) == MK_OK,
+                  "ref mk_mkkv_parse ok: " + name);
+
+            StagedMkkvPage s_f32, s_f16, s_bf16;
+            CHECK(stage_mkkv_page(bundle, true, 24, 0, 0, std::nullopt, s_f32, err, StagingDType::F32) == Status::Ok,
+                  "bundle stage_mkkv_page F32 ok: " + name);
+            CHECK(stage_mkkv_page(bundle, true, 24, 0, 0, std::nullopt, s_f16, err, StagingDType::F16) == Status::Ok,
+                  "bundle stage_mkkv_page F16 ok: " + name);
+            CHECK(stage_mkkv_page(bundle, true, 24, 0, 0, std::nullopt, s_bf16, err, StagingDType::Bf16) == Status::Ok,
+                  "bundle stage_mkkv_page Bf16 ok: " + name);
+            CHECK(s_f32.layers.size() == ref.n_layers, "MKKV layer count matches ref");
+
+            for (size_t li = 0; li < ref.n_layers; ++li) {
+                const size_t n_el = static_cast<size_t>(ref.n_tokens) * ref.n_kv_heads * ref.layers[li].head_dim;
+                std::vector<float> ref_k(n_el), ref_v(n_el);
+                CHECK(mk_mkkv_dequantize_layer(&ref, li, ref_k.data(), ref_v.data(), n_el) == MK_OK,
+                      "ref mk_mkkv_dequantize_layer ok");
+                CHECK(s_f32.layers[li].k_f32.size() == n_el && s_f32.layers[li].v_f32.size() == n_el,
+                      "F32 MKKV size matches ref");
+                CHECK(s_f16.layers[li].k_f32.empty() && s_f16.layers[li].v_f32.empty(),
+                      "F16 MKKV staging allocates zero FP32 buffers");
+                CHECK(s_bf16.layers[li].k_f32.empty() && s_bf16.layers[li].v_f32.empty(),
+                      "BF16 MKKV staging allocates zero FP32 buffers");
+                for (size_t i = 0; i < n_el; ++i) {
+                    CHECK(std::memcmp(&s_f32.layers[li].k_f32[i], &ref_k[i], 4u) == 0,
+                          "MKKV F32 K bit-exact vs ref");
+                    CHECK(std::memcmp(&s_f32.layers[li].v_f32[i], &ref_v[i], 4u) == 0,
+                          "MKKV F32 V bit-exact vs ref");
+                    uint16_t rk16 = 0, rv16 = 0, rkb16 = 0, rvb16 = 0;
+                    CHECK(mk_f32_to_f16_finite(ref_k[i], &rk16) == MK_OK &&
+                          mk_f32_to_f16_finite(ref_v[i], &rv16) == MK_OK &&
+                          mk_f32_to_bf16_finite(ref_k[i], &rkb16) == MK_OK &&
+                          mk_f32_to_bf16_finite(ref_v[i], &rvb16) == MK_OK,
+                          "ref narrow finite ok");
+                    CHECK(s_f16.layers[li].k_u16[i] == rk16 && s_f16.layers[li].v_u16[i] == rv16,
+                          "MKKV direct F16 bit-exact vs ref");
+                    CHECK(s_bf16.layers[li].k_u16[i] == rkb16 && s_bf16.layers[li].v_u16[i] == rvb16,
+                          "MKKV direct Bf16 bit-exact vs ref");
+                }
+            }
+            mk_mkkv_page_free(&ref);
+        } else if (ext == ".mhsp") {
+            mk_mhsp_page_t ref{};
+            CHECK(mk_mhsp_decode(bundle.page_data(), bundle.page_size(), &ref) == MK_OK,
+                  "ref mk_mhsp_decode ok: " + name);
+            StagedMhspPage s_f32, s_f16, s_bf16;
+            CHECK(stage_mhsp_page(bundle, 64, s_f32, err, StagingDType::F32) == Status::Ok,
+                  "bundle stage_mhsp_page F32 ok: " + name);
+            CHECK(stage_mhsp_page(bundle, 64, s_f16, err, StagingDType::F16) == Status::Ok,
+                  "bundle stage_mhsp_page F16 ok: " + name);
+            CHECK(stage_mhsp_page(bundle, 64, s_bf16, err, StagingDType::Bf16) == Status::Ok,
+                  "bundle stage_mhsp_page Bf16 ok: " + name);
+            const size_t kv_el = static_cast<size_t>(ref.envelope.n_pos) *
+                                 ref.header.n_kv_heads * ref.header.head_dim;
+            for (size_t li = 0; li < ref.n_layer_rows; ++li) {
+                if ((ref.layers[li].row.presence & MK_MHSP_PRESENCE_KV) != 0u) {
+                    std::vector<float> ref_k(kv_el), ref_v(kv_el);
+                    CHECK(mk_hybrid_kv_dequantize(
+                              ref.layers[li].k_bytes, ref.layers[li].kv_bytes_len,
+                              ref.header.kv_type, ref.envelope.n_pos,
+                              ref.header.n_kv_heads, ref.header.head_dim,
+                              ref_k.data(), kv_el) == MK_OK,
+                          "ref MHSP K dequant ok");
+                    CHECK(mk_hybrid_kv_dequantize(
+                              ref.layers[li].v_bytes, ref.layers[li].kv_bytes_len,
+                              ref.header.kv_type, ref.envelope.n_pos,
+                              ref.header.n_kv_heads, ref.header.head_dim,
+                              ref_v.data(), kv_el) == MK_OK,
+                          "ref MHSP V dequant ok");
+                    CHECK(s_f16.layers[li].k_f32.empty() && s_bf16.layers[li].k_f32.empty(),
+                          "MHSP compact F16/Bf16 staging allocates zero FP32 KV");
+                    for (size_t i = 0; i < kv_el; ++i) {
+                        uint16_t rk16 = 0, rv16 = 0, rkb16 = 0, rvb16 = 0;
+                        CHECK(mk_f32_to_f16_finite(ref_k[i], &rk16) == MK_OK &&
+                              mk_f32_to_f16_finite(ref_v[i], &rv16) == MK_OK &&
+                              mk_f32_to_bf16_finite(ref_k[i], &rkb16) == MK_OK &&
+                              mk_f32_to_bf16_finite(ref_v[i], &rvb16) == MK_OK,
+                              "ref MHSP narrow ok");
+                        CHECK(std::memcmp(&s_f32.layers[li].k_f32[i], &ref_k[i], 4u) == 0 &&
+                              std::memcmp(&s_f32.layers[li].v_f32[i], &ref_v[i], 4u) == 0,
+                              "MHSP F32 KV bit-exact vs ref");
+                        CHECK(s_f16.layers[li].k_u16[i] == rk16 && s_f16.layers[li].v_u16[i] == rv16,
+                              "MHSP direct F16 KV bit-exact vs ref");
+                        CHECK(s_bf16.layers[li].k_u16[i] == rkb16 && s_bf16.layers[li].v_u16[i] == rvb16,
+                              "MHSP direct Bf16 KV bit-exact vs ref");
+                    }
+                }
+                if (ref.layers[li].gdn_state_len > 0u) {
+                    CHECK(s_f16.layers[li].gdn_state_f32.size() == ref.layers[li].gdn_state_len,
+                          "MHSP GDN recurrent state length matches ref");
+                    CHECK(std::memcmp(s_f16.layers[li].gdn_state_f32.data(),
+                                      ref.layers[li].gdn_state,
+                                      ref.layers[li].gdn_state_len * sizeof(float)) == 0,
+                          "MHSP GDN recurrent state bit-exact vs ref");
+                }
+            }
+            mk_mhsp_page_free(&ref);
+        } else if (ext == ".chsp") {
+            mk_chsp_page_t ref{};
+            CHECK(mk_chsp_decode(bundle.page_data(), bundle.page_size(), &ref) == MK_OK,
+                  "ref mk_chsp_decode ok: " + name);
+            StagedChspPage s_f32, s_f16, s_bf16;
+            CHECK(stage_chsp_page(bundle, 0, 0, s_f32, err, StagingDType::F32) == Status::Ok,
+                  "bundle stage_chsp_page F32 ok: " + name);
+            CHECK(stage_chsp_page(bundle, 0, 0, s_f16, err, StagingDType::F16) == Status::Ok,
+                  "bundle stage_chsp_page F16 ok: " + name);
+            CHECK(stage_chsp_page(bundle, 0, 0, s_bf16, err, StagingDType::Bf16) == Status::Ok,
+                  "bundle stage_chsp_page Bf16 ok: " + name);
+            const size_t kv_el = static_cast<size_t>(ref.envelope.n_pos) *
+                                 ref.header.n_kv_heads * ref.header.head_dim;
+            for (size_t ai = 0; ai < ref.n_attn_layers; ++ai) {
+                std::vector<float> ref_k(kv_el), ref_v(kv_el);
+                CHECK(mk_hybrid_kv_dequantize(
+                          ref.attn_layers[ai].k_bytes, ref.attn_layers[ai].kv_bytes_len,
+                          ref.header.kv_type, ref.envelope.n_pos,
+                          ref.header.n_kv_heads, ref.header.head_dim,
+                          ref_k.data(), kv_el) == MK_OK,
+                      "ref CHSP K dequant ok");
+                CHECK(mk_hybrid_kv_dequantize(
+                          ref.attn_layers[ai].v_bytes, ref.attn_layers[ai].kv_bytes_len,
+                          ref.header.kv_type, ref.envelope.n_pos,
+                          ref.header.n_kv_heads, ref.header.head_dim,
+                          ref_v.data(), kv_el) == MK_OK,
+                      "ref CHSP V dequant ok");
+                CHECK(s_f16.attn_layers[ai].k_f32.empty() && s_bf16.attn_layers[ai].k_f32.empty(),
+                      "CHSP compact F16/Bf16 staging allocates zero FP32 KV");
+                for (size_t i = 0; i < kv_el; ++i) {
+                    uint16_t rk16 = 0, rv16 = 0, rkb16 = 0, rvb16 = 0;
+                    CHECK(mk_f32_to_f16_finite(ref_k[i], &rk16) == MK_OK &&
+                          mk_f32_to_f16_finite(ref_v[i], &rv16) == MK_OK &&
+                          mk_f32_to_bf16_finite(ref_k[i], &rkb16) == MK_OK &&
+                          mk_f32_to_bf16_finite(ref_v[i], &rvb16) == MK_OK,
+                          "ref CHSP narrow ok");
+                    CHECK(std::memcmp(&s_f32.attn_layers[ai].k_f32[i], &ref_k[i], 4u) == 0 &&
+                          std::memcmp(&s_f32.attn_layers[ai].v_f32[i], &ref_v[i], 4u) == 0,
+                          "CHSP F32 KV bit-exact vs ref");
+                    CHECK(s_f16.attn_layers[ai].k_u16[i] == rk16 && s_f16.attn_layers[ai].v_u16[i] == rv16,
+                          "CHSP direct F16 KV bit-exact vs ref");
+                    CHECK(s_bf16.attn_layers[ai].k_u16[i] == rkb16 && s_bf16.attn_layers[ai].v_u16[i] == rvb16,
+                          "CHSP direct Bf16 KV bit-exact vs ref");
+                }
+            }
+            mk_chsp_page_free(&ref);
+        }
+    }
+
+    // 2) Large multi-threaded (> 4 MiB) MKKV v2 mixed (BF16 + INT8_G32 + INT4_G32) with
+    //    pos_offset=0 AND pos_offset=512 FP64 RoPE rebasing, plus FP16 overflow & -128 fail-closed!
+    const uint32_t n_tokens = 1024u;
+    const uint16_t n_kv = 2u;
+    const uint16_t hd = 512u;
+    const size_t n_el = static_cast<size_t>(n_tokens) * n_kv * hd;
+    std::vector<float> k_in(n_el), v_in(n_el);
+    for (size_t i = 0; i < n_el; ++i) {
+        k_in[i] = (static_cast<float>((i * 37u) % 1000u) - 500.0f) * 0.004f;
+        v_in[i] = (static_cast<float>((i * 53u) % 1000u) - 500.0f) * 0.004f;
+    }
+    const mk_mkkv_layer_input_t inputs[4] = {
+        {5, hd, 1, MK_MKKV_QUANT_BF16, k_in.data(), v_in.data()},
+        {11, hd, 1, MK_MKKV_QUANT_INT4_G32, k_in.data(), v_in.data()},
+        {17, hd, 1, MK_MKKV_QUANT_INT4_G32, k_in.data(), v_in.data()},
+        {23, hd, 1, MK_MKKV_QUANT_INT8_G32, k_in.data(), v_in.data()},
+    };
+    uint8_t* raw_wire = nullptr;
+    size_t raw_wire_len = 0;
+    CHECK(mk_mkkv_encode_v2(MK_SCOPE_FA_5_11_17_23, n_tokens, n_kv, inputs, 4u, 1,
+                            &raw_wire, &raw_wire_len) == MK_OK,
+          "encoded large MKKV v2 mixed page");
+    std::vector<uint8_t> large_wire(raw_wire, raw_wire + raw_wire_len);
+    mk_free(raw_wire);
+
+    RopeRebaseConfig rope_cfg;
+    rope_cfg.style = RopeStyle::Proportional;
+    rope_cfg.head_dim = hd;
+    rope_cfg.rope_dim = 128;
+    rope_cfg.rope_base = 1000000.0;
+    rope_cfg.freq_scale = 1.0;
+
+    mk_mkkv_page_t ref_large{};
+    CHECK(mk_mkkv_parse(large_wire.data(), large_wire.size(), 1, &ref_large) == MK_OK,
+          "ref parse large MKKV v2 ok");
+
+    for (uint32_t pos_off : {0u, 512u}) {
+        StagedMkkvPage sf32, sf16, sbf16;
+        const std::optional<RopeRebaseConfig> r_opt =
+            (pos_off > 0u) ? std::optional<RopeRebaseConfig>(rope_cfg) : std::nullopt;
+        CHECK(stage_mkkv_page(large_wire, true, 24, pos_off, 0, r_opt, sf32, err, StagingDType::F32) == Status::Ok,
+              "parallel large MKKV F32 ok");
+        CHECK(stage_mkkv_page(large_wire, true, 24, pos_off, 0, r_opt, sf16, err, StagingDType::F16) == Status::Ok,
+              "parallel large MKKV F16 ok");
+        CHECK(stage_mkkv_page(large_wire, true, 24, pos_off, 0, r_opt, sbf16, err, StagingDType::Bf16) == Status::Ok,
+              "parallel large MKKV Bf16 ok");
+        for (size_t li = 0; li < 4u; ++li) {
+            std::vector<float> ref_k(n_el), ref_v(n_el);
+            CHECK(mk_mkkv_dequantize_layer(&ref_large, li, ref_k.data(), ref_v.data(), n_el) == MK_OK,
+                  "ref large dequant ok");
+            if (pos_off > 0u) {
+                CHECK(rebase_mkkv_layer_keys(ref_k, static_cast<size_t>(n_tokens) * n_kv,
+                                             pos_off, 0, rope_cfg, err) == Status::Ok,
+                      "ref large RoPE rebase ok");
+            }
+            CHECK(sf16.layers[li].k_f32.empty() && sbf16.layers[li].k_f32.empty(),
+                  "parallel compact MKKV allocates zero FP32");
+            bool f32_match = (std::memcmp(sf32.layers[li].k_f32.data(), ref_k.data(), n_el * 4u) == 0 &&
+                              std::memcmp(sf32.layers[li].v_f32.data(), ref_v.data(), n_el * 4u) == 0);
+            CHECK(f32_match, "parallel large MKKV F32 bit-exact vs ref");
+            bool f16_match = true;
+            bool bf16_match = true;
+            for (size_t i = 0; i < n_el; ++i) {
+                uint16_t rk16 = 0, rv16 = 0, rkb16 = 0, rvb16 = 0;
+                mk_f32_to_f16_finite(ref_k[i], &rk16);
+                mk_f32_to_f16_finite(ref_v[i], &rv16);
+                mk_f32_to_bf16_finite(ref_k[i], &rkb16);
+                mk_f32_to_bf16_finite(ref_v[i], &rvb16);
+                if (sf16.layers[li].k_u16[i] != rk16 || sf16.layers[li].v_u16[i] != rv16) {
+                    f16_match = false;
+                    break;
+                }
+                if (sbf16.layers[li].k_u16[i] != rkb16 || sbf16.layers[li].v_u16[i] != rvb16) {
+                    bf16_match = false;
+                    break;
+                }
+            }
+            CHECK(f16_match, "parallel large MKKV F16 bit-exact vs ref");
+            CHECK(bf16_match, "parallel large MKKV Bf16 bit-exact vs ref");
+        }
+    }
+    mk_mkkv_page_free(&ref_large);
+
+    // 3) Fail-closed FP16 overflow on BF16 value 100000.0f (ok in F32 & Bf16, rejected in F16!).
+    const size_t small_el = 4u * n_kv * hd;
+    std::vector<float> big_k(small_el, 1.0f), big_v(small_el, 1.0f);
+    big_k[7] = 100000.0f;
+    const mk_mkkv_layer_input_t big_inputs[4] = {
+        {5, hd, 1, MK_MKKV_QUANT_BF16, big_k.data(), big_v.data()},
+        {11, hd, 1, MK_MKKV_QUANT_BF16, big_k.data(), big_v.data()},
+        {17, hd, 1, MK_MKKV_QUANT_BF16, big_k.data(), big_v.data()},
+        {23, hd, 1, MK_MKKV_QUANT_BF16, big_k.data(), big_v.data()},
+    };
+    uint8_t* big_raw = nullptr;
+    size_t big_len = 0;
+    CHECK(mk_mkkv_encode_v1(MK_SCOPE_FA_5_11_17_23, MK_MKKV_QUANT_BF16, 4u, n_kv, big_inputs, 4u, 1,
+                            &big_raw, &big_len) == MK_OK,
+          "encoded BF16 overflow test page");
+    std::vector<uint8_t> big_wire(big_raw, big_raw + big_len);
+    mk_free(big_raw);
+    StagedMkkvPage s_tmp;
+    CHECK(stage_mkkv_page(big_wire, true, 24, 0, 0, std::nullopt, s_tmp, err, StagingDType::Bf16) == Status::Ok,
+          "100000.0f accepted in direct Bf16 staging");
+    CHECK(stage_mkkv_page(big_wire, true, 24, 0, 0, std::nullopt, s_tmp, err, StagingDType::F16) == Status::ValidationError,
+          "100000.0f overflows F16 and fails closed in direct F16 staging");
+
+    // 4) Non-canonical INT8_G32 -128 (0x80) rejected in ALL dtypes and in load_and_verify_confined!
+    const mk_mkkv_layer_input_t q8_inputs[4] = {
+        {5, hd, 1, MK_MKKV_QUANT_INT8_G32, big_v.data(), big_v.data()},
+        {11, hd, 1, MK_MKKV_QUANT_INT8_G32, big_v.data(), big_v.data()},
+        {17, hd, 1, MK_MKKV_QUANT_INT8_G32, big_v.data(), big_v.data()},
+        {23, hd, 1, MK_MKKV_QUANT_INT8_G32, big_v.data(), big_v.data()},
+    };
+    uint8_t* q8_raw = nullptr;
+    size_t q8_len = 0;
+    CHECK(mk_mkkv_encode_v1(MK_SCOPE_FA_5_11_17_23, MK_MKKV_QUANT_INT8_G32, 4u, n_kv, q8_inputs, 4u, 1,
+                            &q8_raw, &q8_len) == MK_OK,
+          "encoded INT8_G32 test page");
+    std::vector<uint8_t> bad_q8(q8_raw, q8_raw + q8_len);
+    mk_free(q8_raw);
+    bad_q8[20u + 22u] = 0x80u;  // -128 in layer 5 k_data[0]
+    for (StagingDType dt : {StagingDType::F32, StagingDType::F16, StagingDType::Bf16}) {
+        CHECK(stage_mkkv_page(bad_q8, true, 24, 0, 0, std::nullopt, s_tmp, err, dt) == Status::ValidationError,
+              "non-canonical INT8 -128 rejected in direct staging");
+    }
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("mtplx_mk_neg_num_" + std::to_string(::getpid()));
+    fs::remove_all(tmp_dir);
+    fs::create_directories(tmp_dir);
+    write_raw_file(tmp_dir / "bad_i8.mkkv", bad_q8);
+    BundlePolicy bad_pol;
+    bad_pol.allowed_dir = tmp_dir.string();
+    bad_pol.page_path = "bad_i8.mkkv";
+    VerifiedBundle bad_bun;
+    CHECK(load_and_verify_confined(bad_pol, bad_bun, err) == Status::ValidationError,
+          "load_and_verify_confined rejects non-canonical INT8 -128");
+    fs::remove_all(tmp_dir);
+}
+
 #endif  // MTPLX_HAS_MONGRELKV
 
 }  // namespace
@@ -632,10 +1016,12 @@ int main(int argc, char** argv) {
             }
             return 1;
         }
+        test_fast_sha256_and_crc32_parity();
         test_rope_golden_and_guards(conf_dir);
         test_conformance_positive_and_negative(conf_dir);
         test_two_phase_atomic_sentinel(conf_dir);
         test_security_confinement_and_bundle(conf_dir);
+        test_direct_dtype_zero_copy_and_parallel_parity(conf_dir);
     }
 #endif
 

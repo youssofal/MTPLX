@@ -1906,3 +1906,34 @@ def test_gemma4_shared_kv_rollback_cache_offset_cli_forwarding_and_effective_tok
         "effective_prompt_tokens"
         in inspect.signature(oa._run_prefill_admission).parameters
     )
+
+
+def test_prepare_route_skips_redundant_resolve_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """prepare_route_mongrel_kv must rely on load_mongrelkv_page's confined open (no double open+fstat)."""
+    import mtplx.mongrelkv as mk_mod
+
+    model = _MiniGemma4Model(head_dim=64, sliding_window=6)
+    page_bytes = _build_mkkv_page_bytes(version=2, scope=4, n_tokens=8, head_dim=64)
+    page_path = _write_signed_bundle(
+        tmp_path, "single_open", page_bytes, hmac_key=b"", system_prompt=None
+    )
+    state = _make_server_state(model=model, model_path=tmp_path, allowed_dir=tmp_path)
+
+    assert not hasattr(mk_mod, "resolve_mongrelkv_page_path")
+
+    def _fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("resolve_mongrelkv_page_path must not be called before load_mongrelkv_page")
+
+    monkeypatch.setattr(mk, "resolve_mongrelkv_page_path", _fail_if_called)
+
+    prepared = prepare_route_mongrel_kv(
+        state,
+        {"mongrel_kv_page": page_path.name},
+        endpoint="chat",
+        messages=[{"role": "user", "content": "hello"}],
+    )
+    assert prepared is not None
+    assert prepared.resolved_path == prepared.loaded_page.source_path
+    assert prepared.resolved_path.resolve() == page_path.resolve()

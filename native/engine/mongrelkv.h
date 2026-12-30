@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +35,14 @@ enum class RopeStyle {
     Norm = 2,
     None = 3,
 };
+
+enum class StagingDType : uint8_t {
+    F32 = 0,
+    F16 = 1,
+    Bf16 = 2,
+};
+
+struct ParsedBundleState;
 
 struct BundlePolicy {
     std::string allowed_dir;
@@ -70,7 +79,12 @@ struct BundlePolicy {
 
 struct VerifiedBundle {
     Format format = Format::Unknown;
+    // Legacy owned copy field (left empty by load_and_verify_confined(), which
+    // transfers ownership zero-copy into page_owner / page_len / parsed_cache).
     std::vector<uint8_t> page_bytes;
+    std::shared_ptr<const uint8_t> page_owner;
+    size_t page_len = 0;
+    std::shared_ptr<ParsedBundleState> parsed_cache;
     std::string page_sha256;
     std::string cache_salt;
     bool has_manifest = false;
@@ -83,6 +97,14 @@ struct VerifiedBundle {
     uint32_t captured_token_origin = 0;
     bool has_enable_thinking = false;
     bool enable_thinking = false;
+
+    const uint8_t* page_data() const noexcept {
+        return page_owner ? page_owner.get() : page_bytes.data();
+    }
+
+    size_t page_size() const noexcept {
+        return page_owner ? page_len : page_bytes.size();
+    }
 };
 
 struct RopeRebaseConfig {
@@ -101,8 +123,11 @@ struct StagedMkkvLayer {
     uint16_t layer_id = 0;
     uint16_t head_dim = 0;
     bool is_global = false;
+    StagingDType kv_dtype = StagingDType::F32;
     std::vector<float> k_f32;
     std::vector<float> v_f32;
+    std::vector<uint16_t> k_u16;
+    std::vector<uint16_t> v_u16;
 };
 
 struct StagedMkkvPage {
@@ -111,6 +136,7 @@ struct StagedMkkvPage {
     uint32_t n_tokens = 0;
     uint16_t n_kv_heads = 0;
     bool has_local_layers = false;
+    bool validated_by_stage = false;
     std::vector<StagedMkkvLayer> layers;
 };
 
@@ -118,16 +144,22 @@ struct MkkvCacheSlot {
     uint32_t n_tokens = 0;
     uint16_t n_kv_heads = 0;
     uint16_t head_dim = 0;
+    StagingDType kv_dtype = StagingDType::F32;
     std::vector<float> k_f32;
     std::vector<float> v_f32;
+    std::vector<uint16_t> k_u16;
+    std::vector<uint16_t> v_u16;
 };
 
 struct StagedMhspLayer {
     uint16_t layer_id = 0;
     uint8_t layer_type = 0;
     uint8_t presence = 0;
+    StagingDType kv_dtype = StagingDType::F32;
     std::vector<float> k_f32;
     std::vector<float> v_f32;
+    std::vector<uint16_t> k_u16;
+    std::vector<uint16_t> v_u16;
     std::vector<float> indexer_ring_f32;
     std::vector<float> indexer_pooled_f32;
     std::vector<float> gdn_conv_f32;
@@ -138,6 +170,7 @@ struct StagedMhspPage {
     uint16_t version = 0;
     uint32_t n_pos = 0;
     uint32_t n_layers = 0;
+    bool validated_by_stage = false;
     std::vector<StagedMhspLayer> layers;
     std::vector<float> ple_conv_f32;
     std::vector<int32_t> tok_hist;
@@ -148,8 +181,11 @@ struct MhspCacheSlot {
     uint8_t layer_type = 0;
     uint8_t presence = 0;
     uint32_t n_pos = 0;
+    StagingDType kv_dtype = StagingDType::F32;
     std::vector<float> k_f32;
     std::vector<float> v_f32;
+    std::vector<uint16_t> k_u16;
+    std::vector<uint16_t> v_u16;
     std::vector<float> indexer_ring_f32;
     std::vector<float> indexer_pooled_f32;
     std::vector<float> gdn_conv_f32;
@@ -162,13 +198,17 @@ struct StagedChspMambaLayer {
 };
 
 struct StagedChspAttnLayer {
+    StagingDType kv_dtype = StagingDType::F32;
     std::vector<float> k_f32;
     std::vector<float> v_f32;
+    std::vector<uint16_t> k_u16;
+    std::vector<uint16_t> v_u16;
 };
 
 struct StagedChspPage {
     uint16_t version = 0;
     uint32_t n_pos = 0;
+    bool validated_by_stage = false;
     std::vector<StagedChspMambaLayer> mamba_layers;
     std::vector<StagedChspAttnLayer> attn_layers;
     std::vector<float> last_hidden_f32;
@@ -220,6 +260,12 @@ private:
 
 bool is_available() noexcept;
 
+// Runtime-dispatched hardware-accelerated SHA-256 (x86_64 SHA-NI / ARM64 SHA2
+// with portable fallback) and IEEE-802.3 CRC32 (x86_64 PCLMULQDQ / ARM64 CRC32
+// with slicing-by-8 fallback).
+void sha256_fast(const uint8_t* data, size_t len, uint8_t out_digest[32]) noexcept;
+uint32_t crc32_fast(const uint8_t* data, size_t len) noexcept;
+
 Status load_and_verify_confined(
     const BundlePolicy& policy,
     VerifiedBundle& out,
@@ -240,6 +286,9 @@ Status rebase_mkkv_layer_keys(
 
 // Two-phase atomic staging and commit helpers (Phase 1 decodes & validates
 // completely into fresh staging buffers; Phase 2 atomically swaps into target).
+// Prefer the VerifiedBundle overloads after load_and_verify_confined() to avoid
+// re-parsing wire bytes, and pass StagingDType::F16 / Bf16 to avoid FP32
+// host staging allocations.
 Status stage_mkkv_page(
     const std::vector<uint8_t>& page_bytes,
     bool strict_bolt_geometry,
@@ -248,34 +297,66 @@ Status stage_mkkv_page(
     uint32_t captured_token_origin,
     const std::optional<RopeRebaseConfig>& rope_cfg,
     StagedMkkvPage& out,
-    std::string& err);
+    std::string& err,
+    StagingDType target_dtype = StagingDType::F32);
+
+Status stage_mkkv_page(
+    const VerifiedBundle& bundle,
+    bool strict_bolt_geometry,
+    size_t max_model_layers,
+    uint32_t pos_offset,
+    uint32_t captured_token_origin,
+    const std::optional<RopeRebaseConfig>& rope_cfg,
+    StagedMkkvPage& out,
+    std::string& err,
+    StagingDType target_dtype = StagingDType::F32);
 
 Status commit_staged_mkkv(
     StagedMkkvPage&& staged,
     std::unordered_map<uint16_t, MkkvCacheSlot>& target_slots,
-    std::string& err);
+    std::string& err,
+    bool verify_finite = false);
 
 Status stage_mhsp_page(
     const std::vector<uint8_t>& page_bytes,
     size_t max_model_layers,
     StagedMhspPage& out,
-    std::string& err);
+    std::string& err,
+    StagingDType target_dtype = StagingDType::F32);
+
+Status stage_mhsp_page(
+    const VerifiedBundle& bundle,
+    size_t max_model_layers,
+    StagedMhspPage& out,
+    std::string& err,
+    StagingDType target_dtype = StagingDType::F32);
 
 Status commit_staged_mhsp(
     StagedMhspPage&& staged,
     std::unordered_map<uint16_t, MhspCacheSlot>& target_slots,
-    std::string& err);
+    std::string& err,
+    bool verify_finite = false);
 
 Status stage_chsp_page(
     const std::vector<uint8_t>& page_bytes,
     size_t expected_mamba_layers,
     size_t expected_attn_layers,
     StagedChspPage& out,
-    std::string& err);
+    std::string& err,
+    StagingDType target_dtype = StagingDType::F32);
+
+Status stage_chsp_page(
+    const VerifiedBundle& bundle,
+    size_t expected_mamba_layers,
+    size_t expected_attn_layers,
+    StagedChspPage& out,
+    std::string& err,
+    StagingDType target_dtype = StagingDType::F32);
 
 Status commit_staged_chsp(
     StagedChspPage&& staged,
     ChspCacheTarget& target,
-    std::string& err);
+    std::string& err,
+    bool verify_finite = false);
 
 }  // namespace mtplx::mongrelkv

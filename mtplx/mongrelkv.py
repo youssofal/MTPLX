@@ -46,7 +46,6 @@ try:
         escape_standard_cache_salt,
         extract_chat_system_prompt,
         load_mongrelkv_page,
-        resolve_mongrelkv_page_path,
         scope_has_local_layers,
         verify_effective_system_prompt,
         verify_local_model_base_fingerprint,
@@ -1128,7 +1127,6 @@ def prepare_route_mongrel_kv(
         plain_msgs = _messages_to_plain_dicts(messages or ())
         effective_system_prompt = extract_chat_system_prompt(plain_msgs)
 
-    resolved_path = resolve_mongrelkv_page_path(params.page, policy.allowed_dir)
     hmac_key = policy.hmac_key
     loaded = load_mongrelkv_page(
         params.page,
@@ -1137,6 +1135,7 @@ def prepare_route_mongrel_kv(
         require_manifest=hmac_key is not None,
         require_checksum=hmac_key is not None,
     )
+    resolved_path = loaded.source_path if loaded.source_path is not None else Path(params.page)
 
     manifest = getattr(loaded, "manifest", None)
     manifest_et = _manifest_get(manifest, "enable_thinking")
