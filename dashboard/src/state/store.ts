@@ -66,6 +66,9 @@ export type DashboardStore = {
   pauseStream: boolean;
   soundEnabled: boolean;
   benchmarkOpen: boolean;
+  // The chat drawer's open state, persisted like the app's chat primary
+  // mode: reopening the panel brings the chat back where it was left.
+  chatOpen: boolean;
 
   // ---- actions ----
   applySnapshot: (snapshot: DashboardSnapshot) => void;
@@ -81,11 +84,22 @@ export type DashboardStore = {
   togglePauseStream: () => void;
   toggleSound: () => void;
   setBenchmarkOpen: (open: boolean) => void;
+  setChatOpen: (open: boolean) => void;
   consumeNewMaxTPS: () => void;
 };
 
 const THEME_KEY = "mtplx.dashboard.theme";
 const SOUND_KEY = "mtplx.dashboard.sound";
+const CHAT_OPEN_KEY = "mtplx.dashboard.chatOpen";
+
+function readPersistedChatOpen(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(CHAT_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 function readPersistedSound(): boolean {
   if (typeof window === "undefined") return false;
@@ -203,6 +217,7 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   pauseStream: false,
   soundEnabled: readPersistedSound(),
   benchmarkOpen: false,
+  chatOpen: readPersistedChatOpen(),
 
   applySnapshot: (snapshot) => {
     if (get().pauseStream) return;
@@ -374,6 +389,14 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
     return { soundEnabled: !s.soundEnabled };
   }),
   setBenchmarkOpen: (open) => set({ benchmarkOpen: open }),
+  setChatOpen: (open) => {
+    try {
+      window.localStorage.setItem(CHAT_OPEN_KEY, open ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ chatOpen: open });
+  },
   consumeNewMaxTPS: () => set({ newMaxTPSEvent: null }),
 }));
 

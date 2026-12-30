@@ -12,6 +12,18 @@ export function translate(code: string, text: string) {
   return tables[code]?.[text] || text;
 }
 
+/** Every shipped translation of one key, English literal first: the app
+ *  reads the same set to decide whether a stored title is still the
+ *  "no title yet" placeholder in any language (ChatConversationTitle.swift). */
+export function localeVariants(key: string): string[] {
+  const out = [key];
+  for (const code of languages) {
+    const value = tables[code]?.[key];
+    if (value && !out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
 export const useLanguage = create<{ code: string; choose: (code: string) => void }>((set) => ({
   code: locale,
   choose: (code) => {

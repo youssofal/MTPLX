@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -12,12 +12,12 @@ import {
   RefreshCw,
   Settings,
   Square,
-  X,
 } from "lucide-react";
 import wordmark from "../../../apps/MTPLXApp/Sources/MTPLXAppHost/Resources/Wordmark/Wordmark.png";
 import { useDashboardStore } from "../state/store";
 import { useMetricsStream } from "../hooks/useMetricsStream";
 import { displayModel, usePanel } from "./Management";
+import { ChatDrawer } from "./ChatDrawer";
 import { LanguagePicker } from "./LanguagePicker";
 import { useLanguage, useText } from "../lib/language";
 import { ReconnectBanner } from "./ReconnectBanner";
@@ -87,9 +87,9 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
   const act = (action: string, label: string) => {
     if (action === "start" || confirm(t(label) + " MTPLX?")) command.mutate({ action });
   };
-  const [mounted, setMounted] = useState(false);
-  const chat = useRef<HTMLDialogElement>(null);
   const authRequired = useDashboardStore((s) => s.authRequired);
+  const chatOpen = useDashboardStore((s) => s.chatOpen);
+  const setChatOpen = useDashboardStore((s) => s.setChatOpen);
   useMetricsStream(!authRequired && !checking && (!status || running));
   const state = paused ? "Paused" : status?.pending || command.isPending ? "in progress"
     : status?.state === "stopped" ? "Stopped" : connection === "open" ? "Running"
@@ -164,7 +164,7 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
         {(!status || running) && bottomBar}
       </main>
       <footer>
-        <button className="expand" disabled={!!status && !running} onClick={() => { setMounted(true); chat.current?.showModal(); }}>
+        <button className="expand" disabled={!!status && !running} onClick={() => setChatOpen(true)}>
           <ChevronUp size={16} />{t("Expand chat")}
         </button>
         <nav className="tabbar">
@@ -184,12 +184,7 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
           })}
         </nav>
       </footer>
-      <dialog ref={chat} aria-label={t("Chat")}>
-        <button className="expand" onClick={() => chat.current?.close()}>
-          <X size={16} />{t("Close chat")}
-        </button>
-        {mounted && (!status || running) && <iframe title="MTPLX" src="/chat" />}
-      </dialog>
+      {chatOpen && <ChatDrawer onClose={() => setChatOpen(false)} />}
     </div>
   );
 }
