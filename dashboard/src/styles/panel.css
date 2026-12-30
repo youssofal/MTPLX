@@ -1263,6 +1263,7 @@ body:has(dialog[open]) { overflow: hidden; }
 .settings-hint { font: 400 11px var(--mtplx-font-body); color: var(--mtplx-type-tertiary); }
 .settings-warning { display: inline-flex; align-items: center; gap: 6px; font: 400 11px/1.45 var(--mtplx-font-body); }
 .settings-url { font: 400 12px var(--mtplx-font-mono); color: var(--mtplx-type-secondary); user-select: text; }
+.settings-qr { display: block; width: 132px; height: 132px; margin-top: 8px; padding: 6px; border-radius: 8px; background: #fff; }
 .mono { font-family: var(--mtplx-font-mono); }
 /* ChromeSegmentedControl */
 .setg-seg { display: flex; gap: 2px; padding: 2px; border-radius: 9px; background: color-mix(in srgb, var(--mtplx-wash) 3%, transparent); border: var(--mtplx-hairline) solid var(--mtplx-separator); }
