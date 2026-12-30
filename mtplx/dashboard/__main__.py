@@ -23,6 +23,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from mtplx.app_settings import (
+    app_settings_path,
+    normalize_model_id_list,
+    normalize_overdrive_mode,
+    validate_fan_mode_setting,
+)
+from mtplx.app_settings import _atomic_write_json as _write_settings_json
 from mtplx.runtime_options import resolve_api_key
 from mtplx.server.openai import (
     _AuthRateLimitMiddleware,
@@ -260,6 +267,81 @@ _HOP = {
 }
 
 
+_SETTINGS_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _settings_without_secret(raw: dict[str, Any]) -> dict[str, Any]:
+    """The settings payload for the browser: never carries the API key."""
+
+    return {key: value for key, value in raw.items() if key != "api_key"}
+
+
+def _read_settings_raw() -> dict[str, Any]:
+    path = app_settings_path()
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def app_settings_payload() -> dict[str, Any]:
+    """GET body: the whole settings.json plus where it lives and the version."""
+
+    raw = _read_settings_raw()
+    try:
+        from importlib.metadata import version
+
+        app_version: str | None = version("mtplx")
+    except Exception:
+        app_version = None
+    return {
+        "path": str(app_settings_path()),
+        "version": app_version,
+        "has_api_key": bool(raw.get("api_key")),
+        "raw": _settings_without_secret(raw),
+    }
+
+
+def apply_app_settings_updates(updates: dict[str, Any]) -> dict[str, Any]:
+    """POST body: merge ``updates`` into settings.json, one atomic write.
+
+    A ``None`` value removes the key — the app reads an absent key as unset,
+    and writing ``null`` would risk its strict decoders. ``fan_mode`` keeps
+    the legacy ``overdrive_mode`` aligned exactly like ``write_fan_mode``;
+    the model-ID lists normalize like ``update_app_settings``.
+    """
+
+    if len(updates) > 64 or len(json.dumps(updates)) > 65_536:
+        raise ValueError("Too many keys in one write")
+    path = app_settings_path()
+    if path.exists():
+        existing = _read_settings_raw()
+        if not existing and path.stat().st_size > 0:
+            raise ValueError(f"refusing to overwrite unreadable settings file {path}")
+    else:
+        existing = {}
+    for key, value in updates.items():
+        if not isinstance(key, str) or not _SETTINGS_KEY_RE.fullmatch(key):
+            raise ValueError(f"Unexpected settings key {key!r}")
+        if value is None:
+            existing.pop(key, None)
+        elif key == "fan_mode":
+            validated = validate_fan_mode_setting(value)
+            existing["fan_mode"] = validated
+            if validated == "overdrive":
+                prior = normalize_overdrive_mode(existing.get("overdrive_mode"))
+                existing["overdrive_mode"] = prior if prior == "balanced" else "max"
+            else:
+                existing["overdrive_mode"] = "off"
+        elif key in ("hidden_models", "model_order"):
+            existing[key] = normalize_model_id_list(value)
+        else:
+            existing[key] = value
+    _write_settings_json(path, existing)
+    return existing
+
+
 def create_panel(
     engine_port: int, key: str | None, bridge: AppBridge, lan: bool = False
 ) -> FastAPI:
@@ -365,6 +447,25 @@ def create_panel(
     @app.get("/admin/web/discover")
     async def discover(query: str = "MTPLX"):
         return await cli("forge", "discover", "--query=" + query[:100], "--json")
+
+    @app.get("/admin/web/app-settings")
+    async def app_settings_read():
+        return await asyncio.to_thread(app_settings_payload)
+
+    # Registered before the generic /admin/web/{action} route so the panel's
+    # settings editor writes settings.json without touching the engine bridge.
+    @app.post("/admin/web/app-settings")
+    async def app_settings_write(request: Request, body: dict):
+        if request.headers.get("x-mtplx-panel") != "1":
+            raise HTTPException(403, "Dashboard only")
+        updates = body.get("updates")
+        if not isinstance(updates, dict):
+            raise HTTPException(400, "Expected an updates object")
+        try:
+            merged = await asyncio.to_thread(apply_app_settings_updates, updates)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True, "raw": _settings_without_secret(merged)}
 
     lock = asyncio.Lock()
 

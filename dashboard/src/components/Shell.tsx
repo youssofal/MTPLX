@@ -153,9 +153,7 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
           </button>
           <SessionFilterDropdown /><SoundToggle /><ThemeToggle />
         </div>
-        {status && !running && active === "settings" ?
-          <article><h2>{t("Connection")}</h2><p>MTPLX · 127.0.0.1:{status.engine_port} · {t(state)}</p></article>
-          : status && !running && active !== "forge" ?
+        {status && !running && active !== "forge" && active !== "settings" ?
           <div className="stopped">
             <Gauge size={64} strokeWidth={1.4} />
             <h1>{t(state)}</h1>

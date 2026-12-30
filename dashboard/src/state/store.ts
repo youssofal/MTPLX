@@ -20,7 +20,7 @@ import type {
 // The app ships two appearances (Brand.swift): Jet Chrome (dark) and Cream
 // (light). Legacy persisted themes map onto them: "light" -> cream,
 // everything else -> jet.
-type ThemeName = "jet" | "cream";
+type ThemeName = "jet" | "cream" | "system";
 
 export type DashboardStore = {
   // ---- live state slices ----
@@ -83,6 +83,16 @@ export type DashboardStore = {
 };
 
 const THEME_KEY = "mtplx.dashboard.theme";
+const SOUND_KEY = "mtplx.dashboard.sound";
+
+function readPersistedSound(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(SOUND_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 function readPersistedTheme(): ThemeName {
   if (typeof window === "undefined") return "jet";
@@ -90,20 +100,43 @@ function readPersistedTheme(): ThemeName {
   // Legacy values ("hippo", "river", "light", "mono") migrate: light -> cream,
   // everything else -> jet (the app's dark look).
   if (raw === "light") return "cream";
+  if (raw === "system") return "system";
   return "jet";
 }
+
+// "system" resolves like the app's Appearance setting: macOS dark -> jet,
+// light -> cream. The listener keeps the page in step while it is chosen.
+function resolveThemeColor(theme: ThemeName): "jet" | "cream" {
+  if (theme !== "system" || typeof window === "undefined" || !window.matchMedia) {
+    return theme === "cream" ? "cream" : "jet";
+  }
+  return window.matchMedia("(prefers-color-scheme: light)").matches ? "cream" : "jet";
+}
+
+let systemThemeWatcher: (() => void) | null = null;
 
 function persistTheme(theme: ThemeName): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(THEME_KEY, theme);
-    window.document.documentElement.setAttribute("data-theme", theme);
+    window.document.documentElement.setAttribute("data-theme", resolveThemeColor(theme));
   } catch {
     // ignore
   }
+  if (systemThemeWatcher) {
+    window.matchMedia?.("(prefers-color-scheme: light)")
+      .removeEventListener("change", systemThemeWatcher);
+    systemThemeWatcher = null;
+  }
+  if (theme === "system" && window.matchMedia) {
+    systemThemeWatcher = () => {
+      window.document.documentElement.setAttribute("data-theme", resolveThemeColor("system"));
+    };
+    window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", systemThemeWatcher);
+  }
 }
 
-const THEME_ORDER: ThemeName[] = ["jet", "cream"];
+const THEME_ORDER: ThemeName[] = ["jet", "cream", "system"];
 
 /**
  * Keep the previously held request rows (`latest` and `recent`) when the server
@@ -166,7 +199,7 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   sessionFilter: null,
   theme: readPersistedTheme(),
   pauseStream: false,
-  soundEnabled: false,
+  soundEnabled: readPersistedSound(),
 
   applySnapshot: (snapshot) => {
     if (get().pauseStream) return;
@@ -329,14 +362,21 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   },
 
   togglePauseStream: () => set((s) => ({ pauseStream: !s.pauseStream })),
-  toggleSound: () => set((s) => ({ soundEnabled: !s.soundEnabled })),
+  toggleSound: () => set((s) => {
+    try {
+      window.localStorage.setItem(SOUND_KEY, s.soundEnabled ? "0" : "1");
+    } catch {
+      // ignore
+    }
+    return { soundEnabled: !s.soundEnabled };
+  }),
   consumeNewMaxTPS: () => set({ newMaxTPSEvent: null }),
 }));
 
 // Hydrate the document with the persisted theme at module-eval time so the
 // first paint already wears the right colors.
 if (typeof window !== "undefined") {
-  window.document.documentElement.setAttribute("data-theme", readPersistedTheme());
+  window.document.documentElement.setAttribute("data-theme", resolveThemeColor(readPersistedTheme()));
 }
 
 // Selectors -----------------------------------------------------------------
