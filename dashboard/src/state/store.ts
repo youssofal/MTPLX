@@ -86,6 +86,9 @@ export type DashboardStore = {
   // The chat drawer's open state, persisted like the app's chat primary
   // mode: reopening the panel brings the chat back where it was left.
   chatOpen: boolean;
+  // The Hermes surface's open state, the app's other expandable surface:
+  // same persistence as the chat drawer.
+  hermesOpen: boolean;
   // The first-launch wizard: open while the app's settings.json has no
   // `onboarding_completed_at`. localStorage only caches the answer so a
   // returning user never sees a flash; the settings file is the source of
@@ -110,6 +113,7 @@ export type DashboardStore = {
   applyServerPreferences: (prefs: { appearance: string | null; sound: boolean | null }) => void;
   setBenchmarkOpen: (open: boolean) => void;
   setChatOpen: (open: boolean) => void;
+  setHermesOpen: (open: boolean) => void;
   setOnboardingOpen: (open: boolean) => void;
   // Reconcile the wizard with the app's settings.json gate: a missing
   // `onboarding_completed_at` reopens it even when the localStorage cache
@@ -123,6 +127,7 @@ export type DashboardStore = {
 const THEME_KEY = "mtplx.dashboard.theme";
 const SOUND_KEY = "mtplx.dashboard.sound";
 const CHAT_OPEN_KEY = "mtplx.dashboard.chatOpen";
+const HERMES_OPEN_KEY = "mtplx.dashboard.hermesOpen";
 const ONBOARDED_KEY = "mtplx.dashboard.onboarded";
 
 function readPersistedOnboarded(): boolean {
@@ -139,6 +144,15 @@ function readPersistedChatOpen(): boolean {
   if (typeof window === "undefined") return false;
   try {
     return window.localStorage.getItem(CHAT_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function readPersistedHermesOpen(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(HERMES_OPEN_KEY) === "1";
   } catch {
     return false;
   }
@@ -261,6 +275,7 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   soundEnabled: readPersistedSound(),
   benchmarkOpen: false,
   chatOpen: readPersistedChatOpen(),
+  hermesOpen: readPersistedHermesOpen(),
   onboardingOpen: !readPersistedOnboarded(),
 
   applySnapshot: (snapshot) => {
@@ -470,6 +485,14 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
       // ignore
     }
     set({ chatOpen: open });
+  },
+  setHermesOpen: (open) => {
+    try {
+      window.localStorage.setItem(HERMES_OPEN_KEY, open ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ hermesOpen: open });
   },
   setOnboardingOpen: (open) => set({ onboardingOpen: open }),
   syncOnboardingGate: (serverOnboarded) => {

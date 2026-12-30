@@ -12,12 +12,14 @@ import {
   RefreshCw,
   Settings,
   Square,
+  Terminal,
 } from "lucide-react";
 import wordmark from "../../../apps/MTPLXApp/Sources/MTPLXAppHost/Resources/Wordmark/Wordmark.png";
 import { useDashboardStore } from "../state/store";
 import { useMetricsStream } from "../hooks/useMetricsStream";
 import { displayModel, usePanel } from "./Management";
 import { ChatDrawer } from "./ChatDrawer";
+import { HermesDrawer } from "./HermesDrawer";
 import { LanguagePicker } from "./LanguagePicker";
 import { useLanguage, useText } from "../lib/language";
 import { ReconnectBanner } from "./ReconnectBanner";
@@ -90,6 +92,8 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
   const authRequired = useDashboardStore((s) => s.authRequired);
   const chatOpen = useDashboardStore((s) => s.chatOpen);
   const setChatOpen = useDashboardStore((s) => s.setChatOpen);
+  const hermesOpen = useDashboardStore((s) => s.hermesOpen);
+  const setHermesOpen = useDashboardStore((s) => s.setHermesOpen);
   useMetricsStream(!authRequired && !checking && (!status || running));
   const state = paused ? "Paused" : status?.pending || command.isPending ? "in progress"
     : status?.state === "stopped" ? "Stopped" : connection === "open" ? "Running"
@@ -164,9 +168,16 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
         {(!status || running) && bottomBar}
       </main>
       <footer>
-        <button className="expand" disabled={!!status && !running} onClick={() => setChatOpen(true)}>
-          <ChevronUp size={16} />{t("Expand chat")}
-        </button>
+        <div className="expand-handle">
+          <button className="expand" disabled={!!status && !running} onClick={() => setChatOpen(true)}>
+            <ChevronUp size={16} />{t("Expand chat")}
+          </button>
+          {/* Hermes needs no daemon — the agent runs beside the engine — so
+              this handle is always live, unlike the chat one. */}
+          <button className="expand" onClick={() => setHermesOpen(true)}>
+            <Terminal size={15} strokeWidth={2.2} />Hermes
+          </button>
+        </div>
         <nav className="tabbar">
           {barTabs.map(([id, Icon, en]) => {
             const selected = id === active;
@@ -185,6 +196,7 @@ export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
         </nav>
       </footer>
       {chatOpen && <ChatDrawer onClose={() => setChatOpen(false)} />}
+      {hermesOpen && <HermesDrawer onClose={() => setHermesOpen(false)} />}
     </div>
   );
 }
