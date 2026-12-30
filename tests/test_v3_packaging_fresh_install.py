@@ -8,8 +8,11 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 from mtplx import version as mtplx_version
 
@@ -104,7 +107,7 @@ def test_manifest_and_v3_tree_completeness():
     for line in (
         "include native/CMakeLists.txt native/VERSION native/build.sh native/package.py",
         "recursive-include native/engine *.h *.mm *.cpp",
-        "recursive-include native/bindings *.mm",
+        "recursive-include native/bindings *.h *.mm *.cpp",
         "recursive-include native/kernels *.metal *.h",
         "recursive-include native/probes *.metal *.h",
     ):
@@ -306,4 +309,77 @@ def test_release_script_keeps_bundled_python_clean_and_versions_aligned():
 
     citation = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
     assert f"version: {CURRENT_VERSION}\n" in citation
+
+
+def test_sdist_includes_all_cmake_native_sources(tmp_path):
+    pytest.importorskip("setuptools")
+
+    raw_cmake = (REPO_ROOT / "native" / "CMakeLists.txt").read_text(encoding="utf-8")
+    cmake = "\n".join(line.split("#", 1)[0] for line in raw_cmake.splitlines())
+
+    module_match = re.search(
+        r"nanobind_add_module\(\s*_engine\b(.*?)\)", cmake, re.DOTALL
+    )
+    assert module_match is not None, "nanobind_add_module(_engine ...) block not found"
+    module_sources = {
+        f"native/{rel}"
+        for rel in re.findall(
+            r'\$\{CMAKE_CURRENT_LIST_DIR\}/([^\s)"]+)', module_match.group(1)
+        )
+    }
+    assert "native/bindings/copy_lane.cpp" in module_sources
+    assert "native/bindings/module.mm" in module_sources
+
+    shader_match = re.search(
+        r"set\(\s*MTPLX_V3_METAL_SHADERS\b(.*?)\)", cmake, re.DOTALL
+    )
+    assert shader_match is not None, "MTPLX_V3_METAL_SHADERS block not found"
+    shader_files = {
+        f"native/kernels/v3/{name}"
+        for name in re.findall(
+            r'\$\{MTPLX_V3_SHADER_DIR\}/([^\s)"]+)', shader_match.group(1)
+        )
+    }
+    assert shader_files, "MTPLX_V3_METAL_SHADERS list must not be empty"
+
+    expected = {
+        "native/CMakeLists.txt",
+        "native/VERSION",
+        "native/build.sh",
+        "native/package.py",
+        *module_sources,
+        *shader_files,
+    }
+    for subdir in ("engine", "bindings"):
+        for path in (REPO_ROOT / "native" / subdir).rglob("*"):
+            if path.is_file() and path.suffix in {".h", ".mm", ".cpp"}:
+                expected.add(path.relative_to(REPO_ROOT).as_posix())
+
+    egg_base = tmp_path / "egg"
+    egg_base.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "setup.py", "egg_info", "--egg-base", str(egg_base)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"egg_info failed (rc={proc.returncode}):\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+    sources_txt = egg_base / "mtplx.egg-info" / "SOURCES.txt"
+    assert sources_txt.is_file(), f"Missing generated manifest: {sources_txt}"
+    archived = {
+        line.strip().replace("\\", "/")
+        for line in sources_txt.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+
+    missing = sorted(expected - archived)
+    assert not missing, f"sdist manifest is missing native build files: {missing}"
+    missing_on_disk = sorted(rel for rel in expected if not (REPO_ROOT / rel).is_file())
+    assert not missing_on_disk, f"Expected native files missing on disk: {missing_on_disk}"
 
