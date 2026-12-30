@@ -29,6 +29,7 @@ import { useText } from "../lib/language";
 import { useDashboardStore } from "../state/store";
 import { LanguagePicker } from "./LanguagePicker";
 import { usePanel } from "./Management";
+import { WebPanelQr } from "./WebPanelQr";
 
 // SettingsTab.swift + Views/Settings/* as the web Settings page: a sidebar
 // of the eight sections beside one section's rows, search across all of them,
@@ -507,6 +508,7 @@ export function SettingsTab() {
   const [apiKeyTouched, setApiKeyTouched] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [optimisticFan, setOptimisticFan] = useState<string | null>(null);
+  const [lanIp, setLanIp] = useState<string | null>(null);
 
   const set = (key: string, value: unknown) => setDraftState(prev => {
     const next = { ...prev, [key]: value };
@@ -619,6 +621,29 @@ export function SettingsTab() {
   const keepDashboard = asBool(value, "keep_web_dashboard_running", false);
   const dashboardLan = asBool(value, "web_dashboard_lan", false);
   const dashboardPort = asNum(value, "web_dashboard_port") ?? 8001;
+  // The panel's own address, the way the app states it: the Mac's LAN IP
+  // when the server knows one (a browser cannot learn it on its own), the
+  // opened-with hostname until then, loopback when LAN is off.
+  useEffect(() => {
+    if (!keepDashboard || !dashboardLan) {
+      setLanIp(null);
+      return;
+    }
+    let cancelled = false;
+    getJson<{ ipv4?: string | null }>("/admin/web/local-address")
+      .then(payload => {
+        if (!cancelled) {
+          setLanIp(typeof payload.ipv4 === "string" && payload.ipv4 ? payload.ipv4 : null);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [keepDashboard, dashboardLan]);
+  const dashboardHost = dashboardLan
+    ? (lanIp ?? (typeof window !== "undefined" ? window.location.hostname : "")) || "127.0.0.1"
+    : "127.0.0.1";
   const host = asStr(value, "host") || "127.0.0.1";
   const advancedOverrides = ([
     ["speculation_mode", "auto"], ["draft_depth", null], ["adaptive_depth", null],
@@ -1328,8 +1353,9 @@ export function SettingsTab() {
             </SRow>
             <SInfo item="webDashboard">
               <span className="mono settings-url">
-                {`http://${dashboardLan && typeof window !== "undefined" ? window.location.hostname : "127.0.0.1"}:${dashboardPort}/`}
+                {`http://${dashboardHost}:${dashboardPort}/`}
               </span>
+              {dashboardLan ? <WebPanelQr host={dashboardHost} port={dashboardPort} /> : null}
             </SInfo>
             {dashboardLan && !hasApiKey ? (
               <SInfo item="webDashboardLan">

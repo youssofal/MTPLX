@@ -304,6 +304,40 @@ def app_settings_payload() -> dict[str, Any]:
     }
 
 
+def _is_private_ipv4(ip: str) -> bool:
+    """RFC1918 private ranges, so a public address is never shown as the
+    LAN address by mistake — the app's MTPLXLocalAddress rule."""
+
+    parts = ip.split(".")
+    if len(parts) != 4 or not all(part.isdigit() and 0 <= int(part) <= 255 for part in parts):
+        return False
+    first, second = int(parts[0]), int(parts[1])
+    if first == 10:
+        return True
+    if first == 172:
+        return 16 <= second <= 31
+    return first == 192 and second == 168
+
+
+def _primary_lan_ipv4() -> str | None:
+    """Best-effort primary LAN IPv4 of this Mac: the source address the
+    kernel would use to reach off-link hosts. None when there is no route
+    or the address is not private, so callers fall back to loopback —
+    the app's MTPLXLocalAddress semantics, best-effort for the QR code."""
+
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            # A connect on a UDP socket only picks the route; no packet
+            # leaves the machine. TEST-NET-1 is guaranteed off-link.
+            sock.connect(("192.0.2.1", 9))
+        except OSError:
+            return None
+        ip = sock.getsockname()[0]
+    return ip if _is_private_ipv4(ip) else None
+
+
 def apply_app_settings_updates(updates: dict[str, Any]) -> dict[str, Any]:
     """POST body: merge ``updates`` into settings.json, one atomic write.
 
@@ -452,6 +486,13 @@ def create_panel(
     @app.get("/admin/web/app-settings")
     async def app_settings_read():
         return await asyncio.to_thread(app_settings_payload)
+
+    @app.get("/admin/web/local-address")
+    async def local_address():
+        # The Mac's LAN address for the settings QR code — a browser cannot
+        # learn it on its own. Cheap: a UDP connect picks a route, nothing
+        # is sent, so no thread hop.
+        return {"ipv4": _primary_lan_ipv4()}
 
     # Registered before the generic /admin/web/{action} route so the panel's
     # settings editor writes settings.json without touching the engine bridge.
