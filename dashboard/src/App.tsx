@@ -16,6 +16,8 @@ import { SpeculativeTab } from "./components/SpeculativeTab";
 import { SystemTab } from "./components/SystemTab";
 import { ThermalTab } from "./components/ThermalTab";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
+import { fetchAppPreferences } from "./lib/appPreferences";
+import { syncLanguageFromServer } from "./lib/language";
 import { getJson, UnauthorizedError } from "./lib/api";
 import { useDashboardStore } from "./state/store";
 
@@ -66,6 +68,30 @@ function DashboardRoot() {
       cancelled = true;
     };
   }, [syncOnboardingGate]);
+
+  // The app's settings.json is the source of truth for the three synced
+  // preferences (theme, sound, language): poll it — a cheap loopback GET —
+  // so a change made in the app or another browser lands here, and refresh
+  // on focus for the gap between polls. The gate above stays one-shot: a
+  // session-dismissed wizard must not come back on a later poll.
+  useEffect(() => {
+    let cancelled = false;
+    const sync = () => {
+      fetchAppPreferences().then((prefs) => {
+        if (cancelled) return;
+        useDashboardStore.getState().applyServerPreferences(prefs);
+        syncLanguageFromServer(prefs.language);
+      });
+    };
+    sync();
+    const timer = window.setInterval(sync, 5000);
+    window.addEventListener("focus", sync);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", sync);
+    };
+  }, []);
 
   useEffect(() => {
     document.body.dataset.activeTab = active;

@@ -370,7 +370,7 @@ final class BrandPaletteTests: XCTestCase {
     }
 
     @MainActor
-    func testAppearancePreferenceDefaultsToDarkAndPersists() {
+    func testAppearancePreferenceDefaultsToDarkAndPersists() throws {
         let defaults = UserDefaults.standard
         let key = ThemeStore.appearanceKey
         let previous = defaults.object(forKey: key)
@@ -381,16 +381,35 @@ final class BrandPaletteTests: XCTestCase {
                 defaults.removeObject(forKey: key)
             }
         }
+        // A fresh scratch settings file per store: the file the panel
+        // syncs through stays silent here, so the test keeps exercising
+        // the UserDefaults mirror exactly as before, and nothing is ever
+        // read from or written to the developer's real settings file.
+        func scratchSettings() throws -> URL {
+            let folder = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mtplx.tests.appearance.\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+            return folder.appendingPathComponent("settings.json")
+        }
 
         defaults.removeObject(forKey: key)
-        XCTAssertEqual(ThemeStore().appearance, .dark, "first launch must keep the Jet Chrome look")
+        XCTAssertEqual(
+            ThemeStore(settingsURL: try scratchSettings()).appearance, .dark,
+            "first launch must keep the Jet Chrome look"
+        )
 
-        let store = ThemeStore()
+        let store = ThemeStore(settingsURL: try scratchSettings())
         store.appearance = .light
         XCTAssertEqual(defaults.string(forKey: key), "light")
-        XCTAssertEqual(ThemeStore().appearance, .light)
+        XCTAssertEqual(
+            ThemeStore(settingsURL: try scratchSettings()).appearance, .light
+        )
 
         defaults.set("not-a-look", forKey: key)
-        XCTAssertEqual(ThemeStore().appearance, .dark, "an unknown stored value falls back to dark")
+        XCTAssertEqual(
+            ThemeStore(settingsURL: try scratchSettings()).appearance, .dark,
+            "an unknown stored value falls back to dark"
+        )
     }
 }

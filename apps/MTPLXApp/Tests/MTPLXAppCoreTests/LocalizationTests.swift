@@ -118,10 +118,25 @@ final class LocalizationTests: XCTestCase {
         return defaults
     }
 
+    /// A scratch settings file for the store's `app_language` mirror: the
+    /// store must never read or write the developer's real one from a test.
+    private func scratchSettings() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx.tests.settings.\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: folder)
+        }
+        return folder.appendingPathComponent("settings.json")
+    }
+
     @MainActor
     func testStoreDefaultsToPreferredLanguageWhenNothingIsPersisted() throws {
         let defaults = try scratchDefaults()
-        let store = LanguageStore(defaults: defaults, preferredLanguages: ["ko-KR", "en"])
+        let store = LanguageStore(
+            defaults: defaults, preferredLanguages: ["ko-KR", "en"],
+            settingsURL: try scratchSettings()
+        )
         XCTAssertEqual(store.language, .korean)
         XCTAssertFalse(store.isPersisted)
         XCTAssertEqual(L10n.language, .korean, "constructing the store activates the language")
@@ -130,14 +145,23 @@ final class LocalizationTests: XCTestCase {
     @MainActor
     func testStorePersistsUnderTheAppStorageKeyAndReactivates() throws {
         let defaults = try scratchDefaults()
-        let store = LanguageStore(defaults: defaults, preferredLanguages: ["en"])
+        let settings = try scratchSettings()
+        let store = LanguageStore(
+            defaults: defaults, preferredLanguages: ["en"], settingsURL: settings
+        )
         store.language = .japanese
         XCTAssertEqual(defaults.string(forKey: "mtplx.app.language"), "ja")
         XCTAssertEqual(LanguageStore.defaultsKey, "mtplx.app.language")
         XCTAssertTrue(store.isPersisted)
         XCTAssertEqual(L10n.language, .japanese)
+        XCTAssertEqual(
+            SettingsPreferences.readCode(LanguageStore.settingsKey, from: settings), "ja",
+            "the choice also lands in the settings file the panel syncs"
+        )
 
-        let relaunched = LanguageStore(defaults: defaults, preferredLanguages: ["de"])
+        let relaunched = LanguageStore(
+            defaults: defaults, preferredLanguages: ["de"], settingsURL: settings
+        )
         XCTAssertEqual(relaunched.language, .japanese, "persisted choice beats the system preference")
     }
 
@@ -145,7 +169,10 @@ final class LocalizationTests: XCTestCase {
     func testStoreIgnoresUnknownPersistedCode() throws {
         let defaults = try scratchDefaults()
         defaults.set("tlh", forKey: LanguageStore.defaultsKey)
-        let store = LanguageStore(defaults: defaults, preferredLanguages: ["es"])
+        let store = LanguageStore(
+            defaults: defaults, preferredLanguages: ["es"],
+            settingsURL: try scratchSettings()
+        )
         XCTAssertEqual(store.language, .spanish)
     }
 

@@ -46,3 +46,4 @@ benchmark_outputs/
 .claude/
 .devspace/
 .opencode/
+.playwright-mcp/

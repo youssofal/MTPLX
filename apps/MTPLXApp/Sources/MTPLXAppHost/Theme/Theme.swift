@@ -1,4 +1,5 @@
 import SwiftUI
+import MTPLXAppCore
 
 // MARK: - AppAppearance
 
@@ -42,13 +43,27 @@ public enum AppAppearance: String, CaseIterable, Identifiable, Sendable {
 // preferences that genuinely belong to the user: which of the two looks
 // to render (or whether to follow macOS), whether they want subtle sound
 // cues, and whether they want motion reduced for accessibility.
+//
+// Appearance and sound are ALSO mirrored into the app's `settings.json`
+// (`app_appearance`, `sound_enabled`), the file the web panel edits:
+// settings.json wins at launch, every write keeps both stores in step,
+// and `refreshFromSettings` (driven by the settings-file watcher) applies
+// a preference picked in the browser to the running app without a
+// relaunch. The two surfaces stay in sync 1:1. Reduce Motion and the menu
+// bar item stay UserDefaults-only: the panel exposes neither.
 
 @MainActor
 public final class ThemeStore: ObservableObject {
     /// UserDefaults key of the appearance preference.
     nonisolated public static let appearanceKey = "mtplx.app.appearance"
+    /// UserDefaults key of the sound preference.
+    nonisolated public static let soundKey = "mtplx.app.soundEnabled"
+    /// The `settings.json` keys appearance and sound mirror into — the
+    /// fields the web panel writes (AppConfiguration's `app_appearance`
+    /// and `sound_enabled`).
+    nonisolated public static let appearanceSettingsKey = "app_appearance"
+    nonisolated public static let soundSettingsKey = "sound_enabled"
 
-    @AppStorage("mtplx.app.soundEnabled") public var soundEnabled: Bool = false
     @AppStorage("mtplx.app.reduceMotion") public var reduceMotionPreference: Bool = false
     /// MTPLX in the menu bar (#692): its M, how much of a prompt is read,
     /// the live decode speed, and the speed panel one click away
@@ -64,10 +79,76 @@ public final class ThemeStore: ObservableObject {
     public static let menuBarItemDefault = true
 
     /// Appearance preference. Defaults to `dark` so a first launch renders
-    /// exactly the Jet Chrome identity it always has.
-    @AppStorage("mtplx.app.appearance") public var appearance: AppAppearance = .dark
+    /// exactly the Jet Chrome identity it always has. The settings file
+    /// wins over UserDefaults at launch; every change writes both.
+    @Published public var appearance: AppAppearance {
+        didSet {
+            guard appearance != oldValue else { return }
+            defaults.set(appearance.rawValue, forKey: Self.appearanceKey)
+            SettingsPreferences.write(Self.appearanceSettingsKey, appearance.rawValue, to: settingsFile)
+        }
+    }
 
-    public init() {}
+    /// Whether the app plays its subtle sound cues. Same 1:1 rule as
+    /// `appearance`: settings file wins at launch, both stores on change.
+    @Published public var soundEnabled: Bool {
+        didSet {
+            guard soundEnabled != oldValue else { return }
+            defaults.set(soundEnabled, forKey: Self.soundKey)
+            SettingsPreferences.write(Self.soundSettingsKey, soundEnabled, to: settingsFile)
+        }
+    }
+
+    private let defaults: UserDefaults
+    /// The settings file this store reads and writes. Defaults to the
+    /// app's real one; tests inject a scratch file so nothing ever
+    /// depends on global mutable state.
+    private let settingsFile: URL
+    private var observerToken: UUID?
+
+    public init(settingsURL: URL? = nil) {
+        self.defaults = .standard
+        self.settingsFile = settingsURL ?? SettingsPreferences.settingsURL
+        let fileAppearance = SettingsPreferences.readCode(Self.appearanceSettingsKey, from: settingsFile)
+        let storedAppearance = defaults.string(forKey: Self.appearanceKey)
+        appearance = AppAppearance(rawValue: fileAppearance ?? "")
+            ?? AppAppearance(rawValue: storedAppearance ?? "")
+            ?? .dark
+        let fileSound = SettingsPreferences.readFlag(Self.soundSettingsKey, from: settingsFile)
+        soundEnabled = fileSound ?? defaults.bool(forKey: Self.soundKey)
+        // A store on a scratch file (tests) does not watch: it reads the
+        // file directly in refreshFromSettings. The production store
+        // watches the real file the panel writes.
+        if settingsURL == nil {
+            observerToken = SettingsPreferences.observe { [weak self] in
+                self?.refreshFromSettings()
+            }
+        }
+    }
+
+    /// Re-read the two synced preferences from the settings file and apply
+    /// what changed — the web panel just wrote it. A file without the keys
+    /// (or an unknown value) leaves the current choice alone: an unset key
+    /// is not a command to change anything.
+    public func refreshFromSettings() {
+        if let code = SettingsPreferences.readCode(Self.appearanceSettingsKey, from: settingsFile),
+           let next = AppAppearance(rawValue: code),
+           next != appearance
+        {
+            appearance = next
+        }
+        if let flag = SettingsPreferences.readFlag(Self.soundSettingsKey, from: settingsFile),
+           flag != soundEnabled
+        {
+            soundEnabled = flag
+        }
+    }
+
+    deinit {
+        if let observerToken {
+            SettingsPreferences.removeObserver(observerToken)
+        }
+    }
 }
 
 // MARK: - Modifiers
