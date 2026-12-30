@@ -209,7 +209,18 @@
   box-shadow: var(--mtplx-shadow-mid);
 }
 .expand:hover { border-color: var(--text-muted); }
-.panel footer .expand { position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); white-space: nowrap; }
+/* Two handles hover over the footer (the app's SurfaceExpandTab is one;
+   the panel adds Hermes beside it): a centred pair, not two overlapping
+   absolutely-positioned pills. */
+.panel footer .expand-handle {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+  white-space: nowrap;
+}
 
 /* MARK: - BottomTabBar */
 .panel footer {
@@ -326,6 +337,135 @@ body:has(dialog[open]) { overflow: hidden; }
 .chat-close:hover { color: var(--mtplx-type-body); border-color: var(--mtplx-separator-strong); }
 
 .chat-body { flex: 1; display: flex; min-height: 0; }
+
+/* HermesOverlay.swift: the app's second expandable surface. The close bar
+   and drawer geometry are the chat drawer's (ChatCloseButton is shared);
+   below is Hermes' own chrome — 318pt sidebar, handoff card, header, the
+   empty handoff transcript and the composer strip. */
+.hermes-sidebar {
+  width: 318px;
+  flex: 0 0 318px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--mtplx-bg-inner);
+  border-inline-end: var(--mtplx-hairline) solid var(--mtplx-separator);
+}
+.hermes-sidebar-title { display: flex; flex-direction: column; gap: 4px; padding: 16px 16px 14px; }
+.hermes-sidebar-title b { font: 600 17px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
+.hermes-sidebar-title span { font: 400 11px var(--mtplx-font-rounded); color: var(--mtplx-type-tertiary); }
+.hermes-handoff-card {
+  margin: 0 16px;
+  padding: 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--mtplx-card-surface) 72%, transparent);
+  border: 0.75px solid var(--mtplx-separator);
+}
+.hermes-section-label {
+  font: 800 9px var(--mtplx-font-mono);
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  color: var(--mtplx-type-tertiary);
+  padding: 0 4px;
+  margin-bottom: 8px;
+}
+.hermes-capability-row { display: flex; align-items: first baseline; gap: 8px; margin-top: 8px; }
+.hermes-capability-row b {
+  font: 800 9px var(--mtplx-font-mono);
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--mtplx-type-tertiary);
+  width: 62px;
+  flex: 0 0 62px;
+}
+.hermes-capability-row span {
+  font: 500 10px/1.45 var(--mtplx-font-rounded);
+  color: var(--mtplx-type-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.hermes-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.hermes-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 22px;
+  background: var(--mtplx-bg-inner);
+  border-bottom: var(--mtplx-hairline) solid var(--mtplx-separator);
+}
+.hermes-header-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.hermes-header-title b { font: 600 17px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
+.hermes-header-title span { font: 400 11px var(--mtplx-font-rounded); color: var(--mtplx-type-tertiary); }
+.hermes-stop {
+  margin-inline-start: auto;
+  width: 28px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: 0.75px solid var(--mtplx-separator);
+  color: var(--mtplx-type-tertiary);
+  cursor: default;
+}
+.hermes-transcript {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--mtplx-bg-outer);
+  padding: 40px;
+}
+.hermes-empty { display: flex; flex-direction: column; align-items: center; gap: 14px; max-width: 420px; text-align: center; }
+.hermes-empty-icon {
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--mtplx-accent-chrome) 12%, transparent);
+  border: var(--mtplx-hairline) solid color-mix(in srgb, var(--mtplx-accent-chrome) 30%, transparent);
+  color: var(--mtplx-accent-chrome);
+}
+.hermes-empty b { font: 600 17px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
+.hermes-empty span { font: 400 13px/1.5 var(--mtplx-font-rounded); color: var(--mtplx-type-secondary); }
+.hermes-composer {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 14px 24px;
+  background: var(--mtplx-bg-inner);
+  border-top: var(--mtplx-hairline) solid var(--mtplx-separator);
+  color: var(--mtplx-type-secondary);
+}
+.hermes-composer span { font: 400 13px var(--mtplx-font-rounded); }
+/* The YOLO/ASK FIRST pill: the approval pick, the one control the web
+   surface really owns — it writes hermes_auto_approve like the app's
+   toggle writes its configuration. */
+.hermes-approval {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 0.75px solid color-mix(in srgb, var(--mtplx-type-secondary) 45%, transparent);
+  background: color-mix(in srgb, var(--mtplx-type-secondary) 12%, transparent);
+  color: var(--mtplx-type-secondary);
+  font: 800 10px var(--mtplx-font-mono);
+  letter-spacing: 0.8px;
+  transition: color .16s ease-out, border-color .16s ease-out;
+}
+.hermes-approval:hover { color: var(--mtplx-type-body); }
+.hermes-approval.on {
+  border-color: color-mix(in srgb, var(--mtplx-warning) 45%, transparent);
+  background: color-mix(in srgb, var(--mtplx-warning) 12%, transparent);
+  color: var(--mtplx-warning);
+}
 
 /* Left rail: 240pt, bgInner, hairline on the trailing edge. */
 .chat-sidebar {
