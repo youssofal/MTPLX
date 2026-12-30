@@ -2333,6 +2333,16 @@ public final class MTPLXBackendStore: ObservableObject {
             into: toPersist,
             lastSynced: lastSyncedModelArrangement
         )
+        // The three preferences the web panel syncs 1:1 are the file's,
+        // not this process's copy: the panel (or the app's own preference
+        // stores) may have written them since the app last read the file.
+        // The file is always the source of truth for these keys, so a save
+        // must never overwrite what it states.
+        if let prefs = settingsStore.externalPreferences() {
+            toPersist.appLanguage = prefs.language
+            toPersist.appAppearance = prefs.appearance
+            toPersist.soundEnabled = prefs.sound
+        }
         try settingsStore.save(toPersist)
         adoptModelArrangement(PersistedModelArrangement(toPersist))
     }

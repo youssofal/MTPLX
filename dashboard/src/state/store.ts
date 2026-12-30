@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { postJson } from "../lib/api";
 import type {
   BusEvent,
   ConnectionState,
@@ -21,6 +22,22 @@ import type {
 // (light). Legacy persisted themes map onto them: "light" -> cream,
 // everything else -> jet.
 type ThemeName = "jet" | "cream" | "system";
+
+// The 1:1 mapping onto the app's appearance vocabulary: the app's
+// settings.json stores `app_appearance` (AppAppearance.rawValue) and the
+// panel writes the same key, so the two surfaces never drift. jet is the
+// app's dark look, cream its light counterpart, system follows the OS in
+// both.
+function appearanceForTheme(theme: ThemeName): "system" | "dark" | "light" {
+  return theme === "cream" ? "light" : theme === "system" ? "system" : "dark";
+}
+
+function themeForAppearance(value: string): ThemeName | null {
+  if (value === "dark") return "jet";
+  if (value === "light") return "cream";
+  if (value === "system") return "system";
+  return null;
+}
 
 export type DashboardStore = {
   // ---- live state slices ----
@@ -88,6 +105,9 @@ export type DashboardStore = {
   cycleTheme: () => void;
   togglePauseStream: () => void;
   toggleSound: () => void;
+  // Apply the synced preferences the app's settings.json states (theme +
+  // sound): state + cache only, no write-back.
+  applyServerPreferences: (prefs: { appearance: string | null; sound: boolean | null }) => void;
   setBenchmarkOpen: (open: boolean) => void;
   setChatOpen: (open: boolean) => void;
   setOnboardingOpen: (open: boolean) => void;
@@ -394,24 +414,54 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   setTheme: (theme) => {
     persistTheme(theme);
     set({ theme });
+    // 1:1 with the app: the same settings.json key the app's ThemeStore
+    // writes; the app's file watcher applies it to the running app live.
+    postJson("/admin/web/app-settings", {
+      updates: { app_appearance: appearanceForTheme(theme) },
+    }).catch(() => undefined);
   },
 
   cycleTheme: () => {
     const current = get().theme;
     const next = THEME_ORDER[(THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length];
-    persistTheme(next);
-    set({ theme: next });
+    get().setTheme(next);
   },
 
   togglePauseStream: () => set((s) => ({ pauseStream: !s.pauseStream })),
   toggleSound: () => set((s) => {
+    const next = !s.soundEnabled;
     try {
-      window.localStorage.setItem(SOUND_KEY, s.soundEnabled ? "0" : "1");
+      window.localStorage.setItem(SOUND_KEY, next ? "1" : "0");
     } catch {
       // ignore
     }
-    return { soundEnabled: !s.soundEnabled };
+    // The app's ThemeStore mirrors `sound_enabled` into settings.json;
+    // the panel writes the same key.
+    postJson("/admin/web/app-settings", {
+      updates: { sound_enabled: next },
+    }).catch(() => undefined);
+    return { soundEnabled: next };
   }),
+  applyServerPreferences: (prefs) => {
+    // The app (or another browser) changed the synced preferences: apply
+    // state + localStorage cache only, never a write-back — the file is
+    // the source of truth and this direction does not post.
+    if (prefs.appearance != null) {
+      const theme = themeForAppearance(prefs.appearance);
+      if (theme && theme !== get().theme) {
+        persistTheme(theme);
+        set({ theme });
+      }
+    }
+    if (prefs.sound != null && prefs.sound !== get().soundEnabled) {
+      try {
+        window.localStorage.setItem(SOUND_KEY, prefs.sound ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      set({ soundEnabled: prefs.sound });
+    }
+  },
   setBenchmarkOpen: (open) => set({ benchmarkOpen: open }),
   setChatOpen: (open) => {
     try {
