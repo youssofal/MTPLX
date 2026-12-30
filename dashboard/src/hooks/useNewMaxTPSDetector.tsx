@@ -57,7 +57,13 @@ export function useNewMaxTPSDetector(): {
     // the request near a user gesture; a later record asks again.
     if (typeof document !== "undefined" && document.hidden && "Notification" in window) {
       if (Notification.permission === "default") {
-        Notification.requestPermission();
+        // Chrome/Firefox return a promise; Safari's older API returns
+        // undefined. Swallow both failure shapes — asking is best effort.
+        try {
+          Promise.resolve(Notification.requestPermission()).catch(() => undefined);
+        } catch {
+          // ignore
+        }
       } else if (Notification.permission === "granted") {
         try {
           new Notification(translate(langCode, "NEW SPEED RECORD"), {

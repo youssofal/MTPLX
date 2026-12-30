@@ -275,7 +275,9 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   soundEnabled: readPersistedSound(),
   benchmarkOpen: false,
   chatOpen: readPersistedChatOpen(),
-  hermesOpen: readPersistedHermesOpen(),
+  // The two expandable surfaces never overlap. A stale pair of cached
+  // "open" flags keeps the chat (the older surface) and closes Hermes.
+  hermesOpen: readPersistedChatOpen() ? false : readPersistedHermesOpen(),
   onboardingOpen: !readPersistedOnboarded(),
 
   applySnapshot: (snapshot) => {
@@ -481,18 +483,22 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   setChatOpen: (open) => {
     try {
       window.localStorage.setItem(CHAT_OPEN_KEY, open ? "1" : "0");
+      // Opening one expandable surface closes the other, like the app:
+      // a single Esc then always targets the one visible drawer.
+      if (open) window.localStorage.setItem(HERMES_OPEN_KEY, "0");
     } catch {
       // ignore
     }
-    set({ chatOpen: open });
+    set(open ? { chatOpen: true, hermesOpen: false } : { chatOpen: false });
   },
   setHermesOpen: (open) => {
     try {
       window.localStorage.setItem(HERMES_OPEN_KEY, open ? "1" : "0");
+      if (open) window.localStorage.setItem(CHAT_OPEN_KEY, "0");
     } catch {
       // ignore
     }
-    set({ hermesOpen: open });
+    set(open ? { hermesOpen: true, chatOpen: false } : { hermesOpen: false });
   },
   setOnboardingOpen: (open) => set({ onboardingOpen: open }),
   syncOnboardingGate: (serverOnboarded) => {
