@@ -117,6 +117,15 @@ export const fmt = {
     if (value === null || value === undefined || !Number.isFinite(value) || value < 0) return "--";
     return `${(Number(value) / 1024 / 1024 / 1024).toFixed(1)} GB`;
   },
+  /** Format.fileSize: Finder/HF counting, 1 GB = 1,000,000,000 bytes. */
+  fileSize(value: number | null | undefined, fractionDigits = 1): string {
+    if (value === null || value === undefined || !Number.isFinite(value) || value < 0) return "--";
+    const gb = Number(value) / 1_000_000_000;
+    if (gb >= 1) return `${gb.toFixed(fractionDigits === 2 ? 2 : 1)} GB`;
+    const mb = Number(value) / 1_000_000;
+    if (mb > 0 && mb < 1) return "<1 MB";
+    return `${Math.round(mb)} MB`;
+  },
   /** Format.relative: "now", "3s ago", "12m ago", "5h ago". */
   relative(ageS: number | null | undefined): string {
     if (ageS === null || ageS === undefined || !Number.isFinite(ageS) || ageS < 0) return "--";
@@ -159,4 +168,19 @@ export function fill(template: string, args: Array<string | number>): string {
   let cursor = 0;
   out = out.replace(/%@/g, () => String(args[cursor++] ?? ""));
   return out;
+}
+
+// String(format:) with the numeric specifiers the Forge strings carry:
+// %lld/%d take whole numbers, %.Nf take decimals, %@ takes text — each
+// consumed once, in order, exactly like the app's String(format:).
+export function cfmt(template: string, args: Array<string | number | null | undefined>): string {
+  let cursor = 0;
+  return template.replace(/%lld|%d|%\.\d+f|%@/g, (match) => {
+    const value = args[cursor++];
+    if (value === null || value === undefined) return match;
+    if (match === "%@") return String(value);
+    if (match === "%lld" || match === "%d") return String(Math.trunc(Number(value)));
+    const digits = Number(match.slice(2, -1));
+    return Number(value).toFixed(digits);
+  });
 }

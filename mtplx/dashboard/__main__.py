@@ -102,6 +102,152 @@ async def installed() -> list[dict]:
     ]
 
 
+def _directory_size(root: Path) -> int:
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in filenames:
+            path = Path(dirpath) / name
+            try:
+                if not path.is_symlink():
+                    total += path.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _verification(raw: dict) -> dict[str, Any]:
+    """Mirror of ForgeVerification.fromRuntimeMetadata (ForgeFeatureState.swift)
+    for the fields the My Models browser shows: winning depth, the AR ratio and
+    the tok/s measured at build time."""
+    evidence = raw.get("speed_evidence")
+    if not isinstance(evidence, dict):
+        return {}
+    rows = evidence.get("forge_verify_rows") or []
+    ar_tok_s = next(
+        (row.get("tok_s") for row in rows
+         if isinstance(row, dict) and row.get("depth") == 0),
+        None,
+    )
+    if ar_tok_s is None:
+        greedy = evidence.get("greedy_diagnostic")
+        if isinstance(greedy, dict):
+            ar_tok_s = greedy.get("tok_s")
+    tok_s_by_depth = {
+        row["depth"]: row["tok_s"]
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("depth"), int)
+        and row["depth"] > 0 and isinstance(row.get("tok_s"), (int, float))
+    }
+    best_depth = evidence.get("depth")
+    if not isinstance(best_depth, int) and tok_s_by_depth:
+        best_depth = max(tok_s_by_depth, key=tok_s_by_depth.get)
+    best_tok_s = tok_s_by_depth.get(best_depth)
+    multiplier = None
+    if isinstance(ar_tok_s, (int, float)) and ar_tok_s > 0 and best_tok_s is not None:
+        multiplier = best_tok_s / ar_tok_s
+    return {"best_depth": best_depth, "multiplier": multiplier, "tok_s": best_tok_s}
+
+
+def _sampler(raw: dict) -> dict[str, Any] | None:
+    sampler = raw.get("sampler")
+    if not isinstance(sampler, dict):
+        return None
+    values = {
+        key: sampler.get(key)
+        for key in ("temperature", "top_p", "top_k")
+        if isinstance(sampler.get(key), (int, float))
+    }
+    return values or None
+
+
+def scan_forged(roots: list[Path] | None = None) -> list[dict[str, Any]]:
+    """Web mirror of ForgeLocalIndex.swift (the Mac app's My Models scanner):
+    every model directory stamped `forge_provenance.forged_locally`, or carrying
+    a Forge recipe without a download marker. Downloads (`.mtplx-source.json`,
+    Hugging Face cache folders) are not forged builds and stay out, like the
+    app's isDownload rule. The app additionally drops catalog packs and lists
+    registered custom models; the web has neither, so a stamped local build is
+    the admission rule here."""
+    if roots is None:
+        from mtplx.hf_loader import model_library_roots
+
+        roots = []
+        try:
+            roots.extend(Path(root) for root in model_library_roots(None))
+        except Exception:
+            pass
+        home = Path.home()
+        roots += [home / "Documents/MTPLX/models", home / "Documents/MTPLX/hf-staging"]
+
+    seen: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            current = Path(dirpath)
+            names = set(filenames)
+            recipe = "mtplx-pack.json" in names
+            runtime_path = current / "mtplx_runtime.json"
+            if not (recipe or runtime_path.exists()):
+                continue
+            dirnames[:] = []  # never descend into a model
+            if current.name.startswith("models--"):
+                continue  # Hugging Face cache: a download, not a build
+            resolved = str(current.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            raw: dict[str, Any] = {}
+            if runtime_path.exists():
+                try:
+                    loaded = json.loads(runtime_path.read_text())
+                    if isinstance(loaded, dict):
+                        raw = loaded
+                except (OSError, ValueError):
+                    raw = {}
+            provenance = raw.get("forge_provenance")
+            provenance = provenance if isinstance(provenance, dict) else {}
+            downloaded = (current / ".mtplx-source.json").exists()
+            forged_locally = provenance.get("forged_locally")
+            if forged_locally is None:
+                forged_locally = recipe and not downloaded
+            if not forged_locally or downloaded:
+                continue
+            published = provenance.get("published_to_hf")
+            published = published if isinstance(published, dict) else None
+            recipe_raw = provenance.get("forge_recipe")
+            recipe_raw = recipe_raw if isinstance(recipe_raw, dict) else None
+            verification = _verification(raw)
+            entries.append({
+                "id": resolved,
+                "local_path": resolved,
+                "directory_name": current.name,
+                "branded_name": current.name,
+                "source_repo": provenance.get("source_repo"),
+                "forged_at": provenance.get("forged_at"),
+                "published_repo": (published or {}).get("repo"),
+                "size_on_disk": _directory_size(current),
+                "depth": verification.get("best_depth") or raw.get("mtp_depth_max"),
+                "multiplier": verification.get("multiplier"),
+                "tok_s_at_build": verification.get("tok_s"),
+                "base_trunk": raw.get("base_trunk"),
+                "recipe": None if recipe_raw is None else {
+                    "body_bits": recipe_raw.get("body_bits"),
+                    "body_mode": recipe_raw.get("body_mode"),
+                    "body_group_size": recipe_raw.get("body_group_size"),
+                },
+                "sampler": _sampler(raw),
+                "profile": raw.get("recommended_profile"),
+                "mtplx_version": provenance.get("mtplx_version"),
+                "raw": raw,
+            })
+    entries.sort(key=lambda entry: entry["forged_at"] or "", reverse=True)
+    return entries
+
+
 _HOP = {
     "connection",
     "keep-alive",
@@ -121,6 +267,9 @@ def create_panel(
     jobs = Path.home() / ".mtplx" / "forge"
     build = None
     run_id = None
+    pull = None
+    pull_repo: str | None = None
+    pull_log: Path | None = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -133,6 +282,8 @@ def create_panel(
             finally:
                 if build and build.returncode is None:
                     await cli("forge", "cancel", run_id)
+                if pull is not None and pull.returncode is None:
+                    pull.terminate()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     auth = SimpleNamespace(
@@ -176,16 +327,40 @@ def create_panel(
                 data = json.loads(path.read_text())
                 if isinstance(data, dict) and "progress" in data:
                     steps.append({"stage": path.stem, "progress": data["progress"]})
+        download = None
+        if pull is not None:
+            download = {"exit": pull.returncode, "repo": pull_repo}
+            if pull_log is not None and pull.returncode is None:
+                try:
+                    # The pull's --progress-json stream: the last event carries
+                    # size/total/rate for the Discover card's progress readout.
+                    tail = pull_log.read_bytes()[-8192:].splitlines()
+                    for line in reversed(tail):
+                        event = json.loads(line)
+                        if isinstance(event, dict) and event.get("event") == "progress":
+                            download["progress"] = {
+                                "size_bytes": event.get("size_bytes"),
+                                "total_bytes": event.get("total_bytes"),
+                                "rate_bps": event.get("rate_bps"),
+                            }
+                            break
+                except (OSError, ValueError):
+                    pass
         return {
             **info,
             "failed": bridge.failure,
             "engine_port": engine_port,
             "forge": None if not build else {"exit": build.returncode, "steps": steps},
+            "pull": download,
         }
 
     @app.get("/admin/web/models")
     async def models():
         return await installed()
+
+    @app.get("/admin/web/forged")
+    async def forged():
+        return await asyncio.to_thread(scan_forged)
 
     @app.get("/admin/web/discover")
     async def discover(query: str = "MTPLX"):
@@ -195,15 +370,20 @@ def create_panel(
 
     @app.post("/admin/web/{action}")
     async def control(action: str, request: Request, body: dict):
-        nonlocal build, run_id
+        nonlocal build, run_id, pull, pull_repo, pull_log
         if request.headers.get("x-mtplx-panel") != "1":
             raise HTTPException(403, "Dashboard only")
         if lock.locked():
             raise HTTPException(409, "Busy")
         async with lock:
-            if action == "cancel" and run_id and build and build.returncode is None:
-                await cli("forge", "cancel", run_id)
-                return {"ok": True}
+            if action == "cancel":
+                if run_id and build and build.returncode is None:
+                    await cli("forge", "cancel", run_id)
+                    return {"ok": True}
+                if pull is not None and pull.returncode is None:
+                    pull.terminate()
+                    return {"ok": True}
+                raise HTTPException(404)
             if build and build.returncode is None:
                 raise HTTPException(409, "Forge is running")
             if action in ("start", "restart", "stop"):
@@ -214,6 +394,41 @@ def create_panel(
                     raise HTTPException(400, "Unknown model")
                 if not (await bridge.send(action, model)).get("ok"):
                     raise HTTPException(409, "App could not apply this action")
+                return {"ok": True}
+            if action == "hide":
+                model = body.get("model")
+                if not isinstance(model, str) or not re.fullmatch(
+                    r"[\w.-]{1,120}", model, re.ASCII
+                ):
+                    raise HTTPException(400, "Expected a model id or folder name")
+                return await cli("models", "hide", model, "--json")
+            if action == "pull":
+                repo = body.get("repo")
+                if (
+                    not isinstance(repo, str)
+                    or not re.fullmatch(
+                        r"[a-zA-Z0-9_][\w.-]{0,95}/[a-zA-Z0-9_][\w.-]{0,95}", repo, re.ASCII
+                    )
+                    or ".." in repo
+                ):
+                    raise HTTPException(400, "Expected owner/repository")
+                if pull is not None and pull.returncode is None:
+                    raise HTTPException(409, "A download is already running")
+                pull_repo = repo
+                pull_log = jobs / f"pull-{uuid.uuid4().hex}.jsonl"
+                jobs.mkdir(parents=True, exist_ok=True)
+                with pull_log.open("wb") as stream:
+                    pull = await asyncio.create_subprocess_exec(
+                        sys.executable,
+                        "-m",
+                        "mtplx",
+                        "pull",
+                        repo,
+                        "--progress-json",
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=stream,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
                 return {"ok": True}
             if action not in ("probe", "build"):
                 raise HTTPException(404)

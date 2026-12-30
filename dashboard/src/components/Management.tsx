@@ -4,13 +4,15 @@ import { getJson, postJson } from "../lib/api";
 import { useText } from "../lib/language";
 import { Card } from "./Card";
 
-type Status = {
+export type Status = {
   state: string; model: string; busy: boolean; pending?: boolean;
   engine_port: number; failed: boolean;
   forge: null | { exit: number | null; steps: { stage: string; progress: number }[] };
+  pull?: null | {
+    exit: number | null; repo: string | null;
+    progress?: { size_bytes?: number; total_bytes?: number; rate_bps?: number };
+  };
 };
-type Model = { name: string; id: string; size_bytes: number; path: string };
-type Repo = { repo: string; downloads: number };
 const root = "/admin/web/";
 const aime = "/v1/mtplx/benchmarks/aime/";
 
@@ -34,81 +36,6 @@ export function usePanel() {
     },
   });
   return { status: status.data, checking: status.isPending, command };
-}
-
-export function Forge() {
-  const [tab, select] = useState("My Models");
-  const [repo, edit] = useState("");
-  const [query, search] = useState("");
-  const { status, command } = usePanel();
-  const t = useText();
-  const models = useQuery({
-    queryKey: ["models"], queryFn: () => getJson<Model[]>(root + "models"),
-    enabled: !!status && tab === "My Models",
-  });
-  const discover = useQuery({
-    queryKey: ["discover", query], enabled: !!status && tab === "Discover",
-    queryFn: () => getJson<Repo[]>(root + "discover?query=" + encodeURIComponent(query)),
-  });
-  const building = status?.forge?.exit === null;
-  const blocked = building || command.isPending || status?.pending || status?.busy;
-  const error = command.error ?? (tab === "Discover" ? discover.error : models.error);
-  return <div className="management">
-    <div className="segments">{["My Models", "Discover", "Create"].map(label =>
-      <button key={label} aria-pressed={tab === label} onClick={() => select(label)}>{t(label)}</button>)}</div>
-    <Card title={t(tab)} subtitle={displayModel(status?.model)}>
-      {!status ? t("Forge backend not available") : <>
-        {tab === "My Models" && <>
-          {models.isPending && t("Loading model")}
-          {models.data?.map(m => <div key={m.path} className="manage-row">
-            <div><strong>{m.name}</strong><small>{(m.size_bytes / 2 ** 30).toFixed(1)} GiB</small></div>
-            <button disabled={blocked} onClick={() => {
-              if (status.state !== "running" || confirm(t("Change model") + " · " + m.name + "?"))
-                command.mutate({ action: "start", model: m.path });
-            }}>{t(status.state === "running" ? "Change model" : "Start")}</button>
-          </div>)}
-        </>}
-        {tab === "Discover" && <>
-          <form className="manage-row" onSubmit={e => {
-            e.preventDefault();
-            search(String(new FormData(e.currentTarget).get("query") || "MTPLX"));
-          }}>
-            <input name="query" defaultValue={query} placeholder="MTPLX" aria-label={t("Search")} />
-            <button>{t("Search")}</button>
-          </form>
-          {discover.isFetching && t("Loading models from Hugging Face…")}
-          {discover.data?.map(m => <div key={m.repo} className="manage-row">
-            <a target="_blank" rel="noreferrer" href={"https://huggingface.co/" + m.repo}>{m.repo}</a>
-            <small>{m.downloads} ↓</small>
-          </div>)}
-        </>}
-        {tab === "Create" && <>
-          <div className="manage-row">
-            <input value={repo} placeholder="owner/repository" aria-label={t("Source")}
-              onChange={e => { edit(e.target.value.trim()); command.reset(); }} />
-            <button disabled={!repo || blocked} onClick={() => command.mutate({action:"probe", repo})}>
-              {t("Check Model")}
-            </button>
-            <button disabled={!repo || blocked || status.state !== "stopped" || !command.data?.verdict ||
-              command.data.verdict === "probe_failed"} onClick={() => {
-              if (confirm(t("Build") + " · " + repo + "?")) command.mutate({action:"build", repo});
-            }}>{t("Build")}</button>
-          </div>
-          {status.state !== "stopped" && <p>{t("A model is loaded")}</p>}
-          <p>{command.data?.message ?? command.data?.verdict}</p>
-        </>}
-        {status.forge && <div>
-          {status.forge.steps.map(s => <div key={s.stage} className="manage-row">
-            {s.stage}<progress max={1} value={s.progress} />
-          </div>)}
-          {building ? <button disabled={command.isPending} onClick={() => command.mutate({action:"cancel"})}>
-            {t("Cancel build")}</button> : t(status.forge.exit === 0 ? "Ready" : "Build failed")}
-        </div>}
-        {command.isPending && <p>{t("in progress")}…</p>}
-        {error && <p role="alert">{error.message}</p>}
-      </>}
-    </Card>
-  </div>;
 }
 
 type Run = {run_id: string; state: string; score: number; total: number; current_idx: number};

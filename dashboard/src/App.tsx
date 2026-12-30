@@ -1,4 +1,5 @@
-import { Forge, Benchmark } from "./components/Management";
+import { ForgeTab } from "./components/ForgeTab";
+import { Benchmark } from "./components/Management";
 import { useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ActivityTab } from "./components/ActivityTab";
@@ -67,7 +68,7 @@ function DashboardRoot() {
       ) : active === "requests" ? (
         <ActivityTab />
       ) : active === "forge" ? (
-        <Forge />
+        <ForgeTab onUseModel={() => setActive("overview")} />
       ) : active === "benchmark" ? (
         <Benchmark />
       ) : active === "settings" ? (
