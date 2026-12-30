@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import ClientDisconnect
 
 from mtplx.app_settings import (
     app_settings_path,
@@ -595,6 +596,11 @@ def create_panel(
             response = await app.state.client.send(outgoing, stream=True)
         except httpx.HTTPError as exc:
             raise HTTPException(503, "Engine unavailable") from exc
+        except ClientDisconnect:
+            # The browser hung up mid-body: a chat Stop or a closed tab.
+            # Nobody is left to read a reply, so end quietly instead of
+            # letting the disconnect surface as a server error trace.
+            raise HTTPException(400, "Client disconnected") from None
         result = StreamingResponse(
             response.aiter_raw(),
             status_code=response.status_code,
