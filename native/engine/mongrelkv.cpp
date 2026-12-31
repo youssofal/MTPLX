@@ -1182,6 +1182,9 @@ std::string mk_str_to_string(const mk_str_t& s) {
 }
 
 bool scope_has_local_layers_c(mk_mkkv_scope_t scope) {
+    if (static_cast<uint8_t>(scope) == 8u) {
+        return false;
+    }
     const uint16_t* layers = nullptr;
     size_t count = 0;
     if (mk_mkkv_scope_layers(scope, &layers, &count) != MK_OK || layers == nullptr) {
@@ -1764,15 +1767,27 @@ mk_status_t parse_mkkv_wire_structural(
     if (flags != 0u) {
         return MK_ERR_BAD_FLAGS;
     }
-    if (scope_byte > static_cast<uint8_t>(MK_SCOPE_TOP_11_23)) {
+    const bool is_generic_global = (scope_byte == 8u);
+    if (!is_generic_global && scope_byte > static_cast<uint8_t>(MK_SCOPE_TOP_11_23)) {
+        return MK_ERR_BAD_HEADER;
+    }
+    if (is_generic_global && strict_bolt_geometry) {
         return MK_ERR_BAD_HEADER;
     }
     const auto scope = static_cast<mk_mkkv_scope_t>(scope_byte);
     const uint16_t* exp_layers = nullptr;
     size_t exp_count = 0;
-    mk_status_t st = mk_mkkv_scope_layers(scope, &exp_layers, &exp_count);
-    if (st != MK_OK) {
-        return st;
+    mk_status_t st = MK_OK;
+    if (is_generic_global) {
+        if (n_layers == 0u || n_layers > 64u) {
+            return MK_ERR_BAD_HEADER;
+        }
+        exp_count = static_cast<size_t>(n_layers);
+    } else {
+        st = mk_mkkv_scope_layers(scope, &exp_layers, &exp_count);
+        if (st != MK_OK) {
+            return st;
+        }
     }
     if (n_tokens == 0u || n_kv_heads == 0u || static_cast<size_t>(n_layers) != exp_count) {
         return MK_ERR_BAD_HEADER;
@@ -1805,6 +1820,7 @@ mk_status_t parse_mkkv_wire_structural(
     layers.reserve(exp_count);
     size_t pos = MK_MKKV_HEADER_BYTES;
     uint64_t expanded_fp32_bytes = 0u;
+    uint16_t prev_lid = 0u;
 
     for (size_t i = 0; i < exp_count; ++i) {
         const size_t desc_bytes = (version == MK_MKKV_VERSION_V1)
@@ -1819,7 +1835,12 @@ mk_status_t parse_mkkv_wire_structural(
 
         const uint16_t lid = mk_read_u16_le(d);
         const uint16_t head_dim = mk_read_u16_le(d + 2u);
-        if (lid != exp_layers[i]) {
+        if (is_generic_global) {
+            if ((i > 0u && lid <= prev_lid) || head_dim == 0u) {
+                return MK_ERR_BAD_HEADER;
+            }
+            prev_lid = lid;
+        } else if (lid != exp_layers[i]) {
             return MK_ERR_BAD_HEADER;
         }
 
@@ -1832,6 +1853,9 @@ mk_status_t parse_mkkv_wire_structural(
             }
             if (d[5u] != 0u) {
                 return MK_ERR_BAD_FLAGS;
+            }
+            if (is_generic_global && d[4u] != 1u) {
+                return MK_ERR_BAD_HEADER;
             }
             is_global = d[4u];
             k_len = mk_read_u32_le(d + 6u);
@@ -1849,14 +1873,14 @@ mk_status_t parse_mkkv_wire_structural(
             if (d[6u] != 0u || d[7u] != 0u) {
                 return MK_ERR_BAD_FLAGS;
             }
-            is_global = static_cast<uint8_t>(mk_mkkv_is_global_layer(lid));
+            is_global = is_generic_global ? 1u : static_cast<uint8_t>(mk_mkkv_is_global_layer(lid));
             k_len = mk_read_u32_le(d + 8u);
             v_len = mk_read_u32_le(d + 12u);
             ks_len = mk_read_u32_le(d + 16u);
             vs_len = mk_read_u32_le(d + 20u);
         }
 
-        if (static_cast<int>(is_global) != mk_mkkv_is_global_layer(lid)) {
+        if (!is_generic_global && static_cast<int>(is_global) != mk_mkkv_is_global_layer(lid)) {
             return MK_ERR_BAD_HEADER;
         }
         if (strict_bolt_geometry) {
@@ -3070,6 +3094,10 @@ Status stage_mkkv_from_parsed(
     std::string& err) {
     out = StagedMkkvPage{};
     if (strict_bolt_geometry && !parsed.strict_bolt_geometry) {
+        if (static_cast<uint8_t>(parsed.scope) == 8u) {
+            err = "MKKV scope_id 8 (generic_global) violates strict Bolt geometry";
+            return Status::ValidationError;
+        }
         if (parsed.n_kv_heads != MK_BOLT_N_KV_HEADS) {
             err = "MKKV n_kv_heads violates strict Bolt geometry";
             return Status::ValidationError;

@@ -966,6 +966,104 @@ void test_direct_dtype_zero_copy_and_parallel_parity(const fs::path& conf_dir) {
     fs::remove_all(tmp_dir);
 }
 
+void test_scope_8_generic_global_30l_60l_e2b() {
+    auto build_scope8 = [](uint16_t ver, uint16_t nkv, uint32_t ntok,
+                           const std::vector<uint16_t>& lids, uint16_t hd,
+                           uint8_t v1_is_glob = 1u) {
+        std::vector<uint8_t> out;
+        auto push_u16 = [&](uint16_t v) {
+            out.push_back(static_cast<uint8_t>(v & 0xFFu));
+            out.push_back(static_cast<uint8_t>(v >> 8u));
+        };
+        auto push_u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        };
+        out.insert(out.end(), {'M', 'K', 'K', 'V'});
+        push_u16(ver);
+        out.push_back(8u);  // generic_global
+        out.push_back(ver == 1u ? 0u : 0xFFu);
+        push_u16(0u);
+        push_u16(nkv);
+        push_u32(ntok);
+        push_u16(static_cast<uint16_t>(lids.size()));
+        push_u16(0u);
+        const uint32_t dlen = ntok * nkv * hd * 2u;
+        for (uint16_t lid : lids) {
+            push_u16(lid);
+            push_u16(hd);
+            if (ver == 1u) {
+                out.push_back(v1_is_glob);
+                out.push_back(0u);
+            } else {
+                out.push_back(1u);  // BF16 v2
+                out.push_back(0u);
+                out.push_back(0u);
+                out.push_back(0u);
+            }
+            push_u32(dlen);
+            push_u32(dlen);
+            push_u32(0u);
+            push_u32(0u);
+            for (uint32_t b = 0; b < 2u * dlen; b += 2u) {
+                out.push_back(0x80u);
+                out.push_back(0x3Fu);  // BF16 1.0f
+            }
+        }
+        return out;
+    };
+
+    std::string err;
+    RopeRebaseConfig rope;
+    rope.style = RopeStyle::Proportional;
+    rope.head_dim = 512;
+    rope.rope_dim = 128;
+    rope.rope_base = 1000000.0;
+
+    // 1. Gemma 4 30L (2 global KV heads, [5,11,17,23,29]) v2 + RoPE rebase
+    {
+        auto wire = build_scope8(2u, 2u, 4u, {5, 11, 17, 23, 29}, 512u);
+        StagedMkkvPage staged;
+        CHECK(stage_mkkv_page(wire, false, 30u, 16u, 0u, rope, staged, err, StagingDType::F32) == Status::Ok,
+              "Gemma 4 30L scope_id=8 v2 stages with RoPE rebase: " + err);
+        CHECK(staged.scope == 8u && !staged.has_local_layers && staged.layers.size() == 5u,
+              "30L staged metadata matches");
+        CHECK(stage_mkkv_page(wire, true, 30u, 0u, 0u, std::nullopt, staged, err) == Status::ValidationError,
+              "strict_bolt_geometry=true rejects scope_id=8");
+    }
+    // 2. Gemma 4 60L (4 global KV heads, [5,11,...,59]) v1
+    {
+        auto wire = build_scope8(1u, 4u, 2u, {5, 11, 17, 23, 29, 35, 41, 47, 53, 59}, 512u);
+        StagedMkkvPage staged;
+        CHECK(stage_mkkv_page(wire, false, 60u, 0u, 0u, std::nullopt, staged, err, StagingDType::Bf16) == Status::Ok,
+              "Gemma 4 60L scope_id=8 v1 stages: " + err);
+        CHECK(staged.layers.size() == 10u, "60L has 10 global layers");
+    }
+    // 3. Gemma 4 E2B (1 global KV head, [4,9,14]) v2
+    {
+        auto wire = build_scope8(2u, 1u, 3u, {4, 9, 14}, 512u);
+        StagedMkkvPage staged;
+        CHECK(stage_mkkv_page(wire, false, 35u, 0u, 0u, std::nullopt, staged, err, StagingDType::F16) == Status::Ok,
+              "Gemma 4 E2B scope_id=8 v2 stages: " + err);
+        CHECK(staged.layers.size() == 3u, "E2B has 3 global layers");
+    }
+    // 4. Negative cases: non-ascending, duplicate, v1 is_global=0, n_layers=0, n_layers=65
+    {
+        StagedMkkvPage staged;
+        CHECK(stage_mkkv_page(build_scope8(2u, 2u, 2u, {11, 5}, 64u), false, 30u, 0u, 0u, std::nullopt, staged, err) != Status::Ok,
+              "scope_id=8 rejects non-ascending");
+        CHECK(stage_mkkv_page(build_scope8(2u, 2u, 2u, {5, 5}, 64u), false, 30u, 0u, 0u, std::nullopt, staged, err) != Status::Ok,
+              "scope_id=8 rejects duplicate layer_id");
+        CHECK(stage_mkkv_page(build_scope8(1u, 2u, 2u, {5, 11}, 64u, 0u), false, 30u, 0u, 0u, std::nullopt, staged, err) != Status::Ok,
+              "scope_id=8 v1 rejects is_global=0");
+        CHECK(stage_mkkv_page(build_scope8(2u, 2u, 2u, {}, 64u), false, 30u, 0u, 0u, std::nullopt, staged, err) != Status::Ok,
+              "scope_id=8 rejects n_layers=0");
+        std::vector<uint16_t> too_many(65u);
+        for (uint16_t i = 0; i < 65u; ++i) too_many[i] = i;
+        CHECK(stage_mkkv_page(build_scope8(2u, 1u, 1u, too_many, 32u), false, 80u, 0u, 0u, std::nullopt, staged, err) != Status::Ok,
+              "scope_id=8 rejects n_layers=65");
+    }
+}
+
 #endif  // MTPLX_HAS_MONGRELKV
 
 }  // namespace
@@ -1022,6 +1120,7 @@ int main(int argc, char** argv) {
         test_two_phase_atomic_sentinel(conf_dir);
         test_security_confinement_and_bundle(conf_dir);
         test_direct_dtype_zero_copy_and_parallel_parity(conf_dir);
+        test_scope_8_generic_global_30l_60l_e2b();
     }
 #endif
 

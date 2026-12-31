@@ -1937,3 +1937,110 @@ def test_prepare_route_skips_redundant_resolve_path(
     assert prepared is not None
     assert prepared.resolved_path == prepared.loaded_page.source_path
     assert prepared.resolved_path.resolve() == page_path.resolve()
+
+
+def test_gemma4_30l_60l_e2b_scope8_and_fail_closed(tmp_path: Path):
+    """scope_id=8 ('generic_global') works for 30L/60L/E2B and 24L page fails closed on 30L/60L."""
+    import struct
+    from mtplx.mongrelkv import (
+        _load_mongrelkv_page_compat,
+        _parse_mkkv_scope8_compat,
+        validate_mtplx_mongrelkv_compatibility,
+    )
+
+    def _mk_scope8(
+        ver: int, nkv: int, ntok: int, lids: list[int], hd: int, v1_glob: int = 1
+    ) -> bytes:
+        out = bytearray()
+        out.extend(
+            struct.pack(
+                "<4sHBBHHIHH",
+                b"MKKV",
+                ver,
+                8,
+                0 if ver == 1 else 0xFF,
+                0,
+                nkv,
+                ntok,
+                len(lids),
+                0,
+            )
+        )
+        dlen = ntok * nkv * hd * 2
+        payload = b"\x80\x3f" * (dlen // 2)
+        for lid in lids:
+            if ver == 1:
+                out.extend(struct.pack("<HHBBIIII", lid, hd, v1_glob, 0, dlen, dlen, 0, 0))
+            else:
+                out.extend(struct.pack("<HHBBBBIIII", lid, hd, 1, 0, 0, 0, dlen, dlen, 0, 0))
+            out.extend(payload)
+            out.extend(payload)
+        return bytes(out)
+
+    # 30L, 60L, E2B accept scope_id=8 (with RoPE pos_offset > 0)
+    for n_layers, n_shared, nkv, lids, ver in (
+        (30, 0, 2, [5, 11, 17, 23, 29], 2),
+        (60, 0, 4, [5, 11, 17, 23, 29, 35, 41, 47, 53, 59], 1),
+        (35, 20, 1, [4, 9, 14], 2),
+    ):
+        wire = _mk_scope8(ver, nkv, 4, lids, 512)
+        page_path = tmp_path / f"g4_{n_layers}.mkkv"
+        page_path.write_bytes(wire)
+        loaded = _load_mongrelkv_page_compat(page_path.name, allowed_dir=tmp_path)
+        assert loaded.page.scope == "generic_global"
+        assert loaded.page.layer_ids == tuple(lids)
+        assert not loaded.page.has_local_layers
+
+        lt = ["sliding_attention"] * n_layers
+        for idx in lids:
+            lt[idx] = "full_attention"
+        state = SimpleNamespace(
+            args=SimpleNamespace(paged_kv_quantization="off"),
+            compute_mode=SimpleNamespace(wire_name="lossless"),
+            smode_runtime_context=None,
+            runtime=SimpleNamespace(
+                config={
+                    "num_hidden_layers": n_layers,
+                    "num_kv_shared_layers": n_shared,
+                    "layer_types": lt,
+                    "num_global_key_value_heads": nkv,
+                    "num_key_value_heads": nkv * 4,
+                    "global_head_dim": 512,
+                }
+            ),
+        )
+        validate_mtplx_mongrelkv_compatibility(
+            state, loaded, pos_offset=8, captured_token_origin=0
+        )
+
+    # 24L fa_5_11_17_23 page MUST fail closed on Gemma 4 30L and 60L
+    page_24l = _build_mkkv_page_bytes(version=2, scope=4, n_tokens=4, n_kv_heads=2, head_dim=512)
+    loaded_24l = SimpleNamespace(page=mk.parse_mongrelkv_page(page_24l), format_name="mkkv")
+    lt30 = ["full_attention" if i in (5, 11, 17, 23, 29) else "sliding_attention" for i in range(30)]
+    state_30 = SimpleNamespace(
+        args=SimpleNamespace(paged_kv_quantization="off"),
+        compute_mode=SimpleNamespace(wire_name="lossless"),
+        smode_runtime_context=None,
+        runtime=SimpleNamespace(
+            config={
+                "num_hidden_layers": 30,
+                "layer_types": lt30,
+                "num_global_key_value_heads": 2,
+                "global_head_dim": 512,
+            }
+        ),
+    )
+    with pytest.raises(MongrelKVCompatibilityError, match="missing required global"):
+        validate_mtplx_mongrelkv_compatibility(state_30, loaded_24l, pos_offset=0, captured_token_origin=0)
+
+    # Negative scope_id=8 cases
+    with pytest.raises(MongrelKVValidationError, match="strict_bolt_geometry"):
+        _parse_mkkv_scope8_compat(_mk_scope8(2, 2, 2, [5, 11], 64), strict_bolt_geometry=True)
+    for bad in (
+        _mk_scope8(2, 2, 2, [11, 5], 64),
+        _mk_scope8(1, 2, 2, [5, 11], 64, v1_glob=0),
+        _mk_scope8(2, 2, 2, [], 64),
+        _mk_scope8(2, 1, 1, list(range(65)), 32),
+    ):
+        with pytest.raises(MongrelKVValidationError):
+            _parse_mkkv_scope8_compat(bad)

@@ -856,7 +856,12 @@ def validate_mtplx_mongrelkv_compatibility(
 
     if isinstance(inner, MongrelKVPage):
         delta_pos = int(pos_offset) - int(captured_token_origin)
-        if (pos_offset > 0 or delta_pos != 0) and scope_has_local_layers(inner.scope):
+        has_local = (
+            any(not l.is_global for l in inner.layers)
+            if inner.scope == "generic_global"
+            else scope_has_local_layers(inner.scope)
+        )
+        if (pos_offset > 0 or delta_pos != 0) and has_local:
             raise MongrelKVCompatibilityError(
                 "Non-zero pos_offset or RoPE delta is unsupported for MKKV scopes containing "
                 "local sliding-window attention layers"
@@ -1034,6 +1039,198 @@ def validate_mtplx_mongrelkv_compatibility(
     raise MongrelKVValidationError(f"Unsupported MongrelKV page type: {type(inner).__name__}")
 
 
+def _parse_mkkv_scope8_compat(
+    blob: bytes,
+    *,
+    strict_bolt_geometry: bool = False,
+) -> MongrelKVPage:
+    """Parse canonical MKKV v1/v2 scope_id = 8 ('generic_global') pages."""
+    import struct as _struct
+
+    from mongrelkv import mkkv as _mk_mkkv
+    from mongrelkv import security as _mk_sec
+
+    if len(blob) > _mk_sec.MAX_MONGREL_KV_BLOB_BYTES:
+        raise MongrelKVValidationError(
+            f"MKKV blob length {len(blob)} exceeds {_mk_sec.MAX_MONGREL_KV_BLOB_BYTES} bytes"
+        )
+    if len(blob) < _mk_mkkv.MKKV_HEADER_BYTES:
+        raise MongrelKVValidationError("MKKV blob truncated before header")
+    (
+        magic,
+        version,
+        scope_id,
+        quant_byte,
+        group_size,
+        n_kv_heads,
+        n_tokens,
+        n_layers,
+        flags,
+    ) = _struct.unpack_from(_mk_mkkv.MKKV_HEADER_FMT, blob, 0)
+    if magic != _mk_mkkv.MKKV_MAGIC or scope_id != 8:
+        raise MongrelKVValidationError(f"Expected MKKV scope_id=8, got magic={magic!r} scope_id={scope_id}")
+    if strict_bolt_geometry:
+        raise MongrelKVValidationError(
+            "MKKV scope_id 8 ('generic_global') is incompatible with strict_bolt_geometry=True"
+        )
+    if flags != 0:
+        raise MongrelKVValidationError(f"Unsupported non-zero MKKV flags 0x{flags:04x}")
+    if n_tokens == 0 or n_kv_heads == 0 or n_layers < 1 or n_layers > 64:
+        raise MongrelKVValidationError(
+            f"Invalid MKKV generic_global geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads} n_layers={n_layers}"
+        )
+    KvQuantKind = _mk_mkkv.KvQuantKind
+    if version == _mk_mkkv.MKKV_VERSION_V1:
+        is_mixed_v2 = False
+        page_quant = KvQuantKind.from_v1_u8(quant_byte)
+        if group_size != page_quant.group_size:
+            raise MongrelKVValidationError("MKKV v1 group_size mismatch")
+        desc_size = _mk_mkkv.MKKV_V1_LAYER_DESC_BYTES
+    elif version == _mk_mkkv.MKKV_VERSION_V2:
+        is_mixed_v2 = True
+        page_quant = KvQuantKind.BF16
+        if quant_byte != _mk_mkkv.MKKV_QUANT_MIXED_V2 or group_size != 0:
+            raise MongrelKVValidationError("MKKV v2 header quant_id/group_size invalid")
+        desc_size = _mk_mkkv.MKKV_V2_LAYER_DESC_BYTES
+    else:
+        raise MongrelKVValidationError(f"Unsupported MKKV version {version}")
+
+    pos = _mk_mkkv.MKKV_HEADER_BYTES
+    mv = memoryview(blob)
+    total_decoded = 0
+    prev_lid = -1
+    specs = []
+    for idx in range(n_layers):
+        if pos + desc_size > len(blob):
+            raise MongrelKVValidationError(f"MKKV truncated layer descriptor at index {idx}")
+        if not is_mixed_v2:
+            lid, hd, is_glob_b, res, k_len, v_len, ks_len, vs_len = _struct.unpack_from(
+                _mk_mkkv.MKKV_V1_LAYER_DESC_FMT, blob, pos
+            )
+            if is_glob_b != 1 or res != 0:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 generic_global layer {lid} requires is_global=1 and reserved=0"
+                )
+            lq = page_quant
+        else:
+            lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = _struct.unpack_from(
+                _mk_mkkv.MKKV_V2_LAYER_DESC_FMT, blob, pos
+            )
+            lq = KvQuantKind.from_v2_u8(lq_byte)
+            if lgs != lq.group_size or res0 != 0 or res1 != 0:
+                raise MongrelKVValidationError(f"MKKV v2 layer {lid} invalid group_size or reserved bytes")
+        pos += desc_size
+        if lid <= prev_lid:
+            raise MongrelKVValidationError(
+                f"MKKV generic_global layer[{idx}] id ({lid}) must be strictly ascending after {prev_lid}"
+            )
+        prev_lid = lid
+        exp_dlen, exp_slen = _mk_mkkv._expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
+        if k_len != exp_dlen or v_len != exp_dlen or ks_len != exp_slen or vs_len != exp_slen:
+            raise MongrelKVValidationError(f"MKKV layer {lid} payload/scale byte length mismatch")
+        need = k_len + v_len + ks_len + vs_len
+        if pos + need > len(blob):
+            raise MongrelKVValidationError(f"MKKV layer {lid} truncated payload")
+        total_decoded += n_tokens * n_kv_heads * hd * 8
+        if total_decoded > _mk_sec.MAX_DECODED_BYTES:
+            raise MongrelKVValidationError("MKKV decoded FP32 size exceeds 256 MiB ceiling")
+        k_s = pos
+        v_s = k_s + k_len
+        ks_s = v_s + v_len
+        vs_s = ks_s + ks_len
+        pos = vs_s + vs_len
+        specs.append((lid, hd, lq, k_s, k_len, v_s, v_len, ks_s, ks_len, vs_s, vs_len))
+    if pos != len(blob):
+        raise MongrelKVValidationError("MKKV trailing bytes after payload")
+
+    layers = []
+    for lid, hd, lq, k_s, k_len, v_s, v_len, ks_s, ks_len, vs_s, vs_len in specs:
+        shape = (n_tokens, n_kv_heads, hd)
+        k_arr = _mk_mkkv.dequantize_mkkv_tensor(mv[k_s : k_s + k_len], mv[ks_s : ks_s + ks_len], lq, shape)
+        v_arr = _mk_mkkv.dequantize_mkkv_tensor(mv[v_s : v_s + v_len], mv[vs_s : vs_s + vs_len], lq, shape)
+        layers.append(
+            _mk_mkkv.MongrelKVLayer(
+                layer_id=lid,
+                head_dim=hd,
+                is_global=True,
+                quant=lq,
+                k=k_arr,
+                v=v_arr,
+            )
+        )
+    return _mk_mkkv.MongrelKVPage(
+        version=version,
+        is_mixed_v2=is_mixed_v2,
+        scope="generic_global",
+        page_quant=page_quant,
+        group_size=group_size,
+        n_kv_heads=n_kv_heads,
+        n_tokens=n_tokens,
+        layers=tuple(layers),
+    )
+
+
+def _load_mongrelkv_page_compat(
+    path: str | Path,
+    *,
+    allowed_dir: str | Path | None = None,
+    hmac_key: bytes | None = None,
+    require_manifest: bool = False,
+    require_checksum: bool = False,
+    strict_bolt_geometry: bool = False,
+) -> LoadedMongrelKVPage:
+    """Load and verify a MongrelKV page, supporting canonical scope_id=8 ('generic_global')."""
+    try:
+        return load_mongrelkv_page(
+            path,
+            allowed_dir=allowed_dir,
+            hmac_key=hmac_key,
+            require_manifest=require_manifest,
+            require_checksum=require_checksum,
+            strict_bolt_geometry=strict_bolt_geometry,
+        )
+    except MongrelKVValidationError as exc:
+        if "Unknown MKKV scope_id 8" not in str(exc):
+            raise
+    from mongrelkv import security as _mk_sec
+
+    bundle = _mk_sec.read_confined_page_bundle(
+        path,
+        allowed_dirs=[allowed_dir] if allowed_dir is not None else [],
+        max_page_bytes=_mk_sec.MAX_MONGREL_KV_BLOB_BYTES,
+    )
+    page_bytes = bundle.page_bytes
+    if len(page_bytes) < 20 or page_bytes[:4] != b"MKKV" or page_bytes[6] != 8:
+        raise MongrelKVValidationError("Unexpected MKKV scope_id=8 fallback invocation")
+    page = _parse_mkkv_scope8_compat(page_bytes, strict_bolt_geometry=strict_bolt_geometry)
+    manifest = None
+    if bundle.manifest_bytes is not None:
+        manifest = _mk_sec.parse_strict_json_object(bundle.manifest_bytes, "manifest")
+    _mk_sec.verify_page_security(
+        page_bytes,
+        manifest=manifest,
+        raw_sidecar_bytes=bundle.raw_bytes,
+        mkkv_page=None,
+        hmac_key=hmac_key,
+        require_manifest=require_manifest,
+        require_checksum=require_checksum,
+    )
+    if manifest is not None:
+        raw_ls = manifest.get("layer_set")
+        if raw_ls is not None and raw_ls != [] and tuple(raw_ls) != page.layer_ids:
+            raise MongrelKVSecurityError(
+                f"Manifest layer_set {raw_ls!r} does not match generic_global page layers {list(page.layer_ids)!r}"
+            )
+    return LoadedMongrelKVPage(
+        page=page,
+        raw_bytes=page_bytes,
+        sha256_hex=_mk_sec.compute_sha256_hex(page_bytes),
+        crc32=_mk_sec.compute_crc32(page_bytes),
+        manifest=manifest,
+        source_path=bundle.resolved_path,
+    )
+
+
 def _manifest_get(manifest: Any, key: str, default: Any = None) -> Any:
     if manifest is None:
         return default
@@ -1128,7 +1325,7 @@ def prepare_route_mongrel_kv(
         effective_system_prompt = extract_chat_system_prompt(plain_msgs)
 
     hmac_key = policy.hmac_key
-    loaded = load_mongrelkv_page(
+    loaded = _load_mongrelkv_page_compat(
         params.page,
         allowed_dir=policy.allowed_dir,
         hmac_key=hmac_key,
