@@ -122,7 +122,7 @@ A request may send any of these. A field that is left out takes the server's val
 | `repetition_penalty` (or `repeat_penalty`) | above 0 | weakens every word of the prompt and the answer; 1 is off |
 | `logit_bias` | word ids, each with -100 to 100 | is added to the score of these words |
 | `seed` | whole number | the same request gives the same answer again; below 0 means any seed |
-| `response_format` | `json_object`, `json_schema` | only words that fit the format can come. Not on Gemma 4, which refuses it with 400 |
+| `response_format` | `json_object`, `json_schema` | only words that fit the format can come. Refused with 400 on Gemma 4 and on models without a Hugging Face fast tokenizer (for example, a native Tekken tokenizer) |
 
 They work in this order: format, bias, repetition penalty, presence and frequency penalty, temperature, then `top_p`, `top_k` and `min_p` together. Drafting and copied text do not change the odds of any word, and no setting switches them off. Two models draft with their older, slower heads for some settings: Qwen4-35B under a format, and Inkling 2 Mini under a format, a penalty or a bias. The request log and `/health` name it (`decline_counters`).
 

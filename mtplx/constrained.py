@@ -1416,6 +1416,26 @@ def _unwrap_hf_tokenizer(tokenizer: Any) -> Any:
     return tokenizer
 
 
+def require_response_format_tokenizer(tokenizer: Any) -> None:
+    """Refuse response_format when llguidance cannot read this tokenizer.
+
+    llguidance.hf accepts only fast tokenizers. The matcher is built at the
+    first mask, so without this check the request fails late: as HTTP 500, or
+    as an error inside a stream that has already started.
+    Unwraps exactly as _cached_ll_tokenizer does, so the two cannot disagree.
+    """
+    import transformers
+
+    if isinstance(
+        _unwrap_hf_tokenizer(tokenizer), transformers.PreTrainedTokenizerFast
+    ):
+        return
+    raise ResponseFormatError(
+        "response_format is not supported with this model's tokenizer: "
+        "constrained decoding requires a Hugging Face fast tokenizer"
+    )
+
+
 def _cached_ll_tokenizer(tokenizer: Any, n_vocab: int) -> Any:
     tokenizer = _unwrap_hf_tokenizer(tokenizer)
     key = (id(tokenizer), int(n_vocab))

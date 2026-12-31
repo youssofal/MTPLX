@@ -490,9 +490,24 @@ def test_mtp_batch_depth_setting_cannot_break_installed_lane():
     assert state.args.depth == 1
 
 
+def _tiny_fast_tokenizer():
+    """A byte-level fast tokenizer built in memory: no files, no network."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    vocab = {symbol: index for index, symbol in enumerate(alphabet)}
+    vocab["<eos>"] = len(vocab)
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    return PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>")
+
+
 def test_mtp_batch_constraint_error_is_openai_compatible_400(monkeypatch):
     state = _mtp_batch_dispatch_state()
     state.runtime.tokenizer = CaptureTokenizer()
+    state.runtime.tokenizer._tokenizer = _tiny_fast_tokenizer()
     state.mtp_batch_service = SimpleNamespace(
         submit=lambda _job: pytest.fail("invalid request must fail before submit")
     )
@@ -515,6 +530,7 @@ def test_mtp_batch_constraint_error_is_openai_compatible_400(monkeypatch):
 
     assert response.status_code == 400
     assert "response_format" in response.json()["error"]["message"]
+    assert "fast tokenizer" not in response.json()["error"]["message"]
 
 
 def test_streaming_mtp_batch_depth_error_is_http_400_before_sse(monkeypatch):
