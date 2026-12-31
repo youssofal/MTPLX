@@ -4,12 +4,14 @@ import asyncio
 import copy
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
+from mtplx import constrained
 from mtplx.server import openai
 from mtplx.server import responses as responses_api
 from mtplx.server.openai import create_app
@@ -18,6 +20,7 @@ from tests.test_server_openai import (
     _fake_generation,
     _fake_state,
     _fake_streaming_generation,
+    _tiny_fast_tokenizer,
 )
 
 
@@ -804,6 +807,8 @@ def test_namespace_function_tool_choice_is_rejected_until_schema_can_qualify_it(
 def test_json_schema_format_reaches_existing_constrained_decode(monkeypatch):
     state = _fake_state()
     state.runtime.tokenizer = CaptureTokenizer()
+    # Same shape as mlx_lm's TokenizerWrapper: a fast tokenizer held inside.
+    state.runtime.tokenizer._tokenizer = _tiny_fast_tokenizer()
     seen: dict = {}
 
     def fake_run_generation(*_args, **kwargs):
@@ -1179,3 +1184,183 @@ def test_stream_premature_eof_reports_tracked_prompt_and_completion_tokens():
     _exc, pt, ct = recorded[0]
     assert pt == 42
     assert ct == 5
+
+
+_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+    "additionalProperties": False,
+}
+_CHAT_FORMATS = {
+    "json_object": {"type": "json_object"},
+    "json_schema": {
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "strict": True, "schema": _JSON_SCHEMA},
+    },
+}
+_RESPONSES_FORMATS = {
+    "json_object": {"type": "json_object"},
+    "json_schema": {
+        "type": "json_schema",
+        "name": "answer",
+        "strict": True,
+        "schema": _JSON_SCHEMA,
+    },
+}
+_BYPASS = {"x-mtplx-cache-mode": "bypass"}
+needs_llguidance = pytest.mark.skipif(
+    not constrained.LLGUIDANCE_AVAILABLE, reason="llguidance is unavailable"
+)
+
+
+def _spy_on_model_work(monkeypatch, tokenizer=None):
+    encoded: list = []
+    generated: list = []
+
+    def fake_encode(*args, **_kwargs):
+        encoded.append(args)
+        return [1, 2, 3]
+
+    def fake_run_generation(*_args, **kwargs):
+        generated.append(kwargs)
+        if tokenizer is not None and kwargs.get("constraint_spec") is not None:
+            # Simulate the first constraint bind with the real CPU tokenizer adapter.
+            # No model weights, generation or GPU are used.
+            constrained._cached_ll_tokenizer(tokenizer, tokenizer.vocab_size)
+        return _fake_generation("plain text")
+
+    monkeypatch.setattr(openai, "_encode_messages", fake_encode)
+    monkeypatch.setattr(openai, "_run_generation", fake_run_generation)
+    return encoded, generated
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_response_format_accepts_fast_tokenizer(wrapped):
+    fast = _tiny_fast_tokenizer()
+    tokenizer = SimpleNamespace(_tokenizer=fast) if wrapped else fast
+    constrained.require_response_format_tokenizer(tokenizer)
+
+
+@pytest.mark.parametrize(
+    "tokenizer", [object(), SimpleNamespace(_tokenizer=object())]
+)
+def test_response_format_refuses_other_tokenizers(tokenizer):
+    with pytest.raises(constrained.ResponseFormatError, match="fast tokenizer"):
+        constrained.require_response_format_tokenizer(tokenizer)
+
+
+@needs_llguidance
+def test_tokenizer_check_agrees_with_llguidance():
+    fast = _tiny_fast_tokenizer()
+    assert constrained._cached_ll_tokenizer(fast, len(fast)) is not None
+    with pytest.raises(ValueError, match="fast tokenizers"):
+        constrained._cached_ll_tokenizer(object(), 257)
+
+
+@needs_llguidance
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("kind", ["json_object", "json_schema"])
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+@pytest.mark.parametrize("native_tekken", [False, True])
+def test_unsupported_tokenizer_is_400_before_model_work(
+    monkeypatch, endpoint, kind, stream, native_tekken
+):
+    state = _fake_state()
+    if native_tekken:
+        from mtplx.tokenizers.tekken_v15 import (
+            TekkenV15Tokenizer,
+            build_minimal_tekken_v15_dict,
+        )
+
+        state.runtime.tokenizer = TekkenV15Tokenizer.from_dict(
+            build_minimal_tekken_v15_dict()
+        )
+    else:
+        state.runtime.tokenizer = CaptureTokenizer()
+    encoded, generated = _spy_on_model_work(
+        monkeypatch, state.runtime.tokenizer if native_tekken else None
+    )
+    client = TestClient(create_app(state), raise_server_exceptions=False)
+    if endpoint == "chat":
+        path = "/v1/chat/completions"
+        plain = {"messages": [{"role": "user", "content": "Return JSON."}]}
+        constrained_fields = {"response_format": _CHAT_FORMATS[kind]}
+    else:
+        path = "/v1/responses"
+        plain = {"input": "Return JSON."}
+        constrained_fields = {"text": {"format": _RESPONSES_FORMATS[kind]}}
+
+    refused = client.post(
+        path,
+        headers=_BYPASS,
+        json={**plain, **constrained_fields, "stream": stream},
+    )
+
+    assert refused.status_code == 400
+    assert refused.headers["content-type"].startswith("application/json")
+    message = refused.json()["error"]["message"]
+    assert "response_format" in message
+    assert "fast tokenizer" in message
+    assert encoded == []
+    assert generated == []
+
+    ordinary = client.post(path, headers=_BYPASS, json=plain)
+
+    assert ordinary.status_code == 200
+    assert len(generated) == 1
+    assert generated[0].get("constraint_spec") is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "llguidance_unavailable",
+        pytest.param("invalid_format", marks=needs_llguidance),
+        pytest.param("strict_tools", marks=needs_llguidance),
+        pytest.param("gemma", marks=needs_llguidance),
+    ],
+)
+def test_existing_constraint_errors_precede_tokenizer_check(monkeypatch, case):
+    state = _fake_state()
+    state.runtime.tokenizer = CaptureTokenizer()
+    encoded, generated = _spy_on_model_work(monkeypatch)
+    body = {
+        "messages": [{"role": "user", "content": "Return JSON."}],
+        "response_format": {"type": "json_object"},
+    }
+    expected = ""
+    if case == "llguidance_unavailable":
+        monkeypatch.setattr(constrained, "LLGUIDANCE_AVAILABLE", False)
+        monkeypatch.setattr(
+            constrained, "LLGUIDANCE_UNAVAILABLE_REASON", "llguidance is not installed"
+        )
+        expected = "llguidance"
+    elif case == "invalid_format":
+        body["response_format"] = {"type": "not_a_format"}
+    elif case == "strict_tools":
+        monkeypatch.setattr(openai, "tool_call_strict_enabled", lambda: True)
+        body["tools"] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        expected = "strict tool calls"
+    else:
+        state.runtime.backend_id = "gemma4_assistant"
+        expected = "gemma4_assistant"
+
+    response = TestClient(create_app(state)).post(
+        "/v1/chat/completions", headers=_BYPASS, json=body
+    )
+
+    assert response.status_code == 400
+    message = response.json()["error"]["message"]
+    assert expected in message
+    assert "fast tokenizer" not in message
+    assert encoded == []
+    assert generated == []

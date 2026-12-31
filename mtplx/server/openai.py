@@ -162,6 +162,7 @@ from mtplx.server.retry_prompt import served_prompt_with_appended_turn
 from mtplx.constrained import (
     ResponseFormatError,
     constraint_spec_from_response_format,
+    require_response_format_tokenizer,
     tool_call_constraint_spec,
     tool_call_strict_enabled,
 )
@@ -70895,6 +70896,7 @@ def create_app(state: ServerState) -> FastAPI:
             )
         except ResponseFormatError as constraint_error:
             raise HTTPException(status_code=400, detail=str(constraint_error))
+        response_format_constrained = constraint_spec is not None
         if request.tools and tool_call_strict_enabled():
             if constraint_spec is not None:
                 raise HTTPException(
@@ -70921,6 +70923,13 @@ def create_app(state: ServerState) -> FastAPI:
                         "gemma4_assistant backend"
                     ),
                 )
+            if response_format_constrained:
+                try:
+                    require_response_format_tokenizer(state.runtime.tokenizer)
+                except ResponseFormatError as constraint_error:
+                    raise HTTPException(
+                        status_code=400, detail=str(constraint_error)
+                    )
             # Constrained requests ride the serial lanes (MTP included since
             # #186 phase 3); only the batched AR pump is bypassed.
         try:
