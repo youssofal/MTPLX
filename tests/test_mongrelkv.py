@@ -2044,3 +2044,368 @@ def test_gemma4_30l_60l_e2b_scope8_and_fail_closed(tmp_path: Path):
     ):
         with pytest.raises(MongrelKVValidationError):
             _parse_mkkv_scope8_compat(bad)
+
+
+def test_scope8_fallback_path_and_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """I3 P0 regression: forced scope_id=8 fallback must use confined dirfd reads and valid kwargs."""
+    import struct
+    import mtplx.mongrelkv as mk_mod
+    from mtplx.mongrelkv import _load_mongrelkv_page_compat
+
+    def _mk_scope8_v2(nkv: int, ntok: int, lids: list[int], hd: int) -> bytes:
+        out = bytearray()
+        out.extend(
+            struct.pack("<4sHBBHHIHH", b"MKKV", 2, 8, 0xFF, 0, nkv, ntok, len(lids), 0)
+        )
+        dlen = ntok * nkv * hd * 2
+        payload = b"\x80\x3f" * (dlen // 2)
+        for lid in lids:
+            out.extend(struct.pack("<HHBBBBIIII", lid, hd, 1, 0, 0, 0, dlen, dlen, 0, 0))
+            out.extend(payload)
+            out.extend(payload)
+        return bytes(out)
+
+    wire = _mk_scope8_v2(1, 4, [5, 11, 17, 23], 64)
+    hmac_key = b"scope8-fallback-secret"
+    page_path = _write_signed_bundle(
+        tmp_path,
+        "scope8_fb",
+        wire,
+        hmac_key=hmac_key,
+        system_prompt="Scope8 fallback prompt.",
+    )
+    good_sha = _sha256_hex(wire)
+    good_crc = mk.compute_crc32(wire)
+
+    def _simulate_older_mongrelkv(*_args: Any, **_kwargs: Any) -> Any:
+        raise MongrelKVValidationError("Unknown MKKV scope_id 8")
+
+    monkeypatch.setattr(mk_mod, "load_mongrelkv_page", _simulate_older_mongrelkv)
+
+    loaded = _load_mongrelkv_page_compat(
+        page_path.name,
+        allowed_dir=tmp_path,
+        hmac_key=hmac_key,
+        expected_crc32=good_crc,
+        expected_sha256=good_sha,
+        require_manifest=True,
+        require_checksum=True,
+        decode_tensors=False,
+    )
+    assert loaded.page.scope == "generic_global"
+    assert loaded.page.layer_ids == (5, 11, 17, 23)
+    assert not loaded.page.has_decoded_tensors
+    assert loaded.sha256 == good_sha
+    assert loaded.crc32 == good_crc
+    assert loaded.nbytes == len(wire)
+
+    with pytest.raises(mk.MongrelKVIntegrityError):
+        _load_mongrelkv_page_compat(
+            page_path.name,
+            allowed_dir=tmp_path,
+            hmac_key=hmac_key,
+            expected_crc32=good_crc ^ 1,
+            expected_sha256=good_sha,
+            require_manifest=True,
+            require_checksum=True,
+        )
+    with pytest.raises(mk.MongrelKVIntegrityError):
+        _load_mongrelkv_page_compat(
+            page_path.name,
+            allowed_dir=tmp_path,
+            hmac_key=hmac_key,
+            expected_crc32=good_crc,
+            expected_sha256=("0" if good_sha[0] != "0" else "1") + good_sha[1:],
+            require_manifest=True,
+            require_checksum=True,
+        )
+
+
+def test_python_route_crc32_and_sha256_pins(tmp_path: Path):
+    """I3: Python routes enforce expected_crc32 and expected_sha256 in object and flat forms."""
+    model = _MiniGemma4Model(head_dim=64, sliding_window=6)
+    page_bytes = _build_mkkv_page_bytes(version=2, scope=4, n_tokens=8, head_dim=64)
+    page_path = _write_signed_bundle(
+        tmp_path,
+        "pinned_route",
+        page_bytes,
+        hmac_key=b"",
+        system_prompt="Pinned system prompt.",
+    )
+    good_sha = _sha256_hex(page_bytes)
+    good_crc = mk.compute_crc32(page_bytes)
+    state = _make_server_state(model=model, model_path=tmp_path, allowed_dir=tmp_path)
+
+    # Object form with hex CRC32 + SHA-256 succeeds
+    prep_obj = prepare_route_mongrel_kv(
+        state,
+        {
+            "mongrel_kv": {
+                "page": page_path.name,
+                "expected_crc32": f"{good_crc:08x}",
+                "expected_sha256": good_sha.upper(),
+            }
+        },
+        endpoint="chat",
+        messages=[
+            {"role": "system", "content": "Pinned system prompt."},
+            {"role": "user", "content": "hi"},
+        ],
+    )
+    assert prep_obj is not None
+    assert prep_obj.request_params.expected_crc32 == good_crc
+    assert prep_obj.request_params.expected_sha256 == good_sha
+
+    # Flat form with integer CRC32 + SHA-256 succeeds
+    prep_flat = prepare_route_mongrel_kv(
+        state,
+        {
+            "mongrel_kv_page": page_path.name,
+            "mongrel_kv_crc32": good_crc,
+            "mongrel_kv_sha256": good_sha,
+        },
+        endpoint="chat",
+        messages=[
+            {"role": "system", "content": "Pinned system prompt."},
+            {"role": "user", "content": "hi"},
+        ],
+    )
+    assert prep_flat is not None
+
+    # Mismatched CRC32 fails closed
+    with pytest.raises(mk.MongrelKVError):
+        prepare_route_mongrel_kv(
+            state,
+            {
+                "mongrel_kv": {
+                    "page": page_path.name,
+                    "expected_crc32": good_crc ^ 0xFF,
+                    "expected_sha256": good_sha,
+                }
+            },
+            endpoint="chat",
+            messages=[
+                {"role": "system", "content": "Pinned system prompt."},
+                {"role": "user", "content": "hi"},
+            ],
+        )
+
+    # Mismatched SHA-256 fails closed
+    bad_sha = ("a" if good_sha[0] != "a" else "b") + good_sha[1:]
+    with pytest.raises(mk.MongrelKVError):
+        prepare_route_mongrel_kv(
+            state,
+            {
+                "mongrel_kv_page": page_path.name,
+                "mongrel_kv_expected_sha256": bad_sha,
+            },
+            endpoint="chat",
+            messages=[
+                {"role": "system", "content": "Pinned system prompt."},
+                {"role": "user", "content": "hi"},
+            ],
+        )
+
+    # Malformed & conflicting pin selectors fail closed
+    for bad_req in (
+        {"mongrel_kv": {"page": page_path.name, "expected_crc32": True}},
+        {"mongrel_kv": {"page": page_path.name, "expected_crc32": "zzzzzzzz"}},
+        {"mongrel_kv": {"page": page_path.name, "expected_sha256": "deadbeef"}},
+        {"mongrel_kv": {"page": page_path.name, "crc32": good_crc, "expected_crc32": good_crc}},
+        {"mongrel_kv": {"page": page_path.name, "sha256": good_sha, "expected_sha256": good_sha}},
+        {"mongrel_kv_crc32": good_crc},
+        {"mongrel_kv": {"page": page_path.name}, "mongrel_kv_sha256": good_sha},
+    ):
+        with pytest.raises(mk.MongrelKVError):
+            extract_mongrel_kv_request_params(bad_req)
+
+
+def test_zero_cpu_fp32_dequant_digest_immutable_and_hydrated_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """I6/I7: zero CPU FP32 dequant, TOCTOU-safe digest cache, opt-in immutable cache, bounded MLX cache."""
+    from mongrelkv import mkkv as _mk_mkkv
+    from mtplx.mongrelkv import (
+        get_mtplx_mongrel_kv_cache,
+        invalidate_mtplx_hydrated_cache,
+        invalidate_mtplx_immutable_page_cache,
+        warmup_mtplx_mongrel_kv_mlx,
+    )
+
+    model = _MiniGemma4Model(head_dim=64, sliding_window=6)
+    page_bytes_a = _build_mkkv_page_bytes(version=2, scope=4, n_tokens=8, head_dim=64, seed=11)
+    page_bytes_b = _build_mkkv_page_bytes(version=2, scope=4, n_tokens=8, head_dim=64, seed=29)
+    page_path = _write_signed_bundle(
+        tmp_path, "cached_page", page_bytes_a, hmac_key=b"", system_prompt=None
+    )
+    # Pre-generate replacement bundle B before forbidding CPU FP32 dequant.
+    stage_b = tmp_path / "_stage_b"
+    stage_b.mkdir()
+    _write_signed_bundle(
+        stage_b, "cached_page", page_bytes_b, hmac_key=b"", system_prompt=None
+    )
+    bundle_a_bytes = {
+        name: (tmp_path / name).read_bytes()
+        for name in ("cached_page.mkkv", "cached_page.manifest.json", "cached_page.raw")
+    }
+    bundle_b_bytes = {
+        name: (stage_b / name).read_bytes()
+        for name in ("cached_page.mkkv", "cached_page.manifest.json", "cached_page.raw")
+    }
+
+    # Forbid CPU FP32 dequant during both preflight and delta_pos==0 MLX hydration.
+    def _forbid_cpu_dequant(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("CPU FP32 dequantize_mkkv_tensor must not be called")
+
+    monkeypatch.setattr(_mk_mkkv, "dequantize_mkkv_tensor", _forbid_cpu_dequant)
+    monkeypatch.setattr(mk, "dequantize_mkkv_tensor", _forbid_cpu_dequant)
+
+    # 1. Default mode: immutable_page_cache=False (TOCTOU-safe digest cache + hydrated MLX cache).
+    state = _make_server_state(model=model, model_path=tmp_path, allowed_dir=tmp_path)
+    assert state.mongrel_kv_policy.immutable_page_cache is False
+
+    prep1 = prepare_route_mongrel_kv(
+        state,
+        {"mongrel_kv_page": page_path.name},
+        endpoint="chat",
+        messages=[{"role": "user", "content": "turn 1"}],
+        tenant_id="tenant-alpha",
+    )
+    assert prep1 is not None
+    assert not prep1.loaded_page.page.has_decoded_tensors
+    pcache = get_mtplx_mongrel_kv_cache(state)
+    assert pcache is not None
+    assert pcache.stats["digest_misses"] == 1
+    assert pcache.stats["digest_hits"] == 0
+
+    _, _, hyd1 = hydrate_mtplx_prompt_cache(model, [1, 2, 3], prep1)
+    assert hyd1.extra_metadata.get("hydrated_cache_hit") is False
+    assert pcache.stats["hydrated_misses"] == 1
+
+    # Second identical request hits BOTH TOCTOU-safe digest cache AND hydrated MLX cache.
+    prep2 = prepare_route_mongrel_kv(
+        state,
+        {"mongrel_kv_page": page_path.name},
+        endpoint="chat",
+        messages=[{"role": "user", "content": "turn 2"}],
+        tenant_id="tenant-alpha",
+    )
+    assert prep2 is not None
+    assert pcache.stats["digest_hits"] == 1
+    _, _, hyd2 = hydrate_mtplx_prompt_cache(model, [1, 2, 3], prep2)
+    assert hyd2.extra_metadata.get("hydrated_cache_hit") is True
+    assert pcache.stats["hydrated_hits"] == 1
+
+    # Different tenant MUST NOT share hydrated MLX cache entry.
+    prep_other_tenant = prepare_route_mongrel_kv(
+        state,
+        {"mongrel_kv_page": page_path.name},
+        endpoint="chat",
+        messages=[{"role": "user", "content": "turn 3"}],
+        tenant_id="tenant-beta",
+    )
+    assert prep_other_tenant is not None
+    _, _, hyd_beta = hydrate_mtplx_prompt_cache(model, [1, 2, 3], prep_other_tenant)
+    assert hyd_beta.extra_metadata.get("hydrated_cache_hit") is False
+
+    # Mutating page bytes on disk in default mode MUST be detected immediately (TOCTOU-safe):
+    # 1) Tampering page without updating manifest fails closed immediately (no stale cache hit).
+    page_path.write_bytes(page_bytes_b)
+    with pytest.raises(mk.MongrelKVIntegrityError):
+        prepare_route_mongrel_kv(
+            state,
+            {"mongrel_kv_page": page_path.name},
+            endpoint="chat",
+            messages=[{"role": "user", "content": "after tamper"}],
+            tenant_id="tenant-alpha",
+        )
+    assert pcache.stats["digest_misses"] == 2
+
+    # 2) Replacing the full bundle cleanly serves the new digest without stale reuse.
+    for name, data in bundle_b_bytes.items():
+        (tmp_path / name).write_bytes(data)
+    prep_mut = prepare_route_mongrel_kv(
+        state,
+        {"mongrel_kv_page": page_path.name},
+        endpoint="chat",
+        messages=[{"role": "user", "content": "after clean replace"}],
+        tenant_id="tenant-alpha",
+    )
+    assert prep_mut is not None
+    assert prep_mut.loaded_page.sha256 == _sha256_hex(page_bytes_b)
+    assert pcache.stats["digest_misses"] == 3
+
+    # 2. Opt-in immutable_page_cache=True skips disk re-read on warm hit and still enforces pins.
+    for name, data in bundle_a_bytes.items():
+        (tmp_path / name).write_bytes(data)
+    imm_state = _make_server_state(model=model, model_path=tmp_path, allowed_dir=tmp_path)
+    imm_state.mongrel_kv_policy = MongrelKVServerPolicy.from_cli(
+        enable_dir=tmp_path,
+        immutable_page_cache=True,
+        hydrated_cache_max_entries=4,
+        hydrated_cache_max_bytes=64 * 1024 * 1024,
+    )
+    imm_state.mongrel_kv_cache = None
+    prep_imm1 = prepare_route_mongrel_kv(
+        imm_state,
+        {"mongrel_kv_page": page_path.name},
+        endpoint="chat",
+        messages=[{"role": "user", "content": "imm 1"}],
+        tenant_id="t1",
+    )
+    assert prep_imm1 is not None
+    imm_cache = get_mtplx_mongrel_kv_cache(imm_state)
+    assert imm_cache.stats["immutable_misses"] == 1
+
+    _, _, hyd_imm1 = hydrate_mtplx_prompt_cache(model, [1, 2, 3], prep_imm1)
+    assert hyd_imm1.extra_metadata.get("hydrated_cache_hit") is False
+
+    prep_imm2 = prepare_route_mongrel_kv(
+        imm_state,
+        {
+            "mongrel_kv": {
+                "page": page_path.name,
+                "expected_crc32": mk.compute_crc32(page_bytes_a),
+                "expected_sha256": _sha256_hex(page_bytes_a),
+            }
+        },
+        endpoint="chat",
+        messages=[{"role": "user", "content": "imm 2"}],
+        tenant_id="t1",
+    )
+    assert prep_imm2 is not None
+    assert prep_imm2.raw_blob is None
+    assert imm_cache.stats["immutable_hits"] == 1
+    _, _, hyd_imm2 = hydrate_mtplx_prompt_cache(model, [1, 2, 3], prep_imm2)
+    assert hyd_imm2.extra_metadata.get("hydrated_cache_hit") is True
+
+    # Per-request bad CRC32 still fails closed on an immutable cache hit!
+    with pytest.raises(mk.MongrelKVError):
+        prepare_route_mongrel_kv(
+            imm_state,
+            {
+                "mongrel_kv": {
+                    "page": page_path.name,
+                    "expected_crc32": mk.compute_crc32(page_bytes_a) ^ 1,
+                }
+            },
+            endpoint="chat",
+            messages=[{"role": "user", "content": "imm bad crc"}],
+            tenant_id="t1",
+        )
+
+    assert invalidate_mtplx_immutable_page_cache(imm_state) == 1
+    assert invalidate_mtplx_hydrated_cache(imm_state) == 1
+    assert len(imm_cache.immutable_path_cache) == 0
+    assert len(imm_cache.hydrated_cache) == 0
+
+    # 3. Startup MLX dequant warmup (Issue 11) succeeds and is idempotent.
+    w1 = warmup_mtplx_mongrel_kv_mlx(force=True)
+    assert w1["mlx_available"] is True
+    assert w1["warmed"] is True
+    w2 = warmup_mtplx_mongrel_kv_mlx()
+    assert w2["mlx_available"] is True
+    assert w2["warmed"] is False
+    assert w2.get("already_warmed") is True

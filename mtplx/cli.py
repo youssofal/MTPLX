@@ -1127,6 +1127,18 @@ def _add_mongrel_kv_args(
         "Optional path to a 0600 regular file (no symlinks) containing the "
         "MongrelKV HMAC-SHA256 secret."
     )
+    immutable_help = (
+        "Opt-in immutable snapshot path cache for content-addressed MongrelKV "
+        "directories (default off; mutable paths always verify digests per request)."
+    )
+    hydrated_bytes_help = (
+        "Maximum bytes retained in the tenant-isolated hydrated MLX page cache "
+        "(0 disables; default 268435456)."
+    )
+    hydrated_entries_help = (
+        "Maximum entries retained in the tenant-isolated hydrated MLX page cache "
+        "(0 disables; default 16)."
+    )
     if advanced:
         _add_advanced_argument(
             parser,
@@ -1149,6 +1161,29 @@ def _add_mongrel_kv_args(
             metavar="PATH",
             advanced_help=key_file_help,
         )
+        _add_advanced_argument(
+            parser,
+            "--mongrel-kv-immutable-page-cache",
+            action="store_true",
+            default=False,
+            advanced_help=immutable_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--mongrel-kv-hydrated-cache-bytes",
+            type=int,
+            default=256 * 1024 * 1024,
+            metavar="BYTES",
+            advanced_help=hydrated_bytes_help,
+        )
+        _add_advanced_argument(
+            parser,
+            "--mongrel-kv-hydrated-cache-entries",
+            type=int,
+            default=16,
+            metavar="N",
+            advanced_help=hydrated_entries_help,
+        )
     else:
         parser.add_argument(
             "--enable-mongrel-kv-dir", default=None, metavar="DIR", help=dir_help
@@ -1161,6 +1196,26 @@ def _add_mongrel_kv_args(
             default=None,
             metavar="PATH",
             help=key_file_help,
+        )
+        parser.add_argument(
+            "--mongrel-kv-immutable-page-cache",
+            action="store_true",
+            default=False,
+            help=immutable_help,
+        )
+        parser.add_argument(
+            "--mongrel-kv-hydrated-cache-bytes",
+            type=int,
+            default=256 * 1024 * 1024,
+            metavar="BYTES",
+            help=hydrated_bytes_help,
+        )
+        parser.add_argument(
+            "--mongrel-kv-hydrated-cache-entries",
+            type=int,
+            default=16,
+            metavar="N",
+            help=hydrated_entries_help,
         )
 
 

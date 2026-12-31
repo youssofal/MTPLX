@@ -6056,9 +6056,12 @@ class ServerState:
         from mtplx.retrieval import registry_from_args
 
         self.retrieval = registry_from_args(args)
-        from mtplx.mongrelkv import MongrelKVServerPolicy
+        from mtplx.mongrelkv import MongrelKVServerPolicy, get_mtplx_mongrel_kv_cache
 
         self.mongrel_kv_policy = MongrelKVServerPolicy.from_args(args)
+        self.mongrel_kv_cache = (
+            get_mtplx_mongrel_kv_cache(self) if self.mongrel_kv_policy.enabled else None
+        )
         # Same contract as the chat model: a reference that does not resolve
         # refuses the launch. Before this, a mistyped or unpulled
         # --embedding-model booted a daemon that printed "MTPLX is ready",
@@ -62650,6 +62653,28 @@ def _begin_background_warmup(state: ServerState, status: dict[str, Any], prompt_
         status["extended"] = {"mode": "background", "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _warmup_mongrel_kv_if_enabled(state: ServerState, status: dict[str, Any]) -> None:
+    policy = getattr(state, "mongrel_kv_policy", None)
+    if not getattr(policy, "enabled", False):
+        return
+    try:
+        from mtplx.mongrelkv import warmup_mtplx_mongrel_kv_mlx
+
+        mk_status = _submit_foreground_model_work(
+            state,
+            warmup_mtplx_mongrel_kv_mlx,
+            batch_key="startup.warmup_mongrelkv",
+        ).result()
+        status["mongrel_kv_warmup"] = mk_status
+    except BaseException as exc:
+        status["mongrel_kv_warmup"] = {
+            "warmed": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        if getattr(state.args, "strict_warmup", False):
+            raise
+
+
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     warmup_tokens = int(getattr(state.args, "warmup_tokens", 0) or 0)
     status: dict[str, Any] = {
@@ -62659,6 +62684,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         "elapsed_s": 0.0,
         "error": None,
     }
+    _warmup_mongrel_kv_if_enabled(state, status)
     if warmup_tokens <= 0:
         _startup_line("[6/6] Warmup skipped (--warmup-tokens 0)")
         return status
@@ -77507,6 +77533,7 @@ def create_app(state: ServerState) -> FastAPI:
                     state,
                     request,
                     endpoint="completions",
+                    tenant_id=_request_extra(request, "user"),
                 )
             except MongrelKVError as mk_error:
                 raise HTTPException(
@@ -79239,6 +79266,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         metavar="PATH",
         help="Optional path to a 0600 regular file (no symlinks) containing the MongrelKV HMAC-SHA256 secret.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-immutable-page-cache",
+        action="store_true",
+        default=False,
+        help="Opt-in immutable snapshot path cache for content-addressed MongrelKV directories (default off).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hydrated-cache-bytes",
+        type=int,
+        default=256 * 1024 * 1024,
+        metavar="BYTES",
+        help="Maximum bytes retained in the tenant-isolated hydrated MLX page cache (0 disables; default 268435456).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hydrated-cache-entries",
+        type=int,
+        default=16,
+        metavar="N",
+        help="Maximum entries retained in the tenant-isolated hydrated MLX page cache (0 disables; default 16).",
     )
     parser.add_argument(
         "--scheduler-mode",

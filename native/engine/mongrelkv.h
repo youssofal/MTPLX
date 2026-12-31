@@ -51,6 +51,7 @@ struct BundlePolicy {
     std::string raw_path;       // empty => <stem>.raw or page_path + ".raw"
     bool check_crc32 = false;
     uint32_t expected_crc32 = 0;
+    std::string expected_sha256;
     std::vector<uint8_t> hmac_key;
     bool require_manifest = false;
     bool require_checksum = false;

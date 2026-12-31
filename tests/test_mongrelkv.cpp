@@ -1064,6 +1064,94 @@ void test_scope_8_generic_global_30l_60l_e2b() {
     }
 }
 
+void test_bundle_policy_expected_sha256_and_crc32_pins() {
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("mtplx_mk_sha256_pin_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    // Build a minimal valid MKKV v2 scope_id=8 BF16 page.
+    std::vector<uint8_t> wire;
+    auto push_u16 = [&](uint16_t v) {
+        wire.push_back(static_cast<uint8_t>(v & 0xFFu));
+        wire.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    };
+    auto push_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) wire.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+    };
+    wire.insert(wire.end(), {'M', 'K', 'K', 'V'});
+    push_u16(2u);
+    wire.push_back(8u);     // scope_id = 8 (generic_global)
+    wire.push_back(0xFFu);  // mixed_v2
+    push_u16(0u);           // group_size
+    push_u16(1u);           // n_kv_heads
+    push_u32(2u);           // n_tokens
+    push_u16(1u);           // n_layers
+    push_u16(0u);           // flags
+    const uint32_t dlen = 2u * 1u * 32u * 2u;
+    push_u16(5u);
+    push_u16(32u);
+    wire.push_back(1u);  // BF16
+    wire.push_back(0u);
+    wire.push_back(0u);
+    wire.push_back(0u);
+    push_u32(dlen);
+    push_u32(dlen);
+    push_u32(0u);
+    push_u32(0u);
+    for (uint32_t i = 0; i < dlen; ++i) wire.push_back((i & 1u) ? 0x3Fu : 0x80u);
+    for (uint32_t i = 0; i < dlen; ++i) wire.push_back((i & 1u) ? 0x3Fu : 0x80u);
+
+    const fs::path page_file = tmp_dir / "pinned.mkkv";
+    write_raw_file(page_file, wire);
+
+    uint8_t digest[32]{};
+    sha256_fast(wire.data(), wire.size(), digest);
+    char hex_buf[65]{};
+    mk_hex_encode(digest, 32u, hex_buf);
+    const std::string good_sha(hex_buf);
+    const uint32_t good_crc = crc32_fast(wire.data(), wire.size());
+
+    std::string err;
+    VerifiedBundle bundle;
+    BundlePolicy pol;
+    pol.allowed_dir = tmp_dir.string();
+    pol.page_path = "pinned.mkkv";
+    pol.check_crc32 = true;
+    pol.expected_crc32 = good_crc;
+    pol.expected_sha256 = good_sha;
+    CHECK(load_and_verify_confined(pol, bundle, err) == Status::Ok,
+          "matching expected_sha256 + expected_crc32 succeeds: " + err);
+    CHECK(bundle.page_sha256 == good_sha, "bundle.page_sha256 matches computed digest");
+
+    // Wrong SHA-256 fails closed with SecurityError.
+    BundlePolicy bad_sha = pol;
+    bad_sha.expected_sha256[0] = (bad_sha.expected_sha256[0] == 'a') ? 'b' : 'a';
+    CHECK(load_and_verify_confined(bad_sha, bundle, err) == Status::SecurityError,
+          "mismatched expected_sha256 rejected fail-closed");
+
+    // Malformed SHA-256 fails closed.
+    BundlePolicy malformed_sha = pol;
+    malformed_sha.expected_sha256 = "not-a-valid-sha256";
+    CHECK(load_and_verify_confined(malformed_sha, bundle, err) == Status::SecurityError,
+          "malformed expected_sha256 rejected fail-closed");
+
+    // Embedded NUL in expected_sha256 rejected.
+    BundlePolicy nul_sha = pol;
+    nul_sha.expected_sha256 = good_sha.substr(0, 10) + std::string(1, '\0') + good_sha.substr(11);
+    CHECK(load_and_verify_confined(nul_sha, bundle, err) == Status::SecurityError,
+          "embedded NUL in expected_sha256 rejected fail-closed");
+
+    // Wrong CRC32 with valid SHA-256 fails closed.
+    BundlePolicy bad_crc = pol;
+    bad_crc.expected_crc32 = good_crc ^ 0x1u;
+    CHECK(load_and_verify_confined(bad_crc, bundle, err) != Status::Ok,
+          "mismatched expected_crc32 rejected even with matching expected_sha256");
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 #endif  // MTPLX_HAS_MONGRELKV
 
 }  // namespace
@@ -1077,6 +1165,8 @@ int main(int argc, char** argv) {
     test_stub_mode();
 #else
     CHECK(is_available(), "full mode reports is_available() == true");
+    test_scope_8_generic_global_30l_60l_e2b();
+    test_bundle_policy_expected_sha256_and_crc32_pins();
     std::string conf_str;
     bool explicit_conf = false;
     if (argc > 1 && argv[1] != nullptr && argv[1][0] != '\0') {
@@ -1120,7 +1210,6 @@ int main(int argc, char** argv) {
         test_two_phase_atomic_sentinel(conf_dir);
         test_security_confinement_and_bundle(conf_dir);
         test_direct_dtype_zero_copy_and_parallel_parity(conf_dir);
-        test_scope_8_generic_global_30l_60l_e2b();
     }
 #endif
 

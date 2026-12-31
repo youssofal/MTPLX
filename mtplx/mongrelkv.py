@@ -20,12 +20,16 @@ Security & Runtime Invariants:
 from __future__ import annotations
 
 import errno
+import hmac
 import importlib.util
+import inspect
 import json
 import math
 import os
+import re
 import stat
 import sys
+import threading
 import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -76,10 +80,29 @@ except ImportError:
 
 
 _MAX_HMAC_KEY_FILE_BYTES = 4096
+_HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_DEFAULT_DIGEST_CACHE_MAX_ENTRIES = 256
+_DEFAULT_DIGEST_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_DEFAULT_IMMUTABLE_CACHE_MAX_ENTRIES = 256
+_DEFAULT_IMMUTABLE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_DEFAULT_HYDRATED_CACHE_MAX_ENTRIES = 16
+_DEFAULT_HYDRATED_CACHE_MAX_BYTES = 256 * 1024 * 1024
 _MONGRELKV_REQUEST_FIELDS = frozenset(
-    {"mongrel_kv", "mongrel_kv_page", "mongrel_kv_pages", "mongrel_kv_pos_offset"}
+    {
+        "mongrel_kv",
+        "mongrel_kv_page",
+        "mongrel_kv_pages",
+        "mongrel_kv_pos_offset",
+        "mongrel_kv_crc32",
+        "mongrel_kv_sha256",
+        "mongrel_kv_expected_crc32",
+        "mongrel_kv_expected_sha256",
+    }
 )
-_ALLOWED_MONGRELKV_OBJECT_KEYS = frozenset({"page", "pos_offset"})
+_ALLOWED_MONGRELKV_OBJECT_KEYS = frozenset(
+    {"page", "pos_offset", "expected_crc32", "expected_sha256", "crc32", "sha256"}
+)
 _BUDGET_FIELDS = (
     "thinking_budget",
     "thinking_token_budget",
@@ -255,13 +278,60 @@ def load_hmac_key_file(path: str | Path) -> bytes:
     return secret
 
 
+def _parse_expected_crc32_pin(value: Any, *, field_name: str = "expected_crc32") -> int:
+    """Strictly parse a CRC32 pin as uint32 int or 8-char hex string."""
+    if isinstance(value, bool):
+        raise MongrelKVValidationError(f"{field_name} must be a uint32 int or 8-char hex string")
+    if isinstance(value, int):
+        if value < 0 or value > 0xFFFF_FFFF:
+            raise MongrelKVValidationError(f"{field_name} out of uint32 range: {value}")
+        return int(value)
+    if isinstance(value, str):
+        if "\x00" in value:
+            raise MongrelKVSecurityError(f"{field_name} must not contain NUL bytes")
+        norm = value.strip()
+        if norm.lower().startswith("0x"):
+            norm = norm[2:]
+        if not _HEX8_RE.match(norm):
+            raise MongrelKVValidationError(f"Invalid {field_name} hex string: {value!r}")
+        return int(norm, 16)
+    raise MongrelKVValidationError(f"{field_name} must be a uint32 int or 8-char hex string")
+
+
+def _parse_expected_sha256_pin(value: Any, *, field_name: str = "expected_sha256") -> str:
+    """Strictly parse a SHA-256 pin as lowercase 64-char hex string."""
+    if not isinstance(value, str):
+        raise MongrelKVValidationError(f"{field_name} must be a 64-char hex string")
+    if "\x00" in value:
+        raise MongrelKVSecurityError(f"{field_name} must not contain NUL bytes")
+    norm = value.strip().lower()
+    if not _HEX64_RE.match(norm):
+        raise MongrelKVValidationError(f"Invalid {field_name} hex digest: {value!r}")
+    return norm
+
+
+def _parse_nonneg_int_setting(value: Any, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise MongrelKVValidationError(f"{name} must be an integer >= 0, got {value!r}")
+    return int(value)
+
+
 @dataclass(frozen=True)
 class MongrelKVServerPolicy:
-    """Server-wide opt-in MongrelKV confinement & authentication policy."""
+    """Server-wide opt-in MongrelKV confinement, authentication, and caching policy."""
 
     enabled: bool = False
     allowed_dir: str | None = None
     hmac_key: bytes | None = None
+    immutable_page_cache: bool = False
+    digest_cache_max_entries: int = _DEFAULT_DIGEST_CACHE_MAX_ENTRIES
+    digest_cache_max_bytes: int = _DEFAULT_DIGEST_CACHE_MAX_BYTES
+    immutable_cache_max_entries: int = _DEFAULT_IMMUTABLE_CACHE_MAX_ENTRIES
+    immutable_cache_max_bytes: int = _DEFAULT_IMMUTABLE_CACHE_MAX_BYTES
+    hydrated_cache_max_entries: int = _DEFAULT_HYDRATED_CACHE_MAX_ENTRIES
+    hydrated_cache_max_bytes: int = _DEFAULT_HYDRATED_CACHE_MAX_BYTES
+    expected_crc32: int | None = None
+    expected_sha256: str | None = None
 
     @classmethod
     def disabled(cls) -> MongrelKVServerPolicy:
@@ -274,6 +344,15 @@ class MongrelKVServerPolicy:
         enable_dir: str | Path | None = None,
         hmac_key: str | bytes | None = None,
         hmac_key_file: str | Path | None = None,
+        immutable_page_cache: bool = False,
+        digest_cache_max_entries: int = _DEFAULT_DIGEST_CACHE_MAX_ENTRIES,
+        digest_cache_max_bytes: int = _DEFAULT_DIGEST_CACHE_MAX_BYTES,
+        immutable_cache_max_entries: int = _DEFAULT_IMMUTABLE_CACHE_MAX_ENTRIES,
+        immutable_cache_max_bytes: int = _DEFAULT_IMMUTABLE_CACHE_MAX_BYTES,
+        hydrated_cache_max_entries: int = _DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
+        hydrated_cache_max_bytes: int = _DEFAULT_HYDRATED_CACHE_MAX_BYTES,
+        expected_crc32: int | str | None = None,
+        expected_sha256: str | None = None,
     ) -> MongrelKVServerPolicy:
         dir_str = str(enable_dir).strip() if enable_dir is not None else ""
         has_inline_key = hmac_key is not None and (
@@ -281,6 +360,8 @@ class MongrelKVServerPolicy:
             or (isinstance(hmac_key, str) and len(hmac_key) > 0)
         )
         key_file_str = str(hmac_key_file).strip() if hmac_key_file is not None else ""
+        if not isinstance(immutable_page_cache, bool):
+            raise MongrelKVValidationError("immutable_page_cache must be a bool")
 
         if has_inline_key and key_file_str:
             raise MongrelKVValidationError(
@@ -310,16 +391,65 @@ class MongrelKVServerPolicy:
             if not resolved_key:
                 raise MongrelKVSecurityError("--mongrel-kv-hmac-key must not be empty")
 
-        return cls(enabled=True, allowed_dir=canonical_dir, hmac_key=resolved_key)
+        parsed_crc = (
+            _parse_expected_crc32_pin(expected_crc32, field_name="mongrel_kv_crc32")
+            if expected_crc32 is not None
+            else None
+        )
+        parsed_sha = (
+            _parse_expected_sha256_pin(expected_sha256, field_name="mongrel_kv_sha256")
+            if expected_sha256 is not None
+            else None
+        )
+
+        return cls(
+            enabled=True,
+            allowed_dir=canonical_dir,
+            hmac_key=resolved_key,
+            immutable_page_cache=bool(immutable_page_cache),
+            digest_cache_max_entries=_parse_nonneg_int_setting(
+                digest_cache_max_entries, name="digest_cache_max_entries"
+            ),
+            digest_cache_max_bytes=_parse_nonneg_int_setting(
+                digest_cache_max_bytes, name="digest_cache_max_bytes"
+            ),
+            immutable_cache_max_entries=_parse_nonneg_int_setting(
+                immutable_cache_max_entries, name="immutable_cache_max_entries"
+            ),
+            immutable_cache_max_bytes=_parse_nonneg_int_setting(
+                immutable_cache_max_bytes, name="immutable_cache_max_bytes"
+            ),
+            hydrated_cache_max_entries=_parse_nonneg_int_setting(
+                hydrated_cache_max_entries, name="hydrated_cache_max_entries"
+            ),
+            hydrated_cache_max_bytes=_parse_nonneg_int_setting(
+                hydrated_cache_max_bytes, name="hydrated_cache_max_bytes"
+            ),
+            expected_crc32=parsed_crc,
+            expected_sha256=parsed_sha,
+        )
 
     @classmethod
     def from_args(cls, args: Any) -> MongrelKVServerPolicy:
         if args is None:
             return cls.disabled()
+        hc_entries = getattr(args, "mongrel_kv_hydrated_cache_entries", None)
+        hc_bytes = getattr(args, "mongrel_kv_hydrated_cache_bytes", None)
         return cls.from_cli(
             enable_dir=getattr(args, "enable_mongrel_kv_dir", None),
             hmac_key=getattr(args, "mongrel_kv_hmac_key", None),
             hmac_key_file=getattr(args, "mongrel_kv_hmac_key_file", None),
+            immutable_page_cache=bool(
+                getattr(args, "mongrel_kv_immutable_page_cache", False)
+            ),
+            hydrated_cache_max_entries=(
+                _DEFAULT_HYDRATED_CACHE_MAX_ENTRIES if hc_entries is None else hc_entries
+            ),
+            hydrated_cache_max_bytes=(
+                _DEFAULT_HYDRATED_CACHE_MAX_BYTES if hc_bytes is None else hc_bytes
+            ),
+            expected_crc32=getattr(args, "mongrel_kv_crc32", None),
+            expected_sha256=getattr(args, "mongrel_kv_sha256", None),
         )
 
 
@@ -329,6 +459,8 @@ class MongrelKVRequestParams:
 
     page: str
     pos_offset: int = 0
+    expected_crc32: int | None = None
+    expected_sha256: str | None = None
 
 
 @dataclass
@@ -347,6 +479,12 @@ class PreparedMongrelKV:
     captured_token_origin: int
     cache_salt: str
     rope_overrides: dict[str, Any] = field(default_factory=dict)
+    page_cache: Any | None = None
+    raw_blob: bytes | None = None
+    policy_digest: str = ""
+    tenant_id: str = ""
+    allowed_dir: str | None = None
+    summary: Any | None = None
 
     @property
     def delta_pos(self) -> int:
@@ -366,6 +504,10 @@ def _request_field_dict(request: Any) -> dict[str, Any]:
         "mongrel_kv_page",
         "mongrel_kv_pages",
         "mongrel_kv_pos_offset",
+        "mongrel_kv_crc32",
+        "mongrel_kv_sha256",
+        "mongrel_kv_expected_crc32",
+        "mongrel_kv_expected_sha256",
         "enable_thinking",
         "thinking",
         "reasoning",
@@ -403,21 +545,37 @@ def extract_mongrel_kv_request_params(request: Any) -> MongrelKVRequestParams | 
     raw_page = fields.get("mongrel_kv_page")
     raw_pages = fields.get("mongrel_kv_pages")
     raw_offset = fields.get("mongrel_kv_pos_offset")
+    raw_flat_crc = fields.get("mongrel_kv_crc32")
+    raw_flat_exp_crc = fields.get("mongrel_kv_expected_crc32")
+    raw_flat_sha = fields.get("mongrel_kv_sha256")
+    raw_flat_exp_sha = fields.get("mongrel_kv_expected_sha256")
+    has_flat = any(
+        v is not None
+        for v in (
+            raw_page,
+            raw_offset,
+            raw_flat_crc,
+            raw_flat_exp_crc,
+            raw_flat_sha,
+            raw_flat_exp_sha,
+        )
+    )
 
     if raw_pages is not None:
         raise MongrelKVValidationError(
             "mongrel_kv_pages (multi-page composition) is not supported; pass a single page"
         )
 
-    if raw_obj is None and raw_page is None and raw_offset is None:
+    if raw_obj is None and not has_flat:
         return None
 
-    if raw_obj is not None and (raw_page is not None or raw_offset is not None):
+    if raw_obj is not None and has_flat:
         raise MongrelKVValidationError(
-            "Specify either 'mongrel_kv' object or flat 'mongrel_kv_page'/'mongrel_kv_pos_offset', "
-            "not both"
+            "Specify either 'mongrel_kv' object or flat 'mongrel_kv_*' fields, not both"
         )
 
+    raw_crc32: Any = None
+    raw_sha256: Any = None
     if raw_obj is not None:
         if not isinstance(raw_obj, Mapping):
             raise MongrelKVValidationError("'mongrel_kv' must be a JSON object")
@@ -428,13 +586,37 @@ def extract_mongrel_kv_request_params(request: Any) -> MongrelKVRequestParams | 
             )
         page_val = raw_obj.get("page")
         offset_val = raw_obj.get("pos_offset", 0)
+        obj_crc = raw_obj.get("crc32")
+        obj_exp_crc = raw_obj.get("expected_crc32")
+        if obj_crc is not None and obj_exp_crc is not None:
+            raise MongrelKVValidationError(
+                "Specify at most one of 'mongrel_kv.crc32' or 'mongrel_kv.expected_crc32'"
+            )
+        raw_crc32 = obj_exp_crc if obj_exp_crc is not None else obj_crc
+        obj_sha = raw_obj.get("sha256")
+        obj_exp_sha = raw_obj.get("expected_sha256")
+        if obj_sha is not None and obj_exp_sha is not None:
+            raise MongrelKVValidationError(
+                "Specify at most one of 'mongrel_kv.sha256' or 'mongrel_kv.expected_sha256'"
+            )
+        raw_sha256 = obj_exp_sha if obj_exp_sha is not None else obj_sha
     else:
         if raw_page is None:
             raise MongrelKVValidationError(
-                "'mongrel_kv_pos_offset' requires 'mongrel_kv_page'"
+                "Flat 'mongrel_kv_*' options require 'mongrel_kv_page'"
+            )
+        if raw_flat_crc is not None and raw_flat_exp_crc is not None:
+            raise MongrelKVValidationError(
+                "Specify at most one of 'mongrel_kv_crc32' or 'mongrel_kv_expected_crc32'"
+            )
+        if raw_flat_sha is not None and raw_flat_exp_sha is not None:
+            raise MongrelKVValidationError(
+                "Specify at most one of 'mongrel_kv_sha256' or 'mongrel_kv_expected_sha256'"
             )
         page_val = raw_page
         offset_val = 0 if raw_offset is None else raw_offset
+        raw_crc32 = raw_flat_exp_crc if raw_flat_exp_crc is not None else raw_flat_crc
+        raw_sha256 = raw_flat_exp_sha if raw_flat_exp_sha is not None else raw_flat_sha
 
     if not isinstance(page_val, str) or not page_val.strip():
         raise MongrelKVValidationError("MongrelKV page path must be a non-empty string")
@@ -449,7 +631,22 @@ def extract_mongrel_kv_request_params(request: Any) -> MongrelKVRequestParams | 
         raise MongrelKVValidationError(
             f"MongrelKV pos_offset must be an integer in 0..=4294967295, got {offset_val!r}"
         )
-    return MongrelKVRequestParams(page=page_val.strip(), pos_offset=int(offset_val))
+    parsed_crc = (
+        _parse_expected_crc32_pin(raw_crc32, field_name="expected_crc32")
+        if raw_crc32 is not None
+        else None
+    )
+    parsed_sha = (
+        _parse_expected_sha256_pin(raw_sha256, field_name="expected_sha256")
+        if raw_sha256 is not None
+        else None
+    )
+    return MongrelKVRequestParams(
+        page=page_val.strip(),
+        pos_offset=int(offset_val),
+        expected_crc32=parsed_crc,
+        expected_sha256=parsed_sha,
+    )
 
 
 def _check_thinking_mapping(container: Mapping[str, Any], *, source: str) -> None:
@@ -1043,6 +1240,8 @@ def _parse_mkkv_scope8_compat(
     blob: bytes,
     *,
     strict_bolt_geometry: bool = False,
+    decode_tensors: bool = True,
+    validate_numeric: bool = True,
 ) -> MongrelKVPage:
     """Parse canonical MKKV v1/v2 scope_id = 8 ('generic_global') pages."""
     import struct as _struct
@@ -1146,8 +1345,19 @@ def _parse_mkkv_scope8_compat(
     layers = []
     for lid, hd, lq, k_s, k_len, v_s, v_len, ks_s, ks_len, vs_s, vs_len in specs:
         shape = (n_tokens, n_kv_heads, hd)
-        k_arr = _mk_mkkv.dequantize_mkkv_tensor(mv[k_s : k_s + k_len], mv[ks_s : ks_s + ks_len], lq, shape)
-        v_arr = _mk_mkkv.dequantize_mkkv_tensor(mv[v_s : v_s + v_len], mv[vs_s : vs_s + vs_len], lq, shape)
+        k_view = mv[k_s : k_s + k_len]
+        v_view = mv[v_s : v_s + v_len]
+        ks_view = mv[ks_s : ks_s + ks_len]
+        vs_view = mv[vs_s : vs_s + vs_len]
+        if decode_tensors:
+            k_arr = _mk_mkkv.dequantize_mkkv_tensor(k_view, ks_view, lq, shape)
+            v_arr = _mk_mkkv.dequantize_mkkv_tensor(v_view, vs_view, lq, shape)
+        else:
+            if validate_numeric:
+                _mk_mkkv.validate_mkkv_tensor_bytes(k_view, ks_view, lq, shape)
+                _mk_mkkv.validate_mkkv_tensor_bytes(v_view, vs_view, lq, shape)
+            k_arr = None
+            v_arr = None
         layers.append(
             _mk_mkkv.MongrelKVLayer(
                 layer_id=lid,
@@ -1156,6 +1366,10 @@ def _parse_mkkv_scope8_compat(
                 quant=lq,
                 k=k_arr,
                 v=v_arr,
+                k_data=k_view,
+                v_data=v_view,
+                k_scales_f16=ks_view,
+                v_scales_f16=vs_view,
             )
         )
     return _mk_mkkv.MongrelKVPage(
@@ -1170,65 +1384,283 @@ def _parse_mkkv_scope8_compat(
     )
 
 
+def _read_confined_bundle_compat(
+    path: str | Path,
+    *,
+    allowed_dir: str | Path | None = None,
+) -> tuple[bytes, bytes | None, bytes | None, Path]:
+    """Confined dirfd-pinned bundle reader matching canonical ``mongrelkv.security``."""
+    from mongrelkv import security as _mk_sec
+
+    raw_manifest: bytes | None = None
+    raw_sidecar_bytes: bytes | None = None
+    if allowed_dir is not None:
+        parent_fd, leaf, resolved = _mk_sec._open_confined_parent_dirfd(
+            allowed_dir, str(path)
+        )
+        try:
+            page_bytes = _mk_sec._read_confined_leaf(
+                parent_fd,
+                leaf,
+                _mk_sec.MAX_MONGREL_KV_BLOB_BYTES,
+                str(path),
+                optional=False,
+            )
+            assert page_bytes is not None
+            stem = Path(leaf).stem
+            raw_sidecar_bytes = _mk_sec._read_confined_leaf(
+                parent_fd,
+                f"{stem}.raw",
+                _mk_sec.MAX_MONGREL_KV_BLOB_BYTES,
+                f"{stem}.raw",
+                optional=True,
+            )
+            raw_manifest = _mk_sec._read_confined_leaf(
+                parent_fd,
+                f"{stem}.manifest.json",
+                _mk_sec.MAX_MANIFEST_BYTES,
+                f"{stem}.manifest.json",
+                optional=True,
+            )
+            if raw_manifest is None:
+                raw_manifest = _mk_sec._read_confined_leaf(
+                    parent_fd,
+                    f"{leaf}.manifest.json",
+                    _mk_sec.MAX_MANIFEST_BYTES,
+                    f"{leaf}.manifest.json",
+                    optional=True,
+                )
+        finally:
+            os.close(parent_fd)
+        return page_bytes, raw_manifest, raw_sidecar_bytes, resolved
+
+    resolved = Path(path)
+    try:
+        st = os.lstat(resolved)
+    except OSError as exc:
+        raise MongrelKVValidationError(f"MongrelKV page not found: {path}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise MongrelKVSecurityError(f"Refusing to open symlinked file: {path}")
+    page_bytes = _mk_sec._read_bounded_regular_file(
+        resolved, _mk_sec.MAX_MONGREL_KV_BLOB_BYTES
+    )
+    mpath, rpath = _mk_sec._discover_sidecar_manifest(resolved)
+    if mpath is not None:
+        try:
+            mst = os.lstat(mpath)
+        except OSError as exc:
+            raise MongrelKVSecurityError(f"Sidecar manifest not found: {mpath}") from exc
+        if stat.S_ISLNK(mst.st_mode):
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked sidecar manifest: {mpath}"
+            )
+        raw_manifest = _mk_sec._read_bounded_regular_file(
+            mpath, _mk_sec.MAX_MANIFEST_BYTES
+        )
+    if rpath is not None:
+        try:
+            rst = os.lstat(rpath)
+        except OSError as exc:
+            raise MongrelKVSecurityError(f"Sidecar .raw file not found: {rpath}") from exc
+        if stat.S_ISLNK(rst.st_mode):
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked sidecar .raw file: {rpath}"
+            )
+        raw_sidecar_bytes = _mk_sec._read_bounded_regular_file(
+            rpath, _mk_sec.MAX_MONGREL_KV_BLOB_BYTES
+        )
+    return page_bytes, raw_manifest, raw_sidecar_bytes, resolved
+
+
 def _load_mongrelkv_page_compat(
     path: str | Path,
     *,
     allowed_dir: str | Path | None = None,
     hmac_key: bytes | None = None,
+    expected_crc32: int | str | None = None,
+    expected_sha256: str | None = None,
     require_manifest: bool = False,
     require_checksum: bool = False,
     strict_bolt_geometry: bool = False,
+    decode_tensors: bool = False,
+    decode_recurrent_states: bool = False,
+    validate_numeric: bool = True,
 ) -> LoadedMongrelKVPage:
     """Load and verify a MongrelKV page, supporting canonical scope_id=8 ('generic_global')."""
+    load_kw: dict[str, Any] = {
+        "allowed_dir": allowed_dir,
+        "hmac_key": hmac_key,
+        "expected_crc32": expected_crc32,
+        "expected_sha256": expected_sha256,
+        "require_manifest": require_manifest,
+        "require_checksum": require_checksum,
+        "strict_bolt_geometry": strict_bolt_geometry,
+    }
     try:
-        return load_mongrelkv_page(
-            path,
-            allowed_dir=allowed_dir,
-            hmac_key=hmac_key,
-            require_manifest=require_manifest,
-            require_checksum=require_checksum,
-            strict_bolt_geometry=strict_bolt_geometry,
-        )
+        sig = inspect.signature(load_mongrelkv_page)
+        if "decode_tensors" in sig.parameters:
+            load_kw["decode_tensors"] = decode_tensors
+        if "decode_recurrent_states" in sig.parameters:
+            load_kw["decode_recurrent_states"] = decode_recurrent_states
+        if "validate_numeric" in sig.parameters:
+            load_kw["validate_numeric"] = validate_numeric
+    except (TypeError, ValueError):
+        pass
+    try:
+        return load_mongrelkv_page(path, **load_kw)
     except MongrelKVValidationError as exc:
         if "Unknown MKKV scope_id 8" not in str(exc):
             raise
     from mongrelkv import security as _mk_sec
 
-    bundle = _mk_sec.read_confined_page_bundle(
-        path,
-        allowed_dirs=[allowed_dir] if allowed_dir is not None else [],
-        max_page_bytes=_mk_sec.MAX_MONGREL_KV_BLOB_BYTES,
+    page_bytes, manifest_bytes, raw_sidecar_bytes, resolved = (
+        _read_confined_bundle_compat(path, allowed_dir=allowed_dir)
     )
-    page_bytes = bundle.page_bytes
     if len(page_bytes) < 20 or page_bytes[:4] != b"MKKV" or page_bytes[6] != 8:
         raise MongrelKVValidationError("Unexpected MKKV scope_id=8 fallback invocation")
-    page = _parse_mkkv_scope8_compat(page_bytes, strict_bolt_geometry=strict_bolt_geometry)
-    manifest = None
-    if bundle.manifest_bytes is not None:
-        manifest = _mk_sec.parse_strict_json_object(bundle.manifest_bytes, "manifest")
-    _mk_sec.verify_page_security(
+    page = _parse_mkkv_scope8_compat(
         page_bytes,
+        strict_bolt_geometry=strict_bolt_geometry,
+        decode_tensors=decode_tensors,
+        validate_numeric=validate_numeric,
+    )
+    manifest = None
+    if manifest_bytes is not None:
+        manifest = _mk_sec.parse_strict_json_object(manifest_bytes, "manifest")
+    blob_sha256, blob_crc32 = _mk_sec.verify_page_security(
+        page_bytes,
+        page,
         manifest=manifest,
-        raw_sidecar_bytes=bundle.raw_bytes,
-        mkkv_page=None,
+        raw_sidecar_bytes=raw_sidecar_bytes,
+        expected_crc32=expected_crc32,
+        expected_sha256=expected_sha256,
         hmac_key=hmac_key,
         require_manifest=require_manifest,
         require_checksum=require_checksum,
     )
-    if manifest is not None:
-        raw_ls = manifest.get("layer_set")
-        if raw_ls is not None and raw_ls != [] and tuple(raw_ls) != page.layer_ids:
-            raise MongrelKVSecurityError(
-                f"Manifest layer_set {raw_ls!r} does not match generic_global page layers {list(page.layer_ids)!r}"
-            )
     return LoadedMongrelKVPage(
         page=page,
-        raw_bytes=page_bytes,
-        sha256_hex=_mk_sec.compute_sha256_hex(page_bytes),
-        crc32=_mk_sec.compute_crc32(page_bytes),
+        sha256=blob_sha256,
+        crc32=blob_crc32,
+        nbytes=len(page_bytes),
         manifest=manifest,
-        source_path=bundle.resolved_path,
+        source_path=resolved,
     )
+
+
+_MTPLX_CACHE_LOCK = threading.Lock()
+
+
+def get_mtplx_mongrel_kv_cache(state: Any) -> Any | None:
+    """Return or lazily construct the server-scoped ``MongrelKVPageCache`` on ``state``.
+
+    Uses zero MLX array operations so it is safe to call from the asyncio event loop.
+    """
+    existing = getattr(state, "mongrel_kv_cache", None)
+    if existing is not None:
+        return existing
+    if not MONGRELKV_AVAILABLE:
+        return None
+    try:
+        hydrate_mod = _load_mongrelkv_mlx_hydrate()
+    except MongrelKVError:
+        return None
+    cache_cls = getattr(hydrate_mod, "MongrelKVPageCache", None)
+    if cache_cls is None:
+        return None
+    policy = getattr(state, "mongrel_kv_policy", None)
+    if policy is None:
+        policy = MongrelKVServerPolicy.from_args(getattr(state, "args", None))
+    with _MTPLX_CACHE_LOCK:
+        existing = getattr(state, "mongrel_kv_cache", None)
+        if existing is not None:
+            return existing
+        cache = cache_cls(
+            immutable_page_cache=bool(getattr(policy, "immutable_page_cache", False)),
+            digest_cache_max_entries=int(
+                getattr(policy, "digest_cache_max_entries", _DEFAULT_DIGEST_CACHE_MAX_ENTRIES)
+            ),
+            digest_cache_max_bytes=int(
+                getattr(policy, "digest_cache_max_bytes", _DEFAULT_DIGEST_CACHE_MAX_BYTES)
+            ),
+            immutable_cache_max_entries=int(
+                getattr(policy, "immutable_cache_max_entries", _DEFAULT_IMMUTABLE_CACHE_MAX_ENTRIES)
+            ),
+            immutable_cache_max_bytes=int(
+                getattr(policy, "immutable_cache_max_bytes", _DEFAULT_IMMUTABLE_CACHE_MAX_BYTES)
+            ),
+            hydrated_cache_max_entries=int(
+                getattr(policy, "hydrated_cache_max_entries", _DEFAULT_HYDRATED_CACHE_MAX_ENTRIES)
+            ),
+            hydrated_cache_max_bytes=int(
+                getattr(policy, "hydrated_cache_max_bytes", _DEFAULT_HYDRATED_CACHE_MAX_BYTES)
+            ),
+        )
+        try:
+            state.mongrel_kv_cache = cache
+        except (AttributeError, TypeError):
+            pass
+        return cache
+
+
+def invalidate_mtplx_mongrel_kv_caches(state: Any) -> None:
+    """Clear digest, immutable path, and hydrated MLX caches attached to ``state``."""
+    cache = getattr(state, "mongrel_kv_cache", None)
+    if cache is not None:
+        cache.clear()
+
+
+def invalidate_mtplx_immutable_page_cache(state: Any) -> int:
+    """Bump generation and clear the opt-in immutable path cache on ``state``."""
+    cache = getattr(state, "mongrel_kv_cache", None)
+    if cache is None:
+        return 0
+    return int(cache.invalidate_immutable_page_cache())
+
+
+def invalidate_mtplx_hydrated_cache(state: Any) -> int:
+    """Bump generation and clear the bounded hydrated MLX array cache on ``state``."""
+    cache = getattr(state, "mongrel_kv_cache", None)
+    if cache is None:
+        return 0
+    return int(cache.invalidate_hydrated_cache())
+
+
+def warmup_mtplx_mongrel_kv_mlx(
+    *,
+    dtypes: Sequence[Any] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Warm up MLX MongrelKV dequantization ops on tiny synthetic shapes at startup.
+
+    Delegates to canonical ``mongrelkv_mlx.hydrate.warmup_mongrelkv_mlx`` when
+    available, with a local MLX fallback so Req 0 does not incur Metal/MLX JIT
+    compile latency. Must run on the model worker thread, never the asyncio loop.
+    """
+    if not MONGRELKV_AVAILABLE:
+        return {"mlx_available": False, "warmed": False, "dtypes": [], "kernels": []}
+    hydrate_mod = _load_mongrelkv_mlx_hydrate()
+    canonical_warmup = getattr(hydrate_mod, "warmup_mongrelkv_mlx", None)
+    if callable(canonical_warmup):
+        return dict(canonical_warmup(dtypes=dtypes, force=force))
+    try:
+        import mlx.core as mx
+    except ImportError:
+        return {"mlx_available": False, "warmed": False, "dtypes": [], "kernels": []}
+    target_dtypes = (
+        tuple(dtypes) if dtypes is not None else (mx.bfloat16, mx.float16, mx.float32)
+    )
+    q = mx.zeros((1, 32), dtype=mx.int8)
+    s = mx.full((1, 1), 0x3C00, dtype=mx.uint16).view(mx.float16)
+    out = q.astype(mx.float32) * s.astype(mx.float32)
+    evals = [out] + [out.astype(dt) for dt in target_dtypes if dt != mx.float32]
+    mx.eval(*evals)
+    return {
+        "mlx_available": True,
+        "warmed": True,
+        "dtypes": [str(dt) for dt in target_dtypes],
+        "kernels": ["fallback_dequant"],
+    }
 
 
 def _manifest_get(manifest: Any, key: str, default: Any = None) -> Any:
@@ -1269,6 +1701,32 @@ def _page_format_name(loaded: LoadedMongrelKVPage) -> str:
     if isinstance(inner, CHSPPage):
         return "chsp"
     return "unknown"
+
+
+def _resolve_effective_pin_crc32(
+    policy: MongrelKVServerPolicy, params: MongrelKVRequestParams
+) -> int | None:
+    srv_crc = getattr(policy, "expected_crc32", None)
+    req_crc = params.expected_crc32
+    if srv_crc is not None and req_crc is not None and int(srv_crc) != int(req_crc):
+        raise MongrelKVSecurityError(
+            f"Request expected_crc32 (0x{req_crc:08x}) conflicts with server policy "
+            f"(0x{int(srv_crc):08x})"
+        )
+    return req_crc if req_crc is not None else srv_crc
+
+
+def _resolve_effective_pin_sha256(
+    policy: MongrelKVServerPolicy, params: MongrelKVRequestParams
+) -> str | None:
+    srv_sha = getattr(policy, "expected_sha256", None)
+    req_sha = params.expected_sha256
+    if srv_sha is not None and req_sha is not None:
+        if not hmac.compare_digest(str(srv_sha).lower(), str(req_sha).lower()):
+            raise MongrelKVSecurityError(
+                "Request expected_sha256 conflicts with server policy"
+            )
+    return req_sha if req_sha is not None else srv_sha
 
 
 def prepare_route_mongrel_kv(
@@ -1325,13 +1783,58 @@ def prepare_route_mongrel_kv(
         effective_system_prompt = extract_chat_system_prompt(plain_msgs)
 
     hmac_key = policy.hmac_key
-    loaded = _load_mongrelkv_page_compat(
-        params.page,
-        allowed_dir=policy.allowed_dir,
-        hmac_key=hmac_key,
-        require_manifest=hmac_key is not None,
-        require_checksum=hmac_key is not None,
-    )
+    effective_crc32 = _resolve_effective_pin_crc32(policy, params)
+    effective_sha256 = _resolve_effective_pin_sha256(policy, params)
+    tenant_str = str(tenant_id or "")
+
+    page_cache = get_mtplx_mongrel_kv_cache(state)
+    raw_blob: bytes | None = None
+    policy_digest = ""
+    summary: Any | None = None
+
+    if page_cache is not None:
+        try:
+            summary, raw_blob, policy_digest = page_cache.load_verified_summary(
+                params.page,
+                tenant_id=tenant_str,
+                allowed_dir=policy.allowed_dir,
+                expected_crc32=effective_crc32,
+                expected_sha256=effective_sha256,
+                hmac_key=hmac_key,
+                require_manifest=hmac_key is not None,
+                require_checksum=hmac_key is not None,
+            )
+            loaded = summary.to_loaded_page()
+        except MongrelKVValidationError as exc:
+            if "Unknown MKKV scope_id 8" not in str(exc):
+                raise
+            page_cache = None
+            loaded = _load_mongrelkv_page_compat(
+                params.page,
+                allowed_dir=policy.allowed_dir,
+                hmac_key=hmac_key,
+                expected_crc32=effective_crc32,
+                expected_sha256=effective_sha256,
+                require_manifest=hmac_key is not None,
+                require_checksum=hmac_key is not None,
+                decode_tensors=False,
+                decode_recurrent_states=False,
+                validate_numeric=True,
+            )
+    else:
+        loaded = _load_mongrelkv_page_compat(
+            params.page,
+            allowed_dir=policy.allowed_dir,
+            hmac_key=hmac_key,
+            expected_crc32=effective_crc32,
+            expected_sha256=effective_sha256,
+            require_manifest=hmac_key is not None,
+            require_checksum=hmac_key is not None,
+            decode_tensors=False,
+            decode_recurrent_states=False,
+            validate_numeric=True,
+        )
+
     resolved_path = loaded.source_path if loaded.source_path is not None else Path(params.page)
 
     manifest = getattr(loaded, "manifest", None)
@@ -1367,7 +1870,7 @@ def prepare_route_mongrel_kv(
     base_fp_obj = _manifest_get(manifest, "base_fingerprint")
     base_fp_hex = _manifest_get(base_fp_obj, "vo_basis_sha256")
     cache_salt = compute_prefix_cache_isolation_salt(
-        tenant_id or "",
+        tenant_str,
         [loaded.sha256],
         pos_offset=params.pos_offset,
         system_prompt_sha256=manifest_sys_sha,
@@ -1384,6 +1887,12 @@ def prepare_route_mongrel_kv(
         captured_token_origin=captured_origin,
         cache_salt=cache_salt,
         rope_overrides=rope_overrides,
+        page_cache=page_cache,
+        raw_blob=raw_blob,
+        policy_digest=policy_digest,
+        tenant_id=tenant_str,
+        allowed_dir=policy.allowed_dir,
+        summary=summary,
     )
 
 
@@ -1429,7 +1938,7 @@ def hydrate_mtplx_prompt_cache(
     """Hydrate ``prepared`` into a fresh MLX prompt cache on the worker thread.
 
     Delegates all binary dequantization, FP64 RoPE rebasing, and cache population
-    to canonical ``mongrelkv_mlx.hydrate``.
+    to canonical ``mongrelkv_mlx.hydrate`` using bounded hydrated MLX caching.
     """
     hydrate_mod = _load_mongrelkv_mlx_hydrate()
     tokens = [int(t) for t in prompt_ids]
@@ -1450,6 +1959,36 @@ def hydrate_mtplx_prompt_cache(
         rope_kw["rope_type"] = prepared.rope_overrides["rope_type"]
     if "rope_dim" in prepared.rope_overrides:
         rope_kw["rope_dim"] = prepared.rope_overrides["rope_dim"]
+
+    cache_kw: dict[str, Any] = {}
+    target_fn = (
+        hydrate_mod.hydrate_prompt_cache
+        if prebuilt_cache is not None
+        else hydrate_mod.prepare_and_hydrate_prompt_cache
+    )
+    try:
+        target_params = inspect.signature(target_fn).parameters
+    except (TypeError, ValueError):
+        target_params = {}
+    if "page_cache" in target_params and prepared.page_cache is not None:
+        cache_kw["page_cache"] = prepared.page_cache
+        cache_kw["raw_blob"] = prepared.raw_blob
+        if prepared.raw_blob is None and prepared.summary is not None:
+            _pc = prepared.page_cache
+            _pg = prepared.request_params.page
+            _sm = prepared.summary
+            _ad = prepared.allowed_dir
+            cache_kw["raw_blob_loader"] = lambda: _pc.load_pinned_blob(
+                _pg, _sm, allowed_dir=_ad
+            )
+        cache_kw["tenant_id"] = prepared.tenant_id
+        cache_kw["policy_digest"] = prepared.policy_digest
+        cache_kw["model_key"] = id(model) if model is not None else None
+    elif (
+        "raw_blob" in target_params
+        and prepared.raw_blob is not None
+    ):
+        cache_kw["raw_blob"] = prepared.raw_blob
 
     if prebuilt_cache is not None:
         cache = prebuilt_cache
@@ -1478,6 +2017,7 @@ def hydrate_mtplx_prompt_cache(
             dtype=dtype,
             _allow_verified_prefilled_swa=(pos_offset > 0),
             **rope_kw,
+            **cache_kw,
         )
     else:
         cache, continuation, hydration = hydrate_mod.prepare_and_hydrate_prompt_cache(
@@ -1489,6 +2029,7 @@ def hydrate_mtplx_prompt_cache(
             prefill_step_size=prefill_step_size,
             dtype=dtype,
             **rope_kw,
+            **cache_kw,
         )
 
     if prepared.format_name == "mkkv":

@@ -3498,6 +3498,7 @@ Status load_and_verify_confined(
     }
     if (contains_nul(policy.allowed_dir) || contains_nul(policy.page_path) ||
         contains_nul(policy.manifest_path) || contains_nul(policy.raw_path) ||
+        contains_nul(policy.expected_sha256) ||
         contains_nul(policy.expected_system_prompt_sha256) ||
         contains_nul(policy.expected_vo_basis_sha256) ||
         contains_nul(policy.expected_model_fingerprint) ||
@@ -3702,6 +3703,8 @@ Status load_and_verify_confined(
     mk_bundle_policy_t c_pol{};
     c_pol.check_crc32 = policy.check_crc32 ? 1 : 0;
     c_pol.expected_crc32 = policy.expected_crc32;
+    c_pol.expected_page_sha256 =
+        policy.expected_sha256.empty() ? nullptr : policy.expected_sha256.c_str();
     c_pol.hmac_key = policy.hmac_key.empty() ? nullptr : policy.hmac_key.data();
     c_pol.hmac_key_len = policy.hmac_key.size();
     c_pol.require_manifest = (policy.require_manifest || !policy.hmac_key.empty()) ? 1 : 0;
