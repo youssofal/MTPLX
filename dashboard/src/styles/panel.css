@@ -352,7 +352,7 @@ body:has(dialog[open]) { overflow: hidden; }
   border-inline-end: var(--mtplx-hairline) solid var(--mtplx-separator);
 }
 .hermes-sidebar-title { display: flex; flex-direction: column; gap: 4px; padding: 16px 16px 14px; }
-.hermes-sidebar-title b { font: 600 17px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
+.hermes-sidebar-title b { font: 600 15px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
 .hermes-sidebar-title span { font: 400 11px var(--mtplx-font-rounded); color: var(--mtplx-type-tertiary); }
 .hermes-handoff-card {
   margin: 0 16px;
@@ -396,7 +396,7 @@ body:has(dialog[open]) { overflow: hidden; }
   border-bottom: var(--mtplx-hairline) solid var(--mtplx-separator);
 }
 .hermes-header-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.hermes-header-title b { font: 600 17px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
+.hermes-header-title b { font: 600 15px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
 .hermes-header-title span { font: 400 11px var(--mtplx-font-rounded); color: var(--mtplx-type-tertiary); }
 .hermes-stop {
   margin-inline-start: auto;
@@ -431,7 +431,7 @@ body:has(dialog[open]) { overflow: hidden; }
   border: var(--mtplx-hairline) solid color-mix(in srgb, var(--mtplx-accent-chrome) 30%, transparent);
   color: var(--mtplx-accent-chrome);
 }
-.hermes-empty b { font: 600 17px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
+.hermes-empty b { font: 600 15px var(--mtplx-font-rounded); color: var(--mtplx-type-body); }
 .hermes-empty span { font: 400 13px/1.5 var(--mtplx-font-rounded); color: var(--mtplx-type-secondary); }
 .hermes-composer {
   display: flex;
@@ -1722,7 +1722,7 @@ body:has(dialog[open]) { overflow: hidden; }
 @keyframes ob-rise { from { opacity: 0; transform: scale(.96); } }
 @media (prefers-reduced-motion: reduce) { .ob-card { animation: none; } }
 .ob-head { padding: 28px 32px 0; }
-.ob-head h1 { font: 600 20px/1.25 var(--mtplx-font-rounded); color: var(--mtplx-type-hi); }
+.ob-head h1 { font: 600 17px/1.25 var(--mtplx-font-rounded); color: var(--mtplx-type-hi); }
 .ob-head p { margin-top: 6px; font-size: 13px; color: var(--mtplx-type-secondary); }
 .ob-body { padding: 24px 32px 0; min-height: 320px; }
 .ob-body-plain { padding-top: 32px; min-height: 0; display: flex; justify-content: center; }

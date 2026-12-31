@@ -219,16 +219,24 @@ def scan_forged(roots: list[Path] | None = None) -> list[dict[str, Any]]:
             provenance = raw.get("forge_provenance")
             provenance = provenance if isinstance(provenance, dict) else {}
             downloaded = (current / ".mtplx-source.json").exists()
-            forged_locally = provenance.get("forged_locally")
-            if forged_locally is None:
-                forged_locally = recipe and not downloaded
-            if not forged_locally or downloaded:
+            # ForgeLocalIndex.swift: the download marker only vetoes the
+            # recipe fallback — a `forged_locally` stamp outranks it, so a
+            # stamped build stays listed even if a marker appears later.
+            stamped = provenance.get("forged_locally")
+            if stamped is None:
+                forged_locally = bool(recipe) and not downloaded
+            else:
+                forged_locally = bool(stamped)
+            if not forged_locally:
                 continue
             published = provenance.get("published_to_hf")
             published = published if isinstance(published, dict) else None
             recipe_raw = provenance.get("forge_recipe")
             recipe_raw = recipe_raw if isinstance(recipe_raw, dict) else None
             verification = _verification(raw)
+            # ForgeLocalEntry.swift: `verification?.bestDepth ?? mtpDepthMax` —
+            # fall back only when the evidence carries no depth, never on 0.
+            best_depth = verification.get("best_depth")
             entries.append({
                 "id": resolved,
                 "local_path": resolved,
@@ -238,7 +246,7 @@ def scan_forged(roots: list[Path] | None = None) -> list[dict[str, Any]]:
                 "forged_at": provenance.get("forged_at"),
                 "published_repo": (published or {}).get("repo"),
                 "size_on_disk": _directory_size(current),
-                "depth": verification.get("best_depth") or raw.get("mtp_depth_max"),
+                "depth": best_depth if best_depth is not None else raw.get("mtp_depth_max"),
                 "multiplier": verification.get("multiplier"),
                 "tok_s_at_build": verification.get("tok_s"),
                 "base_trunk": raw.get("base_trunk"),
@@ -439,9 +447,14 @@ def create_panel(
         steps = []
         if run_id:
             for path in sorted((jobs / run_id).glob("*.json")):
-                if path.is_symlink() or path.stat().st_size > 500_000:
+                try:
+                    if path.is_symlink() or path.stat().st_size > 500_000:
+                        continue
+                    data = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    # A half-written or corrupt progress file must not 500
+                    # the whole status (the pull-log loop below guards too).
                     continue
-                data = json.loads(path.read_text())
                 if isinstance(data, dict) and "progress" in data:
                     steps.append({"stage": path.stem, "progress": data["progress"]})
         download = None
