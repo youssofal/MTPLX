@@ -23,6 +23,7 @@ from mtplx.block_draft import FastBlockDrafterRuntime, TargetHead, generate_bloc
 from mtplx.block_draft.chain import Sampler
 from mtplx.block_draft.check_rows import CheckRows
 from mtplx.engine import runtime as engine
+from mtplx.engine.site import Ticket
 from mtplx.rehearsal import rehearsing
 
 gpu = pytest.mark.skipif(
@@ -204,6 +205,7 @@ def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypat
         return fits[next(turn) % len(fits)]
 
     monkeypatch.setattr(CheckRows, "choose", next_open)
+    monkeypatch.setattr("mtplx.block_draft.check_rows.MANY", 0.0)  # whole drafts, though hardly a word of this drafter stands
     chat, warm = SimpleNamespace(rt=rt, drafter=FastBlockDrafterRuntime(drafter, TargetHead(rt.model))), Sampler(0.7, 1.0, 4)
     outside = lambda out: out.rounds - out.native_verify_rounds
     first = _answer(chat, warm, 150, seed_explicit=False)
@@ -216,3 +218,10 @@ def test_an_answer_takes_only_checks_the_engine_has_recorded(tmp_path, monkeypat
     assert walk.proved, (walk.left, walk.unproved)
     again = _answer(chat, warm, 150, seed_explicit=False)
     assert {2, 4} <= set(again.extra["verify_width_counts"]) and outside(again) == 0, (again.extra["verify_width_counts"], outside(again))
+    # And one the engine turns down each time, for whatever reason, is given up.
+    monkeypatch.setattr("mtplx.block_draft.check_rows.PATIENCE", 2)
+    begin = serve_loop._begin_site_with_overlap
+    monkeypatch.setattr(serve_loop, "_begin_site_with_overlap", lambda site, key, inputs, **how: (
+        Ticket(site, None, "fallback", "turned down") if key[-3] == 2 else begin(site, key, inputs, **how)))
+    last = _answer(chat, warm, 150, seed_explicit=False)
+    assert last.extra["verify_width_counts"][2] == outside(last) == 2, (last.extra["verify_width_counts"], outside(last))

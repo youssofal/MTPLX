@@ -305,8 +305,9 @@ def test_real_mlx_moved_slice_update_copies_seal_without_resting() -> None:
         ]
         native_hits = 0
         for step_idx, (hold_k, hold_v) in enumerate(hold_schedule):
-            k0 = mx.zeros((1, 32, 16), dtype=mx.float16)
-            v0 = mx.zeros((1, 32, 16), dtype=mx.float16)
+            # Larger than HELD_BYTES, as every real bank is: the recording holds smaller inputs itself.
+            k0 = mx.zeros((1, 64, 16), dtype=mx.float16)
+            v0 = mx.zeros((1, 64, 16), dtype=mx.float16)
             mx.eval(k0, v0)
             held = ([k0] if hold_k else []) + ([v0] if hold_v else [])
             ins = [k0, v0, nk, nv, pos]

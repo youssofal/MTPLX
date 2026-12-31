@@ -126,8 +126,11 @@ def test_final_tool_argument_batching_avoids_one_char_sse_burst(monkeypatch, ext
         for ch in f.get("choices", ())
         for tc in (ch.get("delta") or {}).get("tool_calls") or ()
     ]
-    assert len(deltas) == 2 and deltas[0]["id"] and deltas[0]["function"] == {"name": "write", "arguments": ""}
-    assert json.loads(deltas[1]["function"]["arguments"]) == {"filePath": "report.txt", "content": body}
+    assert deltas[0]["id"] and deltas[0]["function"] == {"name": "write", "arguments": ""}
+    pieces = [delta["function"]["arguments"] for delta in deltas[1:]]
+    assert json.loads("".join(pieces)) == {"filePath": "report.txt", "content": body}
+    # The call leaves while it is written, in one write a round of the model (8 letters here), never one a letter.
+    assert 1 < len(pieces) <= len(_write_xml("report.txt", body)) / 8 + 1
     assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"
 
 
@@ -206,7 +209,7 @@ def test_required_and_non_chat_endpoints_keep_parent_guard_gate_and_batch_final_
         assert len([p for ev, p in _named_sse_events(resp.text) if ev == "content_block_delta" and (p.get("delta") or {}).get("type") == "input_json_delta"]) == 2
 
 
-def test_trailing_reconciled_tool_call_arguments_batched_with_index_and_unique_id(monkeypatch):
+def test_a_second_call_in_another_dialect_goes_on_with_the_numbering(monkeypatch):
     call0 = _write_xml("a.py", "print(1)\n")
     call1_body = "x = 1\n" * 30
     call1 = '<tool_call>{"name": "write", "arguments": ' + json.dumps({"filePath": "b.py", "content": call1_body}) + "}</tool_call>"
@@ -225,7 +228,7 @@ def test_trailing_reconciled_tool_call_arguments_batched_with_index_and_unique_i
     headers = [tc for tc in deltas if "id" in tc]
     assert [h["index"] for h in headers] == [0, 1] and headers[0]["id"] != headers[1]["id"]
     call1_args = [tc["function"]["arguments"] for tc in deltas if tc["index"] == 1 and tc["function"].get("arguments")]
-    assert len(call1_args) == 1 and json.loads(call1_args[0]) == {"filePath": "b.py", "content": call1_body}
+    assert len(call1_args) > 5 and json.loads("".join(call1_args)) == {"filePath": "b.py", "content": call1_body}
 
 
 class _PieceQwen4Tokenizer(SyntheticQwen4Tokenizer):

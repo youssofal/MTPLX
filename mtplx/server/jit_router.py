@@ -1101,6 +1101,7 @@ class ModelSupervisor:
             ar_only_runtime_transients_bytes,
             dense_kv_bytes_per_token_from_config,
             measured_on_tight_machine,
+            measured_runtime_transients_bytes,
             plan_memory,
             qsa_aux_bytes_per_token_from_config,
             usable_engine_bytes,
@@ -1156,6 +1157,10 @@ class ModelSupervisor:
                         model_dir, config, contract, self._raw_argv
                     ):
                         runtime_transients = ar_transients
+            if runtime_transients is None:
+                runtime_transients = measured_runtime_transients_bytes(
+                    config, total_ram_bytes, budget_bytes
+                )
             plan = plan_memory(
                 total_ram_bytes=total_ram_bytes,
                 model_weights_bytes=weights_bytes,

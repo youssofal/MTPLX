@@ -51,11 +51,13 @@ from .codec import (
     payload_supports_prefix_decode,
     snapshot_supports_prefix_decode,
     stage_payload,
+    tokens_per_file,
 )
 from .disk_budget import DISK_FLOOR_BYTES, DISK_FULL, DiskBudget, disk_budget
 from .reconcile import (
     DEFAULT_COLD_TIER_DIR,
     ReconcileReport,
+    connect,
     entry_blob_hashes as _entry_blob_hashes_of,
     manifest_blob_hashes as _manifest_blob_hashes_of,
     manifest_entry_dirs as _manifest_entry_dirs_of,
@@ -598,23 +600,40 @@ _ROW_TOKENS_MEMO_MAX_TOKENS = 32_000_000
 _PREFIX_BOUNDARY_ROWS_TRIED = 4
 
 
+#: Of two recurrent states of a chat that lie so close together the SSD gets the first.
+CLOSE_STATES_TOKENS = 16
+
+
+def _states_to_write(entry: Any) -> tuple[tuple[int, CacheSnapshot, Any], ...]:
+    """The recurrent states of a chat that go to the SSD, as (position, state, hidden). In memory there are two at the end
+    of every prompt, before and behind the words that open the answer ("assistant", a line break, "<think>"): 64 MB each
+    on the 35B. The first serves whoever could go on from the second, for those few tokens read again. The state at the
+    chat's end and those that are pinned stay."""
+
+    aux = getattr(entry, "boundary_aux_state", None) or {}
+    stay = {len(getattr(entry, "token_ids", ()))}
+    for name in ("pinned_boundary_positions", "rotatable_pinned_positions"):
+        stay.update(map(int, getattr(entry, name, None) or ()))
+    states: list[tuple[int, CacheSnapshot, Any]] = []
+    for record in getattr(entry, "gdn_boundaries", None) or ():
+        at, state, hidden = int(record[0]), record[1], record[2] if len(record) > 2 else None
+        first = states[-1] if states else None
+        if (
+            first is not None
+            and 0 < at - first[0] <= CLOSE_STATES_TOKENS
+            and at not in stay
+            and (hidden is None or first[2] is not None)
+            and (not aux.get(at) or aux.get(first[0]))
+        ):
+            continue
+        states.append((at, state, hidden))
+    return tuple(states)
+
+
 def _extract_gdn_boundary_positions_from_entry(entry: Any) -> tuple[list[int], list[int]]:
     """Extract sorted unique positive GDN boundary positions and hidden-carrying subset."""
-    all_pos: set[int] = set()
-    hidden_pos: set[int] = set()
-    for record in (getattr(entry, "gdn_boundaries", None) or ()):
-        if not record:
-            continue
-        try:
-            pos = int(record[0])
-        except (IndexError, TypeError, ValueError):
-            continue
-        if pos <= 0:
-            continue
-        all_pos.add(pos)
-        if len(record) > 2 and record[2] is not None:
-            hidden_pos.add(pos)
-    return sorted(all_pos), sorted(hidden_pos)
+    states = [(at, hidden) for at, _state, hidden in _states_to_write(entry) if at > 0]
+    return sorted({at for at, _ in states}), sorted({at for at, hidden in states if hidden is not None})
 
 
 def _extract_gdn_boundary_positions_from_payload_spec(
@@ -1227,13 +1246,8 @@ class _ResumableSpillCodec(TreeCodec):
         dtype = _dtype_name(value.dtype)
         shape = [int(dim) for dim in value.shape]
         seq_axis = self._seq_axis_override
-        if seq_axis is not None:
-            if seq_axis < len(shape) and shape[seq_axis] >= self.block_size * 2:
-                return self._encode_tensor_blocks(
-                    value, dtype=dtype, shape=shape, axis=seq_axis
-                )
-        elif len(shape) >= 3 and shape[2] >= self.block_size * 2:
-            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=2)
+        if (cut := tokens_per_file(shape, self.block_size, seq_axis)) is not None:
+            return self._encode_tensor_blocks(value, dtype=dtype, shape=shape, axis=cut[0], rows=cut[1])
         name = f"tensor_{self._next_tensor_id:08d}"
         self._next_tensor_id += 1
         shape_key = tuple(shape)
@@ -1269,15 +1283,16 @@ class _ResumableSpillCodec(TreeCodec):
         *,
         dtype: str,
         shape: list[int],
-        axis: int = 2,
+        axis: int,
+        rows: int,
     ) -> dict[str, Any]:
         axis = int(axis)
         blocks: list[dict[str, Any]] = []
         total = 0
         resumed_since_check = 0
         structural_path = tuple(self._path)
-        for start in range(0, shape[axis], self.block_size):
-            end = min(shape[axis], start + self.block_size)
+        for start in range(0, shape[axis], rows):
+            end = min(shape[axis], start + rows)
             chunk_shape = [*shape[:axis], end - start, *shape[axis + 1 :]]
             name = f"tensor_{self._next_tensor_id:08d}"
             self._next_tensor_id += 1
@@ -1351,7 +1366,7 @@ class _ResumableSpillCodec(TreeCodec):
             "dtype": dtype,
             "shape": shape,
             "axis": axis,
-            "block_size": self.block_size,
+            "block_size": rows,
             "blocks": blocks,
             "nbytes": total,
         }
@@ -1582,6 +1597,8 @@ class SessionBankColdTier:
             "block_size": self.block_size,
             "writes_enqueued": 0,
             "writes_completed": 0,
+            # What really went to the drive: files that were there already cost nothing.
+            "written_bytes_since_start": 0,
             "write_failures": 0,
             "write_only_skips": 0,
             "skipped_too_short": 0,
@@ -1726,10 +1743,7 @@ class SessionBankColdTier:
         estimated_nbytes = max(0, int(getattr(entry, "nbytes", 0) or 0))
         if not self._admit_write(estimated_nbytes):
             return False
-        boundaries = tuple(
-            (int(r[0]), r[1], r[2] if len(r) > 2 else None)
-            for r in (getattr(entry, "gdn_boundaries", None) or [])
-        )
+        boundaries = _states_to_write(entry)
         pinned_positions = getattr(entry, "pinned_boundary_positions", None)
         rotatable_positions = getattr(entry, "rotatable_pinned_positions", None)
         pinned_preamble = bool(getattr(entry, "pinned_preamble", False))
@@ -2197,10 +2211,7 @@ class SessionBankColdTier:
 
         cache_snapshot = getattr(entry, "cache_snapshot")
         mtp_history_snapshot = getattr(entry, "mtp_history_snapshot", None)
-        boundaries = tuple(
-            (int(r[0]), r[1], r[2] if len(r) > 2 else None)
-            for r in (getattr(entry, "gdn_boundaries", None) or [])
-        )
+        boundaries = _states_to_write(entry)
         checkpoint_key = (
             entry_id,
             getattr(entry, "created_at_s", None),
@@ -3493,7 +3504,7 @@ class SessionBankColdTier:
                 min_prefix_len=floor,
             )
 
-            from mtplx.session_bank import bank_header_mismatch_reason
+            from mtplx.session_bank import _boundary_true_restore_enabled, bank_header_mismatch_reason
             from mtplx.vision.splice import (
                 image_key_runs,
                 image_safe_restore_len,
@@ -3700,42 +3711,26 @@ class SessionBankColdTier:
                         exact_point = exact
                 else:
                     return None
-                row_possible_matched = max(int(candidate_matched), int(exact_point or 0))
-                preloaded_payload: dict[str, Any] | None = None
-                if exact_point is not None:
-                    # Inspect payload.json metadata (zero tensor reads) so
-                    # ranking uses the row's true achievable exact checkpoint:
-                    # pure-KV block rows cannot use exact_point (they stay at
-                    # safe_block), while hybrid rows carrying a higher exact
-                    # recurrent checkpoint rank ahead of shorter near-matches
-                    # and can never be skipped by an early exit.
-                    try:
-                        entry_dir = self.base_dir / str(row["entry_dir"])
-                        payload_path = entry_dir / "payload.json"
-                        if payload_path.exists():
-                            payload = json.loads(payload_path.read_text(encoding="utf-8"))
-                            preloaded_payload = payload
-                            payload_spec = payload.get("payload_spec") or {}
-                            if bool(payload_spec.get("has_recurrent", False)):
-                                exact_b = _payload_boundary_at_or_below(
-                                    payload_spec,
-                                    int(exact_point),
-                                    token_ids=tokens,
-                                    require_hidden=need_committed,
-                                )
-                                if exact_b is not None:
-                                    row_possible_matched = max(
-                                        int(candidate_matched), int(exact_b)
-                                    )
-                                else:
-                                    row_possible_matched = int(candidate_matched)
-                            else:
-                                row_possible_matched = int(candidate_matched)
-                        else:
-                            row_possible_matched = int(candidate_matched)
-                    except Exception:
-                        # Unreadable metadata: keep conservative upper bound.
-                        pass
+                # Where the row really goes on ranks it and has to beat memory: a hybrid row at its newest checkpoint at
+                # or below the match, unless all of it lies in the prompt. Ranked by the words it shares, a row was read
+                # and then dropped for the checkpoint it has. The manifest knows the checkpoints: opening payload.json
+                # for them cost 25 ms for every saved chat of 100,000 tokens, on every search.
+                row_possible_matched = int(candidate_matched)
+                index = None if matched == len(prefix) else self._row_boundary_index(
+                    row,
+                    expected_schema_version=expected_schema_version,
+                    execution_profile_digest=execution_profile_digest,
+                    kv_layout=kv_layout,
+                    compute_mode=compute_mode,
+                    eff_strict_v3=eff_strict_v3,
+                    require_hidden=need_committed,
+                )
+                if index is not None and index[0]:
+                    checkpoint = _boundary_pos_at_or_below(
+                        index[2] if need_committed else index[1], max(row_possible_matched, int(exact_point or 0)), token_ids=tokens
+                    )
+                    if checkpoint is not None or _boundary_true_restore_enabled():
+                        row_possible_matched = int(checkpoint or 0)
                 return (
                     (row_possible_matched, candidate_matched, int(matched), len(prefix)),
                     row,
@@ -3745,7 +3740,7 @@ class SessionBankColdTier:
                     exact_point,
                     need_committed,
                     False,
-                    preloaded_payload,
+                    None,
                 )
 
             ranked: list[
@@ -3791,10 +3786,7 @@ class SessionBankColdTier:
                 self._set_last_miss(first_header_miss or "ssd_prefix_miss")
                 return None
             ranked.sort(key=lambda item: item[0], reverse=True)
-            best_possible_matched = max(
-                max(int(item[0][0]), int(item[2]))
-                for item in ranked
-            )
+            best_possible_matched = int(ranked[0][0][0])
             if int(min_useful_matched_tokens) > 0 and best_possible_matched < int(
                 min_useful_matched_tokens
             ):
@@ -3835,8 +3827,7 @@ class SessionBankColdTier:
             ) in ranked:
                 if rows_tried >= _PREFIX_BOUNDARY_ROWS_TRIED:
                     break
-                row_possible_matched = max(int(key[0]), int(candidate_matched))
-                if row_possible_matched < int(min_useful_matched_tokens):
+                if int(key[0]) < int(min_useful_matched_tokens):
                     # Skip rows that cannot beat the caller's RAM match without
                     # terminating the scan early — a later row may carry a
                     # higher achievable exact checkpoint.
@@ -4864,6 +4855,7 @@ class SessionBankColdTier:
             except OSError:
                 pass
             raise
+        self._inc("written_bytes_since_start", len(raw))
         return True
 
     def _evict_until_room(
@@ -5123,7 +5115,8 @@ class SessionBankColdTier:
             temp_dir = Path(
                 tempfile.mkdtemp(prefix=f".{entry_id}.tmp-", dir=temp_parent)
             )
-            (temp_dir / "payload.json").write_text(payload_text, encoding="utf-8")
+            # The chat counts as saved from its row on: until then the drive has every file of it.
+            write_file(temp_dir / "payload.json", payload_text.encode("utf-8"), flush_drive=True)
             if on_yield is not None:
                 on_yield()
         except ColdEncodeInterrupted:
@@ -7035,9 +7028,7 @@ class SessionBankColdTier:
         return self.base_dir / "manifest.sqlite"
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._manifest_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect(self._manifest_path)
 
     @staticmethod
     def _ensure_column(

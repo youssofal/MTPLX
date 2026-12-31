@@ -116,8 +116,8 @@ private struct LiveTabContent: View {
             let contentWidth = max(0, geo.size.width - 40)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let notice = state.clientHandoffNotice, notice.isWarning {
-                        ClientHandoffWarningBanner(notice: notice)
+                    if let notice = state.clientHandoffNotice, notice.isWarning || notice.isOpening {
+                        ClientHandoffBanner(notice: notice)
                     }
 
                     if let portNotice = state.portFallbackNotice {
@@ -599,14 +599,21 @@ private struct PortFallbackBanner: View {
     }
 }
 
-private struct ClientHandoffWarningBanner: View {
+extension ClientHandoffNotice {
+    var tint: Color { isWarning ? .mtplxWarning : .mtplxSuccess }
+    var symbol: String {
+        isWarning ? "exclamationmark.triangle.fill" : isOpening ? "hourglass" : "checkmark.circle.fill"
+    }
+}
+
+struct ClientHandoffBanner: View {
     let notice: ClientHandoffNotice
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
+            Image(systemName: notice.symbol)
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(Color.mtplxWarning)
+                .foregroundStyle(notice.tint)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 4) {
                 Text(notice.status)
@@ -621,17 +628,17 @@ private struct ClientHandoffWarningBanner: View {
             PillBadge(
                 text: notice.target.title,
                 systemImage: notice.target.systemImage,
-                tint: .mtplxWarning,
+                tint: notice.tint,
                 emphasized: true
             )
         }
         .padding(14)
         .background {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.mtplxWarning.opacity(0.10))
+                .fill(notice.tint.opacity(0.10))
                 .overlay {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.mtplxWarning.opacity(0.28), lineWidth: Brand.hairline)
+                        .strokeBorder(notice.tint.opacity(0.28), lineWidth: Brand.hairline)
                 }
         }
     }

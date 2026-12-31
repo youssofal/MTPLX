@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -43,7 +44,7 @@ class Words:
 
     CONTROL = (
         "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
-        "<tool_response>", "</tool_response>",
+        "<tool_response>", "</tool_response>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
     )
     PIECES = re.compile("|".join(map(re.escape, CONTROL)) + r"| ?\w+|\s|[^\w\s]")
     chat_template = "{# Qwen 4's layout: tools, reasoning_effort, enable_thinking, preserve_thinking #}"
@@ -331,7 +332,7 @@ class Server:
         import mtplx.os_memory as own
         import mtplx.system_memory as whole
         import uvicorn
-        from mtplx import checkpoint_anchors, demotions, rehearsal
+        from mtplx import checkpoint_anchors, demotions, rehearsal, session_bank
         from mtplx.backends import fences
         from mtplx.batching.v3_scheduler import device_work_profile_for_chip
         from mtplx.block_draft.runtime import FastBlockDrafterRuntime
@@ -363,10 +364,14 @@ class Server:
         ):
             for name, value in fresh.items():
                 patch.setattr(module, name, value)
-        self.tok, self.judge = Words(), Judge()
+        self.tok, self.judge, self.folder = Words(), Judge(), folder
         self.script = Script(self.tok.eos_token_id)
+        # Requests on their way to a lane, how many of them their own chat's running answer holds back, how many never came.
+        self.coming, self.held, self.late, self.moved = set(), 0, 0, threading.Condition()
         self._on_the_processor(patch)
         _stand_in(swap, self.script)
+        self._look_at_pictures(swap, oa)
+        self._reads_take_time(swap, oa)
         model = self._tiny_model(q4)
         drafter = _make_drafter(
             "pairwise", seed=3, vocab_size=VOCAB, hidden_size=16, intermediate_size=16, num_heads=1, num_kv_heads=1, head_dim=16,
@@ -396,14 +401,14 @@ class Server:
         for module in (own, oa):
             swap(module, "phys_footprint_bytes", lambda _: lambda *_a: int(mx.get_active_memory() + mx.get_cache_memory()))
         state.metal_memory_caps = {"applied": True, "memory_limit_bytes": 1 << 45}
+        swap(oa, "_shutdown_flush_timeout_s", lambda _: lambda: 0.0)  # stopped, its folder is thrown away
+        # A chat of 12 MB has one second to reach the SSD before it must go. A crowded Mac took longer and lost it.
+        swap(session_bank, "_release_write_out_max_s", lambda _: lambda _entry: PATIENCE)
 
         self.tier = SessionBankColdTier(base_dir=folder, mode="on")
         self.bank = bank = SessionBank(max_entries=256, max_bytes=8 << 30, per_session_max_bytes=4 << 30, cold_tier=self.tier)
         state.sessions, state.session_bank_cold_tier, jobs = oa.EngineSessionManager(bank=bank), self.tier, state.model_scheduler
-        bank.cold_enqueue_dispatch = lambda job: jobs.submit_idle_persistence(
-            job, batch_key="ssd.cold_enqueue", coalesce_key=getattr(job, "coalesce_key", None), pinned_bytes=getattr(job, "pinned_bytes", 0) or 0
-        )
-        bank.cold_enqueue_cancel = getattr(jobs, "cancel_idle_persistence", None)
+        oa._wire_saves_to_scheduler(bank, jobs)
         oa._wire_cold_tier_to_scheduler(self.tier, jobs)
         shape = {
             "model_type": "qwen4_moe", "num_hidden_layers": 2, "full_attention_interval": 2, "num_attention_heads": 1, "num_key_value_heads": 1,
@@ -423,9 +428,88 @@ class Server:
         sock.bind(("127.0.0.1", 0))
         self.port = sock.getsockname()[1]
         self.web = uvicorn.Server(uvicorn.Config(oa.create_app(state), log_level="error"))
-        threading.Thread(target=self.web.run, kwargs={"sockets": [sock]}, daemon=True).start()
+        self.web_thread = threading.Thread(target=self.web.run, kwargs={"sockets": [sock]}, daemon=True)
+        self.web_thread.start()
         while not self.web.started:
             time.sleep(0.01)
+
+    def _look_at_pictures(self, swap, oa):
+        """Pictures without an image model: each is 1,064 rows, as a screenshot of 1,216 x 896, placed as Qwen 4 places them. The
+        engine tells them apart by their bytes, whatever they are."""
+
+        start, pad, end = map(self.tok.convert_tokens_to_ids, ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>"))
+        spec = SimpleNamespace(
+            model_type="qwen4_exp", image_token_id=pad, video_token_id=-1, vision_start_token_id=start, vision_end_token_id=end,
+            spatial_merge_size=2, mrope_section=[2, 1, 1], model_dir=self.folder,
+        )
+        (Path(self.folder) / "preprocessor_config.json").write_text("{}")
+        swap(oa, "_server_vision_spec", lambda _: lambda _state: spec)
+        swap(oa, "_vision_rows_for_image", lambda _: lambda *_a, **_k: (mx.zeros((1064, 16)), 1064, (1, 56, 76)))
+
+    def _reads_take_time(self, swap, oa):
+        """A Mac needs half a second and more for a piece of a prompt, and a request 15 ms to its queue: agents that start
+        together stand there before the first of them has read that piece. The stand-in reads it in no time. On a Mac with
+        a fast processor the first agent had read all they share before the second one stood there, and 2,700 tokens more
+        were read again than on a slower one. So a read ends when whoever is on the way has come."""
+
+        from mtplx.engine_session import EngineSession
+
+        def until_all_are_here(read):
+            def run(*args, **kwargs):
+                out = read(*args, **kwargs)
+                self._wait_for_who_is_coming()
+                return out
+
+            return run
+
+        def between_two_pieces(step):
+            def run(state, **kwargs):
+                if kwargs.get("prefill_remaining"):
+                    self._wait_for_who_is_coming()
+                return step(state, **kwargs)
+
+            return run
+
+        def at_its_chats_door(waits):
+            def door(wait):
+                def run(session, *args, **kwargs):
+                    held = int(waits(session))
+                    self._hold(held)
+                    try:
+                        return wait(session, *args, **kwargs)
+                    finally:
+                        self._hold(-held)
+
+                return run
+
+            return door
+
+        swap(oa._Qwen4BatchedExecutionDriver, "prefill_fn", until_all_are_here)
+        swap(oa._Qwen4BatchedExecutionDriver, "prefill_packed_fn", until_all_are_here)
+        swap(oa, "_maybe_yield_serial_to_v3_step", between_two_pieces)  # the lane of a single chat
+        # Whoever comes alone would be priced like the real model, gigabytes for any prompt. Here it needs what its rows take.
+        swap(oa, "_prefill_forward_bill", lambda real: lambda *a, **k: {**real(*a, **k), "scratch": int(k["new_tokens"] * getattr(self, "_token", 0))})
+        for name, waits in (  # a request that its own chat holds back is not on its way: this read may be what the chat waits for
+            ("wait_for_running_turn", lambda s: not s._no_turn_runs.is_set()), ("wait_for_response_tail", lambda s: s._response_tail is not None),
+            ("wait_for_pending_postcommit", lambda s: s._pending_postcommit is not None), ("wait_for_cancelled_holder", lambda s: s.in_flight),
+        ):
+            swap(EngineSession, name, at_its_chats_door(waits))
+
+    def _wait_for_who_is_coming(self):
+        with self.moved:
+            if not self.moved.wait_for(lambda: len(self.coming) <= self.held, timeout=10):
+                self.late += len(self.coming) - self.held
+                self.coming.clear()  # they wait for something else, maybe for this read
+
+    def _hold(self, change):
+        with self.moved:
+            self.held += change
+            self.moved.notify_all()
+
+    def _has_come(self, entry):
+        with self.moved:
+            self.coming.discard(entry)
+            self.moved.notify_all()
 
     @staticmethod
     def _on_the_processor(patch):
@@ -470,16 +554,25 @@ class Server:
     def _listen_in(self, swap, oa, block_draft, loop):
         """Tell the judge what each request asks and what it found, also when its answer is stopped."""
 
-        rows, script = self.judge.rows, self.script
+        rows, script, asking = self.judge.rows, self.script, threading.local()
 
         def dispatched(send):
             def keep(state, prompt_ids, **kwargs):
                 if entry := (kwargs.get("request_observability") or {}).get("request_client_entry_id"):
                     self.judge.arrive(entry, prompt_ids)
+                asking.entry = entry
                 kwargs["constraint_spec"] = None  # a forced call runs in a lane the stand-in does not have
                 return send(state, prompt_ids, **kwargs)
 
             return keep
+
+        def queued(submit):
+            def run(*args, **kwargs):
+                out = submit(*args, **kwargs)
+                self._has_come(getattr(asking, "entry", None))
+                return out
+
+            return run
 
         def alone(generate):
             def run(rt, prompt_ids, **kwargs):
@@ -511,6 +604,8 @@ class Server:
             return keep
 
         swap(oa, "_run_generation_dispatched", dispatched)
+        swap(self.state.model_scheduler, "submit_foreground", queued)
+        swap(self.state.v3_scheduler, "submit_request", queued)
         swap(block_draft, "generate_block_draft", alone)
         swap(loop, "generate_block_draft", alone)
         swap(oa._Qwen4BatchedExecutionDriver, "_prepare_slot_for_prefill", in_the_group)
@@ -521,9 +616,19 @@ class Server:
 
         failed, threads, before = [], [], len(self.judge.rows)
         for client in clients:
-            ended = [threading.Event() for _ in client.asks]
+            ended, before_it = [threading.Event() for _ in client.asks], [set(ask["after"]) for ask in client.asks]
+            if client.begin.is_set():
+                self.coming |= {f"{client.name}.{k}" for k, others in enumerate(before_it) if not others}
 
-            def run(client=client, k=0, ended=ended):
+            def end(k, client=client, ended=ended, before_it=before_it):
+                with self.moved:
+                    self.coming |= {f"{client.name}.{j}" for j, others in enumerate(before_it) if others == {k}}
+                    for others in before_it:
+                        others.discard(k)
+                self._has_come(f"{client.name}.{k}")
+                ended[k].set()
+
+            def run(client=client, k=0, ended=ended, end=end):
                 try:
                     if client.begin.wait(PATIENCE) and all(ended[j].wait(PATIENCE) for j in client.asks[k]["after"]):
                         self._ask(client.asks[k], f"{client.name}.{k}")
@@ -532,7 +637,7 @@ class Server:
                 except Exception as error:  # noqa: BLE001
                     failed.append(f"{client.name}.{k}: {type(error).__name__} {error}")
                 finally:
-                    ended[k].set()
+                    end(k)
 
             threads += [threading.Thread(target=run, kwargs={"k": k}, daemon=True) for k in range(len(client.asks))]
         for step in (threading.Thread.start, threading.Thread.join):
@@ -541,6 +646,8 @@ class Server:
         asked, came = sum(len(client.asks) for client in clients), len(self.judge.rows) - before
         assert not failed and came == asked, f"{asked - came} of {asked} requests refused; {failed[:3]}"
         assert not self.judge.strays, f"the engine wrote other words than it was given: {self.judge.strays[:5]}"
+        refused = [entry for entry, row in self.judge.rows.items() if row["lane"] is None]  # told inside a stream that began with 200
+        assert not refused, f"no lane took {refused[:5]}"
         return list(self.judge.rows.values())
 
     def tokens_in_memory(self, peak=False):
@@ -579,6 +686,7 @@ class Server:
 
     def stop(self):
         self.web.should_exit = True
+        self.web_thread.join(20)  # it ends the scheduler, as the real one does
         self.state.model_scheduler.shutdown(wait=False, cancel_futures=True)
         self.tier.close()
         Server.undo()
@@ -613,7 +721,7 @@ def main(name, count=1):
 
     import pytest
 
-    with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory() as folder:
+    with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         server, began = Server(patch, folder), time.time()
         try:
             rows = server.play([Client(name, k) for k in range(int(count))])

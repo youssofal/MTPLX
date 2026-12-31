@@ -167,31 +167,18 @@ struct VerifyStage: View {
     @ViewBuilder
     private var footerButton: some View {
         if failedSpeedOutcome != nil, !orchestrator.isBuilding {
-            HStack(spacing: 10) {
-                ForgePrimaryButton(tr("Retry verify"), icon: "arrow.clockwise", isEnabled: true) {
-                    orchestrator.retryVerify()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    retryButton
+                    diagnosticsButton
+                    discardButton
                 }
-                Button {
-                    openDiagnostics()
-                } label: {
-                    Label(tr("Diagnostics"), systemImage: "folder")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Brand.typeBody)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Brand.cardSurface)
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .stroke(Brand.separator, lineWidth: 0.5)
-                                )
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(orchestrator.buildRunDir == nil)
-                ForgePrimaryButton(tr("Discard"), icon: "trash", isEnabled: true) {
-                    orchestrator.resetWizard()
+                VStack(alignment: .trailing, spacing: 10) {
+                    retryButton
+                    HStack(spacing: 10) {
+                        diagnosticsButton
+                        discardButton
+                    }
                 }
             }
         } else if revealData != nil, !orchestrator.isBuilding, orchestrator.completedLocalPath != nil {
@@ -210,6 +197,40 @@ struct VerifyStage: View {
             ) {
                 orchestrator.cancelBuild()
             }
+        }
+    }
+
+    private var retryButton: some View {
+        ForgePrimaryButton(tr("Retry verify"), icon: "arrow.clockwise", isEnabled: true) {
+            orchestrator.retryVerify()
+        }
+    }
+
+    private var diagnosticsButton: some View {
+        Button {
+            openDiagnostics()
+        } label: {
+            Label(tr("Diagnostics"), systemImage: "folder")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Brand.typeBody)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Brand.cardSurface)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(Brand.separator, lineWidth: 0.5)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(orchestrator.buildRunDir == nil)
+    }
+
+    private var discardButton: some View {
+        ForgePrimaryButton(tr("Discard"), icon: "trash", isEnabled: true) {
+            orchestrator.resetWizard()
         }
     }
 
@@ -264,35 +285,13 @@ struct VerifyStage: View {
         )
     }
 
-    @ViewBuilder
+    /// What was accepted stands beside the speeds, or under them where a
+    /// narrow window has no room for it: all rows alike.
     private func failedSpeedRows(_ outcome: ForgeBuildOutcome) -> some View {
-        VStack(spacing: 0) {
-            ForEach(outcome.verifyRows.sorted(by: { $0.depth < $1.depth }), id: \.depth) { row in
-                HStack(spacing: 10) {
-                    Text(row.depth == 0 ? tr("Base") : (row.isBlockDrafter ? tr("Block") : tr("D%lld", row.depth)))
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(row.depth == 0 ? Brand.typeHi : Brand.warning)
-                        .frame(width: row.isBlockDrafter ? 46 : 34, alignment: .leading)
-                    Text(tr("%.2f tok/s", row.tokS))
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Brand.typeBody)
-                        .frame(width: 96, alignment: .leading)
-                    Text(String(format: "%.2fx", row.multiplierVsAr))
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(row.multiplierVsAr > 1.0 ? Brand.success : Brand.typeSecondary)
-                        .frame(width: 56, alignment: .leading)
-                    Text(acceptanceText(row))
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(Brand.typeSecondary)
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 8)
-                if row.depth != outcome.verifyRows.map(\.depth).max() {
-                    Rectangle()
-                        .fill(Brand.separator.opacity(0.7))
-                        .frame(height: 0.5)
-                }
-            }
+        let rows = outcome.verifyRows.sorted(by: { $0.depth < $1.depth })
+        return ViewThatFits(in: .horizontal) {
+            speedTable(rows, acceptanceBelow: false)
+            speedTable(rows, acceptanceBelow: true)
         }
         .padding(.horizontal, 12)
         .background(
@@ -303,6 +302,50 @@ struct VerifyStage: View {
                         .stroke(Brand.separator, lineWidth: 0.5)
                 )
         )
+    }
+
+    private func speedTable(_ rows: [ForgeVerifyRow], acceptanceBelow: Bool) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 0) {
+            ForEach(rows, id: \.depth) { row in
+                GridRow {
+                    Text(row.depth == 0 ? tr("Base") : (row.isBlockDrafter ? tr("Block") : tr("D%lld", row.depth)))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundStyle(row.depth == 0 ? Brand.typeHi : Brand.warning)
+                        .frame(minWidth: row.isBlockDrafter ? 46 : 34, alignment: .leading)
+                    Text(tr("%.2f tok/s", row.tokS))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Brand.typeBody)
+                        .frame(minWidth: 96, alignment: .leading)
+                    Text(String(format: "%.2fx", locale: L10n.language.locale, row.multiplierVsAr))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(row.multiplierVsAr > 1.0 ? Brand.success : Brand.typeSecondary)
+                        .frame(minWidth: 56, alignment: .leading)
+                    if !acceptanceBelow { acceptanceCell(row) }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, acceptanceBelow ? 2 : 8)
+                if acceptanceBelow {
+                    GridRow {
+                        Color.clear.frame(width: 0, height: 0)
+                        acceptanceCell(row).gridCellColumns(2)
+                    }
+                    .padding(.bottom, 8)
+                }
+                if row.depth != rows.last?.depth {
+                    Rectangle()
+                        .fill(Brand.separator.opacity(0.7))
+                        .frame(height: 0.5)
+                        .gridCellUnsizedAxes(.horizontal)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func acceptanceCell(_ row: ForgeVerifyRow) -> some View {
+        Text(acceptanceText(row))
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundStyle(Brand.typeSecondary)
     }
 
     private func acceptanceText(_ row: ForgeVerifyRow) -> String {

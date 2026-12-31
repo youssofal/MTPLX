@@ -115,6 +115,14 @@ def test_shared_guard_keeps_the_reservation_and_health_fallback(monkeypatch):
     assert state.dashboard.memory_guard_events[-1]["action"] == "prefill_chunk_reserve_error"
 
 
+def test_health_says_whether_free_memory_is_read_from_live_counters(monkeypatch):
+    """On a macOS that lacks one the number is up to a second old, and that was said nowhere (29 December 2026)."""
+
+    for told in (None, True, False):
+        monkeypatch.setattr("mtplx.system_memory.live_counters", told)
+        assert srv._memory_guard_health(_state())["live_counters"] is told
+
+
 def test_health_and_the_dashboard_stream_carry_it():
     import inspect
 

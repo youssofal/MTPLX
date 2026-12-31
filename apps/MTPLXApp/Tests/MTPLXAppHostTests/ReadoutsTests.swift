@@ -217,6 +217,14 @@ final class ReadoutsTests: XCTestCase {
         )
     }
 
+    /// #823: an answer that broke off read "thought for 39 s" and nothing else.
+    func testAnAnswerTheEngineBrokeSaysWhy() {
+        XCTAssertEqual(row(["stream_error": .bool(true), "error_detail": .string("non-finite logits")]).failure, "non-finite logits")
+        XCTAssertEqual(row(["stream_error": .bool(true)]).failure, "")
+        XCTAssertNil(row(["error_detail": .string("left over")]).failure)
+        XCTAssertNil(thinkingRow(tokens: 1850, seconds: 34.2, firstAnswer: 35).failure)
+    }
+
     @MainActor
     func testSpeedKeepsThinkingRowWhenReasoningIsMissing() {
         let activity = ActivityTab()

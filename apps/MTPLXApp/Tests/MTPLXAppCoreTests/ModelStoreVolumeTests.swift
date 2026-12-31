@@ -48,6 +48,18 @@ final class ModelStoreVolumeTests: XCTestCase {
         XCTAssertGreaterThan(ModelStoreVolume.freeGiB(env: ["MTPLX_MODEL_DIR": store.path]), 0)
     }
 
+    /// macOS 27 on 26 December 2026: an external ExFAT drive with 48 GB free
+    /// and a network volume with 17 TB both answered 0 for "important usage",
+    /// and every pack was refused there for lack of space.
+    func testADriveThatIsNotTheStartupDiskCountsWhatIsFree() {
+        let gib = 1_073_741_824
+        XCTAssertEqual(ModelStoreVolume.freeGiB(withWhatCanBeCleared: 0, plain: 48 * gib), 48)
+        XCTAssertEqual(ModelStoreVolume.freeGiB(withWhatCanBeCleared: nil, plain: 48 * gib), 48)
+        // The startup disk: what macOS would clear for a download counts, too.
+        XCTAssertEqual(ModelStoreVolume.freeGiB(withWhatCanBeCleared: Int64(503 * gib), plain: 456 * gib), 503)
+        XCTAssertEqual(ModelStoreVolume.freeGiB(withWhatCanBeCleared: nil, plain: nil), 0)
+    }
+
     func testDefaultStoreReportsPositiveFreeSpace() {
         XCTAssertGreaterThan(ModelStoreVolume.freeGiB(env: ["HOME": NSHomeDirectory()]), 0)
     }

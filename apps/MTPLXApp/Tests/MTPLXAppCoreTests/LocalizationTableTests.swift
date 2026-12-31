@@ -301,6 +301,32 @@ final class LocalizationTableTests: XCTestCase {
         }
     }
 
+    /// The engine says in English why a build is not faster, and the card of
+    /// the app showed that sentence as it came, in every language.
+    func testTheEnginesWordsAboutASlowBuildAreTranslated() throws {
+        let engine = try String(
+            contentsOf: Self.packageRoot.appendingPathComponent("../../mtplx/commands/forge.py").standardizedFileURL,
+            encoding: .utf8
+        )
+        let body = try XCTUnwrap(engine.components(separatedBy: "def _build_outcome_message(").last)
+            .components(separatedBy: "\ndef ")[0]
+        let sentences = body.matches(of: /return "([^"]+)"/).map { String($0.1) }
+        XCTAssertEqual(sentences.count, 5)
+        for language in AppLanguage.allCases where language != .english {
+            let table = try Self.table(language)
+            for sentence in sentences {
+                XCTAssertNotEqual(table[sentence] ?? sentence, sentence, "\(language.code): \(sentence)")
+            }
+        }
+        let previous = L10n.language
+        defer { L10n.activate(previous) }
+        L10n.activate(.german)
+        let outcome = ForgeBuildOutcome.parse([
+            "verdict": "no_mtp_depth_beat_ar", "message": "MTP did not accelerate this model; AR was faster.",
+        ])
+        XCTAssertEqual(outcome?.message, "MTP hat dieses Modell nicht beschleunigt; ohne MTP war es schneller.")
+    }
+
     /// The red dial, its Extreme tier and the Speed and quality dial are
     /// gone, and so is every string they drew.
     func testRetiredDialAndExtremeStringsAreGoneFromEveryTable() throws {

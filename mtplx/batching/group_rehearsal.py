@@ -39,8 +39,9 @@ _LOG = logging.getLogger(__name__)
 
 NAME, ORDER = "several agents", 20
 #: A step of the idle plan that comes before the sizes a lone chat creeps up through: coding clients send out their
-#: first agents seconds after the start, up to five of them and about as long as the first of ``CHATS``.
-OPENING_NAME, OPENING_ORDER, OPENING_AGENTS = "a first group", 5, 5
+#: first agents seconds after the start, up to five of them. They begin with 8,000 tokens or more, and the files
+#: they read take them past 16,384 within a minute.
+OPENING_NAME, OPENING_ORDER, OPENING_AGENTS, OPENING_CHATS = "a first group", 5, 5, (16_384, 32_768)
 #: Tokens of the longest chat a step serves, in the order people meet them: up to 2,048 the whole
 #: chat is read, then the page table doubles (``qwen4_exp._bucket_max_pages``).
 CHATS = (16_384, 2_048, 32_768, 65_536, 131_072, 262_144)
@@ -158,7 +159,7 @@ def _check_experts(state: Any, rows: int, should_stop: Callable[[], bool]) -> bo
 
 
 def _opening(step: Step) -> bool:
-    return step.chat == CHATS[0] and step.agents <= OPENING_AGENTS
+    return step.chat in OPENING_CHATS and step.agents <= OPENING_AGENTS
 
 
 def steps(planner: Any, drafts: int) -> list[Step]:

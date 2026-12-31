@@ -125,7 +125,7 @@ struct PlanStage: View {
                     Text(probe.hfRepo)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(Brand.typeHi)
-                    HStack(spacing: 6) {
+                    FlowLayout(spacing: 6) {
                         chip(text: sourceFormatLabel(probe.sourceFormat))
                         if probe.hasMtpWeights {
                             chip(text: tr("MTP weights"), systemImage: "rays")
@@ -364,7 +364,7 @@ struct PlanStage: View {
     private var recipeSummaryRow: some View {
         section(title: tr("Recipe")) {
             // The page subtitle already says these are picked for this Mac.
-            HStack(spacing: 6) {
+            FlowLayout(spacing: 6) {
                 chip(text: tr("%lld-bit body", localRecipe.bodyBits))
                 chip(text: "g\(localRecipe.bodyGroupSize)")
                 chip(text: bodyModeChipLabel(localRecipe.bodyMode))
@@ -658,7 +658,7 @@ struct RecipeAdvancedEditor: View {
         if isQwen4Exp {
             return tr("Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed.")
         }
-        return tr("Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1.")
+        return tr("Affine is the default for this model.")
     }
 
     var body: some View {
@@ -776,7 +776,17 @@ struct RecipeAdvancedEditor: View {
             case .stacked:
                 VStack(alignment: .leading, spacing: 10) {
                     SettingsRowText(label: label, caption: caption)
-                    control
+                    // Three long choices are wider than a narrow window; a
+                    // menu is as wide as one of them.
+                    ViewThatFits(in: .horizontal) {
+                        control
+                        Picker(label, selection: selection) {
+                            ForEach(segments) { Text($0.title).tag($0.value) }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier(identifier)
+                    }
                 }
             }
         }

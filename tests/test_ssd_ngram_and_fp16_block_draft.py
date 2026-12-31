@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_lm.models.cache as mlx_lm_cache
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten, tree_unflatten
@@ -2009,6 +2010,9 @@ def test_qwen4_fixed_verify_multi_layer_distinct_hash_ssd_ple_exact_parity(
     )
 
     monkeypatch.setattr(graphbank, "_compiled_verify_bits_gate_ok", lambda _rt: True)
+    # A server repairs mlx-lm's cache class before it loads a model. Here another test file may have done it after this
+    # one was imported, and the model would go on with the class of before.
+    monkeypatch.setattr(qwen4_exp, "ArraysCache", mlx_lm_cache.ArraysCache)
     monkeypatch.setenv("MTPLX_COMPILED_VERIFY_NATIVE", "0")
     monkeypatch.setenv("MTPLX_QWEN4_HC_PREFILL_READ", "0")
     monkeypatch.setenv("MTPLX_QWEN4_HC_VERIFY_READ", "0")

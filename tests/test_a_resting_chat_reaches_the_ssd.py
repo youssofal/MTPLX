@@ -9,9 +9,11 @@ on disk, the real page pool, and rows that spell their tokens.
 from __future__ import annotations
 
 import errno
+import gc
 import io
 import threading
 import time
+import weakref
 
 import mlx.core as mx
 import numpy as np
@@ -182,6 +184,25 @@ def test_a_chat_that_comes_back_in_the_middle_goes_first_and_the_next_save_goes_
     _rounds(agents)
     assert tier.stats()["spill_resumed_blobs"] > 0
     _comes_back_from_the_ssd(ssd, tokens)
+
+
+def test_a_save_its_chat_breaks_off_holds_nothing_of_it_any_more(ssd):
+    """Its error held the calls it went through, and they held the chat's states until Python's collector came by, 64 MB
+    each on the 35B: on a 36 GB Mac chats that had long left memory took the place of the others (29 December 2026)."""
+
+    agents = ssd()
+    longest = agents.turns(2)[-1]
+    _waited(agents)
+    bank, tier = agents.bank, agents.bank.cold_tier
+    gc.collect()
+    gc.disable()
+    try:
+        _rounds(agents, until=lambda: bank._chat_save is not None and tier._block_spill_cache)
+        save = weakref.ref(bank._chat_save)
+        agents.restore(longest + [9], mode="reference")
+        _rounds(agents, until=lambda: save() is None, limit_s=10.0)
+    finally:
+        gc.enable()
 
 
 def test_nobody_is_written_between_two_quick_turns_or_while_his_request_runs(ssd):

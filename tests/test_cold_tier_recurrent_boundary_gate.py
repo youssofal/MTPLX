@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 
 import mlx.core as mx
+import pytest
 
 import mtplx.cache_bank.cold_tier as cold_tier
 from mtplx.cache_bank.cold_tier import SessionBankColdTier
@@ -95,8 +96,12 @@ def test_a_hybrid_entry_without_a_boundary_is_refused_before_decoding(tmp_path, 
     assert stats.get("restore_hits", 0) == 0
 
 
-def test_the_next_ranked_row_serves_when_the_longest_cannot(tmp_path):
+@pytest.mark.parametrize("indexed", [True, False])
+def test_the_next_ranked_row_serves_when_the_longest_cannot(tmp_path, monkeypatch, indexed):
+    """With the manifest's index the longest is not even tried; without it, it is refused and the next one serves."""
     tier = _tier(tmp_path)
+    if not indexed:
+        monkeypatch.setattr(tier, "_row_boundary_index", lambda *args, **kwargs: None)
     hybrid = list(range(2000))
     attention = list(range(1200)) + [5555] * 100
     _store(tier, _entry(hybrid, recurrent=True), _entry(attention, recurrent=False))
@@ -106,7 +111,8 @@ def test_the_next_ranked_row_serves_when_the_longest_cannot(tmp_path):
     assert hit is not None
     assert hit.record.token_ids == tuple(attention)
     assert hit.matched_tokens == 1200
-    assert tier.stats()["prefix_restores_without_boundary"] == 1
+    assert tier.stats().get("prefix_restores_without_boundary", 0) == (0 if indexed else 1)
+    tier.close()
 
 
 def test_with_boundary_true_restores_off_the_full_entry_still_decodes(tmp_path, monkeypatch):

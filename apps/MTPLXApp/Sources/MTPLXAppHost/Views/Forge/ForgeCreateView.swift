@@ -2,11 +2,10 @@ import SwiftUI
 import MTPLXAppCore
 
 enum ForgeStageLayout {
+    /// The card is this wide wherever the window has room for it.
     static let cardWidth: CGFloat = 560
     static let contentPadding: CGFloat = 28
     static let footerPadding: CGFloat = 24
-    static let contentWidth: CGFloat = cardWidth - contentPadding * 2
-    static let footerWidth: CGFloat = cardWidth - footerPadding * 2
 }
 
 // MARK: - ForgeCreateView
@@ -168,6 +167,7 @@ struct ForgeStageShell<Content: View, Footer: View>: View {
             VStack(spacing: 0) {
                 Spacer(minLength: 18)
                 card
+                    .padding(.horizontal, 12)
                 Spacer(minLength: 18)
             }
             .frame(maxWidth: .infinity)
@@ -180,30 +180,30 @@ struct ForgeStageShell<Content: View, Footer: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             progressHeader
                 .padding(.top, 20)
-                .frame(width: ForgeStageLayout.contentWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, ForgeStageLayout.contentPadding)
             if let symbol {
                 heroChip(symbol)
                     .padding(.top, 18)
-                    .frame(width: ForgeStageLayout.contentWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, ForgeStageLayout.contentPadding)
             }
             header
                 .padding(.top, symbol == nil ? 18 : 16)
-                .frame(width: ForgeStageLayout.contentWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, ForgeStageLayout.contentPadding)
             content()
-                .frame(width: ForgeStageLayout.contentWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 18)
                 .padding(.horizontal, ForgeStageLayout.contentPadding)
                 .clipped()
             footerRow
                 .padding(.top, 20)
-                .frame(width: ForgeStageLayout.footerWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, ForgeStageLayout.footerPadding)
                 .padding(.bottom, 18)
         }
-        .frame(width: ForgeStageLayout.cardWidth)
+        .frame(maxWidth: ForgeStageLayout.cardWidth)
         .clipped()
         .background(cardSurface)
     }
@@ -287,16 +287,18 @@ struct ForgeStageShell<Content: View, Footer: View>: View {
                 .foregroundStyle(Brand.typeTertiary)
                 .contentTransition(.numericText())
                 .accessibilityLabel(tr("Step %lld of %lld", stepIndex + 1, allCases.count))
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Brand.separator.opacity(0.5))
-                    .frame(width: ForgeStageLayout.contentWidth, height: 3)
-                Capsule()
-                    .fill(Brand.typeBody)
-                    .frame(width: max(8, ForgeStageLayout.contentWidth * fraction), height: 3)
-                    .animation(.spring(response: 0.45, dampingFraction: 0.85), value: stepIndex)
-            }
-            .accessibilityHidden(true)
+            Capsule()
+                .fill(Brand.separator.opacity(0.5))
+                .overlay(alignment: .leading) {
+                    GeometryReader { bar in
+                        Capsule()
+                            .fill(Brand.typeBody)
+                            .frame(width: max(8, bar.size.width * fraction))
+                            .animation(.spring(response: 0.45, dampingFraction: 0.85), value: stepIndex)
+                    }
+                }
+                .frame(height: 3)
+                .accessibilityHidden(true)
         }
     }
 

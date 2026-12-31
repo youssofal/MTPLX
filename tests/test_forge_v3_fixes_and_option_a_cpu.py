@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mtplx import cli, model_updates, nax_detect
+from mtplx import cli, drafter_choice, model_updates, nax_detect
 from mtplx.commands import forge, forge_fp16, forge_qwen4_audit, forge_qwen4_exp, public
 
 
@@ -767,7 +767,7 @@ def test_a_new_pack_brings_its_drafter_where_the_table_uses_it(
         },
     )
 
-    # 1. Eligible Apple Silicon fetches for BOTH existing forged Qwen4-35B (>=36 GiB) and Inkling 2 Mini (>=32 GiB)!
+    # 1. A Mac above both floors fetches for the existing forged Qwen4-35B and for Inkling 2 Mini.
     monkeypatch.setattr(nax_detect, "nax_available", lambda: True)
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "64G")
 
@@ -778,7 +778,7 @@ def test_a_new_pack_brings_its_drafter_where_the_table_uses_it(
 
     assert install_calls == [str(qwen4_forged), str(inkling_existing)]
 
-    # 2. 32 GB Mac skips Lossless auto-fetch for Qwen4-35B (below 36 GB floor),
+    # 2. 32 GB Mac skips Lossless auto-fetch for Qwen4-35B (below the floor of its rule),
     #    while Inkling 2 Mini (32 GB floor) fetches on M1-M4 and skips at 24 GB.
     install_calls.clear()
     monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "32G")
@@ -799,8 +799,13 @@ def test_a_new_pack_brings_its_drafter_where_the_table_uses_it(
     assert not (res or {}).get("installed")
     assert install_calls == []
 
-    # 3. M1-M4 (nax_available=False) at 36 GB fetches Lossless auto-fetch for Qwen4-35B.
-    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", "36G")
+    # 3. M1-M4 (nax_available=False): Qwen4-35B fetches from the floor of its rule on, and not one GB below.
+    floor = drafter_choice.DRAFTER_RULES["qwen4_moe"].block_from_gib
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", f"{floor - 1}G")
+    res = _drafter_with_pack(qwen4_forged, args_q4)
+    assert not (res or {}).get("installed")
+    assert install_calls == []
+    monkeypatch.setenv("MTPLX_MEMORY_BUDGET", f"{floor}G")
     res = _drafter_with_pack(qwen4_forged, args_q4)
     assert res["installed"] is True
     assert install_calls == [str(qwen4_forged)]

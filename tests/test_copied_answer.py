@@ -177,7 +177,7 @@ def test_a_short_copy_waits_until_its_check_is_recorded(tmp_path, monkeypatch):
     size the round before it can have: a dozen slow rounds. Copied words leave that to the idle server, as drafted ones do.
     Here the drafter keeps to eight rows. Where it checks four as well, copies use that check as soon as it is recorded."""
 
-    monkeypatch.setattr(serve_loop.CheckRows, "only", lambda self, proved, drafted: setattr(self, "open", tuple(proved) if len(proved) == 3 else (8,)))
+    monkeypatch.setattr(serve_loop.CheckRows, "only", lambda self, proved: setattr(self, "open", tuple(proved) if len(proved) == 3 else (8,)))
     monkeypatch.setenv("MTPLX_NATIVE_ENGINE_QUIET_TOKENS", "0")
     monkeypatch.setenv(serve_loop._FUSED_ROUND_ENV, "0")  # draft and check apart, as with the n-gram table on the SSD
     monkeypatch.setattr(serve_loop, "_check_sizes", lambda rt, spec, *, greedy, always=False: {2: 0.86, 4: 1.0, 8: 1.29})

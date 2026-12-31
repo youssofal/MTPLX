@@ -149,12 +149,11 @@ struct ActivityTab: View {
 
     @ViewBuilder
     private func clientHandoffCard(_ notice: ClientHandoffNotice) -> some View {
-        let tint: Color = notice.isWarning ? .mtplxWarning : .mtplxSuccess
         Card(tr("External Client"), subtitle: tr("%@ handoff from MTPLX.", notice.target.title)) {
             PillBadge(
                 text: notice.status,
                 systemImage: notice.target.systemImage,
-                tint: tint,
+                tint: notice.tint,
                 emphasized: true
             )
         } content: {
@@ -163,13 +162,13 @@ struct ActivityTab: View {
                     tr("Target"),
                     notice.target.title,
                     systemImage: notice.target.systemImage,
-                    tint: tint
+                    tint: notice.tint
                 )
                 truthRow(
                     tr("Status"),
                     notice.detail,
-                    systemImage: notice.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
-                    tint: tint
+                    systemImage: notice.symbol,
+                    tint: notice.tint
                 )
             }
         }
@@ -212,6 +211,12 @@ struct ActivityTab: View {
                         tint: .secondary
                     )
                 }
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                backend.refreshPiTerminalAgentState()
+                try? await Task.sleep(for: .seconds(2))
             }
         }
     }
@@ -381,14 +386,12 @@ struct ActivityTab: View {
     /// The session column takes the spare width and the figures sit at the
     /// card's right edge, under the "live updates" badge; with fixed
     /// columns the table filled the left 480 pt and left the rest empty.
+    /// The six columns need 520 pt. In a narrower window prefill and TTFT
+    /// give way; the last turn's stand in the Speed card above.
     private var recentHeaderRow: some View {
-        HStack {
-            Text(tr("Session")).frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
-            Text(tr("Decode")).frame(width: 80, alignment: .trailing)
-            Text(tr("Prefill")).frame(width: 80, alignment: .trailing)
-            Text(tr("TTFT")).frame(width: 70, alignment: .trailing)
-            Text(tr("Tokens")).frame(width: 70, alignment: .trailing)
-            Text(tr("Cache")).frame(width: 60, alignment: .trailing)
+        ViewThatFits(in: .horizontal) {
+            recentHeader(all: true)
+            recentHeader(all: false)
         }
         .font(.system(size: 10, weight: .semibold))
         .tracking(letterSpacing(0.6))
@@ -396,9 +399,36 @@ struct ActivityTab: View {
         .padding(.bottom, 4)
     }
 
+    private func recentHeader(all: Bool) -> some View {
+        HStack {
+            Text(tr("Session")).modifier(SessionColumn(all: all))
+            Text(tr("Decode")).frame(width: 80, alignment: .trailing)
+            if all {
+                Text(tr("Prefill")).frame(width: 80, alignment: .trailing)
+                Text(tr("TTFT")).frame(width: 70, alignment: .trailing)
+            }
+            Text(tr("Tokens")).frame(width: 70, alignment: .trailing)
+            Text(tr("Cache")).frame(width: 60, alignment: .trailing)
+        }
+    }
+
+    /// One ideal width for the header and every row, so that all of them
+    /// change their form at the same window width.
+    private struct SessionColumn: ViewModifier {
+        let all: Bool
+
+        func body(content: Content) -> some View {
+            let least: CGFloat = all ? 120 : 80
+            content.frame(minWidth: least, idealWidth: least, maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private func recentRow(_ metric: MetricsLatest) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            recentFigures(metric)
+            ViewThatFits(in: .horizontal) {
+                recentFigures(metric, all: true)
+                recentFigures(metric, all: false)
+            }
             // How long the turn thought before it answered, under its
             // figures: nothing for a turn that did not think.
             if let thinking = TurnThinking(metric) {
@@ -407,38 +437,48 @@ struct ActivityTab: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            if let failure = metric.failure {
+                Label(tr("Failed: %@", failure), systemImage: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(Color.mtplxDanger)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                    .help(failure)
+            }
         }
         .padding(.vertical, 4)
     }
 
-    private func recentFigures(_ metric: MetricsLatest) -> some View {
+    private func recentFigures(_ metric: MetricsLatest, all: Bool) -> some View {
         HStack {
             Text(Format.sessionFingerprint(metric.sessionId))
                 .font(.system(.caption, design: .monospaced))
-                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
+                .modifier(SessionColumn(all: all))
                 .lineLimit(1)
             Text(Format.tps(metric.decodeTokS))
                 .font(.system(.caption, design: .rounded))
                 .monospacedDigit()
                 .frame(width: 80, alignment: .trailing)
-            HStack(spacing: 3) {
-                if metric.prefillThrottled, metric.readablePrefillTokS != nil {
-                    Image(systemName: "thermometer.high")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Brand.warning)
-                        .help(Self.throttledReadNote)
-                        .accessibilityLabel(Self.throttledReadNote)
+            if all {
+                HStack(spacing: 3) {
+                    if metric.prefillThrottled, metric.readablePrefillTokS != nil {
+                        Image(systemName: "thermometer.high")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Brand.warning)
+                            .help(Self.throttledReadNote)
+                            .accessibilityLabel(Self.throttledReadNote)
+                    }
+                    Text(prefillCell(metric))
+                        .font(.system(.caption, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
-                Text(prefillCell(metric))
-                    .font(.system(.caption, design: .rounded))
-                    .monospacedDigit()
+                .frame(width: 80, alignment: .trailing)
+                Text(Format.duration(metric.ttftS))
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .frame(width: 70, alignment: .trailing)
             }
-            .frame(width: 80, alignment: .trailing)
-            Text(Format.duration(metric.ttftS))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 70, alignment: .trailing)
             Text(Format.integer(metric.generatedTokens ?? metric.completionTokens))
                 .font(.system(.caption, design: .rounded))
                 .monospacedDigit()

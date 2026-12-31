@@ -8,7 +8,7 @@ authors:
 repository-code: "https://github.com/youssofal/MTPLX"
 url: "https://github.com/youssofal/MTPLX"
 license: Apache-2.0
-version: 3.2.0
+version: 3.2.1
 abstract: "Native Metal inference engine for local language and vision models on Apple Silicon, with lossless speculative decoding and an OpenAI/Anthropic-compatible serving surface."
 keywords:
   - speculative decoding

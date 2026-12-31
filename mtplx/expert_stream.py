@@ -634,6 +634,9 @@ class LayerExperts:
     def _group(self, z, picks: np.ndarray, top_k: int, offsets: np.ndarray, arrays: tuple, settings: dict) -> mx.array:
         """Outputs of ``picks``, sorted by their expert's place in ``arrays``; pick ``p`` is of row ``p // top_k``."""
 
+        if _moe.short_prompt(z.shape[0]):  # as the model that holds all of its experts reads it
+            places = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+            return _moe.moe_answer_experts(z, *arrays, picks // top_k, places, **settings)
         count = len(picks)
         plan = _moe.PromptPlan(
             mx.array(np.pad(picks // top_k, (0, 16)).astype(np.uint32)), mx.arange(count, dtype=mx.uint32),

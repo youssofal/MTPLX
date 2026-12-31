@@ -560,7 +560,8 @@ final class OnboardingFeatureStateTests: XCTestCase {
             return (404, Data())
         }
 
-        let result = await probe.probe(repo: "Youssofal/Qwen3.6-27B-MTPLX-Optimized-Speed")
+        // Somebody else's build: what our own packs carry is known without asking.
+        let result = await probe.probe(repo: "Someone/Qwen3.6-27B-Own-Build")
         let recorded = await calls.snapshot()
 
         XCTAssertEqual(result.verdict, .ready)

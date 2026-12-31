@@ -790,9 +790,13 @@ def test_memory_weakref_does_not_pin_server_state_model_or_session_bank(tmp_path
         assert first["bank_entries"] == 2 and first["bank_lease_entries"] == 1
         assert recorder._writer is not None and recorder._writer.is_alive()
 
-        # Drop all references WHILE the daemon writer thread is still alive.
+        # Drop all references WHILE the daemon writer thread is still alive. It
+        # has them only while it takes a sample, and one may be running now.
         del state, model, bank
-        gc.collect()
+        until = time.monotonic() + 20
+        while any(ref() is not None for ref in refs) and time.monotonic() < until:
+            gc.collect()
+            time.sleep(0.005)
         assert all(ref() is None for ref in refs)
 
         after_gc = _wait_for_mem(flight_path, min_count=2, predicate=lambda e: "bank_bytes" not in e)

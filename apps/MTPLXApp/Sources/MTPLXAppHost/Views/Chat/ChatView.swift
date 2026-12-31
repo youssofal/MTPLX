@@ -73,7 +73,9 @@ struct ChatView: View {
                     .padding(.bottom, 16)
                     .padding(.top, 8)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // The minimum keeps a chat that is a little too wide from pushing
+            // the whole window's content out on both sides.
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .background(Brand.bgOuter)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

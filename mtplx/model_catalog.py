@@ -606,8 +606,8 @@ OFFICIAL_CATALOG: tuple[CatalogModel, ...] = (
         id="flash-next-optimized-speed",
         display_name="Qwen 3.8 Flash-Next Optimized Speed",
         detail=(
-            "Dynamic 4-bit quant with 8-bit attention. Higher quality and "
-            "slightly slower."
+            "Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality "
+            "and slightly slower."
         ),
         hf_model_id="Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed",
         # Exact byte sum of the published HF repo (2026-08-28 audit); includes
@@ -1261,7 +1261,8 @@ _QWEN4_35B_IDS = (
 
 # Mistral 5 Nano trio (3.2), behind Qwen 4 35B-A3B and Flash-Next on every Mac. From 96 GiB,
 # where it is all in memory, the three packs; from 48 GiB, where part of the experts stays on
-# the SSD, Bare Speed alone. Mirrors MTPLXModelOption.nanoIDs.
+# the SSD, Bare Speed alone; on 36 GiB the same, behind everything that runs from memory.
+# Mirrors MTPLXModelOption.nanoIDs.
 _NANO_IDS = (
     "mistral5-nano-optimized-speed",
     "mistral5-nano-bare-speed",
@@ -1554,6 +1555,7 @@ def recommended_catalog_ids(
             quality27,
             "bonsai-2-27b-optimized-speed",
             *tiny_ids,
+            *(nano[1:2] if memory_gib >= 36 else []),
         ]
 
     # 48+ GiB: Qwen4-35B leads every tier (Opt-Speed at 48-64 GB, where 64 GB
@@ -1694,6 +1696,19 @@ def evaluate_feasibility(
     if ram_gib < safe_memory_floor:
         return FeasibilityVerdict("tight_fit")
     return FeasibilityVerdict("recommended")
+
+
+def fit_note(model: CatalogModel, *, ram_gib: float, chip_tier: str = UNKNOWN_TIER) -> str | None:
+    """The one sentence a list or a download says first about a pack that does not simply run on
+    this Mac; None when it does. The same words as ``ModelFeasibility.note`` in the app."""
+
+    verdict = evaluate_feasibility(model, chip_tier=chip_tier, ram_gib=ram_gib)
+    if verdict.verdict == "streams_from_ssd":
+        return f"Runs partly from the SSD on this Mac, at about {verdict.speed_percent}% of full speed."
+    smallest = smallest_mac_gib(model)
+    if verdict.verdict == "insufficient_memory" and smallest:
+        return f"Needs a Mac with {smallest} GB of memory or more."
+    return None
 
 
 @dataclass(frozen=True)

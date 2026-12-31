@@ -132,6 +132,16 @@ def test_retention_keeps_it_beside_the_grid():
     assert 8274 in kept and 4096 in kept and len(kept) == 4
 
 
+def test_retention_keeps_the_last_place_before_it_where_the_read_is_not_cut():
+    # A prompt with pictures has places at its chunks' ends only. Its rules and
+    # tools end at 22,971; the chat after its compaction goes on from there.
+    records = [_record(p) for p in range(4096, 256_000, 4096)]
+    for plan in (dict(record_count=8, prompt_end=256_000), dict(record_count=8, prompt_end=256_000, image_spans=((225_000, 226_064),))):
+        assert 20_480 not in _positions(retain_checkpoints(records, AnchorPlan(**plan)))
+        kept = _positions(retain_checkpoints(records, AnchorPlan(**plan, system_end=22_971)))
+        assert 20_480 in kept and len(kept) == 8
+
+
 def test_the_prefill_records_it_only_when_it_passes_through_it():
     bank = SimpleNamespace(checkpoint_budget_bytes=None)
     cold = generation._checkpoint_sink(

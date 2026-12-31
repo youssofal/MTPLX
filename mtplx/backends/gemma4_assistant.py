@@ -2498,7 +2498,11 @@ def load_gemma4_assistant_pair(config: Gemma4AssistantRuntimeConfig) -> Gemma4As
     from mlx_lm.utils import load as mlx_lm_load
 
     target_config = _load_json(config.target_model_path / "config.json")
-    target_model, tokenizer = mlx_lm_load(str(config.target_model_path), lazy=True)
+    # Now and then the model writes a call in its own form. mlx-lm knows that form
+    # from the chat template, and these packs bring none.
+    target_model, tokenizer = mlx_lm_load(
+        str(config.target_model_path), {"tool_parser_type": "gemma4"}, lazy=True
+    )
     assistant_model = load_gemma4_assistant_model(config.assistant_model_path)
     return Gemma4AssistantRuntime(
         target_model=target_model,

@@ -4,6 +4,9 @@ import Foundation
 
 public enum MTPLXChatClientError: Error, Equatable {
     case invalidResponse
+    /// The engine said no and why, in a sentence for people.
+    case refused(String)
+    /// An error in other words than the engine's: a proxy's page, or nothing.
     case httpStatus(Int, String)
     /// The engine refused the request for its length, in its own words. No
     /// word of an answer has arrived.
@@ -398,16 +401,20 @@ public struct MTPLXChatClient: Sendable {
         }
         guard (200..<300).contains(http.statusCode) else {
             // Drain a small body window for the error message; do not
-            // hang on a giant non-streaming error body.
+            // hang on a giant non-streaming error body. A refusal for
+            // memory lists every open chat: 4 KB cut it in the middle.
             var body = Data()
             for try await chunk in chunks {
-                let remaining = 4096 - body.count
+                let remaining = 65_536 - body.count
                 if remaining <= 0 { break }
                 body.append(chunk.prefix(remaining))
-                if body.count >= 4096 { break }
+                if body.count >= 65_536 { break }
             }
-            let text = String(data: body, encoding: .utf8) ?? ""
+            let text = String(decoding: body, as: UTF8.self)
             try throwIfTooLong(text)
+            if let sentence = decodeChunk(text)?.error?.message {
+                throw MTPLXChatClientError.refused(sentence)
+            }
             throw MTPLXChatClientError.httpStatus(http.statusCode, text)
         }
 

@@ -128,6 +128,8 @@ class AdmissionPolicy:
 # This is an allocation quantum, never an answer limit.
 QWEN4_GROWTH_ROWS = 4096
 QWEN4_SOLO_GROWTH_ROWS = 16_384
+# The shortest answer a request is let in for when memory is nearly gone, as for a chat alone (_ANSWER_ROOM_FLOOR_TOKENS).
+QWEN4_SHORT_ANSWER_ROWS = 1024
 QWEN4_PAGED_POOL_STEP = 64
 QWEN4_AR_BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
 

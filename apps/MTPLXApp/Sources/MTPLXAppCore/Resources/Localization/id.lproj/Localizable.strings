@@ -52,6 +52,7 @@
 "%@ handoff from MTPLX." = "Serah terima %@ dari MTPLX.";
 "%@ hit" = "%@ hit";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@ ada di drive %@, yang tidak terhubung. Colokkan lalu mulai lagi, atau pilih model lain.";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "%@ telah dipindahkan, diganti namanya, atau dihapus. Kembalikan lalu mulai lagi, atau pilih model lain. Tempat semula: %@.";
 "%@ is ready" = "%@ siap";
 "%@ is ready." = "%@ siap.";
 "%@ model ready from this folder." = "Model %@ siap dari folder ini.";
@@ -517,7 +518,7 @@
 "Drop this session's cached prefix" = "Buang prefiks yang di-cache sesi ini";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "Dtype untuk bobot yang tidak dikuantisasi. FP16 memproses prompt lebih cepat di Mac M1/M2, yang tidak memiliki BF16 native.";
 "DURATION" = "DURASI";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "Kuantisasi dinamis 4-bit dengan atensi 8-bit. Kualitas lebih tinggi dan sedikit lebih lambat.";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "Kuantisasi dinamis 4-bit dengan bagian sensitif 8-bit. Kualitas lebih tinggi dan sedikit lebih lambat.";
 "Earlier heavy history hidden" = "Riwayat berat sebelumnya disembunyikan";
 "Edit" = "Edit";
 "effective %@" = "efektif %@";
@@ -675,7 +676,6 @@
 "Hermes returned a malformed response." = "Hermes mengembalikan respons yang salah format.";
 "Hermes root .env has invalid UTF-8; some Hermes status/tools commands may fail." = ".env root Hermes memiliki UTF-8 tidak valid; beberapa perintah status/alat Hermes mungkin gagal.";
 "Hermes RPC failed." = "RPC Hermes gagal.";
-"Hermes Terminal did not report its launch receipt." = "Terminal Hermes tidak melaporkan tanda terima peluncurannya.";
 "HF" = "HF";
 "HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "Mirror unduhan HF";
@@ -844,6 +844,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "Kedalaman MTP";
 "MTP did not accelerate this model." = "MTP tidak mempercepat model ini.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP tidak mempercepat model ini; hampir tidak ada draf yang diterima.";
+"MTP did not accelerate this model; AR was faster." = "MTP tidak mempercepat model ini; tanpa MTP lebih cepat.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "Dengan MTP lebih cepat, tetapi kedalaman yang cepat tidak lolos pemeriksaan kualitas.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "Kalibrasi MTP gagal; sidecar tidak cocok dengan model utama.";
+"Forge could not produce an accelerated MTPLX model." = "Forge tidak dapat membuat model MTPLX yang dipercepat.";
 "MTP HEADS" = "HEAD MTP";
 "MTP heads detected. Ready to download." = "Head MTP terdeteksi. Siap untuk diunduh.";
 "MTP off" = "MTP nonaktif";
@@ -886,6 +891,8 @@
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX kehilangan kontak dengan metrik langsung. Mulai lagi.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX kehilangan kontak dengan server model. Mulai lagi.";
 "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX membuka Terminal, tetapi %@ tidak berjalan. Jika Terminal menyatakan belum terpasang, pasang lalu pilih lagi.";
+"Opening %@…" = "Membuka %@…";
+"The model is ready. On a busy Mac a new window can take a while." = "Model sudah siap. Di Mac yang sibuk, jendela baru mungkin perlu waktu untuk terbuka.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX membuka Terminal, tetapi tidak ada proses agen Pi yang terdeteksi. Pasang Pi, lalu pilih Pi lagi.";
 "MTPLX pair bundle detected%@. Ready to download." = "Paket pasangan MTPLX terdeteksi%@. Siap untuk diunduh.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX memasang ulang runtime yang dikelola aplikasi secara otomatis dari wheel bawaan.";
@@ -1053,11 +1060,9 @@
 "Pi" = "Pi";
 "Pi and Hermes terminal tools start in this folder." = "Alat terminal Pi dan Hermes dimulai di folder ini.";
 "Pi handoff cancelled because the daemon lifecycle changed." = "Pengalihan Pi dibatalkan karena siklus hidup daemon berubah.";
-"Pi handoff unavailable" = "Pengalihan Pi tidak tersedia";
 "Pi not detected" = "Pi tidak terdeteksi";
 "Pi running" = "Pi sedang berjalan";
 "Pi Terminal" = "Terminal Pi";
-"Pi Terminal did not report its launch receipt." = "Terminal Pi tidak melaporkan tanda terima peluncurannya.";
 "Pick a model" = "Pilih model";
 "Pick how you want to use it, then start" = "Pilih cara Anda ingin menggunakannya, lalu mulai";
 "Pick the next available name so Forge does not collide with an existing build." = "Pilih nama berikutnya yang tersedia agar Forge tidak bentrok dengan build yang sudah ada.";
@@ -1116,6 +1121,7 @@
 "published" = "dipublikasikan";
 "Python" = "Python";
 "Python 3.11 or newer was not found, so MTPLX could not prepare its command-line runtime. Install Homebrew from brew.sh, then press Retry." = "Python 3.11 atau yang lebih baru tidak ditemukan, sehingga MTPLX tidak dapat menyiapkan runtime baris perintah. Pasang Homebrew dari brew.sh, lalu tekan Coba Lagi.";
+"MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry." = "MTPLX perlu internet sekali saja, untuk sekitar 110 MB. Periksa koneksi Anda, lalu tekan Coba Lagi.";
 "Q%lld · %@ #%lld" = "Q%lld · %@ #%lld";
 "Querying DuckDuckGo + Brave…" = "Membuat kueri ke DuckDuckGo + Brave…";
 "Quick Check" = "Pemeriksaan Cepat";
@@ -2012,6 +2018,7 @@
 "All of this model fits in memory." = "Seluruh model ini muat di memori.";
 "rest on the SSD" = "sisanya di SSD";
 "On the SSD" = "Di SSD";
+"Written to the SSD since the start" = "Ditulis ke SSD sejak dimulai";
 "Needs a Mac with %lld GB of memory or more." = "Membutuhkan Mac dengan memori %lld GB atau lebih.";
 "Faster drafter" = "Drafter lebih cepat";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "Add-on opsional yang membuat draf blok utuh pada model yang menyediakannya. Hanya mengunduh drafter; modelnya sendiri tidak diunduh lagi.";
@@ -2094,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "Sumber yang sudah dikuantisasi tetap menggunakan bobot affine standar.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "Build 8-bit menggunakan kuantisasi affine standar. Rotasi Hadamard hanya berlaku untuk build 4-bit.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "Rotasi Hadamard menyebarkan pencilan bobot sebelum kuantisasi 4-bit untuk akurasi lebih tinggi pada kecepatan penuh Metal native.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "Affine adalah default untuk model ini. Kernel Metal native untuk model non-Qwen4 yang dirotasi hadir di 3.0.1.";
+"Affine is the default for this model." = "Affine adalah default untuk model ini.";
 "%lld-bit %@, group size %lld" = "%lld-bit %@, ukuran grup %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · penerimaan %.0f%% · Block Drafter · diverifikasi di %@";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · diverifikasi di %@";

@@ -49,7 +49,8 @@ class DrafterRule:
 DRAFTER_RULES: dict[str, DrafterRule] = {
     # Block drafter against heads, Default mode, 1,024 tokens: +15% to +31% on the M1 to M4 path
     # in all four pack and prompt pairs (10 December), 79.1 against 59.1 tok/s on a real M1 Ultra.
-    # Eight rows lose to four without tensor units. 36 GB holds the pack with its table on SSD.
+    # Eight rows lose to four without tensor units. A 36 GB Mac holds the pack with its table on the SSD,
+    # this drafter, and a chat of 65,536 tokens, the smallest room in which every coding client works.
     "qwen4_moe": DrafterRule(
         default=BLOCK, s_mode=BLOCK, head_drafts=2, block_from_gib=36, sized_rows=(2, 4, 8),
         why="the block drafter is faster on this model",

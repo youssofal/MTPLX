@@ -98,7 +98,7 @@ _COMPILED_WIDE_GEMV_MAX_ROWS = 64
 #: step and in the eager verify forward (``_verify_inject``), the standalone
 #: sigmoid (precise ``exp``) in the eager one-row decode forward.  Each
 #: context is proved on its own and keeps its own list of widths.
-from mtplx.kernels import hc_read_older_gpus, one_read_rows  # noqa: E402
+from mtplx.kernels import hc_read_older_gpus, one_read_rows, plain_mixers  # noqa: E402
 from mtplx.kernels.first_use import remembered  # noqa: E402
 from mtplx.kernels.launch_cuts import (  # noqa: E402 - beside the constants they extend
     COMPILED,
@@ -864,6 +864,8 @@ def _prime_down_inject_weights(model: Any, extra_models: Iterable[Any] = ()) -> 
             continue
         w_down = mod.input_mix_weight_down.weight
         w_inject = mod.block_inject_weight.weight
+        if plain_mixers.serves(_module_geometry(mod), w_down.dtype):  # reads both where they lie
+            continue
         key = (id(w_down), id(w_inject))
         hit = _DOWN_INJECT_CACHE.get(key)
         if hit is not None and hit[0] is w_down and hit[1] is w_inject:
@@ -1172,6 +1174,9 @@ def read_rows(
             if override is None
             else bool(override)
         )
+        if use_fused_di and plain_mixers.serves((hc, width, lowrank), dtype):
+            mixed, inject_out = plain_mixers.products(normed, w_down, w_up, w_inject, sigmoid)
+            return mixed, written, inject_out
         mixed, inject_out = _tiled_m16_products(
             normed, w_down, w_up, w_inject if has_inject else None, sigmoid,
             hc=hc, eps=float(eps), fused_down_inject=use_fused_di,
@@ -1411,7 +1416,9 @@ def _engaged_dispatch_count(rows: int, context: str) -> int:
     if _STATE["prequant_q8"] or hc_verify_q8_requant_enabled():
         return hc_verify_q8_dispatch_count(rows)
     if rows >= 16:
-        return 6 if rows in (_STATE.get("fused_di_disabled") or ()) else 5
+        if rows in (_STATE.get("fused_di_disabled") or ()):
+            return 6
+        return 3 if _STATE["geometry"] and plain_mixers.serves(_STATE["geometry"], _STATE["dtype"]) else 5
     return 3
 
 
@@ -1549,7 +1556,7 @@ def _probe_case(
     block = (mx.random.normal((1, rows, width), key=keys[1]) * 2.0).astype(dtype)
     gates = mx.random.uniform(0.0, 2.0, (1, rows, hc), key=keys[2]).astype(dtype)
     combine = "block_inject_weight" in module
-    if combine and rows >= 16 and fused_down_inject:
+    if combine and rows >= 16 and fused_down_inject and not plain_mixers.serves((hc, width, lowrank), dtype):
         _get_down_inject_weight(module.input_mix_weight_down.weight, module.block_inject_weight.weight)
 
     # Always compare against the real full-width stock chain for ``rows`` (never

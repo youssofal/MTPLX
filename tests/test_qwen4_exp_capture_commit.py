@@ -343,6 +343,19 @@ def test_compiled_fixed_m4_route_preserves_family_prefix_commit(tm, monkeypatch)
     )
 
 
+def test_gdn_runs_separate_sampled_warmup_from_greedy_verify(tm):
+    from mtplx.attention_context import row_stable_verify
+
+    with row_stable_verify(False):
+        sampled = tm.model._get_run_fn((0,), capture=True)
+    with row_stable_verify(True):
+        greedy = tm.model._get_run_fn((0,), capture=True)
+        assert greedy is not sampled
+        assert tm.model._get_run_fn((0,), capture=True) is greedy
+    with row_stable_verify(False):
+        assert tm.model._get_run_fn((0,), capture=True) is sampled
+
+
 def test_installed_fixed_m4_replay_preserves_compiled_gdn_schedule(tm, monkeypatch):
     import mtplx.graphbank as graphbank
     from mtplx.qwen4_fixed_verify import install_qwen4_fixed_verify_route

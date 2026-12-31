@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_PATH = ROOT / "mtplx" / "models" / "qwen4_exp.py"
 PROFILES_PATH = ROOT / "mtplx" / "profiles.py"
@@ -182,24 +184,40 @@ def test_attention_consumes_blocks_directly_before_any_dense_ndim_path():
     branch = attention.index('sel_mask[0] == "flash_prefill"')
     dense_ndim = attention.index("sel_mask.ndim == 1")
     assert branch < dense_ndim
-    assert "qsa_prefill_flash_supported(" in attention
+    assert "_qsa_flash_serves(" in attention
     assert "qsa_prefill_flash(" in attention
-    assert "_qsa_prefill_flash_attention_enabled(S, T)" in attention
+    serves = _source(_top_function("_qsa_flash_serves"))
+    assert "_qsa_prefill_flash_attention_enabled(int(q.shape[2]), total_tokens)" in serves
+    assert "qsa_prefill_flash_supported(" in serves
     assert "cache.kv.keys" in attention
     assert "cache.kv.values" in attention
     assert "_qsa_blocks_to_dense_mask(" in attention
 
 
-def test_dense_fallback_uses_a_sentinel_and_row_specific_causal_tail():
-    fallback = _source(_top_function("_qsa_blocks_to_dense_mask"))
-    assert "logical_blocks + 1" in fallback
-    assert "safe_ids = mx.where(valid, block_ids, sentinel)" in fallback
-    assert "block_ids < complete_for_row[:, None]" in fallback
-    assert ")[:, :logical_blocks]" in fallback
-    assert "complete_for_row = (qpos + 1) // ratio" in fallback
-    assert "tail_start = complete_for_row * ratio" in fallback
-    assert "tpos[None, :] <= qpos[:, None]" in fallback
-    assert "(token_selected | tail) & causal" in fallback
+@pytest.mark.parametrize("start, rows", [(0, 90), (1, 37), (601, 40), (4099, 64)])
+def test_the_dense_mask_shows_a_row_its_chosen_blocks_and_its_own_open_one(start, rows):
+    """Slots that are padded, invalid, past the chat or not complete before the row select nothing, and the mask of some
+    rows is those rows of the whole mask: a long prompt's mask is made slice by slice."""
+
+    import mlx.core as mx
+    import numpy as np
+
+    from mtplx.models.qwen4_exp import _qsa_blocks_to_dense_mask
+
+    total, rnd = start + rows, np.random.default_rng(rows)
+    ids, valid = rnd.integers(-2, total // 4 + 3, (rows, 24)).astype(np.int32), rnd.random((rows, 24)) < 0.8
+    want = np.zeros((rows, total), dtype=bool)
+    for row in range(rows):
+        position = start + row
+        complete = (position + 1) // 4
+        want[row, 4 * complete : position + 1] = True
+        for block, real in zip(ids[row], valid[row]):
+            if real and 0 <= block < complete:
+                want[row, 4 * block : 4 * block + 4] = True
+    make = lambda a, b: np.array(_qsa_blocks_to_dense_mask(  # noqa: E731
+        mx.array(ids[a:b]), mx.array(valid[a:b]), pos_start=start + a, total_tokens=total, compress_ratio=4))[0, 0]
+    assert np.array_equal(make(0, rows), want)
+    assert np.array_equal(make(8, 24), want[8:24])
 
 
 def test_all_prefill_knobs_are_registered_for_validated_operator_overrides():

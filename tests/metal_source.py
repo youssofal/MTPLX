@@ -9,7 +9,8 @@ from pathlib import Path
 
 from mtplx.metal_files import metal_beside
 
-_PIECE = re.compile(r'\b_METAL\["([^"]+)"\]')
+# ``neighbour._METAL["name"]`` stands in the neighbour's file, where it is read with the neighbour.
+_PIECE = re.compile(r'(?<!\.)\b_METAL\["([^"]+)"\]')
 
 
 def _literal(text: str) -> str:

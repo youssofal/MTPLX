@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import threading
 import time
+from functools import partial
 from itertools import product
 from types import SimpleNamespace
 
@@ -755,6 +757,193 @@ def test_a_long_chat_does_not_wait_until_the_whole_plan_has_run(his_mac, monkeyp
     assert len(set(now)) == len(now)  # and nothing twice
     warming.follow(tokens)
     assert [name(s) for s in warming.steps] == now
+
+
+@pytest.fixture
+def day(his_mac, monkeypatch):
+    """The 35B's plan on a clock of its own: a step takes a second, and only steps and timers move the clock on. ``level``
+    is what macOS reports, ``ran`` when each step began and which it was."""
+
+    from mtplx.block_draft.serve_loop import bank_rows
+
+    mac, _, state = his_mac
+    mac.available_bytes = 1 << 40
+    day = SimpleNamespace(now=1000.0, level="nominal", ran=[], timers=[])
+    name = lambda s: (s.get("name") or s["kind"], s.get("rows"), s.get("wide", False), s.get("sampler"))  # noqa: E731
+    clock = lambda: day.now  # noqa: E731
+    monkeypatch.setattr(server, "time", SimpleNamespace(time=clock, perf_counter=clock, monotonic=clock))
+    monkeypatch.setattr(server._thermal_pressure, "current_level", lambda: day.level)
+    monkeypatch.setattr(threading, "Timer", lambda wait_s, go: SimpleNamespace(start=lambda: day.timers.append((day.now + wait_s, go))))
+    monkeypatch.setattr(server, "_rehearsal_sizes", lambda state: (bank_rows, (2048, 16384, 32768, 8192, 4096)))
+    monkeypatch.setattr(server, "_server_vision_spec", lambda state: object())
+    monkeypatch.setattr(server._BackgroundWarmup, "_shifted", lambda self: False)
+    for asks in ("_copies_wide", "_settings_are_inputs"):
+        monkeypatch.setattr(server, asks, lambda state: True)
+    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step(n, o, lambda state, stop: True) for n, o in (("a first group", 5), ("several agents", 20))])
+
+    def rehearse(self, step):
+        day.ran.append((day.now, name(step), step.get("needed", 0)))
+        day.now += 1.0
+        return True
+
+    def later(seconds):
+        end = day.now + seconds
+        while True:
+            state.model_scheduler.drain(10_000)
+            due = min(day.timers, key=lambda timer: timer[0], default=(math.inf, None))
+            if due[0] > end:
+                break
+            day.timers.remove(due)
+            day.now = max(day.now, due[0])
+            due[1]()
+        day.now = max(day.now, end)
+
+    day.real = server._BackgroundWarmup._rehearse
+    monkeypatch.setattr(server._BackgroundWarmup, "_rehearse", rehearse)
+    day.later, day.warming, day.name = later, server._BackgroundWarmup(state, {}, [1]), name
+    day.warming.submit(0)
+    return day
+
+
+#: The plan's steps no next answer needs: only on a cooler Mac.
+CAN_WAIT = [("several agents", None, False, None), *(("rehearsal", rows, False, None) for rows in range(49152, 131073, 16384))]
+
+
+@pytest.mark.parametrize("level", ["nominal", "moderate", "unavailable"])
+def test_a_mac_that_is_not_hot_runs_its_plan_without_rests(day, level):
+    day.level = level
+    plan = [day.name(s) for s in day.warming.steps]
+    assert plan[-len(CAN_WAIT) :] == CAN_WAIT
+    day.later(60)
+    assert [step for _, step, _ in day.ran] == plan
+    assert [at for at, *_ in day.ran] == [1000.0 + n for n in range(len(plan))]
+    assert day.warming.state_label == "done" and not day.warming.snapshot()["held_by_heat"]
+
+
+@pytest.mark.parametrize("level", ["heavy", "trapping"])
+def test_a_hot_mac_proves_what_the_next_answer_can_meet_at_once_and_nothing_else(day, level):
+    """The plan took a minute of full clock after every start. Four agents who came next on a hot Mac wrote 245 words a
+    second instead of 300. Most of that minute goes into groups of agents and long chats nobody has yet.
+    With rests between the other steps four agents who came 9 s after a start found two sizes ready and not their own, and
+    somebody who had said hello met 14 rounds nobody had proved in the next two questions."""
+
+    day.level, day.warming.state.last_request_at = level, day.now - 5.0  # the hello
+    plan = [day.name(s) for s in day.warming.steps]
+    day.later(60)
+    assert [step for _, step, _ in day.ran] == plan[: -len(CAN_WAIT)]
+    assert [at for at, *_ in day.ran] == [1000.0 + n for n in range(len(day.ran))]
+    day.later(600)
+    assert len(day.ran) == len(plan) - len(CAN_WAIT)
+    assert day.warming.state_label == "running" and day.warming.snapshot()["held_by_heat"]
+    day.level = "moderate"
+    day.later(60)
+    assert [step for _, step, _ in day.ran] == plan and day.warming.state_label == "done"
+    assert not day.warming.snapshot()["held_by_heat"]
+
+
+def test_on_a_hot_mac_a_chat_that_is_here_comes_first(day):
+    day.level = "heavy"
+    day.warming.state.model_scheduler.drain(2)
+    assert [step[1] for _, step, _ in day.ran] == [2048, 16384]
+    day.warming.follow(40_000)
+    here = [("rehearsal", 49152, False, None), ("rehearsal", 65536, False, None), ("rehearsal", 49152, True, None), ("rehearsal", 65536, True, None)]
+    day.later(600)
+    assert [step for _, step, _ in day.ran[2:6]] == here
+    assert [step[1] for _, step, _ in day.ran[6:8]] == [32768, None]  # and on with the plan
+    assert ("several agents", None, False, None) not in [step for _, step, _ in day.ran]
+    # Its next size, once it has grown into it, does not wait for a cooler Mac either.
+    ran = len(day.ran)
+    day.warming.follow(66_000)
+    day.later(20)
+    assert [step[1:3] for _, step, _ in day.ran[ran:]] == [(81920, False), (98304, False), (81920, True), (98304, True)]
+
+
+def test_heat_stops_the_long_step_for_groups_and_none_of_it_is_lost(day, monkeypatch):
+    """The groups of agents are one step of the plan and most of its minute. It gives way within a round, and goes on where it stopped."""
+
+    left, stops, stand_in = {"a first group": 5, "several agents": 40}, [], server._BackgroundWarmup._rehearse
+
+    def groups(name, state, stop):
+        while left[name]:
+            if stop():
+                stops.append((name, left[name]))
+                return False
+            left[name] -= 1
+            day.now += 1.0
+            if name == "several agents" and left[name] == 30:
+                day.level = "heavy"
+        return True
+
+    monkeypatch.setattr(rehearsal, "STEPS", [rehearsal.Step(n, o, partial(groups, n)) for n, o in (("a first group", 5), ("several agents", 20))])
+    monkeypatch.setattr(server._BackgroundWarmup, "_rehearse", lambda self, step: (day.real if step["kind"] == "lane" else stand_in)(self, step))
+    day.level = "heavy"
+    day.later(40)
+    assert left["a first group"] == 0 and not stops  # a next answer can meet it: the heat does not stop it
+    day.level = "nominal"
+    day.later(40)
+    assert stops == [("several agents", 30)]
+    step = next(s for s in day.warming.steps if s.get("name") == "several agents")
+    assert step["state"] == "waiting_idle" and step["yields"] == 1 and day.warming.snapshot()["held_by_heat"]
+    day.later(600)
+    assert left["several agents"] == 30  # as long as it is hot
+    day.level = "nominal"
+    day.later(60)
+    assert left["several agents"] == 0 and step["state"] == "ok" and day.warming.state_label == "done"
+
+
+def test_a_chat_that_comes_while_a_step_waits_moves_the_plan_under_it(day, monkeypatch):
+    """The step that waits is remembered by its place. Two sizes put in front of it left a finished one there."""
+
+    scheduler, stand_in = day.warming.state.model_scheduler, server._BackgroundWarmup._rehearse
+
+    def rehearse(self, step):  # somebody writes while the second of the chat's four steps runs
+        scheduler.foreground_busy = day.name(step) == ("rehearsal", 131072, False, None)
+        return stand_in(self, step)
+
+    monkeypatch.setattr(server._BackgroundWarmup, "_rehearse", rehearse)
+    day.level = "heavy"
+    day.later(600)
+    day.warming.follow(66_000)
+    day.later(12)
+    day.warming.follow(100_000)
+    day.later(12)
+    assert next(s["state"] for s in day.warming.steps if day.name(s) == ("rehearsal", 114688, True, None)) == "waiting_idle"
+    day.warming.follow(66_000, sampler=(0.0, 0.95, 20))
+    scheduler.foreground_busy, day.level = False, "nominal"
+    day.later(100)
+    ran = [step for _, step, _ in day.ran]
+    assert len(set(ran)) == len(ran) == len(day.warming.steps) and day.warming.state_label == "done"
+
+
+def test_no_step_is_lost_or_run_twice_whatever_the_heat_and_the_chats_do(day):
+    """Chats of any length come and go while the Mac heats up and cools down."""
+
+    state, ready = day.warming.state, day.now
+    for seed in range(200):
+        dice = random.Random(seed)
+        day.now, day.level = ready, "nominal"
+        day.ran.clear()
+        day.timers.clear()
+        state.model_scheduler.idle.clear()
+        warming = server._BackgroundWarmup(state, {}, [1])
+        warming.submit(0)
+        for _ in range(dice.randrange(4, 25)):
+            day.later(dice.choice((0, 1, 3, 10)))
+            what = dice.random()
+            if what < 0.4:
+                day.level = dice.choice(("nominal", "moderate", "heavy", "trapping"))
+            elif what < 0.9:
+                sampler = dice.choice((None, None, (0.0, 0.95, 20)))
+                warming.follow(dice.choice((500, 3_000, 12_000, 30_000, 33_000, 60_000, 90_000, 200_000)), sampler=sampler, copied=dice.choice((0, 500)))
+            hot = day.level in ("heavy", "trapping")
+            before = len(day.ran)
+            day.later(dice.choice((0, 2, 5)))
+            assert not hot or all(needed for *_, needed in day.ran[before:]), seed
+        day.level = "nominal"
+        day.later(10_000)
+        ran = [step for _, step, _ in day.ran]
+        assert len(set(ran)) == len(ran) and set(ran) == {day.name(s) for s in warming.steps}, seed
+        assert warming.state_label == "done" and {s["state"] for s in warming.steps} == {"ok"}, seed
 
 
 def test_the_first_agents_come_before_the_sizes_a_lone_chat_creeps_up_through(monkeypatch):

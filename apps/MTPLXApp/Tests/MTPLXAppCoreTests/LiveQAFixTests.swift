@@ -791,6 +791,39 @@ final class LiveQAFixTests: XCTestCase {
         XCTAssertEqual(MTPLXModelOption.displayName(for: stray.path), servedID)
     }
 
+    /// The first start without internet ended in four lines of pip's own words,
+    /// cut off before the reason, on a page whose one button is Retry.
+    func testAFirstStartWithoutInternetSaysSo() {
+        func shown(_ output: String) -> String? {
+            MTPLXRuntimeBootstrapperError.commandFailed(
+                command: "runtime python -m pip install -U bundled MTPLX", exitCode: 1, output: output
+            ).errorDescription
+        }
+        let begins = "Processing /Applications/MTPLX.app/Contents/Resources/Runtime/Native/mtplx-3.2.1-cp314-cp314-macosx_15_0_arm64.whl (from mtplx==3.2.1)\n"
+        func retry(_ cause: String) -> String {
+            "WARNING: Retrying (Retry(total=0, connect=None, read=None, redirect=None, status=None)) after connection broken by '\(cause)': /simple/mlx/\n"
+        }
+        let notFound = """
+        ERROR: Could not find a version that satisfies the requirement mlx==0.31.4 (from mtplx) (from versions: none)
+        ERROR: No matching distribution found for mlx==0.31.4
+        """
+        let offline = retry(#"NameResolutionError("HTTPSConnection(host='pypi.org', port=443): Failed to resolve 'pypi.org' ([Errno 8] nodename nor servname provided, or not known)")"#)
+        let refused = retry(#"NewConnectionError("HTTPSConnection(host='pypi.org', port=443): Failed to establish a new connection: [Errno 61] Connection refused")"#)
+        let needsInternet = "MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry."
+        XCTAssertEqual(shown(begins + offline + notFound), needsInternet)
+        XCTAssertEqual(shown(begins + refused + notFound), needsInternet)
+
+        // The network works, or it came back: every other failure keeps its text.
+        let untrusted = retry("SSLError(SSLCertVerificationError('“pypi.org” certificate is not trusted'))")
+        let full = "ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device"
+        for output in [untrusted + notFound, full, offline + full] {
+            XCTAssertEqual(
+                shown(begins + output),
+                "runtime python -m pip install -U bundled MTPLX failed with exit code 1: " + begins + output
+            )
+        }
+    }
+
     func testHomebrewUpgradeFailureKeepsDiagnosticTailOutOfPublicSummary() {
         let secretTail = "Error: private-org/internal-tap at /Users/alice/secret failed"
         let cmdErr = MTPLXRuntimeBootstrapperError.commandFailed(

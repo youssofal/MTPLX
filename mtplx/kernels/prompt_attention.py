@@ -39,6 +39,9 @@ _DIM = 256
 _MIN_ROWS = 32
 #: The library takes the softmax of a longer row in turns of its largest thread group.
 _ONE_TURN = 4096
+#: A block's number has 16 bits and the last one means none.  So blocks of 4 keys reach histories of 262,139 tokens and
+#: blocks of 8 keys 524,279.  Past that the library multiplies every key, with a table as wide as the history.
+_BLOCK_NUMBERS = 65535
 #: The largest group the softmax takes, as the library's own does. Other kernels of ours get only 704 threads on an M1;
 #: this one gets all from the M1 on (Apple's compiler, asked for every chip), and ``proven`` starts it at this width first.
 M1_MAX_THREADS = 1024
@@ -60,11 +63,12 @@ _VALUES = _METAL["_VALUES"]
 @lru_cache(maxsize=1)
 def _kernels():
     make, header = mx.fast.metal_kernel, prompt_rows.header() + _HEADER
+    in_place = dict(ensure_row_contiguous=False)  # a chat's keys and values, copied for every slice otherwise
     return (
         make(name="mtplx_prompt_attention_lit", input_names=["mask"], output_names=["blocks", "count", "place"], header=_HEADER, source=_LIT),
-        make(name="mtplx_prompt_attention_scores", input_names=["q", "k", "mask", "blocks", "count"], output_names=["plane"], header=header, source=_SCORES),
+        make(name="mtplx_prompt_attention_scores", input_names=["q", "k", "mask", "blocks", "count", "wide"], output_names=["plane"], header=header, source=_SCORES, **in_place),
         make(name="mtplx_prompt_attention_chances", input_names=["plane", "place"], output_names=["chances"], header=_HEADER, source=_CHANCES),
-        make(name="mtplx_prompt_attention_values", input_names=["p", "v", "blocks", "count"], output_names=["y"], header=header, source=_VALUES),
+        make(name="mtplx_prompt_attention_values", input_names=["p", "v", "blocks", "count"], output_names=["y"], header=header, source=_VALUES, **in_place),
     )  # fmt: skip
 
 
@@ -74,12 +78,31 @@ def _heads_together(repeat: int) -> int:
     return repeat if repeat <= 8 else repeat // 2
 
 
-def attend(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.array, block: int = 4) -> mx.array:
-    """``mx.fast.scaled_dot_product_attention`` for the calls ``fits`` accepts, bit for bit.  ``block``: see ``proven``."""
+def least_block(keys: int) -> int | None:
+    """Keys a block needs at least to number a history of ``keys``.  None: no block does, the library takes its turn."""
+
+    return next((block for block in (4, 8) if keys < block * _BLOCK_NUMBERS), None)
+
+
+def widest(keys: int, block: int, most_blocks: int | None) -> int:
+    """Columns of both tables: what eight rows light together when each sees at most ``most_blocks`` blocks."""
+
+    return -(-(keys if most_blocks is None else min(keys, 8 * most_blocks * block)) // 8) * 8
+
+
+def attend(
+    q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.array, block: int = 4, most_blocks: int | None = None
+) -> mx.array:
+    """``mx.fast.scaled_dot_product_attention`` for the calls ``fits`` accepts, bit for bit.  ``block``: see ``proven``.
+
+    ``most_blocks``: no row sees more blocks of 4 keys than that.  Eight rows then light at most eight times as many, and
+    both tables are that wide instead of as wide as the history: for the 35B 16,416 keys, however long the chat is.  Of
+    ``k`` and ``v`` the numbers of a row must lie next to each other, as in every cache; heads and rows may have gaps."""
 
     heads, rows, keys, real = int(q.shape[1]), int(q.shape[2]), int(k.shape[2]), q.dtype
     repeat = heads // int(k.shape[1])
-    together, eights, blocks, wide = _heads_together(repeat), -(-rows // 8), -(-keys // block), -(-keys // 8) * 8
+    together, eights, blocks = _heads_together(repeat), -(-rows // 8), -(-keys // block)
+    wide = widest(keys, block, most_blocks)
     find, score, chances, gather = _kernels()
     seen = mx.contiguous(mask.reshape(rows, keys))
     lit, count, place = find(
@@ -91,8 +114,8 @@ def attend(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.arra
         threadgroup=(32, 1, 1), output_dtypes=[real],
     )  # fmt: skip
     (plane,) = score(
-        inputs=[mx.array(scale, dtype=real) * q, k, seen, lit, count],
-        grid=(32 * -(-keys // 32), eights, heads // together), output_shapes=[(1, heads, rows, wide)], **shape,
+        inputs=[mx.contiguous(mx.array(scale, dtype=real) * q), k, seen, lit, count, wide],
+        grid=(32 * -(-wide // 32), eights, heads // together), output_shapes=[(1, heads, rows, wide)], **shape,
     )  # fmt: skip
     threads = M1_MAX_THREADS if keys > _ONE_TURN else 32 * -(-keys // 128)
     (p,) = chances(
@@ -108,7 +131,8 @@ def attend(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask: mx.arra
 
 def fits(q: mx.array, k: mx.array, v: mx.array, mask) -> bool:
     """The calls the library answers with its two full products: 256 numbers a head, one prompt, a mask of rows by keys.
-    Every row of a prompt sees at least itself; for one that saw nothing the library would return the mean of all values."""
+    Every row of a prompt sees at least itself; for one that saw nothing the library would return the mean of all values.
+    With a single key head it takes all query heads as rows of one product, and adds in another order."""
 
     if not isinstance(mask, mx.array) or mask.dtype != mx.bool_ or q.ndim != 4 or k.ndim != 4 or q.dtype not in (mx.float16, mx.bfloat16):
         return False
@@ -117,8 +141,8 @@ def fits(q: mx.array, k: mx.array, v: mx.array, mask) -> bool:
     repeat = heads // shared
     return (
         one == 1 and dim == _DIM and tuple(k.shape) == tuple(v.shape) == (1, shared, keys, _DIM)
-        and q.dtype == k.dtype == v.dtype and heads == repeat * shared and (repeat <= 8 or repeat in (10, 12, 14, 16))
-        and tuple(mask.shape) == (1, 1, rows, keys) and rows >= _MIN_ROWS and 2 <= keys < 4 * 65535
+        and q.dtype == k.dtype == v.dtype and shared > 1 and heads == repeat * shared and (repeat <= 8 or repeat in (10, 12, 14, 16))
+        and tuple(mask.shape) == (1, 1, rows, keys) and rows >= _MIN_ROWS and keys >= 2 and least_block(keys) is not None
     )
 
 
@@ -139,22 +163,22 @@ def _differs(repeat: int, dtype: mx.Dtype, block: int) -> str | None:
     return None
 
 
-#: Keys a block for each count of heads and type, 0 for the library's turn.
+#: Keys a block for each count of heads, type and least block, 0 for the library's turn.
 _PROVEN: dict[tuple, int] = {}
 
 
-def proven(repeat: int, dtype: mx.Dtype) -> int:
-    """The smallest block with the library's bits on this GPU, checked once for each count of heads.
+def proven(repeat: int, dtype: mx.Dtype, least: int = 4) -> int:
+    """The smallest block of ``least`` keys or more with the library's bits on this GPU, checked once for each count of heads.
 
     Two blocks of 4 keys that were not neighbours share the 8 terms of a step.  That keeps the bits where a GPU adds them
     one after the other.  Blocks of 8 keys are the library's own steps."""
 
-    key = (repeat, dtype)
+    key = (repeat, dtype, least)
     if key not in _PROVEN:
         why, block = None, 0
-        for block in (4, 8):
+        for block in (4, 8)[least > 4 :]:
             try:
-                why = _differs(*key, block)
+                why = _differs(repeat, dtype, block)
             except Exception as exc:  # noqa: BLE001 - a kernel that cannot be built leaves the library serving
                 why = f"{type(exc).__name__}: {exc}"
             if why is None:
@@ -165,14 +189,25 @@ def proven(repeat: int, dtype: mx.Dtype) -> int:
     return _PROVEN[key]
 
 
-def block_for(repeat: int, dtype: mx.Dtype) -> int:
+def block_for(repeat: int, dtype: mx.Dtype, least: int = 4) -> int:
     """Keys a block on this Mac, 0 for the library's turn."""
 
     if nax_detect.nax_available() or not launch_cuts.on_gpu():
         return 0
     if CUT not in launch_cuts.CUTS:  # a Mac with tensor units never lists it
         launch_cuts.register(CUT, "A", "M1 to M4: a prompt's masked attention reads only the keys its rows see", None, replay_markers=("mtplx_prompt_attention_",))
-    return proven(repeat, dtype) if launch_cuts.requested(CUT) else 0
+    return proven(repeat, dtype, least) if launch_cuts.requested(CUT) else 0
+
+
+def table_bytes(heads: int, shared: int, keys: int, most_blocks: int | None, dtype: mx.Dtype) -> int | None:
+    """What one row of a prompt holds in both tables on this Mac.  None: the library's turn, with one table as wide as the
+    history.  Asks what the load has proven and starts nothing: a memory bill reads this before a prompt."""
+
+    least = least_block(keys)
+    if least is None or nax_detect.nax_available() or not launch_cuts.on_gpu() or CUT in launch_cuts.CUTS and not launch_cuts.requested(CUT):
+        return None
+    block = _PROVEN.get((heads // shared, dtype, least), least)
+    return 4 * heads * widest(keys, block, most_blocks) if block else None
 
 
 def prove_at_load(layers, dtype: mx.Dtype) -> None:
@@ -184,12 +219,12 @@ def prove_at_load(layers, dtype: mx.Dtype) -> None:
             block_for(one.n_heads // one.n_kv_heads, dtype)
 
 
-def prompt(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask) -> mx.array | None:
+def prompt(q: mx.array, k: mx.array, v: mx.array, *, scale: float, mask, most_blocks: int | None = None) -> mx.array | None:
     """``attend`` for a prompt on a Mac without tensor units, once its bits are proven there.  None: the library's turn."""
 
     if nax_detect.nax_available() or not fits(q, k, v, mask):
         return None
-    if not (block := block_for(int(q.shape[1]) // int(k.shape[1]), q.dtype)):
+    if not (block := block_for(int(q.shape[1]) // int(k.shape[1]), q.dtype, least_block(int(k.shape[2])))):
         return None
     launch_cuts.engaged(CUT)
-    return attend(q, k, v, scale=scale, mask=mask, block=block)
+    return attend(q, k, v, scale=scale, mask=mask, block=block, most_blocks=most_blocks)

@@ -102,7 +102,7 @@ def _served_profile(monkeypatch):
     monkeypatch.setattr(
         srv,
         "_admission_scratch_bytes",
-        lambda state, *, rows, prompt_tokens, geometry: (
+        lambda state, *, rows, prompt_tokens, geometry, start=0: (
             V_SCRATCH_WIDE if rows > 2048 else V_SCRATCH_NARROW,
             "qsa_itemized",
         ),

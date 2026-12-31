@@ -39,7 +39,7 @@ from mtplx.default_models import (
     select_default_model,
 )
 from mtplx.profiles import DEFAULT_HF_MODEL_ID
-from mtplx.model_catalog import LEGACY_TIER, chip_tier_for_generation, recommended_models
+from mtplx.model_catalog import LEGACY_TIER, chip_tier_for_generation, fit_note, recommended_models
 from mtplx.server_urls import bind_label, is_wildcard_bind, local_url_for_bind
 
 DEFAULT_HF_MODEL = DEFAULT_HF_MODEL_ID
@@ -1116,7 +1116,8 @@ def _screen_model_choice(
     for pack in available:
         if pack.hf_model_id == verified_selection.hf_model or pack.hf_model_id in covered_hf_ids:
             continue
-        rows.append((pack.display_name, pack.detail, catalog_model_ref(pack)))
+        note = fit_note(pack, ram_gib=verified_selection.memory_gib) if verified_selection.memory_gib else None
+        rows.append((pack.display_name, f"{pack.detail} {note}" if note else pack.detail, catalog_model_ref(pack)))
     rows.append(
         (
             "Custom Hugging Face repo",

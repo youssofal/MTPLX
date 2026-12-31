@@ -478,6 +478,51 @@ final class AgentCLIIntegrationTests: XCTestCase {
         }
     }
 
+    /// A client that is not installed says so in Terminal, and the app does not
+    /// wait twenty seconds for it.
+    @MainActor
+    func testAMissingClientEndsTheWaitAtOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx-missing-client-\(UUID().uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let handoffID = UUID()
+        let receipt = directory.appendingPathComponent("open-codex.pid")
+        let marker = directory.appendingPathComponent("open-codex.cancelled")
+        let plan = AgentCLIIntegration.plan(
+            client: .codex,
+            baseURL: "http://127.0.0.1:8000",
+            modelID: "m",
+            contextWindow: nil,
+            apiKey: nil,
+            settingsPath: directory.appendingPathComponent("settings.json").path
+        )
+        let terminal = Process()
+        terminal.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        terminal.arguments = ["-f", "-c", AgentCLIIntegration.terminalScript(
+            plan: plan,
+            workspace: directory.path,
+            fallbackExecutable: nil,
+            handoffID: handoffID,
+            receiptURL: receipt,
+            cancellationMarkerURL: marker
+        )]
+        terminal.environment = ["PATH": directory.path]
+        terminal.standardOutput = Pipe()
+        try terminal.run()
+
+        let began = Date()
+        let result = await MTPLXTerminalHandoffLease.awaitReceipt(
+            handoffID: handoffID,
+            receiptURL: receipt,
+            cancellationMarkerURL: marker,
+            isCurrent: { true }
+        )
+        XCTAssertNil(result.lease)
+        XCTAssertTrue(result.cancellationRequested)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 10)
+    }
+
     func testTerminalScriptCarriesTheLeaseProtocolAndRunsTheUsersCopy() throws {
         let plan = AgentCLIIntegration.plan(
             client: .claudeCode,

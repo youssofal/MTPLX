@@ -198,8 +198,10 @@ def test_hc_verify_read_serves_matrix_and_m16_invariants(monkeypatch: pytest.Mon
                 assert hc_verify_read.serves(mod, dtype, 65, ctx) is False
             for m in (1, 8, 15):
                 assert hc_verify_read._engaged_dispatch_count(m, hc_verify_read.COMPILED) == 3
-            for m in (16, 24, 32, 48, 64):
-                assert hc_verify_read._engaged_dispatch_count(m, hc_verify_read.COMPILED) == 5
+            for ours, launches in ((True, 3), (False, 5)):  # the kernels of ``plain_mixers`` (M5 and later), and the library's
+                monkeypatch.setattr(hc_verify_read.plain_mixers, "serves", lambda *_, ours=ours: ours)
+                for m in (16, 24, 32, 48, 64):
+                    assert hc_verify_read._engaged_dispatch_count(m, hc_verify_read.COMPILED) == launches
 
             # Pre-quantized Q8 serves() across M=1..64 for COMPILED and EAGER_VERIFY
             hc_verify_read._STATE.update(

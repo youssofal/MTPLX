@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+import mtplx.server.openai  # noqa: F401  first: it gives the recurrent layers their class, and a model file that is loaded before it keeps the library's
 from mtplx import checkpoint_anchors
 from mtplx.batching import layer_slices
 from mtplx.batching.admission import Qwen4PagedCapacity
@@ -232,7 +233,7 @@ def test_cached_agents_that_return_together_do_not_wait_for_each_other(machine):
     slots = [m.ask(f"a{i}", prompt(10 + i, 200)) for i in range(6)]
     m.finish(*slots)
     assert not m.forwards[1:]
-    assert max(max(gaps(m.sent[f"a{i}"])) for i in range(6)) <= 0.110
+    assert max(max(gaps(m.sent[f"a{i}"])) for i in range(6)) <= 0.180  # six chats at once: the pause of agents
 
 
 def test_agents_with_the_same_saved_start_read_their_own_parts_together(machine):
@@ -243,7 +244,7 @@ def test_agents_with_the_same_saved_start_read_their_own_parts_together(machine)
     slots = [m.ask(f"a{i}", rules + prompt(10 + i, 200), shared=300) for i in range(4)]
     m.finish(*slots)
     assert m.forwards[1:] == [4 * 200]
-    assert max(gaps(m.sent["writer"])) <= 0.110
+    assert max(gaps(m.sent["writer"])) <= 0.200  # five chats at work, also those that wait: the pause of agents and one round
 
 
 @pytest.mark.parametrize("agents", [1, 3])

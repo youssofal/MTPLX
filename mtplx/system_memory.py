@@ -45,11 +45,14 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import functools
+import logging
 import os
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
+
+logger = logging.getLogger(__name__)
 
 GIB = 1024**3
 MIB = 1024**2
@@ -346,6 +349,54 @@ class _XswUsage(ctypes.Structure):
 
 
 _HOST_VM_INFO64 = 4
+#: An answer whose wired and file pages are this near the kernel's counters was made this moment.
+_FRESH_ANSWER_PAGES = 2048
+#: The last answer, and what ``free_count`` held in the last fresh one that no counter shows: the unused tag memory of an M5,
+#: else next to nothing.
+_last_answer = b""
+_uncounted_free_pages = 0
+#: Whether the last reading came from the kernel's own counters (/health, ``memory_guard``). None before the first one.
+live_counters: bool | None = None
+
+
+def _live_pages() -> tuple[int | None, ...]:
+    """Free, read ahead, purgeable, file and wired pages from the kernel's own counters. None: this macOS lacks that one."""
+
+    def count(name: bytes) -> int | None:
+        return _sysctl_int(b"vm.page_" + name, 8)  # some are four bytes wide and some eight, not the same ones everywhere
+
+    wired = count(b"wire_count")
+    if wired is None:  # macOS 27
+        wired = count(b"wired_count")
+    return (*map(count, (b"free_count", b"speculative_count", b"purgeable_count", b"pageable_external_count")), wired)
+
+
+def _use_live_counters(info: _VMStatistics64) -> None:
+    """Replace what the supply and its floors are made of by the kernel's own counters, which are never old.
+
+    macOS answers ``host_statistics64`` afresh two to ten times a second, for all programs together, then it repeats its
+    last answer until that second is over (XNU, ``rate_limit_host_statistics``; on 29 December 2026 422 questions in three
+    seconds brought 26 answers, one of them for 690 ms). Whoever makes room asks several times in a row: the engine gave
+    back gigabytes, saw nothing of them, let the next chat go too, and in the end refused a prompt that had the room."""
+
+    global _last_answer, _uncounted_free_pages, live_counters
+    live, before = _live_pages(), live_counters
+    live_counters = None not in live
+    if not live_counters:
+        if before is not False:
+            logger.warning(
+                "This macOS lacks a memory counter (free, read ahead, purgeable, file, wired pages: %s). Free memory is read from "
+                "an answer up to a second old, and a prompt can be refused that has the room.", live
+            )
+        return
+    free, ahead, purgeable, files, wired = live
+    answer = bytes(info)
+    if answer != _last_answer and abs(info.wire_count - wired) + abs(info.external_page_count - files) < _FRESH_ANSWER_PAGES:
+        _uncounted_free_pages = max(0, info.free_count - free - ahead)
+    _last_answer = answer
+    info.free_count = free + ahead + _uncounted_free_pages
+    info.speculative_count, info.purgeable_count = ahead, purgeable
+    info.external_page_count, info.wire_count = files, wired
 
 
 def _read_vm_statistics() -> tuple[_VMStatistics64, int] | None:
@@ -361,6 +412,7 @@ def _read_vm_statistics() -> tuple[_VMStatistics64, int] | None:
     )
     if rc != 0:
         return None
+    _use_live_counters(info)
     page = ctypes.c_size_t(0)
     if libc.host_page_size(ctypes.c_uint32(host), ctypes.byref(page)) != 0:
         return None

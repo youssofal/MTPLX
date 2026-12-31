@@ -8307,6 +8307,8 @@ def cmd_pull_public(args: Any) -> int:
         progress_interval_s = 0.4
         emit_progress_json({"event": "resolving", "repo_id": repo_id})
     elif not json_mode:
+        if note := _fit_note(repo_id_from_model_ref(model) or model):
+            print(note, file=sys.stderr)
         callback, finalize = _rich_download_progress_callback(
             repo_id=sanitize_download_text(repo_id_from_model_ref(model) or model),
         )
@@ -16042,6 +16044,16 @@ def _invoke_quickstart_resolve_model(
     return _quickstart_resolve_model(model, **kwargs)
 
 
+def _fit_note(repo_id: str) -> str | None:
+    """How one of our packs runs on this Mac, when that has to be said before its download."""
+
+    from mtplx.memory_plan import effective_planning_ram_bytes
+    from mtplx.model_catalog import catalog_model_matching, fit_note
+
+    pack, ram = catalog_model_matching(repo_id), effective_planning_ram_bytes()
+    return fit_note(pack, ram_gib=ram / 1024**3) if pack is not None and ram else None
+
+
 def _require_memory_to_run(repo_id: str) -> None:
     """Refuse a pack this Mac cannot run before its download starts."""
 
@@ -16093,6 +16105,8 @@ def _quickstart_resolve_model(
         }
     download_ref = _quickstart_download_ref(model)
     _require_memory_to_run(download_ref)
+    if note := _fit_note(download_ref):
+        _quickstart_line(note)
     try:
         inspection = inspect_model(download_ref).to_dict()
     except Exception as exc:

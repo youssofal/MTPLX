@@ -442,7 +442,7 @@ class TestTheFirstLongPrompt:
         monkeypatch.setattr(
             srv,
             "_admission_scratch_bytes",
-            lambda state, *, rows, prompt_tokens, geometry: (self.SCRATCH, "qsa_itemized"),
+            lambda state, *, rows, prompt_tokens, geometry, start=0: (self.SCRATCH, "qsa_itemized"),
         )
         total = 128 * GIB
         # The whole Mac as it was before the n4a2 prompt (32.8 GB available).

@@ -52,6 +52,7 @@
 "%@ handoff from MTPLX." = "MTPLX에서 %@(으)로 핸드오프되었습니다.";
 "%@ hit" = "%@ 적중";
 "%@ is on the drive %@, which is not connected. Plug it in and start again, or pick another model." = "%@은(는) 연결되지 않은 드라이브 %@에 있습니다. 드라이브를 연결하고 다시 시작하거나 다른 모델을 선택하세요.";
+"%@ was moved, renamed or deleted. Put it back and start again, or pick another model. It was in %@." = "%@이(가) 이동되었거나 이름이 바뀌었거나 삭제되었습니다. 제자리에 돌려놓고 다시 시작하거나 다른 모델을 선택하세요. 원래 위치: %@";
 "%@ is ready" = "%@ 준비 완료";
 "%@ is ready." = "%@ 준비 완료되었습니다.";
 "%@ model ready from this folder." = "이 폴더에서 %@ 모델이 준비되었습니다.";
@@ -517,7 +518,7 @@
 "Drop this session's cached prefix" = "이 세션의 캐시된 접두사 버리기";
 "Dtype for the non-quantized weights. FP16 prompt-processes faster on M1/M2 Macs, which have no native BF16." = "양자화되지 않은 가중치의 데이터 유형(dtype)입니다. 네이티브 BF16을 지원하지 않는 M1/M2 Mac에서는 FP16의 프롬프트 처리 속도가 더 빠릅니다.";
 "DURATION" = "소요 시간";
-"Dynamic 4-bit quant with 8-bit attention. Higher quality and slightly slower." = "8비트 어텐션을 적용한 동적 4비트 양자화. 더 높은 품질과 약간 느린 속도.";
+"Dynamic 4-bit quant with its sensitive parts in 8-bit. Higher quality and slightly slower." = "민감한 부분은 8비트로 유지한 동적 4비트 양자화. 더 높은 품질과 약간 느린 속도.";
 "Earlier heavy history hidden" = "이전 대용량 기록 숨김";
 "Edit" = "편집";
 "effective %@" = "유효 %@";
@@ -675,7 +676,6 @@
 "Hermes returned a malformed response." = "Hermes에서 잘못된 형식의 응답을 반환했습니다.";
 "Hermes root .env has invalid UTF-8; some Hermes status/tools commands may fail." = "Hermes 루트 .env에 잘못된 UTF-8이 포함되어 있습니다. 일부 Hermes 상태/도구 명령어가 실패할 수 있습니다.";
 "Hermes RPC failed." = "Hermes RPC 실패.";
-"Hermes Terminal did not report its launch receipt." = "Hermes Terminal이 실행 영수증을 보고하지 않았습니다.";
 "HF" = "HF";
 "HF Safetensors" = "HF Safetensors";
 "HF download mirror" = "HF 다운로드 미러";
@@ -844,6 +844,11 @@
 "MTP D%lld" = "MTP D%lld";
 "MTP depth" = "MTP 심도";
 "MTP did not accelerate this model." = "MTP가 이 모델을 가속하지 못했습니다.";
+"MTP did not accelerate this model; draft acceptance collapsed." = "MTP가 이 모델을 가속하지 못했습니다. 드래프트가 거의 수락되지 않았습니다.";
+"MTP did not accelerate this model; AR was faster." = "MTP가 이 모델을 가속하지 못했습니다. MTP를 쓰지 않을 때 더 빨랐습니다.";
+"MTP measured faster, but the quality gate rejected the fast depth." = "MTP를 쓸 때 더 빨랐지만 그 심도가 품질 검사를 통과하지 못했습니다.";
+"MTP contract calibration failed; the sidecar did not agree with the trunk." = "MTP 보정에 실패했습니다. 사이드카가 본 모델과 맞지 않았습니다.";
+"Forge could not produce an accelerated MTPLX model." = "Forge가 가속된 MTPLX 모델을 만들지 못했습니다.";
 "MTP HEADS" = "MTP 헤드";
 "MTP heads detected. Ready to download." = "MTP 헤드가 감지되었습니다. 다운로드 준비 완료.";
 "MTP off" = "MTP 꺼짐";
@@ -886,6 +891,8 @@
 "MTPLX lost contact with live metrics. Start it again." = "MTPLX 실시간 메트릭 연결이 끊어졌습니다. 다시 시작하십시오.";
 "MTPLX lost contact with the model server. Start it again." = "MTPLX 모델 서버 연결이 끊어졌습니다. 다시 시작하십시오.";
 "MTPLX opened Terminal, but %@ did not start. If Terminal says it is not installed, install it and pick it again." = "MTPLX가 터미널을 열었지만 %@이(가) 시작되지 않았습니다. 터미널에 설치되어 있지 않다고 표시되면 설치한 후 다시 선택하세요.";
+"Opening %@…" = "%@ 여는 중…";
+"The model is ready. On a busy Mac a new window can take a while." = "모델이 준비되었습니다. Mac이 바쁘면 새 창이 열리는 데 시간이 조금 걸릴 수 있습니다.";
 "MTPLX opened Terminal, but no Pi agent process was detected. Install Pi, then pick Pi again." = "MTPLX가 Terminal을 열었으나 Pi 에이전트 프로세스가 감지되지 않았습니다. Pi를 설치한 후 다시 선택하십시오.";
 "MTPLX pair bundle detected%@. Ready to download." = "MTPLX 페어 번들 감지됨%@. 다운로드 준비 완료.";
 "MTPLX reinstalls its app-managed runtime from the bundled wheel automatically." = "MTPLX가 번들된 wheel 파일에서 앱 관리 런타임을 자동으로 다시 설치합니다.";
@@ -1053,11 +1060,9 @@
 "Pi" = "Pi";
 "Pi and Hermes terminal tools start in this folder." = "Pi 및 Hermes 터미널 도구가 이 폴더에서 시작됩니다.";
 "Pi handoff cancelled because the daemon lifecycle changed." = "데몬 수명 주기가 변경되어 Pi 핸드오프가 취소되었습니다.";
-"Pi handoff unavailable" = "Pi 핸드오프를 사용할 수 없음";
 "Pi not detected" = "Pi 감지되지 않음";
 "Pi running" = "Pi 실행 중";
 "Pi Terminal" = "Pi Terminal";
-"Pi Terminal did not report its launch receipt." = "Pi Terminal이 실행 영수증을 보고하지 않았습니다.";
 "Pick a model" = "모델 선택";
 "Pick how you want to use it, then start" = "사용 방식을 선택한 다음 시작하십시오";
 "Pick the next available name so Forge does not collide with an existing build." = "Forge가 기존 빌드와 충돌하지 않도록 사용 가능한 다음 이름을 선택하십시오.";
@@ -1116,6 +1121,7 @@
 "published" = "게시됨";
 "Python" = "Python";
 "Python 3.11 or newer was not found, so MTPLX could not prepare its command-line runtime. Install Homebrew from brew.sh, then press Retry." = "Python 3.11 이상을 찾을 수 없어 MTPLX가 명령줄 런타임을 준비하지 못했습니다. brew.sh에서 Homebrew를 설치한 후 재시도를 누르십시오.";
+"MTPLX needs the internet once, for about 110 MB. Check your connection, then press Retry." = "MTPLX는 처음 한 번만 약 110MB를 다운로드하기 위해 인터넷이 필요합니다. 연결을 확인한 후 재시도를 누르십시오.";
 "Q%lld · %@ #%lld" = "Q%lld · %@ #%lld";
 "Querying DuckDuckGo + Brave…" = "DuckDuckGo + Brave 쿼리 중…";
 "Quick Check" = "빠른 확인";
@@ -2012,6 +2018,7 @@
 "All of this model fits in memory." = "이 모델 전체가 메모리에 들어갑니다.";
 "rest on the SSD" = "나머지는 SSD에";
 "On the SSD" = "SSD에 있음";
+"Written to the SSD since the start" = "시작 후 SSD에 쓴 용량";
 "Needs a Mac with %lld GB of memory or more." = "메모리가 %lld GB 이상인 Mac이 필요합니다.";
 "Faster drafter" = "더 빠른 드래프터";
 "An optional add-on that drafts whole blocks on models that offer one. Downloads only the drafter; the model itself is not downloaded again." = "제공하는 모델에서 블록 전체를 드래프트하는 선택형 추가 기능입니다. 드래프터만 다운로드하며 모델 자체는 다시 다운로드하지 않습니다.";
@@ -2094,7 +2101,7 @@
 "Pre-quantized sources keep standard affine weights." = "사전 양자화된 소스는 표준 아핀 가중치를 유지합니다.";
 "8-bit builds use standard affine quantization. Hadamard rotation applies to 4-bit builds only." = "8비트 빌드는 표준 아핀 양자화를 사용합니다. 아다마르 회전은 4비트 빌드에만 적용됩니다.";
 "Hadamard rotation spreads weight outliers before 4-bit quantization for better accuracy at full native Metal speed." = "아다마르 회전은 4비트 양자화 전에 가중치 이상치를 분산해 기본 Metal 최고 속도에서 더 높은 정확도를 제공합니다.";
-"Affine is the default for this model. Native Metal kernels for rotated non-Qwen4 models arrive in 3.0.1." = "이 모델의 기본값은 아핀입니다. 회전된 비-Qwen4 모델용 기본 Metal 커널은 3.0.1에 추가됩니다.";
+"Affine is the default for this model." = "이 모델의 기본값은 아핀입니다.";
 "%lld-bit %@, group size %lld" = "%lld비트 %@, 그룹 크기 %lld";
 "%.1f tok/s · %.0f%% accept · Block Drafter · verified on %@" = "%.1f tok/s · 수락률 %.0f%% · Block Drafter · %@에서 검증됨";
 "%.1f tok/s · Block Drafter · verified on %@" = "%.1f tok/s · Block Drafter · %@에서 검증됨";

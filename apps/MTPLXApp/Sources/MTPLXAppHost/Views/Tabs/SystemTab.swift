@@ -337,6 +337,9 @@ struct SystemTab: View {
                     MetricRow(label: tr("Session cache (RAM)"), value: Format.bytes(mem?.sessionBankBytes ?? 0))
                     MetricRow(label: tr("Generation working set"), value: Format.bytes(mem?.generationWorkingBytes ?? 0))
                 }
+                if let written = snapshot?.sessionBank.coldTier?.writtenBytesSinceStart {
+                    MetricRow(label: tr("Written to the SSD since the start"), value: Format.bytes(written))
+                }
                 // Flash-Next n-gram table in streamed mode: ~30 GB of the
                 // pack that reads from SSD as reclaimable file-backed pages
                 // - deliberately not wired, so it never appears in Active

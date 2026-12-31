@@ -49,7 +49,7 @@ import time
 import weakref
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
 
@@ -71,7 +71,8 @@ from mlx_lm.models.qwen3_next import (
 
 from mtplx import moe_sorted_gather, nax_detect
 from mtplx.backends import fences as _fences
-from mtplx.attention_context import current_attention_phase
+from mtplx.attention_context import attention_phase, current_attention_phase
+from mtplx.attention_context import exact_verify_required, row_stable_verify_required
 from mtplx.batching.layer_slices import LayerSlices, current_slices, run_to_end
 from mtplx.compile_state import compiled_step_body, in_compiled_step_body, in_wide_round, reads_like_a_prompt
 from mtplx.kernels import hc_verify_read
@@ -4813,7 +4814,26 @@ def _qsa_dense_band_sdpa_applies(q: mx.array, k: mx.array, mask) -> bool:
     return dense_band_eligible(q, k, mask)
 
 
-def _prefill_dense_row_slices_apply(q: mx.array, k: mx.array, mask) -> bool:
+#: One key of a row's mask while it is made from the chosen blocks (``_qsa_blocks_to_dense_mask``): the blocks, the keys they
+#: stand for and what those are compared with.
+_DENSE_MASK_BYTES_PER_KEY = 3
+
+
+def _dense_row_bytes(heads: int, shared: int, keys: int, most_blocks: Optional[int], dtype: mx.Dtype) -> int:
+    """What one row of a prompt piece holds while it reads the whole chat of ``keys`` keys through a mask.
+
+    On an M1 to M4 both tables of ``prompt_attention`` and its own row of the mask.  Where the library multiplies every key:
+    one table as wide as the chat, which it turns from scores into probabilities in place."""
+
+    from mtplx.kernels import prefill_dense_rows, prompt_attention
+
+    tables = prompt_attention.table_bytes(heads, shared, keys, most_blocks, dtype)
+    if tables is None:
+        return prefill_dense_rows.score_plane_bytes(heads, 1, keys, dtype.size)
+    return tables + _DENSE_MASK_BYTES_PER_KEY * keys
+
+
+def _prefill_dense_row_slices_apply(q: mx.array, k: mx.array, mask, most_blocks: Optional[int] = None) -> bool:
     """Dense prefill attention in query-row slices (mtplx.kernels.prefill_dense_rows).
 
     The module decides: with ``MTPLX_QWEN4_PREFILL_DENSE_ROW_SLICE`` unset the
@@ -4830,7 +4850,8 @@ def _prefill_dense_row_slices_apply(q: mx.array, k: mx.array, mask) -> bool:
         return False
     from mtplx.kernels import prefill_dense_rows
 
-    return prefill_dense_rows.applies(q, k, mask)
+    row_bytes = _dense_row_bytes(int(q.shape[1]), int(k.shape[1]), int(k.shape[2]), most_blocks, q.dtype)
+    return prefill_dense_rows.applies(q, k, mask, row_bytes)
 
 
 _PREFILL_DENSE_F32_SLICE_ROWS = 512
@@ -4884,9 +4905,10 @@ def _prefill_dense_float32(q, k, v, *, scale, mask):
     return pieces[0] if len(pieces) == 1 else mx.concatenate(pieces, axis=2)
 
 
-def _prefill_dense_slice(q, k, v, *, scale, mask):
+def _prefill_dense_slice(q, k, v, *, scale, mask, most_blocks=None):
     """A dense prefill attention over the rows of one slice, or of the whole
-    forward: MLX's fallback in the cheapest form with its bits."""
+    forward: MLX's fallback in the cheapest form with its bits.
+    ``most_blocks``: no row of the mask sees more blocks of 4 keys than that."""
 
     if _qsa_dense_band_sdpa_applies(q, k, mask):
         from mtplx.kernels.qsa_dense_band_sdpa import dense_band_sdpa
@@ -4895,7 +4917,8 @@ def _prefill_dense_slice(q, k, v, *, scale, mask):
     if current_attention_phase() == "prefill" and not in_compiled_step_body():
         from mtplx.kernels import prompt_attention
 
-        out = prompt_attention.prompt(q, k, v, scale=scale, mask=mask)  # M1 to M4: only the tiles a row sees
+        # M1 to M4: only the tiles a row sees
+        out = prompt_attention.prompt(q, k, v, scale=scale, mask=mask, most_blocks=most_blocks)
         if out is not None:
             return out
     return _verify_sdpa(q, k, v, scale=scale, mask=mask)
@@ -5503,6 +5526,107 @@ def qsa_prefill_engagement() -> Dict[str, int]:
     """Snapshot of per-lane large-prefill engagement counters."""
 
     return dict(_QSA_PREFILL_COUNTS)
+
+
+def _qsa_flash_serves(
+    q, keys, values, block_ids, block_valid, *, pos_start: int, total_tokens: int, scale: float, compress_ratio: int
+) -> bool:
+    """Whether a tensor-unit kernel (M5) reads this prompt piece through its chosen blocks. Reads shapes and types only."""
+
+    if not _qsa_prefill_flash_attention_enabled(int(q.shape[2]), total_tokens):
+        return False
+    from mtplx.kernels import qsa_nax_half2
+    from mtplx.kernels.qsa_prefill_flash import qsa_prefill_flash_supported
+
+    if qsa_nax_half2.qsa_nax_half2_supported(q, keys, values, compress_ratio=compress_ratio, check_device=True):
+        return True
+    return bool(
+        qsa_prefill_flash_supported(
+            q,
+            keys,
+            values,
+            block_ids,
+            block_valid,
+            pos_start=pos_start,
+            total_tokens=total_tokens,
+            scale=scale,
+            compress_ratio=compress_ratio,
+        )
+    )
+
+
+def _qsa_direct_serves(
+    q, k, v, block_ids, block_valid, *, pos_start: int, total_tokens: int, scale: float, compress_ratio: int, block_topk: int
+) -> bool:
+    """The same question for the kernel of M1 to M4, which takes 24 query heads: Flash-Next, not the 35B's 16."""
+
+    if not _qsa_prefill_direct_attention_enabled(int(q.shape[2]), total_tokens):
+        return False
+    from mtplx.kernels.qsa_prefill_direct import qsa_prefill_direct_supported
+
+    return bool(
+        qsa_prefill_direct_supported(
+            q,
+            k,
+            v,
+            block_ids,
+            block_valid,
+            pos_start=pos_start,
+            total_tokens=total_tokens,
+            scale=scale,
+            compress_ratio=compress_ratio,
+            block_topk=block_topk,
+        )
+    )
+
+
+def prompt_piece_selector_crossover(rows: int) -> int | None:
+    """Tokens of history from which on the blocks of a piece are chosen in small tiles; None: never on this Mac."""
+
+    return _qsa_prefill_floor(rows) if rows >= _qsa_prefill_min_rows() and _qsa_prefill_enabled() else None
+
+
+def prompt_piece_crossover(
+    rows: int, *, heads: int, kv_heads: int, head_dim: int, ratio: int = 4, block_topk: int = 512, dtype: mx.Dtype = mx.bfloat16
+) -> int | None:
+    """Tokens of history from which on a prompt piece of ``rows`` rows is read through its chosen blocks alone.
+
+    None: never. No kernel of this Mac takes the pack, so every piece meets the whole history and needs tables over it
+    (the 35B on an M1 to M4). The memory bill asks this before a prompt (``generation._qwen4_dense_attention_keys``). It
+    is the reader's own question, put to the reader's own functions with arrays nobody fills: they look at shapes.
+    """
+
+    rows = int(rows)
+    if rows < _qsa_prefill_min_rows() or not _qsa_prefill_enabled():
+        return None
+    chosen = dict(scale=head_dim**-0.5, compress_ratio=ratio)
+    for floor, serves in (
+        (_qsa_prefill_flash_floor(rows), _qsa_flash_serves),
+        (_qsa_prefill_direct_min_context(), partial(_qsa_direct_serves, block_topk=block_topk)),
+    ):
+        start = max(_qsa_prefill_floor(rows), floor)
+        q = mx.zeros((1, heads, rows, head_dim), dtype)
+        k = mx.zeros((1, kv_heads, start + rows, head_dim), dtype)
+        ids, valid = mx.zeros((rows, block_topk), mx.int32), mx.zeros((rows, block_topk), mx.bool_)
+        with attention_phase("prefill"):
+            if serves(q, k, k, ids, valid, pos_start=start, total_tokens=start + rows, **chosen):
+                return start
+    return _qsa_prefill_floor(rows) if _qsa_prefill_gather_enabled() else None
+
+
+def prompt_piece_bytes(
+    rows: int, keys: int, *, heads: int, kv_heads: int, block_topk: int = 512, dtype: mx.Dtype = mx.bfloat16
+) -> int:
+    """What a prompt piece of ``rows`` rows holds in one attention layer while it reads ``keys`` keys through a mask, beside
+    the choice of its blocks. The memory bill's second question, answered by the kernels that serve such a piece here."""
+
+    from mtplx.kernels import prefill_dense_rows, prompt_seen
+
+    one = prompt_seen.table_bytes(heads, kv_heads, rows, keys, block_topk + 1, dtype)
+    if one is not None:
+        return rows * one
+    one = _dense_row_bytes(heads, kv_heads, keys, block_topk + 1, dtype)
+    return one * prefill_dense_rows.billed_rows(rows, one)
 
 
 def _qsa_prefill_dispatch_tier(
@@ -8330,6 +8454,18 @@ class PagedBatchedQSACache(BatchedQSACache):
     @property
     def free_pages(self) -> int:
         return len(self._free_pages) + self._pool_cap - self._pool_used
+
+    def has_pages(self, rows: Sequence[int], joining: Sequence[int] = ()) -> bool:
+        """Whether every stream here can have so many ``rows``, and those ``joining`` theirs, in the pages there are."""
+
+        self._take_back_pages()
+        pages = lambda n: -(-int(n) // self.page_size)  # noqa: E731
+        more = sum(map(pages, joining)) + bool(joining)  # one for the empty lanes of a wider group
+        for wanted, offset, own in zip(rows, self.offsets, self._slot_pages):
+            more += max(0, pages(wanted) - len(own))
+            # A page that somebody else has as well is copied before the next row goes into it.
+            more += any(self._page_immutable[pid] or self._page_refcounts[pid] > 1 for pid in own[offset // self.page_size :])
+        return more <= self.free_pages
 
     def writes_on(self, chat: HeldQSACache, paused: Sequence[Any] = ()) -> bool:
         """Whether a stream here, or one that is ``paused``, has the rows of ``chat`` as well: then they stay, whatever
@@ -12246,54 +12382,26 @@ def _qsa_blocks_to_dense_mask(
     total_tokens: int,
     compress_ratio: int,
 ) -> mx.array:
-    """Reconstruct the exact dense QSA mask for an unsupported consumer.
+    """The dense mask of a selection, for a pack or a Mac without a kernel that
+    reads the chosen blocks themselves (the 35B on an M1 to M4).
 
-    The normal large-prefill route never calls this: its sparse attention
-    kernel consumes block IDs directly.  Keeping the reconstruction here makes
-    unsupported geometry/dtype combinations correctness-preserving without
-    hiding a Metal dispatch failure.  A sentinel column absorbs every invalid
-    top-k slot so no padded entry can accidentally select block zero.
+    A row sees its chosen blocks, of those that are complete before it, and its
+    own open one up to itself.  An invalid or padded slot marks a column past
+    the last block, which is cut off.  While it is made the mask takes two bytes
+    a row and key, and it grows with the chat: a caller that reads its rows in
+    slices asks for the mask of each slice alone.
     """
 
-    rows = int(block_ids.shape[0])
-    ratio = int(compress_ratio)
-    logical_blocks = int(total_tokens) // ratio
-    qpos = mx.arange(pos_start, pos_start + rows, dtype=mx.int32)
-    complete_for_row = (qpos + 1) // ratio
-    in_range = (
-        (block_ids >= 0)
-        & (block_ids < logical_blocks)
-        & (block_ids < complete_for_row[:, None])
-    )
-    valid = block_valid & in_range
-    sentinel = mx.array(logical_blocks, dtype=mx.int32)
-    safe_ids = mx.where(valid, block_ids, sentinel)
-    selected = mx.zeros((rows, logical_blocks + 1), dtype=mx.bool_)
-    selected = mx.put_along_axis(
-        selected,
-        safe_ids.astype(mx.int64),
-        mx.array(True),
-        axis=-1,
-    )[:, :logical_blocks]
-    token_selected = mx.repeat(selected, ratio, axis=-1)
-    complete_token_count = logical_blocks * ratio
-    if complete_token_count < int(total_tokens):
-        token_selected = mx.concatenate(
-            [
-                token_selected,
-                mx.zeros(
-                    (rows, int(total_tokens) - complete_token_count),
-                    dtype=mx.bool_,
-                ),
-            ],
-            axis=-1,
-        )
-
-    tail_start = complete_for_row * ratio
-    tpos = mx.arange(total_tokens, dtype=mx.int32)
-    tail = (tpos[None, :] >= tail_start[:, None]) & (tpos[None, :] <= qpos[:, None])
-    causal = tpos[None, :] <= qpos[:, None]
-    return ((token_selected | tail) & causal)[None, None]
+    rows, ratio, total = int(block_ids.shape[0]), int(compress_ratio), int(total_tokens)
+    qpos = mx.arange(pos_start, pos_start + rows, dtype=mx.int32)[:, None]
+    own = (qpos + 1) // ratio  # blocks complete for the row, and so the place of its open one
+    blocks = -(-total // ratio)
+    chosen = block_valid & (block_ids >= 0) & (block_ids < own)
+    lit = mx.concatenate([mx.where(chosen, block_ids, mx.array(blocks, dtype=mx.int32)), own], axis=1)
+    seen = mx.zeros((rows, blocks + 1), dtype=mx.bool_)
+    seen = mx.put_along_axis(seen, lit, mx.array(True), axis=-1)[:, :-1]
+    seen = mx.repeat(seen, ratio, axis=-1)[:, :total]
+    return (seen & (mx.arange(total, dtype=mx.int32) <= qpos))[None, None]
 
 
 def _qsa_blocks_to_token_lists(
@@ -13156,6 +13264,7 @@ class Attention(nn.Module):
                 )
                 sel_mask = None
 
+        mask_rows = None
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "flash_prefill":
             # Large-S prefill consumes compact per-row block selections
             # directly from the full cache backing.  This is the point of the
@@ -13221,30 +13330,16 @@ class Attention(nn.Module):
                     )
 
                 def _qsa_flash_supported() -> bool:
-                    if not _qsa_prefill_flash_attention_enabled(S, T):
-                        return False
-                    from mtplx.kernels import qsa_nax_half2
-
-                    if qsa_nax_half2.qsa_nax_half2_supported(
+                    return _qsa_flash_serves(
                         q,
                         cache.kv.keys,
                         cache.kv.values,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
                         compress_ratio=self.indexer.ratio,
-                        check_device=True,
-                    ):
-                        return True
-                    return bool(
-                        qsa_prefill_flash_supported(
-                            q,
-                            cache.kv.keys,
-                            cache.kv.values,
-                            block_ids,
-                            block_valid,
-                            pos_start=pos_start,
-                            total_tokens=T,
-                            scale=self.scale,
-                            compress_ratio=self.indexer.ratio,
-                        )
                     )
 
                 def _qsa_flash_call():
@@ -13316,25 +13411,17 @@ class Attention(nn.Module):
                     )
 
                 def _qsa_direct_supported() -> bool:
-                    if not _qsa_prefill_direct_attention_enabled(S, T):
-                        return False
-                    from mtplx.kernels.qsa_prefill_direct import (
-                        qsa_prefill_direct_supported,
-                    )
-
-                    return bool(
-                        qsa_prefill_direct_supported(
-                            q,
-                            k,
-                            v,
-                            block_ids,
-                            block_valid,
-                            pos_start=pos_start,
-                            total_tokens=T,
-                            scale=self.scale,
-                            compress_ratio=self.indexer.ratio,
-                            block_topk=self.indexer.block_topk,
-                        )
+                    return _qsa_direct_serves(
+                        q,
+                        k,
+                        v,
+                        block_ids,
+                        block_valid,
+                        pos_start=pos_start,
+                        total_tokens=T,
+                        scale=self.scale,
+                        compress_ratio=self.indexer.ratio,
+                        block_topk=self.indexer.block_topk,
                     )
 
                 def _qsa_direct_call():
@@ -13383,13 +13470,16 @@ class Attention(nn.Module):
                 # Static unsupported geometry falls back exactly.  Once the
                 # supported kernel is dispatched, failures propagate instead of
                 # being hidden behind a dense retry.
-                sel_mask = _qsa_blocks_to_dense_mask(
-                    block_ids,
-                    block_valid,
-                    pos_start=pos_start,
-                    total_tokens=T,
-                    compress_ratio=self.indexer.ratio,
-                )
+                def mask_rows(start: int, stop: int) -> mx.array:
+                    return _qsa_blocks_to_dense_mask(
+                        block_ids[start:stop],
+                        block_valid[start:stop],
+                        pos_start=int(pos_start) + start,
+                        total_tokens=int(T),
+                        compress_ratio=self.indexer.ratio,
+                    )
+
+                sel_mask = mask_rows(0, int(S))  # lazy: in slices nobody asks for it
 
         if isinstance(sel_mask, tuple) and sel_mask and sel_mask[0] == "gather_rows":
             # Rows-gather lane (S>1): each verify/pipeline row reads only
@@ -13672,15 +13762,15 @@ class Attention(nn.Module):
         else:
             mask = None
 
+        # A selection lets a row see its chosen blocks and its own open one, and no others (a draft head's window is none).
+        chosen = sel_mask is not None and mtp_win_traced is None and getattr(self.indexer, "ratio", None) == 4
+        most_blocks = self.indexer.block_topk + 1 if chosen else None
         seen = None
-        if (
-            sel_mask is not None and mask is not None and getattr(self.indexer, "ratio", None) == 4
-            and current_attention_phase() == "prefill" and not in_compiled_step_body()
-        ):
+        if chosen and current_attention_phase() == "prefill" and not in_compiled_step_body():
             # A short piece in a long chat: its rows see 512 blocks and their own open one, and only those are multiplied.
             from mtplx.kernels import prompt_seen
 
-            seen = prompt_seen.prompt(q, k, v, scale=self.scale, mask=mask, most_blocks=self.indexer.block_topk + 1)
+            seen = prompt_seen.prompt(q, k, v, scale=self.scale, mask=mask, most_blocks=most_blocks)
         if seen is not None:
             parts = [seen]
         elif _prefill_dense_float32_applies(q, mask):
@@ -13688,7 +13778,7 @@ class Attention(nn.Module):
             # float32 scores and probabilities, the yardstick both prefill
             # lanes are measured against (MTPLX_QWEN4_PREFILL_DENSE_F32).
             parts = [_prefill_dense_float32(q, k, v, scale=self.scale, mask=mask)]
-        elif _prefill_dense_row_slices_apply(q, k, mask):
+        elif _prefill_dense_row_slices_apply(q, k, mask, most_blocks):
             # Wide prefill below the sparse crossover, a slice of query rows
             # at a time so the score plane is one slice tall (bit-identical to
             # the single call; mtplx.kernels.prefill_dense_rows: on by itself
@@ -13698,12 +13788,14 @@ class Attention(nn.Module):
 
             parts = [
                 prefill_dense_rows.sdpa(
-                    q, k, v, scale=self.scale, mask=mask, inner=_prefill_dense_slice
+                    q, k, v, scale=self.scale, mask=mask, mask_rows=mask_rows,
+                    inner=partial(_prefill_dense_slice, most_blocks=most_blocks),
+                    row_bytes=_dense_row_bytes(self.n_heads, self.n_kv_heads, int(T), most_blocks, q.dtype),
                 )
             ]
         elif int(S) >= _QSA_DENSE_BAND_SDPA_MIN_ROWS and current_attention_phase() == "prefill":
             # Wide prefill below the sparse crossover, as one slice.
-            parts = [_prefill_dense_slice(q, k, v, scale=self.scale, mask=mask)]
+            parts = [_prefill_dense_slice(q, k, v, scale=self.scale, mask=mask, most_blocks=most_blocks)]
         elif _attention_epilogue_takes_parts(gate_heads):
             token = _VERIFY_SDPA_AS_PARTS.set(True)
             try:
@@ -17723,6 +17815,9 @@ class Qwen4ExpTextModel(nn.Module):
             bool(defer_active),
             bool(has_pending_in),
             bool(defer_out),
+            # The first trace bakes its kernels in, and temperature 0 has kernels of its own.
+            exact_verify_required(),
+            row_stable_verify_required(),
         )
         fn = self._decode_run_fns.pop(key, None)
         if fn is not None:

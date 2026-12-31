@@ -7,6 +7,8 @@ the comments are losses of December 2026, each caught by its line.
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 
 import pytest
@@ -70,16 +72,42 @@ def test_who_starts_while_another_one_reads_does_not_read_the_same(server, monke
 LINE = "The cart keeps its prices in cents and a discount is rounded down once. "  # 15 tokens
 
 
-def _chat_with_helpers(server, tokens, helpers, room=None):
+def test_a_chat_with_pictures_finds_its_rules_and_tools_after_its_compaction(server):
+    """Taken up again after a start, a chat is read with its pictures in one go. It kept places behind the last picture only, and
+    the chat after its compaction read 22,000 tokens of rules and tools again. Read is what lies behind the last chunk before
+    their end."""
+
+    def picture(name):
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(name.encode()).decode()}}
+
+    def turn(name, messages, answer):
+        talk = Talk(name)
+        body = {"model": "m", "max_tokens": 4000, "system": "You write code. " + LINE * 1000, "messages": messages, "stream": True, "tools": tools}
+        talk.asks = [{"path": "/v1/messages", "headers": {"x-claude-code-session-id": "one"}, "after": [], "share": 1.0, "answer": answer, "body": json.dumps(body)}]
+        return server.play([talk])
+
+    tools = [{"name": n, "description": f"{n} does its work. " + LINE * 100, "input_schema": {"type": "object", "properties": {}}} for n in ("Bash", "Read", "Edit", "Write")]
+    chat = [{"role": "user", "content": [{"type": "text", "text": "Go on. " + LINE * 800}, picture("one"), {"type": "text", "text": LINE * 300}, picture("two")]}]
+    summary = " ".join(f"s{i}" for i in range(400))
+    turn("read", chat, "I look.</think>It is a cart.")
+    turn("summary", [*chat, {"role": "assistant", "content": "It is a cart."}, {"role": "user", "content": "Sum it up."}], "I do.</think>" + summary)
+    chat = [{"role": "user", "content": "It goes on. " + summary}]
+    rows = turn("new", chat, "Good.</think>On.")
+    assert rows[-1]["possible"] > 21_000 and rows[-1]["possible"] - rows[-1]["reached"] < 4_096, report(rows)
+    rows = turn("picture", [*chat, {"role": "assistant", "content": "On."}, {"role": "user", "content": [picture("three"), {"type": "text", "text": "And this?"}]}], "Good.</think>A wheel.")
+    assert rows[-1]["possible"] - rows[-1]["reached"] < 100, report(rows)
+
+
+def _chat_with_helpers(server, tokens, helpers, room=None, strangers=False):
     """A chat of so many tokens answers, sends out helpers that share its first 9,400, and goes on when they are done.
-    What its helpers needed at most, in tokens, and the rows."""
+    ``strangers`` share nothing with it. What the helpers needed at most, in tokens, and the rows."""
     rules, read = LINE * (9_400 // 15), "Read this. " + LINE * ((tokens - 9_400) // 15)
     turn = [{"role": "system", "content": rules}, {"role": "user", "content": read}]
     server.play([Talk("chat", ("long", turn, "Read.</think>It is about a cart.", []))])
     server.room_for(room)
     held = server.tokens_in_memory()
     server.play([
-        Talk(f"helper-{k}", ("side", [{"role": "system", "content": rules}, {"role": "user", "content": f"Helper {k}. " + LINE * 400}], "Done.</think>" + LINE * 20, []))
+        Talk(f"helper-{k}", ("side", [{"role": "system", "content": f"You are helper {k}. " * strangers + rules}, {"role": "user", "content": f"Helper {k}. " + LINE * 400}], "Done.</think>" + LINE * 20, []))
         for k in range(helpers)
     ])
     took = server.tokens_in_memory(peak=True) - held
@@ -96,7 +124,17 @@ def test_helpers_of_a_long_chat_do_not_copy_it(server, helpers, most):
     assert took < most
 
 
-def test_a_long_chat_that_makes_room_for_its_helpers_is_not_read_again(server):
-    """They start a second after its answer, before it is on the SSD, on a Mac that has no room for all of them."""
-    _took, rows = _chat_with_helpers(server, 60_000, 3, room=30_000)
+@pytest.mark.parametrize("helpers", [1, 3])  # one alone goes through the lane of a single chat, three as a group
+def test_a_long_chat_that_makes_room_for_others_is_not_read_again(server, helpers):
+    """They start a second after its answer, when it is in memory only, on a Mac that has no room for one of them. It goes
+    to the SSD before it leaves: 60,026 tokens. Helpers that begin like the chat do not show it, the engine keeps the
+    chat they take their beginning from."""
+    _took, rows = _chat_with_helpers(server, 60_000, helpers, room=10_000, strangers=True)
+    assert lost(rows) < 100, report(rows)
+
+
+def test_helpers_of_the_only_chat_in_memory_are_served(server):
+    """No room for one of them, and nothing in memory but the chat they begin like. It goes to the SSD and they start from
+    there. All three were told "insufficient memory" after a second."""
+    _took, rows = _chat_with_helpers(server, 60_000, 3, room=10_000)
     assert lost(rows) < 100, report(rows)

@@ -79,7 +79,7 @@ def _detect_total_system_memory_bytes() -> int | None:
 
 from .ple_row_gather import (
     PIN_META_ENV as _PLE_PIN_META_ENV,
-    PLE_PIN_METADATA_AUTO_OFF_RAM_BYTES,
+    PLE_PIN_METADATA_FROM_RAM_BYTES,
     PlePinDecision,
     active_ple_pin_decision,
     clear_active_ple_pin_decision,
@@ -102,7 +102,7 @@ def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
     ``MTPLX_PLE_PIN_META`` overrides always win. When unset and an active
     pre-load :class:`PlePinDecision` is published (with ``total_memory_bytes``
     not explicitly overridden), returns that decision; otherwise auto-OFF on
-    Macs with ``<= 32 GiB`` physical RAM.
+    Macs with less than 64 GiB of physical RAM.
     """
 
     raw = os.environ.get(_PLE_PIN_META_ENV)
@@ -128,7 +128,7 @@ def pin_metadata_enabled(total_memory_bytes: int | None = None) -> bool:
 
 
 def _apply_small_mac_ple_pin_default(total_memory_bytes: int | None = None) -> bool:
-    """Default ``MTPLX_PLE_PIN_META=0`` before load on <= 32 GiB Macs when unset."""
+    """Default ``MTPLX_PLE_PIN_META=0`` before load on Macs below 64 GiB when unset."""
 
     raw = os.environ.get(_PLE_PIN_META_ENV)
     if raw is not None and raw.strip() != "":

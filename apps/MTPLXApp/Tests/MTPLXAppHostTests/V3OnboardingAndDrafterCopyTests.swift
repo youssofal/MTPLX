@@ -89,7 +89,7 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
     }
 
     /// Mistral 5 Nano: one card, with its share of full speed, where part of it stays
-    /// on the SSD; all three where it is held whole; none below 48 GB.
+    /// on the SSD, the last one on a 36 GB Mac; all three where it is held whole.
     func testMistralCardsSayWhatThisMacGets() throws {
         let library = emptyLibrary()
         for (generation, suffix) in [("m5", ""), ("m2", "-fp16")] {
@@ -97,7 +97,9 @@ final class V3OnboardingAndDrafterCopyTests: XCTestCase {
                 ModelPickStep.makePreparedRows(for: mac(generation, gib: gib), library: library)
                     .filter { $0.id.hasPrefix("mistral5-nano-") }
             }
-            XCTAssertTrue(cards(36).isEmpty, generation)
+            XCTAssertTrue(cards(32).isEmpty, generation)
+            // No M1 or M2 came with 36 GB.
+            XCTAssertEqual(cards(36).map(\.verdict), suffix.isEmpty ? [.streamsFromSSD(speedPercent: 45)] : [], generation)
             for (gib, percent) in [(Int64(48), 65), (64, 75)] {
                 XCTAssertEqual(cards(gib).map(\.id), ["mistral5-nano-bare-speed" + suffix], "\(generation) \(gib)")
                 XCTAssertEqual(cards(gib).map(\.verdict), [.streamsFromSSD(speedPercent: percent)], "\(generation) \(gib)")

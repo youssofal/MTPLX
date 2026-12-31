@@ -44,7 +44,7 @@ import ctypes
 import ctypes.util
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from functools import lru_cache
+from functools import lru_cache, partial
 import inspect
 import math
 import re
@@ -85,6 +85,8 @@ from ..memory_plan import (
 from ..token_ids import as_token_tuple
 from ..token_prefix import common_prefix_len
 from .admission import (
+    QWEN4_GROWTH_ROWS,
+    QWEN4_SHORT_ANSWER_ROWS,
     QWEN4_SOLO_GROWTH_ROWS,
     Qwen4BatchCapacity,
     Qwen4PagedCapacity,
@@ -119,10 +121,13 @@ DEFAULT_SHORT_PREFILL_FAST_TRACK_TOKENS: int = 1024
 #: Longest pause a writing stream may see while someone else reads a prompt. The product limit
 #: is 80 ms at the 95th percentile and never 250 ms; 5 ms are left for the host.
 _WRITER_GAP_S: float = 0.075
-#: The same while only agents write. Nobody watches those streams, and the whole job ends sooner
-#: when prompts that wait are read first: a round for five costs hardly more than one for two. The
-#: 70 ms up to the limit are left for a join, or a layer that takes longer than expected.
+#: The same while only agents write, or more chats at once than anybody watches. The whole job ends
+#: sooner when prompts that wait are read first: a round for five costs hardly more than one for two.
+#: The 70 ms up to the limit are left for a join, or a layer that takes longer than expected.
 _AGENTS_GAP_S: float = 0.180
+#: So many chats at work at once, writing or waiting to be read, are a program's, even if its client does
+#: not say so: a benchmark with a Pi in every pane. Whoever came back waited three times as long as alone.
+_A_CROWD_OF_CHATS: int = 4
 #: With many writers one round alone nears that pause. Reading still gets this much GPU time per
 #: second of writing, so a newcomer never waits for the others to finish.
 _READ_PER_ROUND: float = 0.6
@@ -154,6 +159,8 @@ _QWEN4_DRAIN_TURN_ROUNDS: int = 32
 _QWEN4_DRAIN_MAX_RECHECK_ROUNDS: int = 256
 _QWEN4_PRESSURE_RETRY_BASE_S: float = 0.05
 _QWEN4_PRESSURE_RETRY_MAX_S: float = 0.40
+#: The longest that a request without room waits on an empty machine for a chat that is being put away.
+_QWEN4_PUT_AWAY_MAX_S: float = 30.0
 
 
 class AdmissionDenialKind(StrEnum):
@@ -2258,9 +2265,11 @@ class V3ContinuousScheduler:
         self._drain_owner_rounds = 0
         self._drain_recheck_interval = _QWEN4_DRAIN_TURN_ROUNDS
         self._drain_check_epoch: int | None = None
+        self._join_waits = -1, 0  # a newcomer that found no room beside the writers: asked at this release epoch, for so many rounds
         self._drain_turn_seq = 0
         self._drain_last_turn: dict[int, int] = {}
         self._pressure_wait_deadline_s: float | None = None
+        self._put_away_until_s: float | None = None
         self._soft_pressure_retries: dict[str, tuple[float, float, float, int]] = {}
         self._step_soft_probes_used: int = 0
         self._last_prefill_slot_id: int | None = None
@@ -3041,13 +3050,17 @@ class V3ContinuousScheduler:
     ) -> int:
         return self.qwen4_capacity.detach_peak(slots, merged) + self._retained_extra_dense_cow_bytes_locked(merged)
 
-    def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot, *, apart: bool = False) -> bool:
-        """``apart``: the group splits up, so none of its pools grows."""
+    def _qwen4_growth_fits(self, slots: list[V3Slot], peak: int, slot: V3Slot, *, apart: bool = False, **how: Any) -> bool:
+        """``apart``: the group splits up, so none of its pools grows. ``how``, for the driver's ``growth_fits``:
+        ``last_way_out``, the other way is to refuse ``slot`` or to cut an answer; ``later_bytes`` have to be there later."""
         capacity = self.qwen4_capacity
         if peak > capacity.budget_bytes:
             return False
         if capacity.growth_guard is None:
             return True
+        fits = capacity.growth_guard
+        if any(how.values()) and callable(ask := getattr(self.hooks, "growth_fits", None)):
+            fits = partial(ask, **how)
         if self._serial_peer:
             # The allocator sees only the resident part of the solo prompt.
             unread = getattr(self.hooks, "suspended_solo_unread", 0)
@@ -3060,8 +3073,8 @@ class V3ContinuousScheduler:
         if not apart and capacity.saved_room(slots):
             # A join is dearest at its start, with the newcomer's own rows, or at its end, with the larger pool.
             start = max(0, peak - self._qwen4_peak_locked(slots))
-            return capacity.growth_guard(peak, slot, saved_room=lambda: max(0, capacity.saved_room(slots) - start))
-        return capacity.growth_guard(peak, slot)
+            return fits(peak, slot, saved_room=lambda: max(0, capacity.saved_room(slots) - start))
+        return fits(peak, slot)
 
     def _refresh_qwen4_reservation_locked(self) -> None:
         active = list(self._active.values())
@@ -3208,12 +3221,23 @@ class V3ContinuousScheduler:
 
     def _clear_empty_pressure_deadline_locked(self) -> None:
         """Clear only the empty-machine refusal window deadline without wiping soft retries."""
-        self._pressure_wait_deadline_s = None
+        self._pressure_wait_deadline_s = self._put_away_until_s = None
 
     def _clear_pressure_wait_locked(self, *, clear_busy: bool = True) -> None:
-        self._pressure_wait_deadline_s = None
+        self._clear_empty_pressure_deadline_locked()
         if clear_busy:
             self._soft_pressure_retries.clear()
+
+    def _chat_on_its_way_locked(self, now: float) -> bool:
+        """An answer has just ended and its chat is not in the store yet, where it can make room: nobody is refused before
+        that. The wait starts anew, for ``_QWEN4_PUT_AWAY_MAX_S`` in all."""
+        ask = getattr(self.hooks, "a_chat_is_put_away", None)
+        if self._put_away_until_s is None:
+            self._put_away_until_s = now + _QWEN4_PUT_AWAY_MAX_S
+        if now >= self._put_away_until_s or not (callable(ask) and ask()):
+            return False
+        self._pressure_wait_deadline_s = now + self.config.pressure_handoff_timeout_s
+        return True
 
     def _record_soft_pressure_retry_locked(
         self,
@@ -3222,8 +3246,11 @@ class V3ContinuousScheduler:
         empty_machine: bool,
         epoch_changed: bool = False,
         count_admission_wait: bool = True,
+        last_asked: bool = True,
     ) -> bool:
-        """Record one unified TRANSIENT_SOFT retry across idle, busy, release, and growth."""
+        """Record one unified TRANSIENT_SOFT retry across idle, busy, release, and growth.
+
+        Without ``last_asked`` the wait ended while the question was answered, and the last way out is still to be tried."""
         now = self.clock()
         if empty_machine:
             timeout_s = self.config.pressure_handoff_timeout_s
@@ -3231,7 +3258,7 @@ class V3ContinuousScheduler:
                 return False
             if self._pressure_wait_deadline_s is None:
                 self._pressure_wait_deadline_s = now + timeout_s
-            if now >= self._pressure_wait_deadline_s:
+            if last_asked and now >= self._pressure_wait_deadline_s:
                 return False
         prev = self._soft_pressure_retries.get(slot.request_id)
         started_s = now if prev is None else prev[0]
@@ -3293,6 +3320,8 @@ class V3ContinuousScheduler:
         allowance while preserving active aged-bypass bounds and decode-growth sharing.
         On empty-machine timeout expiration, probes the smallest-footprint waiter once
         so remaining expired waiters can settle cleanly without a synchronous guard burst.
+        The next turn of a chat in memory comes before those: a helper that begins like that
+        chat waits for it, and does not push it out.
         """
         if self._step_soft_probes_used >= 1:
             return None
@@ -3307,6 +3336,7 @@ class V3ContinuousScheduler:
         )
         best_slot: V3Slot | None = None
         best_key: tuple[Any, ...] | None = None
+        goes_on = getattr(self.hooks, "its_chat_is_in_memory", None)
         for idx, candidate in enumerate(self._waiting):
             if idx >= scan_limit:
                 break
@@ -3344,6 +3374,7 @@ class V3ContinuousScheduler:
                 due_at = self._soft_retry_due_at_locked(candidate)
                 rows = qwen4_capacity_rows(candidate.prompt_len + candidate.verify_width + 1)
                 key = (
+                    not (callable(goes_on) and goes_on(candidate)),
                     rows,
                     rec[2] if due_at is None else due_at,
                     rec[1],
@@ -3386,6 +3417,8 @@ class V3ContinuousScheduler:
         detail["denial_kind"] = AdmissionDenialKind.HARD.value
         if pressure and not impossible:
             self.stats.pressure_admission_refusals += 1
+            if live := slot.metadata.get("live_room"):
+                detail["live_room"] = live
             if wait_rec is not None:
                 detail["pressure_wait_attempts"] = wait_rec[3]
                 detail["pressure_wait_s"] = round(max(0.0, now - wait_rec[0]), 6)
@@ -3620,6 +3653,8 @@ class V3ContinuousScheduler:
                 and (decode_only or not self._prefill or "group" in self._round_due)
             )
             reselects = 0
+            # Where the last chats in memory can make way, a refusal changes what may leave: the next one is asked for by itself.
+            one_by_one = callable(getattr(self.hooks, "growth_fits", None))
             while len(self._active) < self.config.max_lanes and self._waiting:
                 scanned = 0
                 admitted_this_pass = False
@@ -3642,6 +3677,7 @@ class V3ContinuousScheduler:
                     not busy_machine
                     and self._pressure_wait_deadline_s is not None
                     and pass_now >= self._pressure_wait_deadline_s
+                    and not self._chat_on_its_way_locked(pass_now)
                 )
                 selected_soft_probe_slot = self._select_due_soft_probe_slot_locked(
                     scan_limit=scan_limit,
@@ -3837,8 +3873,12 @@ class V3ContinuousScheduler:
                         fixed_slot_bytes=self.config.fixed_slot_bytes,
                     )
                     alone_bytes = req_bytes
+                    # Nobody is at work and the second is over: it goes in now or is refused.
+                    last_way_out = not busy_machine and (deadline_expired or self.config.pressure_handoff_timeout_s <= 0.0)
                     if capacity is not None:
-                        slot.reserved_tokens = capacity.reserve_rows(slot.prompt_len + slot.verify_width + 1)
+                        # Little room is left for whom the last chats made way. A short answer has to fit, or it is cut.
+                        answer = min(slot.max_tokens, QWEN4_SHORT_ANSWER_ROWS) if last_way_out else 1
+                        slot.reserved_tokens = capacity.reserve_rows(slot.prompt_len + slot.verify_width + max(1, answer))
                         alone_bytes = max(0 if live_growth else alone_bytes, capacity.peak([slot]))
                         active_before = list(self._active.values())
                         slots = [*active_before, slot]
@@ -3863,18 +3903,26 @@ class V3ContinuousScheduler:
                         (rem_budget is not None and req_bytes > rem_budget)
                         or (capacity is not None and guard_peak > capacity.budget_bytes)
                     )
+                    asked = True
                     # A live check may evict idle tool prefixes. Only try it
                     # when the request can pass every static limit.
                     if capacity is not None and not impossible and not over_budget:
                         if not busy_machine and deadline_expired and self._step_soft_probes_used >= 1:
                             pressure = True
+                            asked = not one_by_one
                         else:
                             if pending_transient_reprobe:
                                 self._step_soft_probes_used += 1
                                 self.stats.transient_soft_retries += 1
                             elif not busy_machine and deadline_expired:
                                 self._step_soft_probes_used += 1
-                            pressure = not self._qwen4_growth_fits(slots, guard_peak, slot)
+                            # Beside answers under way a newcomer waits until the longest of them could still be written to its
+                            # end, and the others go on for a while. Four helpers that all came in were cut after 1,000 to 3,000 words.
+                            rest = sorted((s.max_tokens - s.tokens_generated for s in slots), reverse=True) if active_before else [0]
+                            later = min(rest[0], QWEN4_SOLO_GROWTH_ROWS) + sum(min(n, QWEN4_GROWTH_ROWS) for n in rest[1:])
+                            pressure = not self._qwen4_growth_fits(
+                                slots, guard_peak, slot, last_way_out=last_way_out, later_bytes=later * capacity.bytes_per_row,
+                            )
                     else:
                         pressure = False
                     if impossible or over_budget or pressure:
@@ -3889,10 +3937,11 @@ class V3ContinuousScheduler:
                             slot.prompt_tokens_done = 0
                             slot.committed_base_offset = 0
                         if pressure and not impossible and not self._active and not self._serial_peer:
-                            if self._record_soft_pressure_retry_locked(
+                            if not asked or self._record_soft_pressure_retry_locked(
                                 slot,
                                 empty_machine=True,
                                 epoch_changed=not was_same_epoch and slot.held_at_release_epoch is not None,
+                                last_asked=last_way_out or not one_by_one,
                             ):
                                 skipped_earlier_held = True
                                 idx += 1
@@ -4106,6 +4155,7 @@ class V3ContinuousScheduler:
                         self._pressure_wait_deadline_s is not None
                         and self.clock() >= self._pressure_wait_deadline_s
                         and self._step_soft_probes_used >= 1
+                        and not one_by_one
                     )
                 )
             ):
@@ -4138,7 +4188,9 @@ class V3ContinuousScheduler:
             return 0.0, 0.0
         round_s = sum(self._group_round_s if who == "group" else self._solo_round_s for who in writers)
         chats = self._chats_that_write_locked()
-        gap, share = _WRITER_GAP_S if chats else _AGENTS_GAP_S, _READ_PER_ROUND * round_s
+        at_work = chats | {str(s.metadata.get("session_id")) for s in self._prefill if not s.agent}
+        watched = chats and len(at_work) < _A_CROWD_OF_CHATS
+        gap, share = _WRITER_GAP_S if watched else _AGENTS_GAP_S, _READ_PER_ROUND * round_s
         if any(len(self._recent_rounds_s if who == "group" else self._recent_solo_rounds_s) < 3 for who in writers):
             share = min(gap, share)  # The first rounds record their steps, and there is no median yet.
         pause = max(gap - round_s, share)
@@ -5168,6 +5220,7 @@ class V3ContinuousScheduler:
         owner: V3Slot | None = None,
         detach: int = 0,
         join_cohort: list[V3Slot] | None = None,
+        last_way_out: bool = False,
     ) -> bool:
         capacity = self.qwen4_capacity
         assert capacity is not None
@@ -5184,7 +5237,9 @@ class V3ContinuousScheduler:
         if owner is None and join_cohort is not None:
             _, _, join_peak = self._qwen4_pre_merge_join_peak_locked(join_cohort)
             peak = max(peak, join_peak)
-        if self._qwen4_growth_fits(slots, max(detach, peak), owner or growing[0], apart=owner is not None):
+        if self._qwen4_growth_fits(
+            slots, max(detach, peak), owner or growing[0], apart=owner is not None, last_way_out=last_way_out
+        ):
             self._reserved_bytes = peak
             self._retained_extra_dense_bytes = cur_extra
             for s in growing:
@@ -5193,6 +5248,38 @@ class V3ContinuousScheduler:
         for s, old in zip(growing, previous):
             s.reserved_tokens = old
         return False
+
+    def _has_pages_locked(self, streams: list[V3Slot], *, last_way_out: bool = False) -> bool:
+        """Whether the pools they write in, or are about to join, have the next rows of ``streams`` already. Then they go on,
+        however little memory is left: the price of a group also has room for what others still read, and for a layer that
+        moves."""
+        capacity, ask = self.qwen4_capacity, getattr(self.hooks, "has_pages", None)
+        if capacity is None or not callable(ask):
+            return False
+        active = list(self._active.values())
+        growing = [(s, s.reserved_tokens) for s in streams if s.needs_growth]
+        for s, rows in growing:
+            s.reserved_tokens = max(rows, capacity.reserve_rows(s.total_context_tokens + s.verify_width))
+        peak = self._qwen4_peak_locked(active)
+        if peak <= capacity.budget_bytes and ask(active, streams, last_way_out=last_way_out):
+            self._reserved_bytes = max(self._reserved_bytes, peak)
+            for s, _ in growing:
+                s.reserved_bytes = capacity.slot_reserved_bytes(s)
+            return True
+        for s, rows in growing:
+            s.reserved_tokens = rows
+        return False
+
+    def _who_has_pages_locked(self, cohort: list[V3Slot], writing: list[V3Slot], **how: Any) -> list[V3Slot]:
+        """Those of ``cohort`` who can go on without new memory: all, or the ones already ``writing`` while newcomers wait."""
+        if self._drain_resume:
+            return []  # it leaves its own rows for a pool
+        if self._has_pages_locked(cohort, **how):
+            return cohort
+        if len(writing) < len(cohort) and writing and self._has_pages_locked(writing, **how):
+            self._join_waits = self._release_epoch, _QWEN4_DRAIN_TURN_ROUNDS
+            return writing
+        return []
 
     def _stop_for_memory_locked(self, slot: V3Slot) -> None:
         slot.metadata["memory_stop"] = {
@@ -5336,11 +5423,16 @@ class V3ContinuousScheduler:
         join_peak = 0
         if self._draining is None and len(cohort) >= 2:
             joining, cohort_uses_paged, join_peak = self._qwen4_pre_merge_join_peak_locked(cohort)
+        newcomers = {id(s) for s in joining}
+        writing = [s for s in cohort if id(s) not in newcomers]
         if not growing:
             if not joining or (
                 join_peak <= self._reserved_bytes and join_peak <= capacity.budget_bytes
             ):
                 return ready
+            if self._join_waits[0] == self._release_epoch and self._join_waits[1] > 0 and writing:
+                self._join_waits = self._release_epoch, self._join_waits[1] - 1
+                return writing
             active = list(self._active.values())
             if self._qwen4_growth_fits(active, join_peak, joining[0]):
                 self._reserved_bytes = max(self._reserved_bytes, join_peak)
@@ -5349,9 +5441,9 @@ class V3ContinuousScheduler:
                         self._retained_extra_dense_cow_bytes_locked(active)
                     )
                 return ready
+            if self._has_pages_locked(cohort):
+                return ready
             # No room for the join yet: the streams that already write go on without it.
-            joining_ids = {id(s) for s in joining}
-            existing_ready = [s for s in cohort if id(s) not in joining_ids]
             cohort_ids = {id(s) for s in cohort}
             has_live_prefill = any(
                 id(s) not in cohort_ids
@@ -5359,19 +5451,21 @@ class V3ContinuousScheduler:
                 and not s.cancel_event.is_set()
                 for s in active
             )
-            if existing_ready and has_live_prefill:
-                if len(existing_ready) == 1:
-                    return existing_ready
-                existing_ids = {id(s) for s in existing_ready}
-                existing_peak = capacity.peak(
-                    existing_ready, serial=self._serial_peer, serial_rows=self._serial_rows
-                ) + sum(capacity.slot_reserved_bytes(s) for s in active if id(s) not in existing_ids)
-                if existing_peak <= capacity.budget_bytes:
-                    return existing_ready
+            if writing and has_live_prefill:
+                if len(writing) == 1:
+                    return writing
+                writing_ids = {id(s) for s in writing}
+                writing_peak = capacity.peak(
+                    writing, serial=self._serial_peer, serial_rows=self._serial_rows
+                ) + sum(capacity.slot_reserved_bytes(s) for s in active if id(s) not in writing_ids)
+                if writing_peak <= capacity.budget_bytes:
+                    return writing
             growing = joining
         elif self._try_grow_locked(growing, join_cohort=cohort if joining else None):
             self._drain_resume = False
             return ready
+        elif goes_on := self._who_has_pages_locked(cohort, writing):
+            return goes_on
         if self._serial_peer:
             # Only these rows need new storage. Keep serving their peers
             # if shrinking the batch and parking those rows still fits.
@@ -5399,11 +5493,23 @@ class V3ContinuousScheduler:
             if not retry or not self._try_grow_locked(
                 [owner] if owner.needs_growth else [], owner=owner, detach=detach,
             ):
-                # Recover the most space first; on ties stop growing rows before funded peers.
+                if joining and writing and not any(s.needs_growth for s in writing):
+                    # They have their rows, and the newcomer waits with its own. It is asked for again when somebody has left or
+                    # after some rounds: every question empties the allocator's cache.
+                    self._join_waits = self._release_epoch, _QWEN4_DRAIN_TURN_ROUNDS
+                    return writing
+                if self._try_grow_locked(growing, join_cohort=cohort if joining else None, last_way_out=True):
+                    self._drain_resume = False
+                    return ready
+                if goes_on := self._who_has_pages_locked(cohort, writing, last_way_out=True):
+                    return goes_on
+                # Whoever has written nothing yet goes first. Then recover the most space; on ties stop growing rows before funded peers.
                 victims = [s for s in (merged if len(merged) > 1 else self._decode_ready) if not s.is_terminal and not s.cancel_event.is_set()]
                 for victim in sorted(
                     victims,
-                    key=lambda s: (s.reserved_tokens, s.needs_growth, s.total_context_tokens + s.verify_width, s is not owner),
+                    key=lambda s: (
+                        id(s) in newcomers, s.reserved_tokens, s.needs_growth, s.total_context_tokens + s.verify_width, s is not owner,
+                    ),
                     reverse=True,
                 ):
                     self._stop_for_memory_locked(victim)

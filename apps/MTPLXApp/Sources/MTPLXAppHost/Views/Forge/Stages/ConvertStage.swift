@@ -296,7 +296,7 @@ struct ForgePhaseCard<Content: View>: View {
     var body: some View {
         content()
             .padding(12)
-            .frame(width: ForgeStageLayout.contentWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .clipped()
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -333,7 +333,7 @@ struct ForgeLinearProgressBar: View {
                     .animation(.easeInOut(duration: 0.3), value: clampedFraction)
             }
         }
-        .frame(width: ForgeStageLayout.contentWidth - 24, height: height, alignment: .leading)
+        .frame(height: height)
         .clipped()
     }
 }

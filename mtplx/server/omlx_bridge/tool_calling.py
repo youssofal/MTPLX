@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from mtplx.reasoning_codecs import hide_arguments, show_arguments
 from mtplx.server.call_ids import id_with_argument_order
 
 
@@ -245,6 +246,10 @@ def _decode_xml_parameter_value(value: str, schema: dict[str, Any] | None) -> An
         return decode_escaped_tool_text(value)
 
 
+# So Gemma 4 writes the call of a tool that takes no arguments.
+_SELF_CLOSED_FUNCTION_RE = re.compile(r"<function=([^<>\s]+?)\s*/>")
+
+
 def _parse_xml_tool_calls(
     text: str,
     tools: list[dict[str, Any]] | None = None,
@@ -258,6 +263,9 @@ def _parse_xml_tool_calls(
             continue
         if parsed := _parse_bare_tool_payload(content):
             calls.append(parsed)
+            continue
+        if empty := _SELF_CLOSED_FUNCTION_RE.fullmatch(content):
+            calls.append(_tool_call(empty.group(1), {}))
             continue
         func_match = re.match(
             r"<function=([^>\s]+)>\s*(.*?)\s*</function>",
@@ -279,8 +287,9 @@ def _parse_xml_tool_calls(
                 r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>",
                 r'<parameter\s+name="([^"]+)">\n?(.*?)\n?</parameter>',
             )
+            written = close_unclosed_values(func_match.group(2), tools, tool_name=name)
             for pattern in param_patterns:
-                for param in re.finditer(pattern, func_match.group(2), re.DOTALL):
+                for param in re.finditer(pattern, written, re.DOTALL):
                     key = param.group(1)
                     params[key] = _decode_xml_parameter_value(
                         param.group(2),
@@ -453,6 +462,63 @@ def _tool_parameter_schema(
         )
         return schema if isinstance(schema, dict) else None
     return None
+
+
+_PARAMETER_BLOCK_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.IGNORECASE | re.DOTALL)
+NEXT_PARAMETER_RE = re.compile(r"\n<parameter=([^>\s]+)>", re.IGNORECASE)
+_TYPES_THAT_END = {"array", "boolean", "integer", "null", "number", "object"}
+
+
+def value_ends_itself(tools: list[dict[str, Any]] | None, *, tool_name: str, parameter_name: str) -> bool:
+    """Whether a parameter can only be a list, an object, a number or a boolean: its text shows where it is over."""
+
+    schema = _tool_parameter_schema(tools, tool_name=tool_name, parameter_name=parameter_name) or {}
+    ways = schema.get("anyOf") or schema.get("oneOf")  # Python's "a list or nothing"
+    kinds: list[Any] = []
+    for way in ways if ways and isinstance(ways, list) else [schema]:
+        kind = way.get("type") if isinstance(way, dict) else None
+        kinds += kind if kind and isinstance(kind, list) else [kind]
+    return all(isinstance(kind, str) and kind in _TYPES_THAT_END for kind in kinds)
+
+
+def end_of_unclosed_value(
+    value: str,
+    tools: list[dict[str, Any]] | None,
+    *,
+    tool_name: str,
+    parameter_name: str,
+) -> int | None:
+    """Where a parameter's value ends when the model left out its ``</parameter>``, or None (#818).
+
+    ``value`` is the text up to the next ``</parameter>``, so it holds the parameter behind it too. A list, an object,
+    a number or a boolean is over once it is complete JSON and a line opens another parameter of the tool. Text can
+    hold such a line itself: a value that may be a string, or has no declared type, is never cut.
+    """
+
+    if not value_ends_itself(tools, tool_name=tool_name, parameter_name=parameter_name):
+        return None
+    for line in NEXT_PARAMETER_RE.finditer(value):
+        if line[1] != parameter_name and _tool_parameter_schema(tools, tool_name=tool_name, parameter_name=line[1]) is not None:
+            try:
+                json.loads(value[: line.start()])
+            except ValueError:
+                continue
+            return line.start()
+    return None
+
+
+def close_unclosed_values(body: str, tools: list[dict[str, Any]] | None, *, tool_name: str) -> str:
+    """A call's parameters with every ``</parameter>`` that ``end_of_unclosed_value`` finds missing."""
+
+    at = 0
+    while (block := _PARAMETER_BLOCK_RE.search(body, at)) is not None:
+        end = end_of_unclosed_value(block[2], tools, tool_name=tool_name, parameter_name=block[1])
+        at = block.end()
+        if end is not None:
+            cut = block.start(2) + end
+            body = f"{body[:cut]}\n</parameter>{body[cut:]}"
+            at = cut + len("\n</parameter>")
+    return body
 
 
 def _decode_suffixed_argument(
@@ -762,22 +828,23 @@ def _filter_known_tools(
     return filtered or None
 
 
+# A call without arguments, in the forms the native parsers read: Qwen's empty
+# function element, Gemma's "call:NAME{}" and GLM's bare name.
+_CALL_WITHOUT_ARGUMENTS_RE = re.compile(
+    r"\s*(?:<function(?:=[^>\s]+|\s+name=\"[^\"]+\")>\s*</function>"
+    r"|call:[\w-]+\{\s*\}|[\w.-]+)?\s*"
+)
+
+
 def _function_body_is_blank(envelope: str) -> bool:
-    """True when the tool envelope carries no payload beyond its tags.
+    """True when the tool envelope carries no payload beyond the tool's name.
 
     An empty ``<function=name></function>`` block is a legitimate no-argument
     call and must keep parsing to ``{}`` (the stream-level contract pinned by
     test_chat_stream_missing_required_tool_argument_still_emits_model_tool_call).
     A non-blank body that no parser could read must never become ``{}``.
     """
-    inner = re.match(
-        r"\s*<function(?:=[^>\s]+|\s+name=\"[^\"]+\")>\s*(.*?)\s*</function>\s*$",
-        envelope.strip(),
-        re.DOTALL,
-    )
-    if inner is None:
-        return not envelope.strip()
-    return not inner.group(1).strip()
+    return _CALL_WITHOUT_ARGUMENTS_RE.fullmatch(envelope) is not None
 
 
 def parse_tool_calls(
@@ -785,7 +852,9 @@ def parse_tool_calls(
     tokenizer: Any | None,
     tools: list[dict[str, Any]] | None = None,
 ) -> ToolCallExtraction:
-    cleaned_text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
+    cleaned_text = show_arguments(
+        re.sub(r"<think>.*?</think>", "", hide_arguments(text or ""), flags=re.DOTALL)
+    )
     raw_markup = any(
         marker in (text or "")
         for marker in (
