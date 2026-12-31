@@ -95,6 +95,50 @@ export type MetricsLatest = {
   remaining_context_tokens?: number | null;
   server_cap_applied?: boolean | null;
   context_cap_applied?: boolean | null;
+  uncapped_response_requested?: boolean | null;
+  uncapped_response_lease_applied?: boolean | null;
+  decode_lease_tokens?: number | null;
+  // ---- activity-tab readouts (ActivityTab.swift) ----
+  together_tok_s?: number | null;
+  display_decode_tok_s?: number | null;
+  readable_prefill_tok_s?: number | null;
+  prefill_throttled?: boolean | null;
+  request_cache_verdict?: "hit" | "miss" | "unknown" | null;
+  ssd_cache_hit?: boolean | null;
+  ssd_restore_s?: number | null;
+  live_frontier_policy?: string | null;
+  live_frontier_result_turn?: boolean | null;
+  live_frontier_hit?: boolean | null;
+  live_frontier_miss_reason?: string | null;
+  live_frontier_restore_mode?: string | null;
+  request_session_keep_live_ref?: boolean | null;
+  request_session_keep_live_ref_reason?: string | null;
+  opencode_tool_history_live_frontier_restore?: boolean | null;
+  transcript_raw_message_chars?: number | null;
+  transcript_canonical_message_chars?: number | null;
+  transcript_canonicalized?: boolean | null;
+  transcript_compacted_tool_result_chars?: number | null;
+  transcript_compacted_active_tool_result_chars?: number | null;
+  transcript_compacted_active_read_chars?: number | null;
+  transcript_compacted_active_tool_result_read_hints?: number | null;
+  transcript_inspection_read_budget_candidate_messages?: number | null;
+  transcript_inspection_read_budget_max_lines_per_file?: number | null;
+  request_client_hint?: string | null;
+  request_hidden_tool_names?: string[] | null;
+  request_filtered_tool_count?: number | null;
+  request_filtered_tool_names?: string[] | null;
+  request_tools_hidden_by_bridge?: boolean | null;
+  request_tool_names?: string[] | null;
+  request_tool_count?: number | null;
+  request_reasoning_mode?: string | null;
+  request_enable_thinking?: boolean | null;
+  request_enable_thinking_override?: boolean | null;
+  request_reasoning_parser?: string | null;
+  strip_assistant_reasoning_history?: boolean | null;
+  preserve_thinking_effective?: boolean | null;
+  reasoning_s?: number | null;
+  first_visible_s?: number | null;
+  first_visible_kind?: string | null;
 };
 
 export type RollingTPSPoint = {
@@ -129,6 +173,7 @@ export type LifetimeSnapshot = {
   tokens_total: number;
   requests_total: number;
   cancelled_total: number;
+  joules_per_token?: number | null;
 };
 
 export type PrefillState = {
@@ -152,6 +197,8 @@ export type InFlightSnapshot = {
   model: string | null;
   prompt_preview: string;
   prompt_tokens: number | null;
+  generated_tokens?: number | null;
+  prompt_digest?: string | null;
   last_progress: Record<string, unknown>;
   prefill_state: PrefillState | null;
   cancelled: boolean;
@@ -234,6 +281,11 @@ export type MemSnapshot = {
   active_memory_bytes?: number | null;
   cache_memory_bytes?: number | null;
   peak_memory_bytes?: number | null;
+  model_weights_bytes?: number | null;
+  session_bank_bytes?: number | null;
+  generation_working_bytes?: number | null;
+  phys_footprint_bytes?: number | null;
+  host_overhang_bytes?: number | null;
   error?: string;
 };
 
@@ -243,12 +295,15 @@ export type ThermalFan = {
   actual_rpm?: number | null;
   max_capacity_rpm?: number | null;
   mode?: string | null;
+  // The tool's own entry (ThermalForge): carries min_rpm the fan ring reads.
+  raw?: { min_rpm?: number | null; max_rpm?: number | null } | null;
 };
 
 export type ThermalSnapshot = {
   ok: boolean;
   min_rpm: number | null;
   max_rpm: number | null;
+  capacity_max_rpm?: number | null;
   fans: ThermalFan[];
 };
 
@@ -299,10 +354,29 @@ export type HealthPayload = {
   [key: string]: unknown;
 };
 
+export type RetrievalStatus = {
+  enabled: boolean;
+  resident_bytes?: number;
+  models?: unknown[];
+};
+
+export type MemoryPlanStatus = {
+  available?: boolean;
+  usable_bytes?: number | null;
+  ngram_table_streamed_bytes?: number | null;
+};
+
+export type MemoryGuardEventRow = {
+  ts?: number | null;
+  action?: string | null;
+  bank_entries_evicted?: number | null;
+};
+
 export type DashboardSnapshot = {
   ts: number;
   model_id: string;
   profile: ProfileInfo;
+  retrieval?: RetrievalStatus | null;
   context_window: number;
   active_requests: number;
   in_flight: InFlightSnapshot[];
@@ -316,6 +390,10 @@ export type DashboardSnapshot = {
   mem: MemSnapshot;
   thermal: ThermalSnapshot | null;
   thermal_when_s: number;
+  allocator_fraction?: number;
+  memory_pressure_level?: number;
+  memory_plan?: MemoryPlanStatus | null;
+  memory_guard_events?: MemoryGuardEventRow[] | null;
   settings: MutableSettings;
   machine: MachineInfo;
   uptime_s: number;

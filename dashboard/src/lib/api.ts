@@ -20,7 +20,7 @@ export class UnauthorizedError extends Error {
   }
 }
 
-async function getJson<T>(path: string, init?: RequestInit): Promise<T> {
+export async function getJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
     ...init,
     headers: {
@@ -70,10 +70,10 @@ export async function browserSignIn(apiKey: string): Promise<void> {
   }
 }
 
-async function postJson<T>(path: string, body: unknown): Promise<T> {
+export async function postJson<T>(path: string, body: unknown): Promise<T> {
   return getJson<T>(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-MTPLX-Panel": "1" },
     body: JSON.stringify(body ?? {}),
   });
 }

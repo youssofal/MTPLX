@@ -1,4 +1,11 @@
 /* MTPLX app strings: French. Keys are the English source text. */
+"Keep web dashboard running" = "Garder le tableau de bord web actif";
+"Web dashboard" = "Tableau de bord web";
+"Runs the web panel as its own process so it survives engine restarts." = "Lance le tableau de bord web comme processus séparé afin qu'il survive aux redémarrages du moteur.";
+"The address the web panel listens on, separate from the model's port." = "L'adresse sur laquelle le tableau de bord web écoute, distincte du port du modèle.";
+"Access from local network" = "Accès depuis le réseau local";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "Permet à d'autres appareils du réseau local d'atteindre le tableau de bord. Le modèle reste sur ce Mac.";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "Le tableau de bord est ouvert au réseau local sans clé API. N'importe quel appareil du réseau peut y accéder.";
 
 " (%@ target + draft)" = " (%@ cible + ébauche)";
 " (target + draft)" = " (cible + ébauche)";
@@ -399,6 +406,7 @@
 "Convert" = "Convertir";
 "Convert to MLX" = "Convertir en MLX";
 "Converted, not accelerated" = "Converti, non accéléré";
+"Converted, verification failed" = "Converti, la vérification a échoué";
 "Converting to MLX" = "Conversion en MLX";
 "Cooling" = "Refroidissement";
 "Copied" = "Copié";

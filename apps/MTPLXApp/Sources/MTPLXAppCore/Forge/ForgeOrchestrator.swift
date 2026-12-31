@@ -500,6 +500,7 @@ public final class ForgeOrchestrator: ObservableObject {
             state.step = .verify
 
         case .failed(_, let phase, let stderrTail):
+            if phase == .verify { state.step = .verify }
             buildFailure = stderrTail.isEmpty ? tr("Forge build failed.") : stderrTail
             buildPhase = phase
             isBuilding = false

@@ -1,4 +1,11 @@
 /* MTPLX app strings: Korean. Keys are the English source text. */
+"Keep web dashboard running" = "웹 대시보드 계속 실행";
+"Web dashboard" = "웹 대시보드";
+"Runs the web panel as its own process so it survives engine restarts." = "엔진 재시작을 버티도록 웹 대시보드를 별도 프로세스로 실행합니다.";
+"The address the web panel listens on, separate from the model's port." = "웹 대시보드가 수신하는 주소로, 모델 포트와 별개입니다.";
+"Access from local network" = "로컬 네트워크에서 접근";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "로컬 네트워크의 다른 기기가 대시보드에 접근할 수 있게 합니다. 모델은 이 Mac에 남아 있습니다.";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "대시보드가 API 키 없이 로컬 네트워크에 열려 있습니다. 네트워크의 모든 기기가 접근할 수 있습니다.";
 
 " (%@ target + draft)" = " (%@ 타깃 + 드래프트)";
 " (target + draft)" = " (타깃 + 드래프트)";
@@ -399,6 +406,7 @@
 "Convert" = "변환";
 "Convert to MLX" = "MLX로 변환";
 "Converted, not accelerated" = "변환됨, 가속되지 않음";
+"Converted, verification failed" = "변환됨, 검증 실패";
 "Converting to MLX" = "MLX로 변환 중";
 "Cooling" = "냉각";
 "Copied" = "복사됨";

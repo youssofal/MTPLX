@@ -1,4 +1,11 @@
 /* MTPLX app strings: Simplified Chinese. Keys are the English source text. */
+"Keep web dashboard running" = "保持网页控制面板运行";
+"Web dashboard" = "网页控制面板";
+"Runs the web panel as its own process so it survives engine restarts." = "将网页控制面板作为独立进程运行，使其能在引擎重启后继续存活。";
+"The address the web panel listens on, separate from the model's port." = "网页控制面板监听的地址，与模型端口分开。";
+"Access from local network" = "从本地网络访问";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "允许本地网络上的其他设备访问控制面板。模型仍保留在这台 Mac 上。";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "控制面板在没有 API 密钥的情况下对本地网络开放。网络上的任何设备都可以访问。";
 
 " (%@ target + draft)" = " (%@ 目标 + 草稿)";
 " (target + draft)" = " (目标 + 草稿)";
@@ -399,6 +406,7 @@
 "Convert" = "转换";
 "Convert to MLX" = "转换为 MLX";
 "Converted, not accelerated" = "已转换，未加速";
+"Converted, verification failed" = "已转换，验证失败";
 "Converting to MLX" = "正在转换为 MLX";
 "Cooling" = "冷却";
 "Copied" = "已复制";

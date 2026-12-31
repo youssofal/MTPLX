@@ -263,6 +263,34 @@ public struct MTPLXSettingsStore: Sendable {
         return merged
     }
 
+    /// The three preferences the web panel syncs 1:1 (`app_language`,
+    /// `app_appearance`, `sound_enabled`) as the settings file holds them
+    /// right now. Every writer — the app's preference stores and the
+    /// panel — writes these keys straight into the file, so the file's
+    /// copy is always the newest and a save must never overwrite it with
+    /// a stale in-memory value. `nil` means the file could not be read;
+    /// an absent key inside a non-nil result stays `nil` (the file states
+    /// nothing, and the encoders omit it).
+    public struct ExternalPreferences {
+        public var language: String?
+        public var appearance: String?
+        public var sound: Bool?
+    }
+
+    public func externalPreferences() -> ExternalPreferences? {
+        guard FileManager.default.fileExists(atPath: settingsURL.path) else {
+            return ExternalPreferences()
+        }
+        guard let data = try? Data(contentsOf: settingsURL),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        return ExternalPreferences(
+            language: object["app_language"] as? String,
+            appearance: object["app_appearance"] as? String,
+            sound: object["sound_enabled"] as? Bool
+        )
+    }
+
     public func save(_ configuration: MTPLXAppConfiguration) throws {
         let directory = settingsURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(

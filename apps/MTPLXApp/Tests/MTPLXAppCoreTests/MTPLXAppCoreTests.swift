@@ -5163,9 +5163,13 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         try store.save(configuration)
         // Decode runs sanitize (one-shot migrations consume their
-        // flags); the loaded config is the sanitized form.
+        // flags); the loaded config is the sanitized form. The one-shot
+        // web-port migration (its own stamp lives in the decoder, not in
+        // sanitize) also consumes `web_dashboard_port_migrated` on the
+        // first load, so the loaded copy carries it stamped true.
         var expected = configuration
         expected.sanitizeLaunchCriticalFields()
+        expected.webDashboardPortMigrated = true
         XCTAssertEqual(try store.load(), expected)
     }
 
@@ -6716,9 +6720,11 @@ final class MTPLXAppCoreTests: XCTestCase {
 
         // Loading decodes through sanitize (one-shot migrations consume
         // their flags); the backend's live copy holds the configuration
-        // exactly as applied. Both are correct for their surface.
+        // exactly as applied. Both are correct for their surface. The
+        // one-shot web-port migration stamps its flag on the loaded copy.
         var loadedExpected = configuration
         loadedExpected.sanitizeLaunchCriticalFields()
+        loadedExpected.webDashboardPortMigrated = true
         XCTAssertEqual(try settingsStore.load(), loadedExpected)
         let observed = await backend.configuration
         XCTAssertEqual(observed, configuration)

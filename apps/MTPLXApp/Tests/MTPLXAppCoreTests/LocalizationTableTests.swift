@@ -429,7 +429,14 @@ final class LocalizationTableTests: XCTestCase {
         let suite = "mtplx.tests.language.switch.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
-        let store = LanguageStore(defaults: defaults, preferredLanguages: ["en"])
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mtplx.tests.tr-settings.\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let store = LanguageStore(
+            defaults: defaults, preferredLanguages: ["en"],
+            settingsURL: folder.appendingPathComponent("settings.json")
+        )
         XCTAssertEqual(tr("Cancel"), "Cancel")
         store.language = .french
         XCTAssertEqual(tr("Cancel"), "Annuler", "tr answers in the new language before any view re-renders")

@@ -1,4 +1,11 @@
 /* MTPLX app strings. Base language: English. Keys are the English source text. */
+"Keep web dashboard running" = "Keep web dashboard running";
+"Web dashboard" = "Web dashboard";
+"Runs the web panel as its own process so it survives engine restarts." = "Runs the web panel as its own process so it survives engine restarts.";
+"The address the web panel listens on, separate from the model's port." = "The address the web panel listens on, separate from the model's port.";
+"Access from local network" = "Access from local network";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "Lets other devices on the local network reach the panel. The model stays on this Mac.";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "The panel is open to the local network without an API key. Anyone on the network can reach it.";
 
 " (%@ target + draft)" = " (%@ target + draft)";
 " (target + draft)" = " (target + draft)";
@@ -399,6 +406,7 @@
 "Convert" = "Convert";
 "Convert to MLX" = "Convert to MLX";
 "Converted, not accelerated" = "Converted, not accelerated";
+"Converted, verification failed" = "Converted, verification failed";
 "Converting to MLX" = "Converting to MLX";
 "Cooling" = "Cooling";
 "Copied" = "Copied";

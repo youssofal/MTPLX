@@ -79,6 +79,25 @@ def _prefilled_cache(layer, prefill):
     return cache
 
 
+def test_verify_preserves_gather_order_with_v3_enabled(attn, monkeypatch):
+    from mtplx.attention_context import attention_phase
+
+    monkeypatch.setenv("MTPLX_QSA_GATHER", "1")
+    monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", "0")
+    monkeypatch.delenv("MTPLX_FUSED_QSA_INDEXER", raising=False)
+    prefill = _engaged_prefill(attn)
+    step = mx.random.normal((1, 3, prefill.shape[-1])).astype(prefill.dtype)
+    cache = _prefilled_cache(attn, prefill)
+    with attention_phase("decode_verify"):
+        monkeypatch.setenv("MTPLX_V3_QSA_INDEX", "0")
+        expected = attn.indexer(step, cache.offset, cache)
+        monkeypatch.setenv("MTPLX_V3_QSA_INDEX", "1")
+        actual = attn.indexer(step, cache.offset, cache)
+    assert actual[0] == expected[0] == "gather_rows"
+    assert mx.array_equal(actual[1], expected[1]).item()
+    assert mx.array_equal(actual[2], expected[2]).item()
+
+
 def test_rows_gather_selection_shape_and_disjointness(attn, monkeypatch):
     monkeypatch.setenv("MTPLX_QSA_GATHER", "1")
     monkeypatch.setenv("MTPLX_QSA_GATHER_MIN_CONTEXT", "0")

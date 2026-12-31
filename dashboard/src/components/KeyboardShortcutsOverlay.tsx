@@ -4,7 +4,8 @@ import { Keyboard, X } from "lucide-react";
 
 const SHORTCUTS: { key: string; label: string }[] = [
   { key: "?", label: "Show / hide this overlay" },
-  { key: "t", label: "Cycle theme (hippo → river → light → mono)" },
+  { key: "⌘B", label: "Open / close the AIME 2026 benchmark" },
+  { key: "t", label: "Cycle theme (jet → cream)" },
   { key: "g", label: "Go to next tab" },
   { key: "space", label: "Pause / resume live updates" },
   { key: "s", label: "Toggle new-max chime" },
@@ -33,7 +34,7 @@ export function KeyboardShortcutsOverlay() {
         type="button"
         onClick={() => setOpen(true)}
         title="Keyboard shortcuts (?)"
-        className="fixed bottom-16 right-4 z-30 inline-flex items-center justify-center rounded-full p-2 bg-[var(--bg-card)] border border-[var(--border-soft)] text-[var(--text-muted)] hover:text-[var(--text-primary)] shadow"
+        className="fixed bottom-24 right-4 z-30 inline-flex items-center justify-center rounded-full p-2 bg-[var(--bg-card)] border border-[var(--border-soft)] text-[var(--text-muted)] hover:text-[var(--text-primary)] shadow"
       >
         <Keyboard className="size-4" />
       </button>

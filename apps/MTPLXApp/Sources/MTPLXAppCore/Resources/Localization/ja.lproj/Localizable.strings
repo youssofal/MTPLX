@@ -1,4 +1,11 @@
 /* MTPLX app strings: Japanese. Keys are the English source text. */
+"Keep web dashboard running" = "Webダッシュボードを常時起動";
+"Web dashboard" = "Webダッシュボード";
+"Runs the web panel as its own process so it survives engine restarts." = "Webダッシュボードを別のプロセスとして起動し、エンジンの再起動を越えて生き延びるようにします。";
+"The address the web panel listens on, separate from the model's port." = "Webダッシュボードがリッスンするアドレス。モデルのポートとは別です。";
+"Access from local network" = "ローカルネットワークからのアクセス";
+"Lets other devices on the local network reach the panel. The model stays on this Mac." = "ローカルネットワーク上の他のデバイスがダッシュボードにアクセスできるようにします。モデルはこのMacに残ります。";
+"The panel is open to the local network without an API key. Anyone on the network can reach it." = "ダッシュボードはAPIキーなしでローカルネットワークに公開されています。ネットワーク上のどのデバイスでもアクセスできます。";
 
 " (%@ target + draft)" = " (%@ ターゲット + ドラフト)";
 " (target + draft)" = " (ターゲット + ドラフト)";
@@ -399,6 +406,7 @@
 "Convert" = "変換";
 "Convert to MLX" = "MLXに変換";
 "Converted, not accelerated" = "変換済み、高速化なし";
+"Converted, verification failed" = "変換済み、検証に失敗";
 "Converting to MLX" = "MLXに変換中";
 "Cooling" = "冷却";
 "Copied" = "コピーしました";

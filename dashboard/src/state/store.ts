@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { postJson } from "../lib/api";
 import type {
   BusEvent,
   ConnectionState,
@@ -17,7 +18,26 @@ import type {
   ThermalSnapshot,
 } from "../lib/types";
 
-type ThemeName = "hippo" | "river" | "light" | "mono";
+// The app ships two appearances (Brand.swift): Jet Chrome (dark) and Cream
+// (light). Legacy persisted themes map onto them: "light" -> cream,
+// everything else -> jet.
+type ThemeName = "jet" | "cream" | "system";
+
+// The 1:1 mapping onto the app's appearance vocabulary: the app's
+// settings.json stores `app_appearance` (AppAppearance.rawValue) and the
+// panel writes the same key, so the two surfaces never drift. jet is the
+// app's dark look, cream its light counterpart, system follows the OS in
+// both.
+function appearanceForTheme(theme: ThemeName): "system" | "dark" | "light" {
+  return theme === "cream" ? "light" : theme === "system" ? "system" : "dark";
+}
+
+function themeForAppearance(value: string): ThemeName | null {
+  if (value === "dark") return "jet";
+  if (value === "light") return "cream";
+  if (value === "system") return "system";
+  return null;
+}
 
 export type DashboardStore = {
   // ---- live state slices ----
@@ -62,6 +82,18 @@ export type DashboardStore = {
   theme: ThemeName;
   pauseStream: boolean;
   soundEnabled: boolean;
+  benchmarkOpen: boolean;
+  // The chat drawer's open state, persisted like the app's chat primary
+  // mode: reopening the panel brings the chat back where it was left.
+  chatOpen: boolean;
+  // The Hermes surface's open state, the app's other expandable surface:
+  // same persistence as the chat drawer.
+  hermesOpen: boolean;
+  // The first-launch wizard: open while the app's settings.json has no
+  // `onboarding_completed_at`. localStorage only caches the answer so a
+  // returning user never sees a flash; the settings file is the source of
+  // truth and wins over a stale cache.
+  onboardingOpen: boolean;
 
   // ---- actions ----
   applySnapshot: (snapshot: DashboardSnapshot) => void;
@@ -76,31 +108,108 @@ export type DashboardStore = {
   cycleTheme: () => void;
   togglePauseStream: () => void;
   toggleSound: () => void;
+  // Apply the synced preferences the app's settings.json states (theme +
+  // sound): state + cache only, no write-back.
+  applyServerPreferences: (prefs: { appearance: string | null; sound: boolean | null }) => void;
+  setBenchmarkOpen: (open: boolean) => void;
+  setChatOpen: (open: boolean) => void;
+  setHermesOpen: (open: boolean) => void;
+  setOnboardingOpen: (open: boolean) => void;
+  // Reconcile the wizard with the app's settings.json gate: a missing
+  // `onboarding_completed_at` reopens it even when the localStorage cache
+  // says otherwise; a present stamp closes it and refreshes the cache.
+  syncOnboardingGate: (serverOnboarded: boolean | null) => void;
+  // Finishing the wizard writes the cache and closes it.
+  finishOnboarding: () => void;
   consumeNewMaxTPS: () => void;
 };
 
 const THEME_KEY = "mtplx.dashboard.theme";
+const SOUND_KEY = "mtplx.dashboard.sound";
+const CHAT_OPEN_KEY = "mtplx.dashboard.chatOpen";
+const HERMES_OPEN_KEY = "mtplx.dashboard.hermesOpen";
+const ONBOARDED_KEY = "mtplx.dashboard.onboarded";
+
+function readPersistedOnboarded(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    return window.localStorage.getItem(ONBOARDED_KEY) === "1";
+  } catch {
+    // A store that throws must not trap the user in the wizard.
+    return true;
+  }
+}
+
+function readPersistedChatOpen(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(CHAT_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function readPersistedHermesOpen(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(HERMES_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function readPersistedSound(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(SOUND_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 function readPersistedTheme(): ThemeName {
-  if (typeof window === "undefined") return "hippo";
+  if (typeof window === "undefined") return "jet";
   const raw = window.localStorage.getItem(THEME_KEY);
-  if (raw === "hippo" || raw === "river" || raw === "light" || raw === "mono") {
-    return raw;
-  }
-  return "hippo";
+  // Legacy values ("hippo", "river", "light", "mono") migrate: light -> cream,
+  // everything else -> jet (the app's dark look).
+  if (raw === "light") return "cream";
+  if (raw === "system") return "system";
+  return "jet";
 }
+
+// "system" resolves like the app's Appearance setting: macOS dark -> jet,
+// light -> cream. The listener keeps the page in step while it is chosen.
+function resolveThemeColor(theme: ThemeName): "jet" | "cream" {
+  if (theme !== "system" || typeof window === "undefined" || !window.matchMedia) {
+    return theme === "cream" ? "cream" : "jet";
+  }
+  return window.matchMedia("(prefers-color-scheme: light)").matches ? "cream" : "jet";
+}
+
+let systemThemeWatcher: (() => void) | null = null;
 
 function persistTheme(theme: ThemeName): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(THEME_KEY, theme);
-    window.document.documentElement.setAttribute("data-theme", theme);
+    window.document.documentElement.setAttribute("data-theme", resolveThemeColor(theme));
   } catch {
     // ignore
   }
+  if (systemThemeWatcher) {
+    window.matchMedia?.("(prefers-color-scheme: light)")
+      .removeEventListener("change", systemThemeWatcher);
+    systemThemeWatcher = null;
+  }
+  if (theme === "system" && window.matchMedia) {
+    systemThemeWatcher = () => {
+      window.document.documentElement.setAttribute("data-theme", resolveThemeColor("system"));
+    };
+    window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", systemThemeWatcher);
+  }
 }
 
-const THEME_ORDER: ThemeName[] = ["hippo", "river", "light", "mono"];
+const THEME_ORDER: ThemeName[] = ["jet", "cream", "system"];
 
 /**
  * Keep the previously held request rows (`latest` and `recent`) when the server
@@ -163,7 +272,13 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   sessionFilter: null,
   theme: readPersistedTheme(),
   pauseStream: false,
-  soundEnabled: false,
+  soundEnabled: readPersistedSound(),
+  benchmarkOpen: false,
+  chatOpen: readPersistedChatOpen(),
+  // The two expandable surfaces never overlap. A stale pair of cached
+  // "open" flags keeps the chat (the older surface) and closes Hermes.
+  hermesOpen: readPersistedChatOpen() ? false : readPersistedHermesOpen(),
+  onboardingOpen: !readPersistedOnboarded(),
 
   applySnapshot: (snapshot) => {
     if (get().pauseStream) return;
@@ -316,24 +431,104 @@ export const useDashboardStore = create<DashboardStore>((set, get) => ({
   setTheme: (theme) => {
     persistTheme(theme);
     set({ theme });
+    // 1:1 with the app: the same settings.json key the app's ThemeStore
+    // writes; the app's file watcher applies it to the running app live.
+    postJson("/admin/web/app-settings", {
+      updates: { app_appearance: appearanceForTheme(theme) },
+    }).catch(() => undefined);
   },
 
   cycleTheme: () => {
     const current = get().theme;
     const next = THEME_ORDER[(THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length];
-    persistTheme(next);
-    set({ theme: next });
+    get().setTheme(next);
   },
 
   togglePauseStream: () => set((s) => ({ pauseStream: !s.pauseStream })),
-  toggleSound: () => set((s) => ({ soundEnabled: !s.soundEnabled })),
+  toggleSound: () => set((s) => {
+    const next = !s.soundEnabled;
+    try {
+      window.localStorage.setItem(SOUND_KEY, next ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    // The app's ThemeStore mirrors `sound_enabled` into settings.json;
+    // the panel writes the same key.
+    postJson("/admin/web/app-settings", {
+      updates: { sound_enabled: next },
+    }).catch(() => undefined);
+    return { soundEnabled: next };
+  }),
+  applyServerPreferences: (prefs) => {
+    // The app (or another browser) changed the synced preferences: apply
+    // state + localStorage cache only, never a write-back — the file is
+    // the source of truth and this direction does not post.
+    if (prefs.appearance != null) {
+      const theme = themeForAppearance(prefs.appearance);
+      if (theme && theme !== get().theme) {
+        persistTheme(theme);
+        set({ theme });
+      }
+    }
+    if (prefs.sound != null && prefs.sound !== get().soundEnabled) {
+      try {
+        window.localStorage.setItem(SOUND_KEY, prefs.sound ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      set({ soundEnabled: prefs.sound });
+    }
+  },
+  setBenchmarkOpen: (open) => set({ benchmarkOpen: open }),
+  setChatOpen: (open) => {
+    try {
+      window.localStorage.setItem(CHAT_OPEN_KEY, open ? "1" : "0");
+      // Opening one expandable surface closes the other, like the app:
+      // a single Esc then always targets the one visible drawer.
+      if (open) window.localStorage.setItem(HERMES_OPEN_KEY, "0");
+    } catch {
+      // ignore
+    }
+    set(open ? { chatOpen: true, hermesOpen: false } : { chatOpen: false });
+  },
+  setHermesOpen: (open) => {
+    try {
+      window.localStorage.setItem(HERMES_OPEN_KEY, open ? "1" : "0");
+      if (open) window.localStorage.setItem(CHAT_OPEN_KEY, "0");
+    } catch {
+      // ignore
+    }
+    set(open ? { hermesOpen: true, chatOpen: false } : { hermesOpen: false });
+  },
+  setOnboardingOpen: (open) => set({ onboardingOpen: open }),
+  syncOnboardingGate: (serverOnboarded) => {
+    if (serverOnboarded === null) return;
+    const open = get().onboardingOpen;
+    if (serverOnboarded && open) {
+      // The settings file says the wizard completed; the open overlay
+      // came from a stale or cleared cache. Close it, refresh the cache.
+      get().finishOnboarding();
+    } else if (!serverOnboarded && !open) {
+      // The settings file says no stamp; a stale cache must not keep the
+      // wizard away from a machine that never finished onboarding.
+      set({ onboardingOpen: true });
+    }
+  },
+  finishOnboarding: () => {
+    try {
+      window.localStorage.setItem(ONBOARDED_KEY, "1");
+    } catch {
+      // ignore
+    }
+    set({ onboardingOpen: false });
+  },
   consumeNewMaxTPS: () => set({ newMaxTPSEvent: null }),
 }));
 
 // Hydrate the document with the persisted theme at module-eval time so the
 // first paint already wears the right colors.
 if (typeof window !== "undefined") {
-  window.document.documentElement.setAttribute("data-theme", readPersistedTheme());
+  window.document.documentElement.setAttribute("data-theme", resolveThemeColor(readPersistedTheme()));
 }
 
 // Selectors -----------------------------------------------------------------

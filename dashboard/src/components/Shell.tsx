@@ -1,40 +1,44 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import {
   Activity,
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   Cpu,
-  Database,
-  HardDrive,
-  Layers,
+  Gauge,
+  Hammer,
+  Pause,
+  Play,
+  RefreshCw,
   Settings,
-  Sliders,
-  Thermometer,
+  Square,
+  Terminal,
 } from "lucide-react";
-import { cn } from "../lib/utils";
+import wordmark from "../../../apps/MTPLXApp/Sources/MTPLXAppHost/Resources/Wordmark/Wordmark.png";
 import { useDashboardStore } from "../state/store";
-import { ConnectionDot } from "./ConnectionDot";
+import { useMetricsStream } from "../hooks/useMetricsStream";
+import { displayModel, usePanel } from "./Management";
+import { ChatDrawer } from "./ChatDrawer";
+import { HermesDrawer } from "./HermesDrawer";
+import { LanguagePicker } from "./LanguagePicker";
+import { useLanguage, useText } from "../lib/language";
 import { ReconnectBanner } from "./ReconnectBanner";
 import { SessionFilterDropdown } from "./SessionFilterDropdown";
 import { SoundToggle } from "./SoundToggle";
 import { ThemeToggle } from "./ThemeToggle";
+import "../styles/panel.css";
 
-export type TabId =
-  | "overview"
-  | "speculative"
-  | "cache"
-  | "memory"
-  | "thermal"
-  | "requests"
-  | "settings";
+export type TabId = "overview" | "speculative" | "cache" | "memory" | "thermal" | "requests" | "settings" | "forge";
 
-const TABS: { id: TabId; label: string; icon: typeof Activity }[] = [
-  { id: "overview", label: "Overview", icon: Activity },
-  { id: "speculative", label: "Speculative", icon: Layers },
-  { id: "cache", label: "Cache", icon: Database },
-  { id: "memory", label: "Memory", icon: HardDrive },
-  { id: "thermal", label: "Thermal", icon: Thermometer },
-  { id: "requests", label: "Requests", icon: Sliders },
-  { id: "settings", label: "Settings", icon: Settings },
-];
+// The app's bottom tab bar shows exactly these four (AppTab.barTabs);
+// Settings is a destination opened from the gear in the top strip, so it
+// gets no slot here.
+const barTabs = [
+  ["overview", Gauge, "Live"],
+  ["requests", Activity, "Activity"],
+  ["memory", Cpu, "System"],
+  ["forge", Hammer, "Forge"],
+] as const;
 
 type ShellProps = {
   active: TabId;
@@ -43,135 +47,156 @@ type ShellProps = {
   bottomBar?: ReactNode;
 };
 
-export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
-  const modelId = useDashboardStore((s) => s.modelId);
-  const profileName = useDashboardStore((s) => s.profileName);
-  const activeRequests = useDashboardStore((s) => s.inFlight.length);
-  const [collapsed, setCollapsed] = useState(false);
-
+// RunningIndicator marks (Chrome.swift): idle ring, working ring + travelling
+// arc, live ring + solid core, fault triangle. One fixed 12px slot so the
+// label beside it never moves.
+function StatusMark({ mark }: { mark: "idle" | "working" | "live" | "fault" }) {
   return (
-    <div className="min-h-dvh flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <ReconnectBanner />
-      <TopBar
-        modelId={modelId}
-        profileName={profileName}
-        activeRequests={activeRequests}
-      />
-      <div className="flex-1 flex">
-        <LeftRail
-          active={active}
-          onSelect={onSelect}
-          collapsed={collapsed}
-          setCollapsed={setCollapsed}
-        />
-        <main className="flex-1 min-w-0 px-6 lg:px-8 py-6 lg:py-8 pb-24 overflow-x-hidden">
-          {children}
-        </main>
-      </div>
-      {bottomBar ? (
-        <div className="fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--border-soft)] bg-[var(--bg-elevated)]/90 backdrop-blur">
-          {bottomBar}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function TopBar({
-  modelId,
-  profileName,
-  activeRequests,
-}: {
-  modelId: string | null;
-  profileName: string | null;
-  activeRequests: number;
-}) {
-  return (
-    <div className="h-14 px-4 lg:px-6 flex items-center justify-between border-b border-[var(--border-soft)] bg-[var(--bg-elevated)]">
-      <div className="flex items-center gap-3 min-w-0">
-        <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-[var(--accent)] text-black font-bold text-sm">
-          M
-        </span>
-        <div className="hidden sm:block leading-none">
-          <div className="text-sm font-semibold">MTPLX</div>
-          <div className="text-[10px] uppercase tracking-widest text-[var(--text-muted)]">
-            Live Dashboard
-          </div>
-        </div>
-        <div className="hidden md:flex items-center gap-2 ml-4 text-xs text-[var(--text-muted)] min-w-0">
-          <Cpu className="size-3.5 shrink-0" />
-          <span className="truncate max-w-[280px]">{modelId ?? "—"}</span>
-          {profileName ? (
-            <span className="px-2 py-0.5 rounded-full border border-[var(--border-soft)] text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-              {profileName}
-            </span>
-          ) : null}
-          {activeRequests > 0 ? (
-            <span className="px-2 py-0.5 rounded-full bg-[var(--accent)]/15 text-[var(--accent)] text-[10px] uppercase tracking-wider">
-              {activeRequests} in flight
-            </span>
-          ) : null}
-        </div>
-      </div>
-      <div className="flex items-center gap-3">
-        <SessionFilterDropdown />
-        <SoundToggle />
-        <ThemeToggle />
-        <ConnectionDot />
-      </div>
-    </div>
-  );
-}
-
-function LeftRail({
-  active,
-  onSelect,
-  collapsed,
-  setCollapsed,
-}: {
-  active: TabId;
-  onSelect: (tab: TabId) => void;
-  collapsed: boolean;
-  setCollapsed: (next: boolean) => void;
-}) {
-  return (
-    <nav
-      className={cn(
-        "shrink-0 border-r border-[var(--border-soft)] bg-[var(--bg-elevated)] flex flex-col py-3 transition-[width]",
-        collapsed ? "w-14" : "w-56",
+    <span className="status-mark" aria-hidden="true">
+      {mark === "fault" ? (
+        <AlertTriangle size={10} strokeWidth={2.4} style={{ color: "var(--mtplx-danger)" }} />
+      ) : (
+        <svg width="12" height="12" viewBox="0 0 12 12">
+          <circle
+            cx="6" cy="6" r="4.5" fill="none"
+            stroke={mark === "live" ? "var(--mtplx-type-hi)" : mark === "working" ? "var(--mtplx-separator-strong)" : "var(--mtplx-type-tertiary)"}
+            strokeWidth="1"
+          />
+          {mark === "working" && (
+            <circle className="status-arc" cx="6" cy="6" r="4.5" fill="none"
+              stroke="var(--mtplx-type-secondary)" strokeWidth="1.5" strokeLinecap="round"
+              strokeDasharray="8.5 19.8" />
+          )}
+          {mark === "live" && <circle cx="6" cy="6" r="2" fill="var(--mtplx-type-hi)" />}
+        </svg>
       )}
-    >
-      <div className="px-2 flex flex-col gap-1">
-        {TABS.map((tab) => {
-          const Icon = tab.icon;
-          const isActive = active === tab.id;
-          return (
-            <button
-              key={tab.id}
-              onClick={() => onSelect(tab.id)}
-              className={cn(
-                "group w-full flex items-center gap-3 px-3 py-2 rounded-lg text-left text-sm transition-colors",
-                isActive
-                  ? "bg-[var(--bg-card)] text-[var(--text-primary)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)]/60",
-              )}
-              title={collapsed ? tab.label : undefined}
-            >
-              <Icon className="size-4 shrink-0" />
-              {!collapsed ? <span className="truncate">{tab.label}</span> : null}
-              {isActive ? (
-                <span className="ml-auto w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
-              ) : null}
+    </span>
+  );
+}
+
+export function Shell({ active, onSelect, children, bottomBar }: ShellProps) {
+  const model = useDashboardStore((s) => s.modelId);
+  const profile = useDashboardStore((s) => s.profileName);
+  const count = useDashboardStore((s) => s.inFlight.length);
+  const connection = useDashboardStore((s) => s.connection);
+  const paused = useDashboardStore((s) => s.pauseStream);
+  const togglePause = useDashboardStore((s) => s.togglePauseStream);
+  const code = useLanguage(s => s.code);
+  const t = useText();
+  const { status, checking, command } = usePanel();
+  const running = status?.state === "running";
+  const blocked = status?.busy || command.isPending || status?.pending || status?.forge?.exit === null;
+  const act = (action: string, label: string) => {
+    if (action === "start" || confirm(t(label) + " MTPLX?")) command.mutate({ action });
+  };
+  const authRequired = useDashboardStore((s) => s.authRequired);
+  const chatOpen = useDashboardStore((s) => s.chatOpen);
+  const setChatOpen = useDashboardStore((s) => s.setChatOpen);
+  const hermesOpen = useDashboardStore((s) => s.hermesOpen);
+  const setHermesOpen = useDashboardStore((s) => s.setHermesOpen);
+  useMetricsStream(!authRequired && !checking && (!status || running));
+  const state = paused ? "Paused" : status?.pending || command.isPending ? "in progress"
+    : status?.state === "stopped" ? "Stopped" : connection === "open" ? "Running"
+    : connection === "failed" ? "Offline" : "Connecting…";
+  const mark: "idle" | "working" | "live" | "fault" =
+    connection === "failed" ? "fault"
+    : status?.pending || command.isPending ? "working"
+    : running || connection === "open" ? "live"
+    : "idle";
+  useEffect(() => {
+    document.documentElement.lang = code;
+    document.documentElement.dir = code === "ar" ? "rtl" : "ltr";
+  }, [code]);
+  useEffect(() => { window.scrollTo(0, 0); }, [active]);
+
+  if (authRequired) return null;
+  if (checking) return <div className="stopped">{t("Connecting…")}</div>;
+
+  return (
+    <div className="panel">
+      <header className="topstrip">
+        <div className="topstrip-left">
+          <img src={wordmark} alt="MTPLX" />
+          <span className="running-indicator" title={t(state)}>
+            <StatusMark mark={mark} />
+            <b className={running && !paused ? "ink-hi" : ""}>{t(state)}</b>
+          </span>
+          <i className="topstrip-rule" aria-hidden="true" />
+          <button className="model-name" onClick={() => onSelect("forge")}
+            title={(displayModel(status?.model ?? model) ?? t("My Models")) + "\n" + t("Change model")}>
+            <span>{(displayModel(status?.model ?? model) ?? t("My Models")).toUpperCase()}{running && profile ? ` ${profile}` : ""}</span>
+            <ChevronDown size={8} strokeWidth={3} />
+          </button>
+        </div>
+        <div className="topstrip-right">
+          <button className="puck" title={t("Refresh")}
+            onClick={() => window.location.reload()}>
+            <RefreshCw size={13} strokeWidth={2.4} />
+          </button>
+          <button className={`puck gear${active === "settings" ? " showing" : ""}`} title={t("Settings")}
+            aria-current={active === "settings" ? "page" : undefined}
+            onClick={() => onSelect("settings")}>
+            <Settings size={13} strokeWidth={2.4} />
+          </button>
+          {status && (
+            <button className="puck launch" disabled={blocked}
+              title={t(running ? "Stop" : "Start")}
+              onClick={() => running ? act("stop", "Stop") : act("start", "Start")}>
+              {running ? <Square size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
             </button>
-          );
-        })}
-      </div>
-      <button
-        onClick={() => setCollapsed(!collapsed)}
-        className="mt-auto mx-2 mb-2 text-[10px] uppercase tracking-widest text-[var(--text-muted)] hover:text-[var(--text-primary)] py-2"
-      >
-        {collapsed ? "Expand" : "Collapse"}
-      </button>
-    </nav>
+          )}
+        </div>
+      </header>
+      {(!status || running) && <ReconnectBanner />}
+      {(command.error || status?.failed) && <p role="alert">{t("Error")} · {command.error?.message ?? state}</p>}
+      <main>
+        <div className={active === "settings" ? "options" : "hidden"}>
+          <LanguagePicker />
+          <button title={t(paused ? "Resume" : "Pause")} onClick={togglePause}>
+            {paused ? <Play size={16} /> : <Pause size={16} />}
+          </button>
+          <SessionFilterDropdown /><SoundToggle /><ThemeToggle />
+        </div>
+        {status && !running && active !== "forge" && active !== "settings" ?
+          <div className="stopped">
+            <Gauge size={64} strokeWidth={1.4} />
+            <h1>{t(state)}</h1>
+            <p>{displayModel(status.model)}</p>
+            <button disabled={blocked} onClick={() => act("start", "Start")}>{t("Start")}</button>
+            <button onClick={() => onSelect("forge")}>{t("My Models")}</button>
+          </div> : children}
+        {(!status || running) && bottomBar}
+      </main>
+      <footer>
+        <div className="expand-handle">
+          <button className="expand" disabled={!!status && !running} onClick={() => setChatOpen(true)}>
+            <ChevronUp size={16} />{t("Expand chat")}
+          </button>
+          {/* Hermes needs no daemon — the agent runs beside the engine — so
+              this handle is always live, unlike the chat one. */}
+          <button className="expand" onClick={() => setHermesOpen(true)}>
+            <Terminal size={15} strokeWidth={2.2} />Hermes
+          </button>
+        </div>
+        <nav className="tabbar">
+          {barTabs.map(([id, Icon, en]) => {
+            const selected = id === active;
+            return (
+              <button key={id} aria-current={selected ? "page" : undefined} onClick={() => onSelect(id)}>
+                <span className="tab-icon">
+                  <Icon size={18} strokeWidth={selected ? 2 : 1.7} />
+                  {id === "requests" && count > 0 && <b className="tab-badge">{count > 99 ? "99+" : count}</b>}
+                </span>
+                <span className="tab-rail" aria-hidden="true" />
+                <span className="tab-label">{t(en)}</span>
+                <span className="tab-underline" aria-hidden="true">{selected && <i />}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </footer>
+      {chatOpen && <ChatDrawer onClose={() => setChatOpen(false)} />}
+      {hermesOpen && <HermesDrawer onClose={() => setHermesOpen(false)} />}
+    </div>
   );
 }

@@ -438,6 +438,12 @@ def test_dashboard_bundle_loads_without_a_cookie_while_json_routes_stay_gated():
     client = _client(api_key="test-key")
 
     index = client.get("/dashboard/")
+    home = client.get("/")
+    assert home.status_code == 200
+    assert "test-key" not in home.text
+    if has_static_bundle():
+        assert '<base href="/dashboard/">' in home.text
+        assert '<div id="root">' in home.text
     assert index.status_code == 200
     assert "text/html" in index.headers["content-type"]
     assert client.get("/dashboard").status_code in {200, 307}
@@ -454,7 +460,7 @@ def test_dashboard_bundle_loads_without_a_cookie_while_json_routes_stay_gated():
         assert client.get("/dashboard/assets/../../../etc/passwd").status_code in {400, 401, 404}
 
     for path in (
-        "/",
+        "/chat",
         "/health",
         "/metrics",
         "/mtplx/settings",
