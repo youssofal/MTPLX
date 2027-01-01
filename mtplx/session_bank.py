@@ -11,6 +11,8 @@ from __future__ import annotations
 import functools
 import hashlib
 import inspect
+import logging
+import math
 import operator
 import os
 import sys
@@ -928,6 +930,17 @@ SHORT_OF_ROOM = 0.75
 
 def _release_write_out_max_s(entry: "SessionBankEntry") -> float:
     return 1.0 + int(entry.held_nbytes or entry.nbytes) / RELEASE_WRITE_OUT_BYTES_PER_S
+
+
+def _last_way_out_write_max_s(entry: "SessionBankEntry") -> float:
+    """Allow a slower external drive when dropping the donor would force a full prefill."""
+    try:
+        limit = float(os.environ.get("MTPLX_LAST_WAY_OUT_SSD_MAX_S", "90"))
+    except ValueError:
+        limit = 90.0
+    if not math.isfinite(limit) or limit <= 0:
+        limit = 90.0
+    return min(limit, 1.0 + int(entry.held_nbytes or entry.nbytes) / 85_000_000)
 
 
 def _per_session_max_entries() -> int:
@@ -12003,7 +12016,9 @@ class SessionBank:
             return True
         return self._live_ref_can_spill(entry)
 
-    def _write_out_before_release(self, entry: SessionBankEntry, *, reason: str) -> bool:
+    def _write_out_before_release(
+        self, entry: SessionBankEntry, *, reason: str, last_way_out: bool = False
+    ) -> bool:
         """Write ``entry`` to the SSD cache now, on the caller's (model-owner)
         thread, before a release lets it go. Returns whether it is published.
 
@@ -12017,20 +12032,31 @@ class SessionBank:
         time, never the payload staged in RAM, so it adds little to the
         memory the release is about to give back. Live-reference leases
         (one-copy / oversized sessions) derive a lazy COW view just like
-        ``run_live_ref_spill``. It stops after ``_release_write_out_max_s``; a tier that
+        ``run_live_ref_spill``. Only the last-resort donor pass gets a longer deadline. A tier that
         refuses the write (hourly budget, disk room) or stops leaves the
         entry to be dropped as before."""
+
+        budget = _last_way_out_write_max_s(entry) if last_way_out else _release_write_out_max_s(entry)
+        started = time.perf_counter()
+
+        def failed(outcome: str) -> bool:
+            logging.getLogger(__name__).warning(
+                "release_write_out outcome=%s reason=%s last_way_out=%s tokens=%d bytes=%d "
+                "elapsed_s=%.3f budget_s=%.3f",
+                outcome, reason, last_way_out, entry.prefix_len, entry.held_nbytes or entry.nbytes,
+                time.perf_counter() - started, budget,
+            )
+            return False
 
         tier = self.cold_tier
         spill = getattr(tier, "spill_entry", None) if tier is not None else None
         if not callable(spill) or not getattr(tier, "SUPPORTS_SPILL_DEADLINE", False):
-            return False
-        deadline = time.monotonic() + _release_write_out_max_s(entry)
+            return failed("unavailable")
+        deadline = time.monotonic() + budget
 
         def should_abort() -> bool:
             return time.monotonic() >= deadline
 
-        started = time.perf_counter()
         outcome = "written"
         error: str | None = None
         rewound = None
@@ -12047,7 +12073,7 @@ class SessionBank:
                     ),
                 )
                 if rewound is None:
-                    return False
+                    return failed("snapshot_unavailable")
                 snapshot, mtp_snapshot = rewound
                 target = replace(
                     entry,
@@ -12102,7 +12128,9 @@ class SessionBank:
         if error is not None:
             record["error"] = error
         self.eviction_log.append(record)
-        return stored
+        if not stored:
+            return failed(outcome)
+        return True
 
     def move_durable_entries_to_ssd(
         self, keys: Any, *, reason: str = "moved_to_ssd", write_first: bool = False
@@ -13165,7 +13193,7 @@ class SessionBank:
 
         cancel_failures: list[QueuedPersistenceCancelError] = []
 
-        def _walk(candidates_fn, order_key_fn) -> int:
+        def _walk(candidates_fn, order_key_fn, *, last_way_out: bool = False) -> int:
             evicted = 0
             while self._entries and self.total_nbytes - (self.leaving_nbytes if patient else 0) > target:
                 candidates = candidates_fn()
@@ -13186,7 +13214,7 @@ class SessionBank:
                     if patient:
                         self._let_go(victim, reason=reason)
                         continue
-                    self._write_out_before_release(victim, reason=reason)
+                    self._write_out_before_release(victim, reason=reason, last_way_out=last_way_out)
                 try:
                     self._evict_entry(
                         victim, reason=reason, cancel_queued_persistence=True
@@ -13286,6 +13314,7 @@ class SessionBank:
                         if self._entries.get(entry.token_ids) is entry
                     ],
                     lambda entry, *_: entry.prefix_len,
+                    last_way_out=True,
                 )
                 terminal_evicted += left
                 if left == len(states):

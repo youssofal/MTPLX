@@ -168,7 +168,31 @@ class TestTheTier:
         assert cold.stats().get("spill_writes_completed", 0) == 0
 
 
+def test_last_resort_write_budget(monkeypatch):
+    monkeypatch.delenv("MTPLX_LAST_WAY_OUT_SSD_MAX_S", raising=False)
+    entry = SimpleNamespace(held_nbytes=7_034_944_704)
+    normal = session_bank_module._release_write_out_max_s(entry)
+    emergency = session_bank_module._last_way_out_write_max_s
+    assert normal == pytest.approx(21.691, abs=0.001)
+    assert 80 < emergency(entry) <= 90
+    entry.held_nbytes *= 2
+    assert emergency(entry) == 90
+    for invalid in ("nan", "inf", "-1", "0", "invalid"):
+        monkeypatch.setenv("MTPLX_LAST_WAY_OUT_SSD_MAX_S", invalid)
+        assert emergency(entry) == 90
+    monkeypatch.setenv("MTPLX_LAST_WAY_OUT_SSD_MAX_S", "42")
+    assert emergency(entry) == 42
+
+
 class TestTheRelease:
+    def test_last_resort_write_reaches_disk(self, cold, monkeypatch):
+        bank = _bank(cold, _Lane())
+        entry = _put(bank, range(1, 9), session_id="chat")
+        monkeypatch.setattr(session_bank_module, "_release_write_out_max_s", lambda entry: -1)
+        bank.shrink_for_admission(0, last=({entry.token_ids},), save_first=lambda _: True)
+        assert bank.last_way_out_chats == 1
+        assert bank.last_way_out_unsaved == 0
+        assert cold.is_published(entry)
     def test_an_unwritten_entry_is_written_before_it_goes(self, cold):
         lane = _Lane()
         bank = _bank(cold, lane)
@@ -242,7 +266,7 @@ class TestTheRelease:
         assert "ssd_cold:old" not in lane.pending
         assert "ssd_cold:new" in lane.pending
 
-    def test_out_of_time_the_entry_is_dropped_as_before(self, cold, monkeypatch):
+    def test_out_of_time_the_entry_is_dropped_as_before(self, cold, monkeypatch, caplog):
         monkeypatch.setattr(session_bank_module, "_release_write_out_max_s", lambda entry: -1.0)
         lane = _Lane()
         bank = _bank(cold, lane)
@@ -257,6 +281,7 @@ class TestTheRelease:
         assert lane.pending == {}
         [record] = [r for r in bank.eviction_log if r["reason"] == "release_write_out"]
         assert record["outcome"] == "deadline"
+        assert "release_write_out" in caplog.text and "outcome=deadline" in caplog.text
 
     def test_without_it_the_release_cancels_the_write(self, cold):
         """A caller that does not opt in (the pressure trim, the shed after
