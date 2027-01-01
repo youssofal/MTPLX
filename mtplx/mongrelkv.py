@@ -1254,9 +1254,14 @@ def _parse_mkkv_scope8_compat(
     _resolve_decoded = getattr(_mk_sec, "resolve_max_decoded_bytes", None)
     _max_decoded = int(_resolve_decoded()) if callable(_resolve_decoded) else int(_mk_sec.MAX_DECODED_BYTES)
     if len(blob) > _max_blob:
+        _hard_max = int(getattr(_mk_sec, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        _hint = (
+            f"exceeds hard maximum {_hard_max} bytes"
+            if len(blob) > _hard_max
+            else f"set MONGRELKV_MAX_BLOB_BYTES to at least {len(blob)} to override"
+        )
         raise MongrelKVValidationError(
-            f"MKKV blob length {len(blob)} exceeds {_max_blob} bytes "
-            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
+            f"MKKV blob length {len(blob)} exceeds {_max_blob} bytes ({_hint})"
         )
     if len(blob) < _mk_mkkv.MKKV_HEADER_BYTES:
         raise MongrelKVValidationError("MKKV blob truncated before header")
@@ -1336,11 +1341,6 @@ def _parse_mkkv_scope8_compat(
         if pos + need > len(blob):
             raise MongrelKVValidationError(f"MKKV layer {lid} truncated payload")
         total_decoded += n_tokens * n_kv_heads * hd * 8
-        if total_decoded > _max_decoded:
-            raise MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded} exceeds {_max_decoded} bytes "
-                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
-            )
         k_s = pos
         v_s = k_s + k_len
         ks_s = v_s + v_len
@@ -1349,6 +1349,16 @@ def _parse_mkkv_scope8_compat(
         specs.append((lid, hd, lq, k_s, k_len, v_s, v_len, ks_s, ks_len, vs_s, vs_len))
     if pos != len(blob):
         raise MongrelKVValidationError("MKKV trailing bytes after payload")
+    if total_decoded > _max_decoded:
+        _hard_max = int(getattr(_mk_sec, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        _hint = (
+            f"exceeds hard maximum {_hard_max} bytes"
+            if total_decoded > _hard_max
+            else f"set MONGRELKV_MAX_DECODED_BYTES to at least {total_decoded} to override"
+        )
+        raise MongrelKVValidationError(
+            f"MKKV decoded FP32 size {total_decoded} exceeds {_max_decoded} bytes ({_hint})"
+        )
 
     layers = []
     for lid, hd, lq, k_s, k_len, v_s, v_len, ks_s, ks_len, vs_s, vs_len in specs:
