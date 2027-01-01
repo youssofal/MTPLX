@@ -1249,9 +1249,14 @@ def _parse_mkkv_scope8_compat(
     from mongrelkv import mkkv as _mk_mkkv
     from mongrelkv import security as _mk_sec
 
-    if len(blob) > _mk_sec.MAX_MONGREL_KV_BLOB_BYTES:
+    _resolve_blob = getattr(_mk_sec, "resolve_max_blob_bytes", None)
+    _max_blob = int(_resolve_blob()) if callable(_resolve_blob) else int(_mk_sec.MAX_MONGREL_KV_BLOB_BYTES)
+    _resolve_decoded = getattr(_mk_sec, "resolve_max_decoded_bytes", None)
+    _max_decoded = int(_resolve_decoded()) if callable(_resolve_decoded) else int(_mk_sec.MAX_DECODED_BYTES)
+    if len(blob) > _max_blob:
         raise MongrelKVValidationError(
-            f"MKKV blob length {len(blob)} exceeds {_mk_sec.MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            f"MKKV blob length {len(blob)} exceeds {_max_blob} bytes "
+            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
         )
     if len(blob) < _mk_mkkv.MKKV_HEADER_BYTES:
         raise MongrelKVValidationError("MKKV blob truncated before header")
@@ -1331,8 +1336,11 @@ def _parse_mkkv_scope8_compat(
         if pos + need > len(blob):
             raise MongrelKVValidationError(f"MKKV layer {lid} truncated payload")
         total_decoded += n_tokens * n_kv_heads * hd * 8
-        if total_decoded > _mk_sec.MAX_DECODED_BYTES:
-            raise MongrelKVValidationError("MKKV decoded FP32 size exceeds 256 MiB ceiling")
+        if total_decoded > _max_decoded:
+            raise MongrelKVValidationError(
+                f"MKKV decoded FP32 size {total_decoded} exceeds {_max_decoded} bytes "
+                f"(set MONGRELKV_MAX_DECODED_BYTES to override)"
+            )
         k_s = pos
         v_s = k_s + k_len
         ks_s = v_s + v_len
@@ -1392,6 +1400,8 @@ def _read_confined_bundle_compat(
     """Confined dirfd-pinned bundle reader matching canonical ``mongrelkv.security``."""
     from mongrelkv import security as _mk_sec
 
+    _resolve_blob = getattr(_mk_sec, "resolve_max_blob_bytes", None)
+    _max_blob = int(_resolve_blob()) if callable(_resolve_blob) else int(_mk_sec.MAX_MONGREL_KV_BLOB_BYTES)
     raw_manifest: bytes | None = None
     raw_sidecar_bytes: bytes | None = None
     if allowed_dir is not None:
@@ -1402,7 +1412,7 @@ def _read_confined_bundle_compat(
             page_bytes = _mk_sec._read_confined_leaf(
                 parent_fd,
                 leaf,
-                _mk_sec.MAX_MONGREL_KV_BLOB_BYTES,
+                _max_blob,
                 str(path),
                 optional=False,
             )
@@ -1411,7 +1421,7 @@ def _read_confined_bundle_compat(
             raw_sidecar_bytes = _mk_sec._read_confined_leaf(
                 parent_fd,
                 f"{stem}.raw",
-                _mk_sec.MAX_MONGREL_KV_BLOB_BYTES,
+                _max_blob,
                 f"{stem}.raw",
                 optional=True,
             )
@@ -1442,7 +1452,7 @@ def _read_confined_bundle_compat(
     if stat.S_ISLNK(st.st_mode):
         raise MongrelKVSecurityError(f"Refusing to open symlinked file: {path}")
     page_bytes = _mk_sec._read_bounded_regular_file(
-        resolved, _mk_sec.MAX_MONGREL_KV_BLOB_BYTES
+        resolved, _max_blob
     )
     mpath, rpath = _mk_sec._discover_sidecar_manifest(resolved)
     if mpath is not None:
@@ -1467,7 +1477,7 @@ def _read_confined_bundle_compat(
                 f"Refusing to open symlinked sidecar .raw file: {rpath}"
             )
         raw_sidecar_bytes = _mk_sec._read_bounded_regular_file(
-            rpath, _mk_sec.MAX_MONGREL_KV_BLOB_BYTES
+            rpath, _max_blob
         )
     return page_bytes, raw_manifest, raw_sidecar_bytes, resolved
 

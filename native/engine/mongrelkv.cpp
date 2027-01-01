@@ -1745,7 +1745,20 @@ mk_status_t parse_mkkv_wire_structural(
     if (data == nullptr) {
         return MK_ERR_INVALID_ARG;
     }
-    if (len > MK_MAX_PAGE_BYTES) {
+    size_t max_blob_bytes = static_cast<size_t>(1024ull * 1024ull * 1024ull);
+    uint64_t max_decoded_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+#ifdef MK_MAX_DECODED_BYTES
+    {
+        size_t mb = 0u, md = 0u;
+        mk_status_t lst = mk_resolve_max_page_bytes(&mb);
+        if (lst != MK_OK) return lst;
+        lst = mk_resolve_max_decoded_bytes(&md);
+        if (lst != MK_OK) return lst;
+        max_blob_bytes = mb;
+        max_decoded_bytes = static_cast<uint64_t>(md);
+    }
+#endif
+    if (len > max_blob_bytes) {
         return MK_ERR_SIZE_LIMIT;
     }
     if (len < MK_MKKV_HEADER_BYTES) {
@@ -1906,7 +1919,7 @@ mk_status_t parse_mkkv_wire_structural(
         uint64_t layer_fp32 = 0;
         if (!mk_mul_u64(static_cast<uint64_t>(n_el), 8u, &layer_fp32) ||
             !mk_add_u64(expanded_fp32_bytes, layer_fp32, &expanded_fp32_bytes) ||
-            expanded_fp32_bytes > static_cast<uint64_t>(MK_MAX_PAGE_BYTES)) {
+            expanded_fp32_bytes > max_decoded_bytes) {
             return MK_ERR_SIZE_LIMIT;
         }
 
@@ -3509,12 +3522,19 @@ Status load_and_verify_confined(
         err = "embedded NUL byte rejected in MongrelKV BundlePolicy string field";
         return Status::SecurityError;
     }
-    if (policy.max_bytes > MK_MAX_PAGE_BYTES) {
-        err = "policy.max_bytes exceeds canonical MK_MAX_PAGE_BYTES ceiling";
+    size_t runtime_max_blob = MK_MAX_PAGE_BYTES;
+#ifdef MK_MAX_DECODED_BYTES
+    if (mk_resolve_max_page_bytes(&runtime_max_blob) != MK_OK) {
+        err = "invalid MONGRELKV_MAX_BLOB_BYTES environment override";
+        return Status::ValidationError;
+    }
+#endif
+    if (policy.max_bytes > runtime_max_blob) {
+        err = "policy.max_bytes exceeds resolved MKKV max_blob_bytes ceiling";
         return Status::ValidationError;
     }
 
-    const size_t page_cap = policy.max_bytes > 0u ? policy.max_bytes : MK_MAX_PAGE_BYTES;
+    const size_t page_cap = policy.max_bytes > 0u ? policy.max_bytes : runtime_max_blob;
     ScopedMkConfinedBundle pinned_bundle;
     ScopedMkBuf page_buf;
     ScopedMkBuf manifest_buf;
