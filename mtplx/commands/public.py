@@ -14312,6 +14312,25 @@ def _cmd_serve_public_impl(args: Any) -> int:
         cmd.append("--no-auth")
     if bool(getattr(args, "trust_network", False)):
         cmd.append("--trust-network")
+    if getattr(args, "enable_mongrel_kv_dir", None):
+        cmd.extend(["--enable-mongrel-kv-dir", str(args.enable_mongrel_kv_dir)])
+    if getattr(args, "mongrel_kv_hmac_key", None):
+        cmd.extend(["--mongrel-kv-hmac-key", str(args.mongrel_kv_hmac_key)])
+    if getattr(args, "mongrel_kv_hmac_key_file", None):
+        cmd.extend(["--mongrel-kv-hmac-key-file", str(args.mongrel_kv_hmac_key_file)])
+    if bool(getattr(args, "mongrel_kv_immutable_page_cache", False)):
+        cmd.append("--mongrel-kv-immutable-page-cache")
+    if getattr(args, "mongrel_kv_hydrated_cache_bytes", None) is not None:
+        cmd.extend(
+            ["--mongrel-kv-hydrated-cache-bytes", str(args.mongrel_kv_hydrated_cache_bytes)]
+        )
+    if getattr(args, "mongrel_kv_hydrated_cache_entries", None) is not None:
+        cmd.extend(
+            [
+                "--mongrel-kv-hydrated-cache-entries",
+                str(args.mongrel_kv_hydrated_cache_entries),
+            ]
+        )
     # The chat model is already an absolute path by this point, but retrieval
     # references are resolved inside the server, which has no cache directory
     # of its own — so a model pulled into a custom --cache-dir would not be
@@ -18805,6 +18824,12 @@ def _with_server_policy_args(
         ("retrieval_trust_remote_code", False),
         ("api_key_file", None),
         ("api_key_source", "none"),
+        ("enable_mongrel_kv_dir", None),
+        ("mongrel_kv_hmac_key", None),
+        ("mongrel_kv_hmac_key_file", None),
+        ("mongrel_kv_immutable_page_cache", False),
+        ("mongrel_kv_hydrated_cache_bytes", 256 * 1024 * 1024),
+        ("mongrel_kv_hydrated_cache_entries", 16),
         ("min_p", None),
         ("default_presence_penalty", 0.0),
         ("default_frequency_penalty", 0.0),

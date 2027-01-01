@@ -20054,8 +20054,112 @@ def _maybe_generate_block_draft(
     )
 
 
-@_with_prefill_context_tokens
 @_with_inkling_attention_receipt
+def _prefill_mongrel_kv_prompt_state(
+    rt: MTPLXRuntime,
+    prompt_ids: list[int],
+    mongrel_kv: Any,
+    *,
+    return_hidden: bool = False,
+    hidden_variant: str | None = None,
+    abort_check: Callable[[], bool] | None = None,
+) -> PromptState:
+    """Hydrate a validated MongrelKV page on the worker thread and prefill continuation."""
+    effective_ctx_tokens = len(prompt_ids) + int(
+        getattr(mongrel_kv, "injected_tokens", 0) or 0
+    )
+    with _prefill_context_tokens_scope(effective_ctx_tokens):
+        return _prefill_mongrel_kv_prompt_state_impl(
+            rt,
+            prompt_ids,
+            mongrel_kv,
+            return_hidden=return_hidden,
+            hidden_variant=hidden_variant,
+            abort_check=abort_check,
+        )
+
+
+def _prefill_mongrel_kv_prompt_state_impl(
+    rt: MTPLXRuntime,
+    prompt_ids: list[int],
+    mongrel_kv: Any,
+    *,
+    return_hidden: bool = False,
+    hidden_variant: str | None = None,
+    abort_check: Callable[[], bool] | None = None,
+) -> PromptState:
+    from .mongrelkv import hydrate_mtplx_prompt_cache
+
+    _check_postcommit_abort(abort_check)
+    started = time.perf_counter()
+    chunk_size = max(1, int(_prefill_chunk_size()))
+
+    def _prefill_prefix_tokens(prefix: list[int], cache: list[Any]) -> None:
+        for start in range(0, len(prefix), chunk_size):
+            _check_postcommit_abort(abort_check)
+            chunk = mx.array([prefix[start : start + chunk_size]])
+            with _trunk_prefill_phase():
+                prefill = _prefill_cache_only_forward(rt, chunk, cache)
+            _eval_prefill_chunk(prefill, None, cache, {})
+
+    cache = _make_target_prefill_cache(rt)
+    model_for_hydration = getattr(rt.model, "language_model", rt.model)
+    cache, continuation, _hydration = hydrate_mtplx_prompt_cache(
+        model_for_hydration,
+        prompt_ids,
+        mongrel_kv,
+        prebuilt_cache=cache,
+        prefix_prefill_fn=_prefill_prefix_tokens,
+        prefill_step_size=chunk_size,
+    )
+
+    body = continuation[:-1]
+    if body:
+        for start in range(0, len(body), chunk_size):
+            _check_postcommit_abort(abort_check)
+            chunk = mx.array([body[start : start + chunk_size]])
+            with _trunk_prefill_phase():
+                prefill = _prefill_cache_only_forward(rt, chunk, cache)
+            _eval_prefill_chunk(prefill, None, cache, {})
+
+    _check_postcommit_abort(abort_check)
+    final_logits_only = _final_logits_prefill_enabled()
+    with _trunk_prefill_phase():
+        result = rt.forward_ar(
+            mx.array([[continuation[-1]]]),
+            cache=cache,
+            return_hidden=return_hidden,
+            hidden_variant=hidden_variant if return_hidden else None,
+            emit_logits=True,
+            logits_keep=1 if final_logits_only else None,
+        )
+    if return_hidden:
+        logits, hidden = result
+        _eval(logits, hidden)
+        hidden = hidden[:, -1:, :]
+    else:
+        logits = result
+        hidden = None
+        _eval(logits)
+
+    elapsed = time.perf_counter() - started
+    elapsed += _maybe_repage_target_prefill_cache(rt, cache)
+    _check_postcommit_abort(abort_check)
+    return PromptState(
+        trunk_cache=cache,
+        logits=logits[:, -1, :],
+        hidden=hidden,
+        committed_mtp_cache=None,
+        token_prefix=as_token_tuple(prompt_ids),
+        prompt_eval_time_s=float(elapsed),
+        cached_tokens=0,
+        suffix_tokens=len(prompt_ids),
+        cache_hit=False,
+        cache_source="mongrel_kv",
+        restore_mode="mongrel_kv",
+    )
+
+
 @_with_inkling_convolution_receipt
 @counted_request
 def generate_ar(
@@ -20090,6 +20194,7 @@ def generate_ar(
     speculation_mode: str | None = None,
     live_handover: LiveStateHandover | None = None,
     block_drafter_lane_decision: BlockDrafterLaneDecision | None = None,
+    mongrel_kv: Any | None = None,
 ) -> GenerationOutput:
     from .engine.contracts import ComputeMode as _V3ComputeMode
 
@@ -20129,6 +20234,7 @@ def generate_ar(
             first_token_logprobs_top_k=first_token_logprobs_top_k,
             abort_check=abort_check,
             vision_splice=vision_splice,
+            mongrel_kv=mongrel_kv,
         )
         return _stamp_early_backend_speculation_route(
             _g4_ar_out,
@@ -20151,42 +20257,60 @@ def generate_ar(
         if _resolved_compute_mode != _V3ComputeMode.LOSSLESS
         else None
     )
+    if mongrel_kv is not None:
+        if _smode_session is not None:
+            from .mongrelkv import MongrelKVCompatibilityError
+
+            raise MongrelKVCompatibilityError(
+                "MongrelKV requires lossless compute mode; S-Mode is unsupported"
+            )
+        # Strict isolation: MongrelKV requests never touch SessionBank, SSD cache,
+        # or block-draft speculation.
+        session_bank = None
+        session_id = None
+        commit_prompt_state_to_bank = False
+        capture_final_state = False
+        store_prefix_snapshot = False
     _ar_dispatch_before = _snapshot_site_dispatch_totals()
     _ar_block_draft_bypass: dict[str, str] = {}
-    _block_draft_ar_out = _maybe_generate_block_draft(
-        rt,
-        prompt_ids,
-        mode="ar",
-        max_tokens=max_tokens,
-        sampler=sampler,
-        seed=seed,
-        stop_token_ids=stop_token_ids,
-        token_callback=token_callback,
-        prefill_callback=prefill_callback,
-        vision_splice=vision_splice,
-        smode_session=_smode_session,
-        constraint=constraint,
-        first_token_logprobs_top_k=first_token_logprobs_top_k,
-        repetition_stop=repetition_stop,
-        loop_guard=loop_guard,
-        thinking_guard=thinking_guard,
-        session_bank=session_bank,
-        session_id=session_id,
-        session_restore_mode=session_restore_mode,
-        session_template_hash=session_template_hash,
-        session_draft_head_identity=session_draft_head_identity,
-        session_policy_fingerprint=session_policy_fingerprint,
-        mtp_history_policy="cycle",
-        capture_final_state=capture_final_state,
-        commit_prompt_state_to_bank=commit_prompt_state_to_bank,
-        store_prefix_snapshot=store_prefix_snapshot,
-        abort_check=abort_check,
-        speculation_mode=_resolved_speculation_mode,
-        bypass_out=_ar_block_draft_bypass,
-        warmup=bool((trace_metadata or {}).get("warmup")),
-        live_handover=live_handover,
-        precomputed_lane_decision=block_drafter_lane_decision,
-        stable_prefix_len=_reported_stable_prefix(trace_metadata),
+    _block_draft_ar_out = (
+        None
+        if mongrel_kv is not None
+        else _maybe_generate_block_draft(
+            rt,
+            prompt_ids,
+            mode="ar",
+            max_tokens=max_tokens,
+            sampler=sampler,
+            seed=seed,
+            stop_token_ids=stop_token_ids,
+            token_callback=token_callback,
+            prefill_callback=prefill_callback,
+            vision_splice=vision_splice,
+            smode_session=_smode_session,
+            constraint=constraint,
+            first_token_logprobs_top_k=first_token_logprobs_top_k,
+            repetition_stop=repetition_stop,
+            loop_guard=loop_guard,
+            thinking_guard=thinking_guard,
+            session_bank=session_bank,
+            session_id=session_id,
+            session_restore_mode=session_restore_mode,
+            session_template_hash=session_template_hash,
+            session_draft_head_identity=session_draft_head_identity,
+            session_policy_fingerprint=session_policy_fingerprint,
+            mtp_history_policy="cycle",
+            capture_final_state=capture_final_state,
+            commit_prompt_state_to_bank=commit_prompt_state_to_bank,
+            store_prefix_snapshot=store_prefix_snapshot,
+            abort_check=abort_check,
+            speculation_mode=_resolved_speculation_mode,
+            bypass_out=_ar_block_draft_bypass,
+            warmup=bool((trace_metadata or {}).get("warmup")),
+            live_handover=live_handover,
+            precomputed_lane_decision=block_drafter_lane_decision,
+            stable_prefix_len=_reported_stable_prefix(trace_metadata),
+        )
     )
     if _block_draft_ar_out is not None:
         _attach_dispatch_totals_to_output(_block_draft_ar_out, _ar_dispatch_before)
@@ -20227,25 +20351,35 @@ def generate_ar(
         if _smode_session is not None
         else contextlib.nullcontext()
     ):
-        prompt_state = restore_or_prefill_prompt_state(
-            rt,
-            prompt_ids,
-            base_hidden_variant=None,
-            mtp_history_policy="cycle",
-            session_bank=session_bank,
-            restore_mode=session_restore_mode,
-            session_id=session_id,
-            template_hash=session_template_hash,
-            draft_head_identity=session_draft_head_identity,
-            policy_fingerprint=session_policy_fingerprint,
-            prefill_callback=prefill_callback,
-            abort_check=abort_check,
-            capture_hidden=ar_return_hidden,
-            stable_prefix_len=_reported_stable_prefix(trace_metadata),
-            store_prefix_snapshot=store_prefix_snapshot,
-            vision_splice=vision_splice,
-            live_handover=live_handover,
-        )
+        if mongrel_kv is not None:
+            prompt_state = _prefill_mongrel_kv_prompt_state(
+                rt,
+                prompt_ids,
+                mongrel_kv,
+                return_hidden=ar_return_hidden,
+                hidden_variant=_resolve_runtime_base_hidden_variant(rt, None),
+                abort_check=abort_check,
+            )
+        else:
+            prompt_state = restore_or_prefill_prompt_state(
+                rt,
+                prompt_ids,
+                base_hidden_variant=None,
+                mtp_history_policy="cycle",
+                session_bank=session_bank,
+                restore_mode=session_restore_mode,
+                session_id=session_id,
+                template_hash=session_template_hash,
+                draft_head_identity=session_draft_head_identity,
+                policy_fingerprint=session_policy_fingerprint,
+                prefill_callback=prefill_callback,
+                abort_check=abort_check,
+                capture_hidden=ar_return_hidden,
+                stable_prefix_len=_reported_stable_prefix(trace_metadata),
+                store_prefix_snapshot=store_prefix_snapshot,
+                vision_splice=vision_splice,
+                live_handover=live_handover,
+            )
     if _smode_session is not None:
         _smode_session.maybe_convert_cache_to_tiered_rot_kv(prompt_state.trunk_cache)
         _smode_session.compress_gdn_states_dv(prompt_state.trunk_cache, stage="post_prefill")

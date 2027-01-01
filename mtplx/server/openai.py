@@ -2581,6 +2581,8 @@ class ChatCompletionRequest(BaseModel):
     _defer_loading_declined_names: frozenset[str] = PrivateAttr(default=frozenset())
     # Claude Code's session context stands in front of the user's first words.
     _session_context_first: bool = PrivateAttr(default=False)
+    # Pre-validated MongrelKV bundle forwarded from /v1/messages (never client-settable).
+    _prepared_mongrel_kv: Any = PrivateAttr(default=None)
 
     @property
     def auto_mode_classifier(self) -> bool:
@@ -6054,6 +6056,12 @@ class ServerState:
         from mtplx.retrieval import registry_from_args
 
         self.retrieval = registry_from_args(args)
+        from mtplx.mongrelkv import MongrelKVServerPolicy, get_mtplx_mongrel_kv_cache
+
+        self.mongrel_kv_policy = MongrelKVServerPolicy.from_args(args)
+        self.mongrel_kv_cache = (
+            get_mtplx_mongrel_kv_cache(self) if self.mongrel_kv_policy.enabled else None
+        )
         # Same contract as the chat model: a reference that does not resolve
         # refuses the launch. Before this, a mistyped or unpulled
         # --embedding-model booted a daemon that printed "MTPLX is ready",
@@ -31773,6 +31781,7 @@ def _answer_room(
     session_id: str | None,
     growth: Mapping[str, Any] | None,
     include_block_draft_ring: bool = True,
+    effective_prompt_tokens: int | None = None,
 ) -> dict[str, Any] | None:
     """Room for the whole answer, checked before the prefill.
 
@@ -31811,7 +31820,11 @@ def _answer_room(
         _qwen4_qsa_layer_count,
     )
 
-    prompt_tokens = len(prompt_ids)
+    prompt_tokens = (
+        int(effective_prompt_tokens)
+        if effective_prompt_tokens is not None
+        else len(prompt_ids)
+    )
     depth = max(0, int(mtp_depth or 0))
     requested = max(0, int(max_new_tokens))
     # The window this server executes (the one Pi and OpenCode are told).
@@ -32858,6 +32871,7 @@ def _prefill_admission_shed(
     prompt_scoring: bool = False,
     wide_prefill_rungs: Sequence[int] = (),
     include_block_draft_ring: bool = True,
+    effective_prompt_tokens: int | None = None,
 ) -> dict[str, Any] | None:
     """Price a request before its prefill; give back idle memory, or refuse.
 
@@ -32951,6 +32965,7 @@ def _prefill_admission_shed(
             prompt_scoring=prompt_scoring,
             wide_prefill_rungs=wide_prefill_rungs,
             include_block_draft_ring=include_block_draft_ring,
+            effective_prompt_tokens=effective_prompt_tokens,
         )
         _note_guard_health(state, where="prefill_admission", error=None)
         return receipt
@@ -33059,6 +33074,7 @@ def _run_prefill_admission(
     prompt_scoring: bool = False,
     wide_prefill_rungs: Sequence[int] = (),
     include_block_draft_ring: bool = True,
+    effective_prompt_tokens: int | None = None,
 ) -> dict[str, Any] | None:
     from mtplx.generation import (
         _store_on_prefill_env_enabled,
@@ -33067,7 +33083,11 @@ def _run_prefill_admission(
     )
     from mtplx.session_bank import QueuedPersistenceCancelError
 
-    prompt_tokens = len(prompt_ids)
+    prompt_tokens = (
+        int(effective_prompt_tokens)
+        if effective_prompt_tokens is not None
+        else len(prompt_ids)
+    )
     if prompt_tokens <= 0:
         return None
     probe_ids = as_token_tuple(prompt_ids)
@@ -59282,14 +59302,32 @@ def _run_generation_dispatched(
     response_id: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    effective_mode = _effective_generation_mode(state, kwargs.get("generation_mode"))
+    mongrel_kv_active = kwargs.get("mongrel_kv") is not None
+    if mongrel_kv_active:
+        # Strict solo AR isolation: bypass speculative MTP, batching, and SessionBank.
+        kwargs["generation_mode"] = "ar"
+        kwargs["session_bank"] = None
+        kwargs["session_id"] = None
+        kwargs["commit_final_state_to_bank"] = False
+        kwargs["commit_prompt_prefix_to_bank"] = False
+        kwargs["store_prefix_snapshot"] = False
+        kwargs["capture_final_state"] = False
+    effective_mode = (
+        "ar"
+        if mongrel_kv_active
+        else _effective_generation_mode(state, kwargs.get("generation_mode"))
+    )
     request_observability_for_lane = dict(kwargs.get("request_observability") or {})
     if install_failure := getattr(state, "native_cohort_install_fallback", None):
         request_observability_for_lane["native_cohort_serial_fallback"] = install_failure
     if response_id:
         request_observability_for_lane.setdefault("request_id", response_id)
     kwargs["request_observability"] = request_observability_for_lane
-    use_v3, qwen4_gate = _enter_v3_scheduler_adapter(state, kwargs)
+    use_v3, qwen4_gate = (
+        (False, None)
+        if mongrel_kv_active
+        else _enter_v3_scheduler_adapter(state, kwargs)
+    )
     if use_v3:
         try:
             return _run_v3_scheduler_generation_dispatched(
@@ -59347,10 +59385,14 @@ def _run_generation_dispatched(
                 },
             },
         )
-    use_inkling_mtp_batch, inkling_checked_window = _use_live_inkling_mtp_batch(
-        state,
-        effective_mode=effective_mode,
-        kwargs=kwargs,
+    use_inkling_mtp_batch, inkling_checked_window = (
+        (False, False)
+        if mongrel_kv_active
+        else _use_live_inkling_mtp_batch(
+            state,
+            effective_mode=effective_mode,
+            kwargs=kwargs,
+        )
     )
     if use_inkling_mtp_batch:
         return _run_inkling_mtp_batch_generation_dispatched(
@@ -59360,7 +59402,7 @@ def _run_generation_dispatched(
             kwargs=kwargs,
             defer_reply=batch_key == "chat.stream" and kwargs.get("commit_final_state_to_bank") is False,
         )
-    if _use_live_mtp_batch(state, effective_mode=effective_mode):
+    if not mongrel_kv_active and _use_live_mtp_batch(state, effective_mode=effective_mode):
         return _run_mtp_batch_generation_dispatched(
             state,
             prompt_ids,
@@ -59370,7 +59412,12 @@ def _run_generation_dispatched(
     history_bypass_reason = _ar_batch_history_bypass_reason(
         request_observability_for_lane
     )
-    if inkling_checked_window:
+    if mongrel_kv_active:
+        use_ar_batch = False
+        mtp_disabled_reason = "mongrel_kv"
+        request_observability_for_lane["scheduler_lane"] = "solo_mongrel_kv"
+        request_observability_for_lane["ar_batch_bypass_reason"] = "mongrel_kv"
+    elif inkling_checked_window:
         # Solo Inkling MTP request under a concurrency-adaptive scheduler mode:
         # stay on the untouched solo MTP fast path without waiting a second window.
         use_ar_batch = False
@@ -59536,9 +59583,13 @@ def _run_generation_dispatched(
         return _run_generation(state, prompt_ids, **kwargs)
 
     stream_hub = (
-        _stream_route_for(state, kwargs, effective_mode)
-        if getattr(state, "hyper_gate", None) is None
-        else None
+        None
+        if mongrel_kv_active
+        else (
+            _stream_route_for(state, kwargs, effective_mode)
+            if getattr(state, "hyper_gate", None) is None
+            else None
+        )
     )
     if stream_hub is not None:
         # The stream route (Inkling 2 Mini): this request becomes one stream of the hub. Alone, its rounds are
@@ -59930,6 +59981,7 @@ def _run_generation_steps(
     first_token_logprobs_top_k: int | None = None,
     stream_mode: bool = False,
     live_handover: Any | None = None,
+    mongrel_kv: Any | None = None,
 ) -> Any:
     """The body of one generation (``_run_generation`` drives it; a generator).
 
@@ -59940,9 +59992,22 @@ def _run_generation_steps(
         yield None
     # A Nano chat writes its rounds itself, in turns: what the blocking route does around them stays.
     turns = stream_mode and getattr(state.runtime, "backend_id", None) == "nemochonk"
+    if mongrel_kv is not None:
+        generation_mode = "ar"
+        session_bank = None
+        session_id = None
+        commit_final_state_to_bank = False
+        commit_prompt_prefix_to_bank = False
+        store_prefix_snapshot = False
+        capture_final_state = False
+    effective_prompt_tokens = len(prompt_ids) + (
+        int(getattr(mongrel_kv, "injected_tokens", 0) or 0)
+        if mongrel_kv is not None
+        else 0
+    )
     response_max, sampler, generation_limits = _generation_params(
         state,
-        prompt_token_count=len(prompt_ids),
+        prompt_token_count=effective_prompt_tokens,
         max_tokens=max_tokens,
         temperature=temperature,
         top_p=top_p,
@@ -60208,26 +60273,34 @@ def _run_generation_steps(
             answer_room: dict[str, Any] | None = None
             from mtplx.generation import resolve_block_drafter_request_lane
 
-            _block_draft_lane_decision = resolve_block_drafter_request_lane(
-                state.runtime,
-                prompt_len=len(prompt_ids),
-                max_tokens=response_max,
-                speculation_mode=getattr(state.args, "speculation", None),
-                mode=effective_mode,
-                smode_active=_state_smode_active(state),
-                constraint=constraint_spec,
-                first_token_logprobs_top_k=first_token_logprobs_top_k,
-                sampler=sampler,
-                repetition_stop=uncapped_repetition_stop,
-                loop_guard=_loop_guard_enabled(),
-                thinking_guard=thinking_guard_config,
-                stream_mode=stream_mode and not turns,
-                block_drafter_max_fit_tokens=getattr(
-                    state, "block_drafter_max_fit_tokens", None
-                ),
-                prefill_chunk_tokens=prefill_chunk_tokens,
+            _block_draft_lane_decision = (
+                None
+                if mongrel_kv is not None
+                else resolve_block_drafter_request_lane(
+                    state.runtime,
+                    prompt_len=len(prompt_ids),
+                    max_tokens=response_max,
+                    speculation_mode=getattr(state.args, "speculation", None),
+                    mode=effective_mode,
+                    smode_active=_state_smode_active(state),
+                    constraint=constraint_spec,
+                    first_token_logprobs_top_k=first_token_logprobs_top_k,
+                    sampler=sampler,
+                    repetition_stop=uncapped_repetition_stop,
+                    loop_guard=_loop_guard_enabled(),
+                    thinking_guard=thinking_guard_config,
+                    stream_mode=stream_mode and not turns,
+                    block_drafter_max_fit_tokens=getattr(
+                        state, "block_drafter_max_fit_tokens", None
+                    ),
+                    prefill_chunk_tokens=prefill_chunk_tokens,
+                )
             )
-            _admission_block_draft_active = _block_draft_lane_decision.active
+            _admission_block_draft_active = (
+                False
+                if _block_draft_lane_decision is None
+                else _block_draft_lane_decision.active
+            )
             admission_restore_identity = {
                 "model_path": (
                     str(getattr(state.runtime, "model_path", "") or "") or None
@@ -60258,6 +60331,7 @@ def _run_generation_steps(
                 pricing=admission_pricing,
                 wide_prefill_rungs=wide_prefill_rungs,
                 include_block_draft_ring=_admission_block_draft_active,
+                effective_prompt_tokens=effective_prompt_tokens,
             )
             if admission_shed is not None and request_observability is not None:
                 request_observability["prefill_admission_shed"] = admission_shed
@@ -60271,7 +60345,7 @@ def _run_generation_steps(
                 _wide_chunk_receipt: dict[str, Any] = {}
                 prefill_chunk_tokens = settle_wide_prefill_chunk(
                     state.runtime,
-                    prompt_tokens=len(prompt_ids),
+                    prompt_tokens=effective_prompt_tokens,
                     rungs=wide_prefill_rungs,
                     pricing=admission_pricing,
                     receipt=_wide_chunk_receipt,
@@ -60323,6 +60397,7 @@ def _run_generation_steps(
                 session_id=session_id,
                 growth=admission_pricing.get("growth"),
                 include_block_draft_ring=_admission_block_draft_active,
+                effective_prompt_tokens=effective_prompt_tokens,
             )
             if answer_room is not None:
                 if request_observability is not None:
@@ -60335,7 +60410,7 @@ def _run_generation_steps(
                     raise _answer_room_refusal(answer_room)
                 response_max = min(int(response_max), int(answer_room["answer_token_cap"]))
             dynamic_kv_reservation = _dynamic_paged_kv_reservation(
-                prompt_tokens=len(prompt_ids),
+                prompt_tokens=effective_prompt_tokens,
                 max_new_tokens=response_max,
                 mtp_depth=effective_depth,
             )
@@ -60352,7 +60427,7 @@ def _run_generation_steps(
                 )
 
             prefill_system_guard = make_prefill_system_guard(
-                state, prompt_tokens=len(prompt_ids), chunk_tokens=prefill_chunk_tokens,
+                state, prompt_tokens=effective_prompt_tokens, chunk_tokens=prefill_chunk_tokens,
                 priced=admission_pricing.get("growth"),
                 own_session_shed=_own_session_shed,
                 include_block_draft_ring=_admission_block_draft_active,
@@ -60368,7 +60443,7 @@ def _run_generation_steps(
             # A wide read re-chooses its width at each chunk boundary (behind
             # its switch); the streaming prefill finds it on the abort check.
             _prefill_abort_check.prefill_width_steps = make_prefill_width_steps(
-                state, prompt_tokens=len(prompt_ids), granted=prefill_chunk_tokens,
+                state, prompt_tokens=effective_prompt_tokens, granted=prefill_chunk_tokens,
                 rungs=wide_prefill_rungs, priced=admission_pricing.get("growth"),
                 guard=prefill_system_guard,
             )
@@ -60557,14 +60632,14 @@ def _run_generation_steps(
 
             def _solo_rows() -> int:
                 generated = len(token_times) if _capacity.growth_guard is not None else response_max
-                return _capacity.solo_rows(len(prompt_ids), generated, _held)
+                return _capacity.solo_rows(effective_prompt_tokens, generated, _held)
 
             _gen_round_ctx = RoundContext(
                 slot_id=0,
                 generation=0,
                 request_id=_rt_rid or str(session_id or "serial"),
                 phase="prefill",
-                prefill_len=len(prompt_ids),
+                prefill_len=effective_prompt_tokens,
                 prefill_done=0,
                 request_width=(
                     1 if effective_mode == "ar" else max(1, int(effective_depth) + 1)
@@ -60620,6 +60695,8 @@ def _run_generation_steps(
                     ar_extra_kw: dict[str, Any] = {}
                     if vision_splice is not None:
                         ar_extra_kw["vision_splice"] = vision_splice
+                    if mongrel_kv is not None:
+                        ar_extra_kw["mongrel_kv"] = mongrel_kv
                     if (
                         attempt == 0
                         and live_handover is not None
@@ -62576,6 +62653,28 @@ def _begin_background_warmup(state: ServerState, status: dict[str, Any], prompt_
         status["extended"] = {"mode": "background", "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _warmup_mongrel_kv_if_enabled(state: ServerState, status: dict[str, Any]) -> None:
+    policy = getattr(state, "mongrel_kv_policy", None)
+    if not getattr(policy, "enabled", False):
+        return
+    try:
+        from mtplx.mongrelkv import warmup_mtplx_mongrel_kv_mlx
+
+        mk_status = _submit_foreground_model_work(
+            state,
+            warmup_mtplx_mongrel_kv_mlx,
+            batch_key="startup.warmup_mongrelkv",
+        ).result()
+        status["mongrel_kv_warmup"] = mk_status
+    except BaseException as exc:
+        status["mongrel_kv_warmup"] = {
+            "warmed": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        if getattr(state.args, "strict_warmup", False):
+            raise
+
+
 def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
     warmup_tokens = int(getattr(state.args, "warmup_tokens", 0) or 0)
     status: dict[str, Any] = {
@@ -62585,6 +62684,7 @@ def _run_startup_warmup(state: ServerState) -> dict[str, Any]:
         "elapsed_s": 0.0,
         "error": None,
     }
+    _warmup_mongrel_kv_if_enabled(state, status)
     if warmup_tokens <= 0:
         _startup_line("[6/6] Warmup skipped (--warmup-tokens 0)")
         return status
@@ -70734,6 +70834,27 @@ def create_app(state: ServerState) -> FastAPI:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
         _reject_per_request_compute_mode_mutation(state, request)
+        prepared_mongrel_kv = getattr(request, "_prepared_mongrel_kv", None)
+        if prepared_mongrel_kv is None:
+            from mtplx.mongrelkv import (
+                MongrelKVError,
+                prepare_route_mongrel_kv,
+                request_has_mongrel_kv_fields,
+            )
+
+            if request_has_mongrel_kv_fields(request):
+                try:
+                    prepared_mongrel_kv = prepare_route_mongrel_kv(
+                        state,
+                        request,
+                        endpoint="chat",
+                        messages=request.messages,
+                        tenant_id=_request_extra(request, "user"),
+                    )
+                except MongrelKVError as mk_error:
+                    raise HTTPException(
+                        status_code=400, detail=str(mk_error)
+                    ) from mk_error
         first_token_logprobs_top_k = _chat_first_token_logprobs_top_k(request)
         if first_token_logprobs_top_k is not None:
             _reject_unservable_first_token_logprobs(
@@ -70792,7 +70913,7 @@ def create_app(state: ServerState) -> FastAPI:
             raw_request=raw_request,
         )
         created = int(time.time())
-        if _is_opencode_title_request(request, headers):
+        if prepared_mongrel_kv is None and _is_opencode_title_request(request, headers):
             return _opencode_title_response(
                 state,
                 request,
@@ -70801,17 +70922,23 @@ def create_app(state: ServerState) -> FastAPI:
                 created=created,
                 request_max_tokens=request_max_tokens,
             )
-        if _is_opencode_summary_request(request, headers):
+        if prepared_mongrel_kv is None and _is_opencode_summary_request(request, headers):
             headers[_OPENCODE_REQUEST_KIND_HEADER] = "compaction"
-        cache_bypass = headers.get("x-mtplx-cache-mode", "").lower() in {
-            "bypass",
-            "stateless",
-            "off",
-        } or str(metadata.get("cache_mode", "")).lower() in {
-            "bypass",
-            "stateless",
-            "off",
-        }
+        cache_bypass = (
+            prepared_mongrel_kv is not None
+            or headers.get("x-mtplx-cache-mode", "").lower()
+            in {
+                "bypass",
+                "stateless",
+                "off",
+            }
+            or str(metadata.get("cache_mode", "")).lower()
+            in {
+                "bypass",
+                "stateless",
+                "off",
+            }
+        )
         try:
             policy = resolve_request_policy(
                 state,
@@ -70870,13 +70997,17 @@ def create_app(state: ServerState) -> FastAPI:
         read_only_inspection_request = policy.read_only_inspection_request
         tool_result_history_present = policy.tool_result_history_present
         background = policy.background
-        thinking_enabled = policy.thinking_enabled
-        reasoning_effort = policy.reasoning_effort
-        aime_visible_working = policy.aime_visible_working
+        thinking_enabled = False if prepared_mongrel_kv is not None else policy.thinking_enabled
+        reasoning_effort = None if prepared_mongrel_kv is not None else policy.reasoning_effort
+        aime_visible_working = (
+            False if prepared_mongrel_kv is not None else policy.aime_visible_working
+        )
         tool_prompt_mode = policy.tool_prompt_mode
         template_tool_prompt_mode = policy.template_tool_prompt_mode
         postcommit_tool_prompt_mode = policy.postcommit_tool_prompt_mode
-        request_generation_mode = policy.request_generation_mode
+        request_generation_mode = (
+            "ar" if prepared_mongrel_kv is not None else policy.request_generation_mode
+        )
         sampler_temperature = policy.sampler_temperature
         sampler_top_p = policy.sampler_top_p
         sampler_top_k = policy.sampler_top_k
@@ -70884,8 +71015,10 @@ def create_app(state: ServerState) -> FastAPI:
         sampler_frequency_penalty = policy.sampler_frequency_penalty
         sampler_client_controls = policy.sampler_client_controls
         request_draft_sampler = policy.request_draft_sampler
-        defer_mtp_batch_mlx_finalize = _use_live_mtp_batch(
-            state, effective_mode=request_generation_mode
+        defer_mtp_batch_mlx_finalize = (
+            False
+            if prepared_mongrel_kv is not None
+            else _use_live_mtp_batch(state, effective_mode=request_generation_mode)
         )
         mtp_batch_finalize_ownership = MTPBatchFinalizeOwnership()
         try:
@@ -70949,7 +71082,11 @@ def create_app(state: ServerState) -> FastAPI:
         qwen4_explicit_enable_thinking: bool | None = None
         qwen4_effort_resolution: Any | None = None
         qwen4_stored_reasoning: dict[int, str] | None = None
-        if qwen4_mt is not None:
+        if qwen4_mt is not None and prepared_mongrel_kv is not None:
+            qwen4_explicit_enable_thinking = False
+            thinking_enabled = False
+            reasoning_effort = None
+        elif qwen4_mt is not None:
             qwen4_explicit_enable_thinking = _request_explicit_enable_thinking(
                 request, allow_client_controls=qwen4_thinking_controls_allowed
             )
@@ -71020,6 +71157,19 @@ def create_app(state: ServerState) -> FastAPI:
                 template_observability["reasoning_effort_note"] = str(
                     qwen4_effort_resolution.note
                 )
+        if (
+            prepared_mongrel_kv is not None
+            and prepared_mongrel_kv.pos_offset > 0
+            and len(prompt_ids) <= prepared_mongrel_kv.pos_offset
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Prompt token length ({len(prompt_ids)}) must exceed "
+                    f"mongrel_kv pos_offset ({prepared_mongrel_kv.pos_offset}) "
+                    "to leave at least 1 continuation token"
+                ),
+            )
         ttft_clock.mark("encode")
         resolved_session_id: str | None = None
         resolved_session_source: str | None = None
@@ -71448,9 +71598,21 @@ def create_app(state: ServerState) -> FastAPI:
                 depth=request_depth,
                 resolved_mtp_depth=effective_request_depth,
             )
-        _reject_prompt_over_context(state, len(prompt_ids))
+        _reject_prompt_over_context(
+            state,
+            len(prompt_ids)
+            + (
+                int(prepared_mongrel_kv.injected_tokens)
+                if prepared_mongrel_kv is not None
+                else 0
+            ),
+        )
         current_system_hash = system_prompt_hash(messages_for_generation)
-        if current_system_hash is not None and not background:
+        if (
+            current_system_hash is not None
+            and not background
+            and prepared_mongrel_kv is None
+        ):
             state.main_system_prompt_hash = current_system_hash
         session_id: str | None = None
         session_source: str | None = None
@@ -71827,11 +71989,27 @@ def create_app(state: ServerState) -> FastAPI:
             # summaries) must not pollute session_bank or pin live RAM leases.
             commit_prompt_prefix = False
         store_prefix_snapshot_override: bool | None = (
-            False if ephemeral_side_request else None
+            False
+            if (ephemeral_side_request or prepared_mongrel_kv is not None)
+            else None
         )
         capture_final_state_override: bool | None = (
-            False if ephemeral_side_request else None
+            False
+            if (ephemeral_side_request or prepared_mongrel_kv is not None)
+            else None
         )
+        if prepared_mongrel_kv is not None:
+            commit_prompt_prefix = False
+            request_observability["mongrel_kv_format"] = prepared_mongrel_kv.format_name
+            request_observability["mongrel_kv_injected_tokens"] = int(
+                prepared_mongrel_kv.injected_tokens
+            )
+            request_observability["mongrel_kv_pos_offset"] = int(
+                prepared_mongrel_kv.pos_offset
+            )
+            request_observability["mongrel_kv_cache_salt"] = (
+                prepared_mongrel_kv.cache_salt
+            )
         request_observability["request_commit_prompt_prefix"] = bool(
             commit_prompt_prefix
         )
@@ -72089,7 +72267,7 @@ def create_app(state: ServerState) -> FastAPI:
             # non-streaming turns (zero false positives on completed answers).
             parser_name = _reasoning_parser_for_state(state)
             is_inkling = _is_inkling_repair_state(state)
-            if not _reasoning_repair_potentially_eligible():
+            if prepared_mongrel_kv is not None or not _reasoning_repair_potentially_eligible():
                 return generated
             if not tools_active and str(generated.get("finish_reason") or "") == "length":
                 return generated
@@ -72505,6 +72683,7 @@ def create_app(state: ServerState) -> FastAPI:
                     mtp_batch_finalize_ownership=mtp_batch_finalize_ownership,
                     streaming_response=False,
                     first_token_logprobs_top_k=first_token_logprobs_top_k,
+                    mongrel_kv=prepared_mongrel_kv,
                 )
                 generated_result = maybe_repair_reasoning_only_completion(
                     generated_result,
@@ -72562,6 +72741,7 @@ def create_app(state: ServerState) -> FastAPI:
                     mtp_batch_finalize_ownership=mtp_batch_finalize_ownership,
                     streaming_response=False,
                     first_token_logprobs_top_k=first_token_logprobs_top_k,
+                    mongrel_kv=prepared_mongrel_kv,
                 )
                 generated_result = maybe_repair_reasoning_only_completion(
                     generated_result,
@@ -72896,7 +73076,15 @@ def create_app(state: ServerState) -> FastAPI:
         # After the prologue: the session's pending commit is settled and the
         # previous response's tail is out, so the Mac is read as the
         # admission will read it.
-        _reject_memory_short_before_stream(state, len(prompt_ids))
+        _reject_memory_short_before_stream(
+            state,
+            len(prompt_ids)
+            + (
+                int(prepared_mongrel_kv.injected_tokens)
+                if prepared_mongrel_kv is not None
+                else 0
+            ),
+        )
         ttft_clock.mark("prologue")
         if request.stream:
             stream_token_state = {"completion_tokens": 0}
@@ -73923,10 +74111,12 @@ def create_app(state: ServerState) -> FastAPI:
                                 mtp_batch_finalize_ownership=(
                                     mtp_batch_finalize_ownership
                                 ),
+                                mongrel_kv=prepared_mongrel_kv,
                             )
-                            generated = _run_stream_recovery_chain(
-                                state, generated, recovery_steps
-                            )
+                            if prepared_mongrel_kv is None:
+                                generated = _run_stream_recovery_chain(
+                                    state, generated, recovery_steps
+                                )
                         else:
                             with state.sessions.generation_slot(
                                 session,
@@ -73973,10 +74163,12 @@ def create_app(state: ServerState) -> FastAPI:
                                     mtp_batch_finalize_ownership=(
                                         mtp_batch_finalize_ownership
                                     ),
+                                    mongrel_kv=prepared_mongrel_kv,
                                 )
-                                generated = _run_stream_recovery_chain(
-                                    state, generated, recovery_steps
-                                )
+                                if prepared_mongrel_kv is None:
+                                    generated = _run_stream_recovery_chain(
+                                        state, generated, recovery_steps
+                                    )
                                 queue.put(("done", generated))
                                 commit_event.wait()
                                 if commit_state["commit"]:
@@ -77046,12 +77238,38 @@ def create_app(state: ServerState) -> FastAPI:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
         _reject_per_request_compute_mode_mutation(state, request)
+        prepared_anthropic_mk = None
+        from mtplx.mongrelkv import (
+            MongrelKVError,
+            prepare_route_mongrel_kv,
+            request_has_mongrel_kv_fields,
+        )
+
+        if request_has_mongrel_kv_fields(request):
+            try:
+                prepared_anthropic_mk = prepare_route_mongrel_kv(
+                    state,
+                    request,
+                    endpoint="messages",
+                    messages=request.messages,
+                    raw_anthropic_system=request.system,
+                    has_raw_anthropic_system=True,
+                )
+            except MongrelKVError as mk_error:
+                raise HTTPException(
+                    status_code=400, detail=str(mk_error)
+                ) from mk_error
         chat_request = _anthropic_to_chat_request(
             request,
             fold_client_metadata=_reasoning_history_scoped_active(state),
             defer_tools=_served_template_lists_tools_as_json_lines(state),
             context_may_move=_session_context_may_move(state, raw_request.headers),
         )
+        if prepared_anthropic_mk is not None:
+            chat_request._prepared_mongrel_kv = prepared_anthropic_mk
+            chat_request.enable_thinking = False
+            chat_request.reasoning_effort = None
+            chat_request.thinking_budget = None
         chat_request.stream = bool(request.stream)
         pending = asyncio.ensure_future(chat_completions(raw_request, chat_request))
         try:
@@ -77302,7 +77520,47 @@ def create_app(state: ServerState) -> FastAPI:
             # endpoint-discovery probes printed it as "python errors".
             raise HTTPException(status_code=400, detail="prompt must not be empty")
         _reject_per_request_compute_mode_mutation(state, request)
-        _reject_prompt_over_context(state, len(prompt_ids))
+        prepared_comp_mk = None
+        from mtplx.mongrelkv import (
+            MongrelKVError,
+            prepare_route_mongrel_kv,
+            request_has_mongrel_kv_fields,
+        )
+
+        if request_has_mongrel_kv_fields(request):
+            try:
+                prepared_comp_mk = prepare_route_mongrel_kv(
+                    state,
+                    request,
+                    endpoint="completions",
+                    tenant_id=_request_extra(request, "user"),
+                )
+            except MongrelKVError as mk_error:
+                raise HTTPException(
+                    status_code=400, detail=str(mk_error)
+                ) from mk_error
+            if (
+                prepared_comp_mk is not None
+                and prepared_comp_mk.pos_offset > 0
+                and len(prompt_ids) <= prepared_comp_mk.pos_offset
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Prompt token length ({len(prompt_ids)}) must exceed "
+                        f"mongrel_kv pos_offset ({prepared_comp_mk.pos_offset}) "
+                        "to leave at least 1 continuation token"
+                    ),
+                )
+        _reject_prompt_over_context(
+            state,
+            len(prompt_ids)
+            + (
+                int(prepared_comp_mk.injected_tokens)
+                if prepared_comp_mk is not None
+                else 0
+            ),
+        )
         # Same admission-time yield as chat: a completions request holds no
         # session, so every pending idle commit is a stranger's — none can
         # help this request and any can stall it. Failures surface exactly
@@ -77319,7 +77577,15 @@ def create_app(state: ServerState) -> FastAPI:
                 except_session_id=None,
             )
         ttft_clock.mark("postcommit_sweep")
-        _reject_memory_short_before_stream(state, len(prompt_ids))
+        _reject_memory_short_before_stream(
+            state,
+            len(prompt_ids)
+            + (
+                int(prepared_comp_mk.injected_tokens)
+                if prepared_comp_mk is not None
+                else 0
+            ),
+        )
         policy = resolve_request_policy(
             state,
             request,
@@ -77329,7 +77595,9 @@ def create_app(state: ServerState) -> FastAPI:
             prompt_tokens=len(prompt_ids),
         )
         ttft_clock.mark("policy")
-        request_generation_mode = policy.request_generation_mode
+        request_generation_mode = (
+            "ar" if prepared_comp_mk is not None else policy.request_generation_mode
+        )
         request_depth = policy.request_depth
         effective_request_depth = policy.effective_request_depth
         sampler_temperature = policy.sampler_temperature
@@ -77347,6 +77615,15 @@ def create_app(state: ServerState) -> FastAPI:
         }
         request_observability.update(policy.as_observability())
         request_observability["agent_rewrites"] = _agent_rewrites_mode()
+        if prepared_comp_mk is not None:
+            request_observability["mongrel_kv_format"] = prepared_comp_mk.format_name
+            request_observability["mongrel_kv_injected_tokens"] = int(
+                prepared_comp_mk.injected_tokens
+            )
+            request_observability["mongrel_kv_pos_offset"] = int(
+                prepared_comp_mk.pos_offset
+            )
+            request_observability["mongrel_kv_cache_salt"] = prepared_comp_mk.cache_salt
         request_priority, priority_warning = parse_request_priority_with_warning(
             headers, metadata
         )
@@ -77499,6 +77776,7 @@ def create_app(state: ServerState) -> FastAPI:
                             token_callback=on_tokens,
                             request_observability=request_observability,
                             cancel_event=cancel_event,
+                            mongrel_kv=prepared_comp_mk,
                         )
                     except _StreamCancelled as exc:
                         queue.put(_stream_cancelled_queue_item(exc))
@@ -78021,6 +78299,7 @@ def create_app(state: ServerState) -> FastAPI:
                     # Pre-change equivalence: the callback (and so the
                     # engine's response_is_streaming) existed only with stop.
                     streaming_response=nonstream_stop_monitor is not None,
+                    mongrel_kv=prepared_comp_mk,
                 )
             )
         except _StopSequenceHit:
@@ -78969,6 +79248,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=_env_int("MTPLX_STREAM_INTERVAL", 1),
         help="Committed-token batch size per chat SSE chunk. Default: 1.",
+    )
+    parser.add_argument(
+        "--enable-mongrel-kv-dir",
+        default=None,
+        metavar="DIR",
+        help="Opt-in directory containing MongrelKV (.mkkv/.mhsp/.chsp) pages (disabled by default).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hmac-key",
+        default=None,
+        metavar="SECRET",
+        help="Optional UTF-8 HMAC-SHA256 secret requiring signed manifests and .raw checksum binding.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hmac-key-file",
+        default=None,
+        metavar="PATH",
+        help="Optional path to a 0600 regular file (no symlinks) containing the MongrelKV HMAC-SHA256 secret.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-immutable-page-cache",
+        action="store_true",
+        default=False,
+        help="Opt-in immutable snapshot path cache for content-addressed MongrelKV directories (default off).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hydrated-cache-bytes",
+        type=int,
+        default=256 * 1024 * 1024,
+        metavar="BYTES",
+        help="Maximum bytes retained in the tenant-isolated hydrated MLX page cache (0 disables; default 268435456).",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hydrated-cache-entries",
+        type=int,
+        default=16,
+        metavar="N",
+        help="Maximum entries retained in the tenant-isolated hydrated MLX page cache (0 disables; default 16).",
     )
     parser.add_argument(
         "--scheduler-mode",
