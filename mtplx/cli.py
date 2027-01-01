@@ -1133,7 +1133,7 @@ def _add_mongrel_kv_args(
     )
     hydrated_bytes_help = (
         "Maximum bytes retained in the tenant-isolated hydrated MLX page cache "
-        "(0 disables; default 268435456)."
+        "(0 disables; default 2147483648)."
     )
     hydrated_entries_help = (
         "Maximum entries retained in the tenant-isolated hydrated MLX page cache "
@@ -1172,7 +1172,7 @@ def _add_mongrel_kv_args(
             parser,
             "--mongrel-kv-hydrated-cache-bytes",
             type=int,
-            default=256 * 1024 * 1024,
+            default=2 * 1024 * 1024 * 1024,
             metavar="BYTES",
             advanced_help=hydrated_bytes_help,
         )
@@ -1206,7 +1206,7 @@ def _add_mongrel_kv_args(
         parser.add_argument(
             "--mongrel-kv-hydrated-cache-bytes",
             type=int,
-            default=256 * 1024 * 1024,
+            default=2 * 1024 * 1024 * 1024,
             metavar="BYTES",
             help=hydrated_bytes_help,
         )

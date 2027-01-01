@@ -2409,3 +2409,29 @@ def test_zero_cpu_fp32_dequant_digest_immutable_and_hydrated_caches(
     assert w2["mlx_available"] is True
     assert w2["warmed"] is False
     assert w2.get("already_warmed") is True
+
+
+def test_hydrated_cache_2gib_default():
+    """Verify MTPLX default hydrated cache byte cap is 2 GiB (16 entries)."""
+    import argparse
+
+    from mtplx.cli import _add_mongrel_kv_args
+    from mtplx.mongrelkv import (
+        _DEFAULT_HYDRATED_CACHE_MAX_BYTES,
+        _DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
+        MongrelKVServerPolicy,
+    )
+
+    two_gib = 2 * 1024 * 1024 * 1024
+    assert _DEFAULT_HYDRATED_CACHE_MAX_BYTES == two_gib
+    assert _DEFAULT_HYDRATED_CACHE_MAX_ENTRIES == 16
+
+    pol = MongrelKVServerPolicy()
+    assert pol.hydrated_cache_max_bytes == two_gib
+    assert pol.hydrated_cache_max_entries == 16
+
+    parser = argparse.ArgumentParser()
+    _add_mongrel_kv_args(parser)
+    ns = parser.parse_args([])
+    assert ns.mongrel_kv_hydrated_cache_bytes == two_gib
+    assert ns.mongrel_kv_hydrated_cache_entries == 16
