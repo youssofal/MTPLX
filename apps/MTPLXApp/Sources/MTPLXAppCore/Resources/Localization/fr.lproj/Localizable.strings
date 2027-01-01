@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "Échantillonnage, raisonnement, vitesse et contexte du modèle chargé.";
 "Save" = "Enregistrer";
 "Save prompts ≥" = "Enregistrer les invites ≥";
+"SSD write timeout" = "Délai d’écriture sur SSD";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "Temps maximal pour enregistrer une conversation avant de libérer de la mémoire en dernier recours. Applicable au prochain démarrage du serveur.";
+"%lld s" = "%lld s";
 "Saved" = "Enregistré";
 "saved %@" = "enregistré %@";
 "Saved as %@" = "Enregistré sous %@";

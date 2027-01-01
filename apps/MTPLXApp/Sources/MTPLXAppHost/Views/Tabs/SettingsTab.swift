@@ -529,7 +529,8 @@ private struct SettingsTabContent: View {
             || draft.ssdSessionCache != saved.ssdSessionCache
             || draft.ssdSessionCacheDir != saved.ssdSessionCacheDir
             || draft.ssdSessionCacheMaxSize != saved.ssdSessionCacheMaxSize
-            || draft.ssdSessionCacheMinPrefixTokens != saved.ssdSessionCacheMinPrefixTokens {
+            || draft.ssdSessionCacheMinPrefixTokens != saved.ssdSessionCacheMinPrefixTokens
+            || draft.ssdWriteTimeoutSeconds != saved.ssdWriteTimeoutSeconds {
             sections.insert(.cache)
         }
         if draft.host != saved.host
@@ -1459,6 +1460,18 @@ private struct SettingsTabContent: View {
                         step: 128
                     ) {
                         Text(tr("%lld tok", draftConfig.ssdSessionCacheMinPrefixTokens))
+                            .font(.system(.body, design: .rounded).weight(.semibold))
+                            .monospacedDigit()
+                            .frame(width: 96, alignment: .trailing)
+                    }
+                    .fixedSize()
+                }
+                SettingsRow(item: .ssdWriteTimeout) {
+                    Stepper(
+                        value: $drafts.draft.ssdWriteTimeoutSeconds,
+                        in: MTPLXAppConfiguration.ssdWriteTimeoutRange
+                    ) {
+                        Text(tr("%lld s", draftConfig.ssdWriteTimeoutSeconds))
                             .font(.system(.body, design: .rounded).weight(.semibold))
                             .monospacedDigit()
                             .frame(width: 96, alignment: .trailing)

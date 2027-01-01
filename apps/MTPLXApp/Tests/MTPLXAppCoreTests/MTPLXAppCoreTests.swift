@@ -4789,6 +4789,18 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertFalse(sanitized.experimentalMTPCohorts)
     }
 
+    func testSSDWriteTimeoutPersistsAndBoundsInvalidSettings() throws {
+        XCTAssertEqual(try decodeConfiguration(json: "{}").ssdWriteTimeoutSeconds, 90)
+        var config = try decodeConfiguration(json: #"{"ssd_write_timeout_seconds": 0}"#)
+        XCTAssertEqual(config.ssdWriteTimeoutSeconds, 1)
+        config.ssdWriteTimeoutSeconds = 120
+        XCTAssertEqual(config.ssdWriteTimeoutSeconds, 90)
+        config.ssdWriteTimeoutSeconds = 37
+        let data = try JSONEncoder().encode(config)
+        let restored = try JSONDecoder().decode(MTPLXAppConfiguration.self, from: data)
+        XCTAssertEqual(restored.ssdWriteTimeoutSeconds, 37)
+    }
+
     func testCommandBuilderEmitsSSDSessionCacheRuntimeSettings() throws {
         let fake = try makeExecutable(named: "mtplx")
         let builder = MTPLXCommandBuilder(environment: ["PATH": fake.deletingLastPathComponent().path])
@@ -4807,10 +4819,15 @@ final class MTPLXAppCoreTests: XCTestCase {
         XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-dir", "/tmp/mtplx-session-bank"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-max-size", "100GB"]))
         XCTAssertTrue(command.arguments.containsInOrder(["--ssd-session-cache-min-prefix-tokens", "512"]))
+        XCTAssertEqual(command.environment["MTPLX_LAST_WAY_OUT_SSD_MAX_S"], "90")
+        configuration.ssdWriteTimeoutSeconds = 42
+        let tuned = try builder.buildServeCommand(configuration: configuration)
+        XCTAssertEqual(tuned.environment["MTPLX_LAST_WAY_OUT_SSD_MAX_S"], "42")
 
         // Chats deleted while the cache is off leave a folder of the user's own as well (#802).
         configuration.ssdSessionCache = "off"
         let off = try builder.buildServeCommand(configuration: configuration)
+        XCTAssertNil(off.environment["MTPLX_LAST_WAY_OUT_SSD_MAX_S"])
         XCTAssertTrue(off.arguments.containsInOrder(["--ssd-session-cache", "off", "--ssd-session-cache-dir", "/tmp/mtplx-session-bank"]))
     }
 

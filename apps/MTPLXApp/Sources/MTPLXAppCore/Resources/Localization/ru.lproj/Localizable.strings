@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "Сэмплирование, рассуждение, скорость и контекст загруженной модели.";
 "Save" = "Сохранить";
 "Save prompts ≥" = "Сохранять промпты ≥";
+"SSD write timeout" = "Ожидание записи на SSD";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "Сколько времени отводится на сохранение диалога при аварийном освобождении памяти. Настройка вступит в силу при следующем запуске сервера.";
+"%lld s" = "%lld с";
 "Saved" = "Сохранено";
 "saved %@" = "сохранено %@";
 "Saved as %@" = "Сохранено как %@";

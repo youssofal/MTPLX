@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "已加载模型的采样、推理、速度和上下文。";
 "Save" = "保存";
 "Save prompts ≥" = "保存提示 ≥";
+"SSD write timeout" = "SSD 写入超时";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "在不得不释放内存时，等待保存对话的最长时间。下次启动服务器时生效。";
+"%lld s" = "%lld 秒";
 "Saved" = "已保存";
 "saved %@" = "已保存 %@";
 "Saved as %@" = "已保存为 %@";

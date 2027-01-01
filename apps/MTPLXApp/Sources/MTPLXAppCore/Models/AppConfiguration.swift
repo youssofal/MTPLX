@@ -274,6 +274,14 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
     public var ssdSessionCacheDir: String?
     public var ssdSessionCacheMaxSize: String
     public var ssdSessionCacheMinPrefixTokens: Int
+    public static let ssdWriteTimeoutRange = 1...90
+    public var ssdWriteTimeoutSeconds: Int {
+        didSet { ssdWriteTimeoutSeconds = Self.boundedSSDWriteTimeout(ssdWriteTimeoutSeconds) }
+    }
+
+    private static func boundedSSDWriteTimeout(_ seconds: Int) -> Int {
+        min(ssdWriteTimeoutRange.upperBound, max(ssdWriteTimeoutRange.lowerBound, seconds))
+    }
     public var contextWindow: Int?
     /// Family that owns the explicit context-window override. Missing
     /// means legacy Qwen-era settings; those do not apply to Gemma,
@@ -506,6 +514,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         ssdSessionCacheDir: String? = nil,
         ssdSessionCacheMaxSize: String = "auto",
         ssdSessionCacheMinPrefixTokens: Int = 512,
+        ssdWriteTimeoutSeconds: Int = 90,
         contextWindow: Int? = nil,
         contextWindowModelFamily: String? = nil,
         temperature: Double? = nil,
@@ -599,6 +608,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         self.ssdSessionCacheDir = ssdSessionCacheDir
         self.ssdSessionCacheMaxSize = ssdSessionCacheMaxSize
         self.ssdSessionCacheMinPrefixTokens = ssdSessionCacheMinPrefixTokens
+        self.ssdWriteTimeoutSeconds = Self.boundedSSDWriteTimeout(ssdWriteTimeoutSeconds)
         self.contextWindow = contextWindow
         self.contextWindowModelFamily = contextWindowModelFamily
         self.temperature = temperature
@@ -924,6 +934,7 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         case ssdSessionCacheDir = "ssd_session_cache_dir"
         case ssdSessionCacheMaxSize = "ssd_session_cache_max_size"
         case ssdSessionCacheMinPrefixTokens = "ssd_session_cache_min_prefix_tokens"
+        case ssdWriteTimeoutSeconds = "ssd_write_timeout_seconds"
         case contextWindow = "context_window"
         case contextWindowModelFamily = "context_window_model_family"
         case temperature
@@ -1062,6 +1073,9 @@ public struct MTPLXAppConfiguration: Codable, Equatable, Sendable {
         ssdSessionCacheDir = field(String.self, .ssdSessionCacheDir)
         ssdSessionCacheMaxSize = field(String.self, .ssdSessionCacheMaxSize) ?? defaults.ssdSessionCacheMaxSize
         ssdSessionCacheMinPrefixTokens = field(Int.self, .ssdSessionCacheMinPrefixTokens) ?? defaults.ssdSessionCacheMinPrefixTokens
+        ssdWriteTimeoutSeconds = Self.boundedSSDWriteTimeout(
+            field(Int.self, .ssdWriteTimeoutSeconds) ?? defaults.ssdWriteTimeoutSeconds
+        )
         contextWindow = field(Int.self, .contextWindow)
         contextWindowModelFamily = field(String.self, .contextWindowModelFamily)
         temperature = field(Double.self, .temperature).map(Self.samplerValue)

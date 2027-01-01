@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "Sampling, penalaran, kecepatan, dan konteks untuk model yang dimuat.";
 "Save" = "Simpan";
 "Save prompts ≥" = "Simpan prompt ≥";
+"SSD write timeout" = "Batas waktu penulisan SSD";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "Waktu maksimum untuk menyimpan obrolan sebelum mengosongkan memori sebagai upaya terakhir. Berlaku saat server dimulai lagi.";
+"%lld s" = "%lld dtk";
 "Saved" = "Disimpan";
 "saved %@" = "disimpan %@";
 "Saved as %@" = "Disimpan sebagai %@";

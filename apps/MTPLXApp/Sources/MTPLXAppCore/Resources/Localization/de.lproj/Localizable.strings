@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "Sampling, Reasoning, Geschwindigkeit und Kontext für das geladene Modell.";
 "Save" = "Sichern";
 "Save prompts ≥" = "Prompts sichern ≥";
+"SSD write timeout" = "Zeitlimit für SSD-Schreibvorgänge";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "Maximale Wartezeit zum Speichern eines Chats, wenn dringend Speicher freigegeben werden muss. Gilt ab dem nächsten Serverstart.";
+"%lld s" = "%lld s";
 "Saved" = "Gesichert";
 "saved %@" = "gesichert %@";
 "Saved as %@" = "Gesichert als %@";
