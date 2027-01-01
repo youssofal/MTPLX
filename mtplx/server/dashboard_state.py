@@ -147,6 +147,7 @@ class InFlightHandle:
     tokens: int = 0
     # (the chip's energy counter, tokens written by everybody so far) when work on this request began.
     began: tuple[float, int] | None = None
+    opencode_compaction: bool = False
 
     def writing(self, now_s: float) -> bool:
         """Writes now: for a second at least, which a chat's title never does, and without the two
@@ -344,6 +345,15 @@ class InFlightRegistry:
     def count(self) -> int:
         with self._lock:
             return len(self._handles)
+
+    def count_for_cohort(self, session_id: str) -> int:
+        # A summary waits for this chat's generation slot. Once it can run,
+        # adopt_forked_session moves its handle to its own anonymous session.
+        with self._lock:
+            return sum(
+                not (h.opencode_compaction and h.session_id == session_id)
+                for h in self._handles.values()
+            )
 
     def session_ids(self) -> list[str]:
         """Session ids of live requests (memory guard: these sessions'
