@@ -168,7 +168,133 @@ class TestTheTier:
         assert cold.stats().get("spill_writes_completed", 0) == 0
 
 
+def test_last_resort_write_budget(monkeypatch):
+    monkeypatch.delenv("MTPLX_LAST_WAY_OUT_SSD_MAX_S", raising=False)
+    entry = SimpleNamespace(held_nbytes=7_034_944_704)
+    normal = session_bank_module._release_write_out_max_s(entry)
+    emergency = session_bank_module._last_way_out_write_max_s
+    assert normal == pytest.approx(21.691, abs=0.001)
+    assert 80 < emergency(entry) <= 90
+    entry.held_nbytes *= 2
+    assert emergency(entry) == 90
+    for invalid in ("nan", "inf", "-1", "0", "invalid"):
+        monkeypatch.setenv("MTPLX_LAST_WAY_OUT_SSD_MAX_S", invalid)
+        assert emergency(entry) == 90
+    monkeypatch.setenv("MTPLX_LAST_WAY_OUT_SSD_MAX_S", "42")
+    assert emergency(entry) == 42
+
+
 class TestTheRelease:
+    @pytest.mark.parametrize("reason", [
+        "prefill_admission_idle_release", "prefill_admission_own_session",
+        "prefill_admission_restore_source", "prefill_admission_moved_to_ssd",
+        "qwen4_batch_growth",
+    ])
+    def test_admission_write_uses_configured_budget(self, cold, monkeypatch, reason):
+        bank = _bank(cold, _Lane())
+        entry = _put(bank, range(8), session_id="chat", nbytes=8_296_739_456)
+        monkeypatch.setenv("MTPLX_LAST_WAY_OUT_SSD_MAX_S", "73")
+        deadlines = []
+
+        def spill(*args, give_up_at_s, **kwargs):
+            deadlines.append(give_up_at_s - time.monotonic())
+            return False
+
+        monkeypatch.setattr(cold, "spill_entry", spill)
+        bank._write_out_before_release(entry, reason=reason)
+        assert deadlines == [pytest.approx(83, abs=0.5)]  # the 73 s budget plus the 10 s grace cap
+
+    def test_the_grace_lets_a_nearly_written_state_finish(self, cold, monkeypatch):
+        """2027-01-02: write-outs of 6.9 GB and 8.3 GB died past their deadlines by 11 and 53 ms,
+        each losing the conversation it was saving. A write-out within the grace has nearly all of
+        its bytes on the drive's doorstep; the grace lets it land, bounded so the wait under memory
+        pressure stays predictable: a fraction of the budget, capped."""
+
+        bank = _bank(cold, _Lane())
+        deadlines = []
+
+        def spill(*args, give_up_at_s, **kwargs):
+            deadlines.append(give_up_at_s - time.monotonic())
+            return False
+
+        monkeypatch.setattr(cold, "spill_entry", spill)
+        small = _put(bank, range(8), session_id="chat", nbytes=6_871_947_674)  # the 6.9 GB of 05:18:55
+        bank._write_out_before_release(small, reason="idle_release")
+        budget = session_bank_module._release_write_out_max_s(small)
+        assert budget == pytest.approx(21.21, abs=0.01)  # 1 s + bytes at 340 MB/s
+        assert deadlines[-1] == pytest.approx(budget * 1.15, abs=0.05)  # the fraction, under the cap
+        big = _put(bank, range(16), session_id="chat", nbytes=8_296_739_456)  # the 8.3 GB of 04:34
+        bank._write_out_before_release(big, reason="qwen4_batch_growth")  # an admission write
+        budget = session_bank_module._last_way_out_write_max_s(big)
+        assert budget == 90.0  # the last way out takes its time
+        assert deadlines[-1] == pytest.approx(budget + 10.0, abs=0.05)  # the cap, over the fraction
+
+    def test_side_requests_protect_only_their_parent_until_the_last_exit(self, cold):
+        lane = _Lane()
+        bank = _bank(cold, lane)
+        manager = EngineSessionManager(bank=bank)
+        session = manager.get_or_create("chat")
+
+        def side(kind):
+            _, source = manager.resolve_session_id(headers={
+                "x-mtplx-client": "opencode", "x-mtplx-session-id": "chat",
+                "x-mtplx-request-kind": kind,
+            }, prompt_ids=list(range(8)))
+            return manager.generation_slot(session, source=source)
+
+        with pytest.raises(InterruptedError):
+            with side("compaction"):
+                with side("generate"):
+                    # Published after the summary arrived.
+                    entry = _put(bank, range(8), session_id="chat")
+                    _put(bank, range(10, 18), session_id="idle")
+                    receipt = manager.release_idle_sessions(None, reason="prefill_admission_idle_release")
+                    assert [row["session_id"] for row in receipt["sessions"]] == ["idle"]
+                keys = [entry.token_ids]
+                assert bank.reclaimable_nbytes() == 0
+                assert bank.entries_held_bytes(keys) == 0
+                assert bank.shrink_to_bytes(0, protect_active=False) == 0
+                assert bank.shrink_for_admission(0, last=(keys,)) == (0, 0)
+                assert not bank.release_entries_by_keys(keys)["entries"]
+                assert not bank.move_durable_entries_to_ssd(keys, write_first=True)["entries"]
+                assert "ssd_cold:chat" in lane.pending
+                assert bank._entries[entry.token_ids] is entry
+                raise InterruptedError
+        assert bank.release_entries_by_keys(keys)["entries"] == 1
+
+    def test_every_eviction_entry_point_respects_read_along_parent(self):
+        bank = SessionBank(max_entries=1)
+        entry = _put(bank, range(8), session_id="parent")
+        with bank.protect_read_along_parent("parent"):
+            bank._evict_entry(entry, reason="direct_eviction_probe")
+            assert bank._entries[entry.token_ids] is entry
+            assert bank.has_session_entries("parent")
+        bank._evict_entry(entry, reason="direct_eviction_probe")
+        assert not bank.has_session_entries("parent")
+
+    def test_summary_protects_against_ttl_budget_and_other_chats(self):
+        bank = SessionBank(max_entries=1, idle_ttl_s=60)
+        manager = EngineSessionManager(bank=bank, idle_ttl_s=60)
+        session = manager.get_or_create("parent")
+        entry = _put(bank, range(8), session_id="parent")
+        with bank.protect_read_along_parent("parent"):
+            entry.last_access_s = session.last_access_s = time.time() - 120
+            bank._purge_expired()
+            assert manager.evict_stale() == 0
+            _put(bank, range(8), session_id="other")
+            _put(bank, range(12), session_id="other")
+            assert bank._entries[entry.token_ids] is entry
+        assert manager.evict_stale() == 1
+        assert not bank.has_session_entries("parent")
+
+    def test_last_resort_write_reaches_disk(self, cold, monkeypatch):
+        bank = _bank(cold, _Lane())
+        entry = _put(bank, range(1, 9), session_id="chat")
+        monkeypatch.setattr(session_bank_module, "_release_write_out_max_s", lambda entry: -1)
+        bank.shrink_for_admission(0, last=({entry.token_ids},), save_first=lambda _: True)
+        assert bank.last_way_out_chats == 1
+        assert bank.last_way_out_unsaved == 0
+        assert cold.is_published(entry)
     def test_an_unwritten_entry_is_written_before_it_goes(self, cold):
         lane = _Lane()
         bank = _bank(cold, lane)
@@ -242,7 +368,7 @@ class TestTheRelease:
         assert "ssd_cold:old" not in lane.pending
         assert "ssd_cold:new" in lane.pending
 
-    def test_out_of_time_the_entry_is_dropped_as_before(self, cold, monkeypatch):
+    def test_out_of_time_the_entry_is_dropped_as_before(self, cold, monkeypatch, caplog):
         monkeypatch.setattr(session_bank_module, "_release_write_out_max_s", lambda entry: -1.0)
         lane = _Lane()
         bank = _bank(cold, lane)
@@ -257,6 +383,7 @@ class TestTheRelease:
         assert lane.pending == {}
         [record] = [r for r in bank.eviction_log if r["reason"] == "release_write_out"]
         assert record["outcome"] == "deadline"
+        assert "release_write_out" in caplog.text and "outcome=deadline" in caplog.text
 
     def test_without_it_the_release_cancels_the_write(self, cold):
         """A caller that does not opt in (the pressure trim, the shed after

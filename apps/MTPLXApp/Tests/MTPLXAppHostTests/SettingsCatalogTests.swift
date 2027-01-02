@@ -18,6 +18,12 @@ final class SettingsCatalogTests: XCTestCase {
         super.tearDown()
     }
 
+    func testSSDWriteTimeoutIsRevealedBySSDPolicy() {
+        XCTAssertEqual(SettingsItem.ssdWriteTimeout.group, .ssdCache)
+        XCTAssertTrue(SettingsItem.ssdPolicy.reveals.contains(.ssdWriteTimeout))
+        XCTAssertEqual(SettingsItem.ssdWriteTimeout.label, "SSD write timeout")
+    }
+
     func testEverySectionHasGroupsAndEveryGroupHasRows() {
         for section in SettingsSection.allCases {
             XCTAssertFalse(section.groups.isEmpty, "\(section) has no groups")

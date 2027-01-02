@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "読み込んだモデルのサンプリング、推論、速度、コンテキスト。";
 "Save" = "保存";
 "Save prompts ≥" = "プロンプトを保存 ≥";
+"SSD write timeout" = "SSD 書き込みのタイムアウト";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "最終手段としてメモリを解放する前にチャットの保存を待つ最長時間です。次回のサーバー起動時に適用されます。";
+"%lld s" = "%lld 秒";
 "Saved" = "保存済み";
 "saved %@" = "保存済み %@";
 "Saved as %@" = "%@として保存されました";

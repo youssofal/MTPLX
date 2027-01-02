@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "أخذ العينات والتفكير المنطقي والسرعة والسياق للنموذج المحمّل.";
 "Save" = "حفظ";
 "Save prompts ≥" = "حفظ المطالبات ≥";
+"SSD write timeout" = "مهلة الكتابة على SSD";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "أقصى مدة لحفظ المحادثة قبل تحرير الذاكرة عند الضرورة القصوى. يسري عند بدء تشغيل الخادم في المرة القادمة.";
+"%lld s" = "%lld ث";
 "Saved" = "تم الحفظ";
 "saved %@" = "تم حفظ %@";
 "Saved as %@" = "تم الحفظ باسم %@";

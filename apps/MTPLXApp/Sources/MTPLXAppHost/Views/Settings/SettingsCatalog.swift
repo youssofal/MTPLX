@@ -149,7 +149,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     case allowSwap
     // Cache
     case ramPolicy, ramBlockPrefix, ramMaxEntries, ramTotalCap, ramPerSessionCap
-    case ssdPolicy, ssdFolder, ssdMaxSize, ssdMinPrompt
+    case ssdPolicy, ssdFolder, ssdMaxSize, ssdMinPrompt, ssdWriteTimeout
     case clearCache
     // Clients
     case hostPort, apiKey
@@ -192,7 +192,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .decodeBatchMax, .admissionWindow, .mtpCohorts: return .batching
         case .allowSwap: return .memoryLimits
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap: return .ramCache
-        case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt: return .ssdCache
+        case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt, .ssdWriteTimeout: return .ssdCache
         case .clearCache: return .cacheReset
         case .hostPort, .apiKey: return .connection
         case .piOpensIn, .openCodeOpensIn, .hermesOpensIn, .claudeCodeOpensIn, .codexOpensIn,
@@ -250,6 +250,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ssdFolder: return tr("Folder")
         case .ssdMaxSize: return tr("Max size")
         case .ssdMinPrompt: return tr("Save prompts ≥")
+        case .ssdWriteTimeout: return tr("SSD write timeout")
         case .clearCache: return tr("Clear prompt cache")
         case .hostPort: return tr("Host / Port")
         case .apiKey: return tr("API key (optional)")
@@ -320,6 +321,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .ssdFolder: return tr("Defaults to ~/.mtplx/session-bank when blank.")
         case .ssdMaxSize: return tr("Auto scales with your Mac's RAM tier (16 GB to 100 GB). Old entries are evicted to stay under the cap.")
         case .ssdMinPrompt: return tr("Prompts shorter than this are not saved to SSD.")
+        case .ssdWriteTimeout: return tr("Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start.")
         case .clearCache: return tr("Clears every saved prompt cache. Running requests are not affected.")
         case .hostPort: return tr("Where clients reach MTPLX on this Mac.")
         case .apiKey: return tr("When set, clients must send this key.")
@@ -381,7 +383,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
         case .allowSwap: return ["swap", "ssd", "pager"]
         case .ramPolicy, .ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap:
             return ["ram", "sessionbank", "cache", "prefix"]
-        case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt:
+        case .ssdPolicy, .ssdFolder, .ssdMaxSize, .ssdMinPrompt, .ssdWriteTimeout:
             return ["ssd", "disk", "session-bank", "cache", "persistent"]
         case .clearCache: return ["clear", "delete", "reset", "cache"]
         case .hostPort: return ["port", "host", "lan", "localhost", "127.0.0.1", "url"]
@@ -412,7 +414,7 @@ enum SettingsItem: String, CaseIterable, Hashable, Sendable {
     var reveals: [SettingsItem] {
         switch self {
         case .ramPolicy: return [.ramBlockPrefix, .ramMaxEntries, .ramTotalCap, .ramPerSessionCap]
-        case .ssdPolicy: return [.ssdFolder, .ssdMaxSize, .ssdMinPrompt]
+        case .ssdPolicy: return [.ssdFolder, .ssdMaxSize, .ssdMinPrompt, .ssdWriteTimeout]
         // The switch that opens Advanced Settings shows for a search that
         // matches any row behind it.
         case .advancedControls:

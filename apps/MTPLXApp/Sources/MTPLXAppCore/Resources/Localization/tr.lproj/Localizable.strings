@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "Yüklü model için örnekleme, akıl yürütme, hız ve bağlam.";
 "Save" = "Kaydet";
 "Save prompts ≥" = "İstemleri kaydet ≥";
+"SSD write timeout" = "SSD yazma zaman aşımı";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "Son çare olarak bellek boşaltılmadan önce sohbeti kaydetmek için beklenecek en uzun süre. Sunucu bir sonraki kez başlatıldığında uygulanır.";
+"%lld s" = "%lld sn";
 "Saved" = "Kaydedildi";
 "saved %@" = "tasarruf %@";
 "Saved as %@" = "%@ olarak kaydedildi";

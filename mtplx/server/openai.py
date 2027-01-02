@@ -398,6 +398,7 @@ try:
     )
     from mtplx.engine_session import (
         EngineSessionManager,
+        _is_opencode_request,
         hash_text,
         is_background_request,
         sessions_named_in,
@@ -38848,13 +38849,22 @@ class _Qwen4ConcurrencyGate:
             if _has_confirmed_peer():
                 return True
             bg = max(0, int(self.active_background))
-            fg_http = max(0, int(getattr(state, "_http_active_generation_requests", 0) or 0) - bg)
-            if fg_http > 1:
+            sid = kwargs.get("session_id")
+            # HTTP sees a summary before it reaches generation_slot. It
+            # cannot run beside the turn it is waiting for. Keep counting
+            # other chats and all confirmed peers (including active forks).
+            http = int(getattr(state, "_http_active_generation_requests", 0) or 0)
+            lock = getattr(state, "_http_active_gen_lock", None)
+            if sid and lock is not None:
+                with lock:
+                    summaries = getattr(state, "_http_compactions", {})
+                    http = int(getattr(state, "_http_active_generation_requests", 0)) - summaries.get(sid, 0)
+            if http - bg > 1:
                 return True
-            fg_dash = max(0, _dashboard_in_flight_count(state) - bg)
-            if fg_dash > 1:
-                return True
-            return False
+            registry = getattr(getattr(state, "dashboard", None), "in_flight", None)
+            count = getattr(registry, "count_for_cohort", None)
+            dashboard = count(sid) if sid and callable(count) else _dashboard_in_flight_count(state)
+            return dashboard - bg > 1
 
         with self._cond:
             # Fast-enter V3 only on confirmed foreground concurrency (another waiter,
@@ -57500,6 +57510,14 @@ class _SmartFanArrivalMiddleware:
         ):
             await self.app(scope, receive, send)
             return
+        compaction_sid = None
+        if any(
+            k == b"x-mtplx-request-kind" and v.strip().lower() == b"compaction"
+            for k, v in scope.get("headers") or ()
+        ):
+            headers = {k.decode("latin1"): v.decode("latin1") for k, v in scope["headers"]}
+            if _is_opencode_request(headers):
+                compaction_sid = next((sid for sid, _ in sessions_named_in(headers)), None)
         lease = _begin_smart_fan_request(
             self.state,
             request_id=f"http-arrival-{uuid.uuid4().hex}",
@@ -57516,6 +57534,11 @@ class _SmartFanArrivalMiddleware:
             self.state._http_active_generation_requests = (
                 int(getattr(self.state, "_http_active_generation_requests", 0) or 0) + 1
             )
+            if compaction_sid:
+                if not hasattr(self.state, "_http_compactions"):
+                    self.state._http_compactions = {}
+                counts = self.state._http_compactions
+                counts[compaction_sid] = counts.get(compaction_sid, 0) + 1
         try:
             await self.app(scope, receive, send)
         finally:
@@ -57524,6 +57547,10 @@ class _SmartFanArrivalMiddleware:
                     0,
                     int(getattr(self.state, "_http_active_generation_requests", 0) or 0) - 1,
                 )
+                if compaction_sid:
+                    counts[compaction_sid] -= 1
+                    if not counts[compaction_sid]:
+                        del counts[compaction_sid]
             _end_smart_fan_request(self.state, lease)
 
 
@@ -71718,6 +71745,10 @@ def create_app(state: ServerState) -> FastAPI:
             _record_tool_parse_event(state, event="tool_template_fallback")
         if request_observability.get("request_client_hint") == "android_studio":
             _record_tool_parse_event(state, event="android_studio_request_detected")
+        opencode_compaction = (
+            (resolved_session_diagnostic.get("opencode_side_request") or {}).get("reason")
+            == "request_kind_compaction"
+        )
         if resolved_session_diagnostic:
             request_observability["request_session_prefix_diagnostic"] = (
                 resolved_session_diagnostic
@@ -72973,6 +73004,7 @@ def create_app(state: ServerState) -> FastAPI:
                 # Deregistered in the stream's `finally`.
                 in_flight_handle = InFlightHandle(
                     request_id=response_id,
+                    opencode_compaction=opencode_compaction,
                     cancel_event=cancel_event,
                     started_s=time.time(),
                     session_id=session_id,
@@ -76458,6 +76490,7 @@ def create_app(state: ServerState) -> FastAPI:
 
         nonstream_handle = InFlightHandle(
             request_id=response_id,
+            opencode_compaction=opencode_compaction,
             cancel_event=nonstream_cancel_event,
             started_s=time.time(),
             session_id=session_id,

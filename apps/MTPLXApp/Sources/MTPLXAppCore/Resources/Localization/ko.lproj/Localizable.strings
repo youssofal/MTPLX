@@ -1286,6 +1286,9 @@
 "Sampling, reasoning, speed and context for the loaded model." = "로드된 모델의 샘플링, 추론, 속도, 컨텍스트.";
 "Save" = "저장";
 "Save prompts ≥" = "프롬프트 저장 기준 ≥";
+"SSD write timeout" = "SSD 쓰기 제한 시간";
+"Maximum wait to save a chat before freeing memory as a last resort. Applies on the next server start." = "최후의 수단으로 메모리를 확보하기 전에 채팅 저장을 기다리는 최대 시간입니다. 다음 서버 시작 시 적용됩니다.";
+"%lld s" = "%lld 초";
 "Saved" = "저장됨";
 "saved %@" = "저장됨 %@";
 "Saved as %@" = "%@(으)로 저장됨";

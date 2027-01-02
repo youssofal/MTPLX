@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock
@@ -3106,8 +3106,18 @@ class EngineSessionManager:
         if source == READS_ALONG_SOURCE:
             # The turn that is running has taken the chat's saved state, the only copy there is, and leaves it in
             # the bank again when it ends. Started beside it, a summary would read the whole chat a second time.
-            session.wait_for_running_turn(cancel_event)
-            acquired = self._begin_on_fresh_anon_session(cancel_event)
+            # Neither the dashboard nor the anonymous slot names the parent
+            # after the fork. Keep its state through admission and decoding,
+            # including any new checkpoint published while the summary waits.
+            protect = getattr(self.bank, "protect_read_along_parent", None)
+            with protect(session.session_id) if callable(protect) else nullcontext():
+                session.wait_for_running_turn(cancel_event)
+                acquired = self._begin_on_fresh_anon_session(cancel_event)
+                try:
+                    yield acquired
+                finally:
+                    acquired.end_generation()
+            return
         while acquired is None:
             target, got_slot, releasing = self._try_acquire_registered(
                 target, cancel_event
@@ -3448,7 +3458,10 @@ class EngineSessionManager:
         stale_ids: list[str] = []
         with self._lock:
             self._last_stale_sweep_s = time.monotonic()
+            parents = getattr(self.bank, "read_along_parents", ())
             for session_id, session in list(self._sessions.items()):
+                if session_id in parents:
+                    continue
                 if not session.is_stale(now_s=now):
                     continue
                 with session._release_guard:

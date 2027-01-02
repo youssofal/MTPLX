@@ -13,6 +13,7 @@ import fcntl
 import struct
 import sys
 import time
+from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
@@ -79,7 +80,9 @@ def test_a_chat_that_goes_on_is_saved_once_when_it_rests(desk, lease):
         time.sleep(0.25)
         assert saves(desk) == 0
     assert desk.scheduler.persistence_pending() == 0 and not desk.scheduler.any_pending_or_active()  # the fans may stop
-    desk.wait(lambda: desk.bank.entry_is_durable(newest))
+    # The manifest row lands before the tier counts the write; wait for both or the
+    # counter can still be zero under load.
+    desk.wait(lambda: desk.bank.entry_is_durable(newest) and saves(desk) >= 1)
     assert on_the_ssd(desk, newest) == [True] and saves(desk) == 1
 
 
@@ -134,6 +137,49 @@ def test_a_chat_that_rests_among_others_that_write_is_saved_after_the_same_rest(
     assert look() is None
     desk.rest(long=50)
     assert look() is chat
+
+
+def test_the_rest_is_short_for_a_state_that_costs_minutes_to_rebuild(desk, monkeypatch):
+    """The rest a chat gets before the SSD takes it, by size: over the line in tokens or bytes it
+    rests only LARGE_STATE_REST_S, under it the long rest that spares small states from write
+    wear; with no room, as soon as it rests."""
+
+    monkeypatch.setattr(bank_file, "LONG_REST_S", 300.0)
+    monkeypatch.setattr(bank_file, "REST_S", 0.05)
+    key = "ssd_cold:chat"
+    small = SimpleNamespace(prefix_len=99_999, held_nbytes=(1 << 30) - 1, nbytes=1)
+    over_tokens = SimpleNamespace(prefix_len=100_000, held_nbytes=1, nbytes=1)
+    over_bytes = SimpleNamespace(prefix_len=1, held_nbytes=1 << 30, nbytes=1 << 30)
+    bank = desk.bank
+    assert bank._rest_before_a_save(key, True, small) == pytest.approx(300.0)
+    assert bank._rest_before_a_save(key, True, over_tokens) == pytest.approx(60.0)
+    assert bank._rest_before_a_save(key, True, over_bytes) == pytest.approx(60.0)
+    assert bank._rest_before_a_save(key, True, None) == pytest.approx(300.0)  # legacy wiring keeps the long rest
+    assert bank._rest_before_a_save(key, False, over_tokens) == pytest.approx(0.05)  # room is short: as soon as it rests
+    # A chat unsaved for LONGEST_UNSAVED_S is capped: its rest shrinks toward zero.
+    monkeypatch.setattr(bank_file, "LONGEST_UNSAVED_S", 100.0)
+    bank._persistence_pending_since[key] = time.monotonic() - 95
+    assert bank._rest_before_a_save(key, True, over_tokens) == pytest.approx(5.0)
+
+
+def test_a_large_state_reaches_the_ssd_on_its_short_rest_while_a_small_one_waits(desk, monkeypatch):
+    """2027-01-02 live loss: a 6.9 GB state rested LONG_REST_S across turns that kept moving its
+    window, the engine evicted it before the drive ever got it, and the next request re-prefilled
+    all 256960 tokens of it (414 s). A state this large costs minutes to rebuild, so it rests only
+    LARGE_STATE_REST_S; the long rest stays for the small ones."""
+
+    monkeypatch.setattr(bank_file, "LARGE_STATE_MIN_TOKENS", 64)
+    monkeypatch.setattr(bank_file, "LARGE_STATE_REST_S", 1.0)
+    desk.rest(long=NEVER)  # room is there: a small state would rest forever
+    small = turn(desk, "small", MAIN[:32])
+    large = turn(desk, "large", MAIN[:128])
+    assert not bank_file._is_a_costly_state(small) and bank_file._is_a_costly_state(large)
+    begun = time.monotonic()
+    while not desk.bank.entry_is_durable(large) and time.monotonic() - begun < 15:
+        time.sleep(0.1)
+    elapsed = time.monotonic() - begun
+    assert on_the_ssd(desk, large) == [True] and elapsed < 10  # it went on its short rest
+    assert on_the_ssd(desk, small) == [False] and saves(desk) == 1  # the small one never got its turn
 
 
 def test_when_the_server_stops_every_chat_is_saved(desk, capsys):

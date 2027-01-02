@@ -319,6 +319,29 @@ COMPACTION = list(range(1_000_000, 1_073_663))  # 73,663 tokens, nothing shared
 
 
 class TestJulianCompaction:
+    def test_opencode_summary_cannot_buy_admission_with_its_parent(self, monkeypatch):
+        manager = _manager()
+        _julian_conversation(manager.bank)
+        parent = manager.get_or_create("anon-conv")
+        sid, source = manager.resolve_session_id(headers={
+            "x-mtplx-client": "opencode", "x-mtplx-session-id": parent.session_id,
+            "x-mtplx-request-kind": "compaction",
+        }, prompt_ids=COMPACTION)
+        assert sid == parent.session_id
+        machine = _Machine(manager.bank, base_gib=88.6, cache_gib=0.5, host_gib=6.0)
+        _install(monkeypatch, machine)
+        before = manager.bank.total_nbytes
+        with manager.generation_slot(parent, source=source) as summary:
+            assert summary is not parent
+            receipt = srv._prefill_admission_shed(
+                _flash_next_state(manager), prompt_ids=COMPACTION,
+                session_bank=manager.bank, session_id=summary.session_id,
+            )
+            assert manager.bank.total_nbytes == before
+            assert receipt["refused"]
+        assert manager.bank.has_session_entries(parent.session_id)
+        assert manager.release_idle_sessions(None)["held_bytes"] == before
+
     def _setup(self, monkeypatch, *, host_gib: float):
         manager = _manager()
         _julian_conversation(manager.bank)

@@ -493,6 +493,9 @@ public struct MTPLXCommandBuilder: Sendable {
         environment.merge(resolved.ramSessionCacheEnvironment) { _, new in new }
         environment = Self.appSubprocessEnvironment(environment: environment)
         environment["MTPLX_APP_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        if resolved.ssdSessionCache != "off" {
+            environment["MTPLX_LAST_WAY_OUT_SSD_MAX_S"] = String(configuration.ssdWriteTimeoutSeconds)
+        }
         // Older engines consume the ordinary preset argv. Current engines can
         // resolve defaults for the loaded model while honoring Settings pins.
         environment["MTPLX_APP_PRESET_FLAGS"] = nil
