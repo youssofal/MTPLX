@@ -142,6 +142,19 @@ def test_the_refused_snapshot_size_is_the_floor_when_the_cache_cannot_report_byt
     assert bank.total_nbytes == 5 * GIB
 
 
+def test_parent_can_still_take_its_live_lease_while_protected():
+    bank = _bank()
+    cache = [LiveKV(6 * GIB, offset=11)]
+    entry = _lease(bank, range(10), cache)
+    with bank.protect_read_along_parent("s1"):
+        assert bank.shrink_to_bytes(0) == 0
+        assert bank.shrink_for_admission(0, last=({entry.token_ids},)) == (0, 0)
+        assert bank.entries_no_disk_can_take_bytes([entry.token_ids]) == 0
+        assert bank.release_entries_no_disk_can_take([entry.token_ids])["entries"] == 0
+        restored = bank.restore(RUNTIME, list(range(10)), mode="reference", session_id="s1")
+        assert restored is not None and restored.cache is cache
+
+
 def test_a_consumed_lease_stops_charging_the_cache_it_handed_over():
     bank = _bank()
     cache = [LiveKV(6 * GIB, offset=11)]

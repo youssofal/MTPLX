@@ -188,6 +188,22 @@ def test_nothing_waits_for_the_ssd_in_vain(desk, monkeypatch, why) -> None:
         assert gone == 1 and a.token_ids not in desk.bank._entries
 
 
+def test_summary_keeps_a_parent_already_scheduled_to_leave(desk) -> None:
+    desk = desk(room=1 << 20)
+    entry = desk.commit("a", CHAT_A)
+    bank = desk.bank
+    bank.shrink_to_bytes(0, reason="memory_pressure_critical")
+    assert entry.leaves
+    with bank.protect_read_along_parent("a"):
+        assert bank.leaving_nbytes == 0
+        assert bank.stop_waiting_for_the_ssd() == 0
+        desk.rounds(lambda: bank.entry_is_durable(entry) and bank._chat_save is None)
+        assert not entry.leaves
+        assert bank.move_durable_entries_to_ssd([entry.token_ids])["entries"] == 0
+        assert desk.resident() == ["a"]
+    assert bank.move_durable_entries_to_ssd([entry.token_ids])["entries"] == 1
+
+
 def test_memory_that_cannot_wait_does_not(desk) -> None:
     desk = desk(room=1 << 20)
     desk.commit("a", CHAT_A)

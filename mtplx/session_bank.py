@@ -20,7 +20,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -926,6 +926,27 @@ LONGEST_UNSAVED_S = 1800.0
 # From this part of what it may hold on the store is short of room: a chat may have to leave any moment, and is saved as
 # soon as it rests (``REST_S``), so that it can go at once.
 SHORT_OF_ROOM = 0.75
+# A state this large costs minutes to prefill again, so the long rest that spares smaller states from write wear costs
+# more than the write itself. 2027-01-02: a 6.9 GB live-ref state rested LONG_REST_S across turns that kept moving its
+# window, and was then evicted without ever reaching the drive — the next request re-prefilled all of it.
+LARGE_STATE_REST_S = 60.0
+LARGE_STATE_MIN_NBYTES = 1 << 30
+LARGE_STATE_MIN_TOKENS = 100_000
+# A write-out that runs past its deadline by less than the grace had nearly all of its bytes on the drive's doorstep;
+# abandoning it there loses the chat to save a moment of memory wait. 2027-01-02: write-outs of 6.9 GB and 8.3 GB died
+# past their deadlines by 11 and 53 ms, each losing the conversation it was saving. The grace is bounded so the wait
+# under memory pressure stays predictable.
+WRITE_OUT_GRACE_FRACTION = 0.15
+WRITE_OUT_GRACE_CAP_S = 10.0
+
+
+def _is_a_costly_state(entry: "SessionBankEntry") -> bool:
+    """Whether losing ``entry`` costs minutes to prefill again rather than seconds."""
+
+    return (
+        int(entry.prefix_len) >= LARGE_STATE_MIN_TOKENS
+        or int(entry.held_nbytes or entry.nbytes) >= LARGE_STATE_MIN_NBYTES
+    )
 
 
 def _release_write_out_max_s(entry: "SessionBankEntry") -> float:
@@ -3606,6 +3627,8 @@ class SessionBank:
         # any deferred retirement runs automatically when the last hold drops.
         self._donor_holds_lock = threading.Lock()
         self._donor_holds: dict[tuple[int, ...], int] = {}
+        self._read_along_counts: dict[str, int] = {}
+        self.read_along_parents: frozenset[str] = frozenset()
         self._deferred_donor_retirements: dict[tuple[int, ...], dict[str, Any]] = {}
 
     def _resolve_v3_identity(
@@ -3951,6 +3974,42 @@ class SessionBank:
             if held_entry is not None and held_entry.cache_ref is cache:
                 return True
         return False
+
+    @contextmanager
+    def protect_read_along_parent(self, session_id: str) -> Iterator[None]:
+        """Protect a chat while an OpenCode side request runs on a separate slot.
+
+        Unlike a donor hold, this follows the session across commits and lets
+        its own next turn take the live lease. Publish immutable snapshots so
+        memory checks need neither the registry lock nor a generation slot.
+        """
+        with self._donor_holds_lock:
+            self._read_along_counts[session_id] = self._read_along_counts.get(session_id, 0) + 1
+            self.read_along_parents = frozenset(self._read_along_counts)
+        try:
+            protect = getattr(self.cold_tier, "protect_read_along_parent", None)
+            with protect(session_id) if callable(protect) else nullcontext():
+                yield
+        finally:
+            became_unprotected = False
+            with self._donor_holds_lock:
+                self._read_along_counts[session_id] -= 1
+                if not self._read_along_counts[session_id]:
+                    del self._read_along_counts[session_id]
+                    self.read_along_parents = frozenset(self._read_along_counts)
+                    became_unprotected = True
+            if became_unprotected:
+                # Entries spared while the summary ran must re-enter normal
+                # session and bank budgets as soon as its last reader exits.
+                current = [
+                    entry for entry in list(self._entries.values())
+                    if entry.session_id == session_id
+                ]
+                newest = max(current, key=lambda entry: entry.prefix_len, default=None)
+                if newest is not None:
+                    self._enforce_session_entry_retention(session_id, protected_tokens=())
+                    self._release_stale_session_leases(newest)
+                self._evict_if_needed()
 
     def acquire_donor_hold(self, key: Sequence[int]) -> Callable[[], None]:
         """Hold ``key`` against retirement/eviction while a borrower uses it.
@@ -7724,6 +7783,7 @@ class SessionBank:
                 mode == "reference"
                 and entry.cache_ref is not None
                 and (not entry.live_ref_only or _lease_owned_by(entry, session_id))
+                and (entry.session_id == session_id or entry.session_id not in self.read_along_parents)
                 and not self._is_donor_held(entry.token_ids)
                 and not self._cache_ref_is_donor_held(entry.cache_ref)
             )
@@ -8081,6 +8141,7 @@ class SessionBank:
                 _lease_owned_by(entry, session_id)
                 or (not entry.live_ref_only and 2 * restore_point >= int(entry.prefix_len))
             )
+            and (entry.session_id == session_id or entry.session_id not in self.read_along_parents)
             and not self._is_donor_held(entry.token_ids)
             and not self._cache_ref_is_donor_held(entry.cache_ref)
         )
@@ -8691,7 +8752,7 @@ class SessionBank:
                     ),
                     key=key,
                     generation=gen,
-                    rest_s=self._rest_before_a_save(key, self._has_room()),
+                    rest_s=self._rest_before_a_save(key, self._has_room(), entry),
                 )
                 if cold is not None:
                     cold["deferred"] = True
@@ -8868,7 +8929,7 @@ class SessionBank:
                 key=key,
                 pins=False,
                 generation=gen,
-                rest_s=self._rest_before_a_save(key, self._has_room()),
+                rest_s=self._rest_before_a_save(key, self._has_room(), entry),
             )
         except BaseException as exc:
             self.eviction_log.append(
@@ -9244,7 +9305,7 @@ class SessionBank:
         waiting.sort(key=lambda e: -e.prefix_len if stops else (not e.leaves, -e.last_access_s if e.leaves else e.last_access_s))
         for entry in waiting:
             if entry.leaves or (
-                now - entry.last_access_s >= self._rest_before_a_save(cold_persistence_key(entry), has_room)
+                now - entry.last_access_s >= self._rest_before_a_save(cold_persistence_key(entry), has_room, entry)
                 and not self._has_a_newer_state(entry)
             ):
                 yield entry
@@ -9254,16 +9315,17 @@ class SessionBank:
 
         return not self._mac_is_short and self.total_nbytes <= SHORT_OF_ROOM * self.effective_max_bytes()
 
-    def _rest_before_a_save(self, key: str, has_room: bool) -> float:
+    def _rest_before_a_save(self, key: str, has_room: bool, entry: "SessionBankEntry | None" = None) -> float:
         """How long the chat under ``key`` rests before the SSD gets it, while nothing asks it to leave memory."""
 
         if self._server_stops:
             return 0.0
         if not has_room or self.cold_enqueue_hurry is None:
             return REST_S
+        long_rest = LARGE_STATE_REST_S if entry is not None and _is_a_costly_state(entry) else LONG_REST_S
         now = time.monotonic()
         unsaved_s = now - self._persistence_pending_since.get(key, now)
-        return max(0.0, min(LONG_REST_S, LONGEST_UNSAVED_S - unsaved_s))
+        return max(0.0, min(long_rest, LONGEST_UNSAVED_S - unsaved_s))
 
     def hurry_saves(self, *, mac_is_short: bool = False) -> None:
         """Have the chats saved that rest while room got short, in the store or on the whole Mac: in the middle of a
@@ -9324,6 +9386,9 @@ class SessionBank:
         else:
             entry.save_refused = True
         if entry.leaves and self._entries.get(entry.token_ids) is entry:
+            if entry.session_id in self.read_along_parents:
+                entry.leaving = None
+                return
             reason, held_nbytes = entry.leaving[0], int(entry.held_nbytes)
             short = reason != CacheMissReason.EVICTED.value or self._over_its_plan()
             self._evict_entry(entry, reason=reason, cancel_queued_persistence=True)
@@ -9883,7 +9948,7 @@ class SessionBank:
     def _expired(self, entry: SessionBankEntry, now: float) -> bool:
         """Idle past ``idle_ttl_s``: the next lookup or restore drops it."""
 
-        if self.idle_ttl_s <= 0:
+        if self.idle_ttl_s <= 0 or entry.session_id in self.read_along_parents:
             return False
         return now - float(entry.last_access_s) > self.idle_ttl_s
 
@@ -10534,6 +10599,7 @@ class SessionBank:
             for key, entry in list(self._entries.items())
             if key != tokens
             and entry.prefix_len < len(tokens)
+            and (entry.session_id == container.session_id or entry.session_id not in self.read_along_parents)
             and _begins_with(container, entry)
             and (
                 (
@@ -10584,7 +10650,9 @@ class SessionBank:
         if (
             existing is not None
             and existing is not entry
-            and self._is_donor_held(tokens)
+            and (self._is_donor_held(tokens) or (
+                existing.session_id != entry.session_id and existing.session_id in self.read_along_parents
+            ))
             and self._entry_is_usable_donor(existing)
         ):
             # Keep an actively held donor resident and intact through borrower
@@ -11085,6 +11153,8 @@ class SessionBank:
         staying, now, held = list(self._entries.values()), time.time(), self.protected_donor_keys()
         used, done = self._last_used(staying), []
         for sid in {entry.session_id for entry in staying if entry.session_id}:
+            if sid in self.read_along_parents:
+                continue
             if now - used[sid] < FINISHED_AGENT_S or not _is_finished_agent(sid, used):
                 continue
             refcounts = _pinned_boundary_refcounts(staying)
@@ -11169,7 +11239,10 @@ class SessionBank:
     def stop_waiting_for_the_ssd(self) -> int:
         """Memory cannot wait any longer: what was to leave once it is written goes now."""
 
-        leaving = [entry for entry in list(self._entries.values()) if entry.leaves]
+        leaving = [
+            entry for entry in list(self._entries.values())
+            if entry.leaves and entry.session_id not in self.read_along_parents
+        ]
         for entry in leaving:
             self._evict_entry(entry, reason=entry.leaving[0], cancel_queued_persistence=True)
         if leaving:
@@ -11178,7 +11251,10 @@ class SessionBank:
 
     @property
     def leaving_nbytes(self) -> int:
-        return sum(entry.held_nbytes for entry in list(self._entries.values()) if entry.leaves)
+        return sum(
+            entry.held_nbytes for entry in list(self._entries.values())
+            if entry.leaves and entry.session_id not in self.read_along_parents
+        )
 
     def _evict_if_needed(self, *, protected_tokens: tuple[int, ...] | None = None) -> None:
         freed_live_ref_bytes, memory_short = 0, False
@@ -11208,6 +11284,7 @@ class SessionBank:
                     if not candidates:
                         return
 
+                candidates = [entry for entry in candidates if entry.session_id not in self.read_along_parents]
                 held_donors = self.protected_donor_keys()
                 unprotected = [
                     entry
@@ -11312,6 +11389,7 @@ class SessionBank:
                     entry
                     for key, entry in staying
                     if key not in keep_keys
+                    and entry.session_id not in self.read_along_parents
                     and not (entry.session_id and entry.session_id in keep_sessions)
                 ]
                 candidates = eligible
@@ -11706,6 +11784,7 @@ class SessionBank:
         """
 
         keep = {str(sid) for sid in (keep_session_ids or ()) if sid}
+        keep.update(self.read_along_parents)
         protected = set(self.restore_source_keys(protect_tokens)) if protect_tokens else set()
         protected |= {as_token_tuple(key) for key in (protect_keys or ())}
         protected |= {as_token_tuple(key) for key in (protected_donor_keys or ())}
@@ -12032,19 +12111,21 @@ class SessionBank:
         time, never the payload staged in RAM, so it adds little to the
         memory the release is about to give back. Live-reference leases
         (one-copy / oversized sessions) derive a lazy COW view just like
-        ``run_live_ref_spill``. Only the last-resort donor pass gets a longer deadline. A tier that
+        ``run_live_ref_spill``. Admission and last-resort donor writes share a deadline policy. A tier that
         refuses the write (hourly budget, disk room) or stops leaves the
         entry to be dropped as before."""
 
-        budget = _last_way_out_write_max_s(entry) if last_way_out else _release_write_out_max_s(entry)
+        admission = last_way_out or reason.startswith("prefill_admission_") or reason == "qwen4_batch_growth"
+        budget = _last_way_out_write_max_s(entry) if admission else _release_write_out_max_s(entry)
+        grace = min(budget * WRITE_OUT_GRACE_FRACTION, WRITE_OUT_GRACE_CAP_S)
         started = time.perf_counter()
 
         def failed(outcome: str) -> bool:
             logging.getLogger(__name__).warning(
                 "release_write_out outcome=%s reason=%s last_way_out=%s tokens=%d bytes=%d "
-                "elapsed_s=%.3f budget_s=%.3f",
+                "elapsed_s=%.3f budget_s=%.3f grace_s=%.3f",
                 outcome, reason, last_way_out, entry.prefix_len, entry.held_nbytes or entry.nbytes,
-                time.perf_counter() - started, budget,
+                time.perf_counter() - started, budget, grace,
             )
             return False
 
@@ -12052,7 +12133,7 @@ class SessionBank:
         spill = getattr(tier, "spill_entry", None) if tier is not None else None
         if not callable(spill) or not getattr(tier, "SUPPORTS_SPILL_DEADLINE", False):
             return failed("unavailable")
-        deadline = time.monotonic() + budget
+        deadline = time.monotonic() + budget + grace
 
         def should_abort() -> bool:
             return time.monotonic() >= deadline
@@ -12149,7 +12230,7 @@ class SessionBank:
         written_out = 0
         for key in keys or ():
             entry = self._entries.get(tuple(key))
-            if entry is None:
+            if entry is None or entry.session_id in self.read_along_parents:
                 continue
             written = (
                 write_first
@@ -12179,6 +12260,8 @@ class SessionBank:
             entry = self._entries.get(tuple(key))
             if entry is None or id(entry) in seen or self.entry_is_durable(entry):
                 continue
+            if entry.session_id in self.read_along_parents:
+                continue
             if self._persistence_pending_for(entry):
                 continue
             seen.add(id(entry))
@@ -12201,7 +12284,7 @@ class SessionBank:
         longest = 0
         for key in keys or ():
             entry = self._entries.get(tuple(key))
-            if entry is None or self.entry_is_durable(entry):
+            if entry is None or entry.session_id in self.read_along_parents or self.entry_is_durable(entry):
                 continue
             if self._persistence_pending_for(entry):
                 continue
@@ -12220,6 +12303,7 @@ class SessionBank:
         """Total RAM bytes held by ``keys`` excluding entries owned by ``keep_session_ids``."""
 
         kept = {str(sid) for sid in (keep_session_ids or ()) if sid}
+        kept.update(self.read_along_parents)
         total = 0
         seen: set[int] = set()
         for key in keys or ():
@@ -12251,6 +12335,7 @@ class SessionBank:
         """
 
         kept = {str(sid) for sid in (keep_session_ids or ()) if sid}
+        kept.update(self.read_along_parents)
         targets: list[SessionBankEntry] = []
         seen: set[int] = set()
         for key in keys or ():
@@ -12729,6 +12814,7 @@ class SessionBank:
         encode had not run. Returns what was cancelled."""
 
         kept = {str(sid) for sid in (keep_session_ids or ()) if sid}
+        kept.update(self.read_along_parents)
         target = None if target_bytes is None else max(0, int(target_bytes))
         rows = [
             row
@@ -12876,6 +12962,7 @@ class SessionBank:
 
         target = None if target_bytes is None else max(0, int(target_bytes))
         kept = {str(session_id) for session_id in (keep_session_ids or ()) if session_id}
+        kept.update(self.read_along_parents)
         only = (
             None
             if only_session_ids is None
@@ -13244,6 +13331,7 @@ class SessionBank:
             # caller that waits also what goes once the SSD has it.
             return (
                 bool(entry.session_id and entry.session_id in busy_sessions)
+                or entry.session_id in self.read_along_parents
                 or self._persistence_active_for(entry)
                 or entry._chat_writes_on()
                 or (patient and entry.leaves)
@@ -13355,6 +13443,8 @@ class SessionBank:
         entry; ``queued_persistence`` accounts for what those jobs hold."""
 
         entry.eviction_reason = reason
+        if entry.session_id in self.read_along_parents:
+            return
         self._sync_entry_hits(entry)
         # Read before the references go: this is what the eviction gives back.
         held_nbytes = int(entry.held_nbytes)

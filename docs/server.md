@@ -316,9 +316,15 @@ stored once.
 | `--ssd-session-cache-max-size` | `100GB` (`32GB` on 64 GB Macs unless the disk has 150 GiB free, `24GB` on 32 GB, `16GB` on 16 GB) | Cap on the **whole** store directory as it sits on disk, orphaned files included. The effective cap is `min(this, free_disk / 4)`, and writes stop below 10 GiB free. When a write would take the store over the cap, garbage is reclaimed first and only then are the least recently used entries evicted. |
 | `MTPLX_SSD_WRITE_BUDGET_PER_HOUR` | `128G` | Rolling one-hour byte budget for SSD writes (SSD wear); writes beyond it are skipped for the hour. |
 | `MTPLX_SSD_WRITER_BACKLOG_BYTES` | `4G` | Bytes of encoded snapshots the writer may hold in RAM while waiting to write; larger single entries stream to disk instead. |
-| `MTPLX_LAST_WAY_OUT_SSD_MAX_S` | `90` | Maximum seconds per write when the scheduler must evict a chat whose prefix a waiting request needs. The deadline is one second plus the bytes held divided by 85,000,000, capped at this value. The Mac app's **SSD write timeout** sets 1–90 seconds at the next server start. Ordinary releases keep their shorter deadline. |
+| `MTPLX_LAST_WAY_OUT_SSD_MAX_S` | `90` | Maximum seconds per write during prefill admission (including idle chats) and Qwen4 batch growth, including last-resort eviction. The deadline is one second plus the bytes held divided by 85,000,000, capped at this value. The Mac app's **SSD write timeout** sets 1–90 seconds at the next server start. |
 | `MTPLX_SSD_READ_THREADS` | `8` | Threads that read a restore's blobs in parallel (1 to 64); each tensor's blocks land in one reused buffer. |
 | `MTPLX_SSD_NOCACHE` | `write` | macOS: which SSD cache blob I/O uses `F_NOCACHE`, so it does not also fill the file cache that shares memory with the model: `write` (default), `read`, `all` (`1`) or `off` (`0`). Reads stay cached by default: they are faster with the cache's read-ahead. |
+
+An OpenCode `compaction` or `generate` request that runs on a separate slot
+protects its parent chat from memory reclamation and automatic SSD eviction
+in the same server process. If both cannot fit,
+the side request may receive HTTP 507. The original chat can still take its
+own live cache. Explicit cache clears and invalid-state removal still apply.
 
 If a write fails, the daemon logs `release_write_out` with its outcome, size,
 elapsed time and budget. A failed write can still leave the next turn with

@@ -125,6 +125,20 @@ def _served_profile(monkeypatch):
 
 
 class TestTheBank:
+    def test_parent_keeps_its_pending_ssd_write_even_after_budget_eviction(self):
+        lane = _Lane()
+        bank = _bank(lane, max_bytes=5_000_000)
+        _put(bank, range(1_000), session_id="old", row_bytes=4_000)
+        _age(bank, "old")
+        _put(bank, range(5_000, 6_000), session_id="new", row_bytes=4_000)
+        with bank.protect_read_along_parent("old"):
+            bank.cancel_queued_persistence()
+            bank.release_sessions(None, keep_session_ids={"new"})
+            assert bank.queued_persistence_bytes == 4_000_000
+            assert "ssd_cold:old" in lane.pending
+        bank.cancel_queued_persistence()
+        assert bank.queued_persistence_bytes == 0
+
     def test_the_chain_walk_cancels_the_encode_of_what_it_evicts(self):
         """The review's reproduction: the chain walk's second phase takes an
         idle session's terminal entry while its encode is queued."""

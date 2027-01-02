@@ -7,7 +7,7 @@ import atexit
 from bisect import bisect_right
 import hashlib
 from collections import Counter, OrderedDict, deque
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 import json
 import logging
 import os
@@ -1560,6 +1560,7 @@ class SessionBankColdTier:
         self._manifest_meta_by_model: dict[tuple[str, int], tuple[dict[str, Any], ...]] = {}
         self._stop = threading.Event()
         self._base_lock = threading.RLock()
+        self._read_along_holds: dict[object, str] = {}
         self._disk_usage_lock = threading.Lock()
         self._disk_usage_cache: dict[str, int | float] | None = None
         self._disk_usage_scan_running = False
@@ -4858,6 +4859,18 @@ class SessionBankColdTier:
         self._inc("written_bytes_since_start", len(raw))
         return True
 
+    @contextmanager
+    def protect_read_along_parent(self, session_id: str):
+        """Keep the parent's disk checkpoints across overlapping side requests."""
+        hold = object()
+        with self._base_lock:
+            self._read_along_holds[hold] = session_id
+        try:
+            yield
+        finally:
+            with self._base_lock:
+                del self._read_along_holds[hold]
+
     def _evict_until_room(
         self,
         required_bytes: int,
@@ -4938,7 +4951,11 @@ class SessionBankColdTier:
                     # manifest and blobs remain protected until it commits.
                     if str(row["entry_dir"]) in self._inflight_entry_dirs:
                         continue
-                    if not self._entry_in_manifest(entry_id):
+                    with self._connect() as conn:
+                        current_row = conn.execute(
+                            "SELECT session_id FROM entries WHERE entry_id = ?", (entry_id,)
+                        ).fetchone()
+                    if current_row is None or current_row[0] in self._read_along_holds.values():
                         continue
                     garbage.update(self._retire_entry_row(row))
                     row_bytes = int(row["physical_nbytes"] or row["nbytes"] or 0)
@@ -5429,10 +5446,12 @@ class SessionBankColdTier:
                         continue
                     with self._connect() as conn:
                         current = conn.execute(
-                            "SELECT last_access_s FROM entries WHERE entry_id = ?",
+                            "SELECT last_access_s, session_id FROM entries WHERE entry_id = ?",
                             (entry_id,),
                         ).fetchone()
                     if current is None or float(current[0]) >= cutoff:
+                        continue
+                    if current[1] in self._read_along_holds.values():
                         continue
                     garbage.update(self._retire_entry_row(row))
                 row_bytes = int(row["physical_nbytes"] or row["nbytes"] or 0)

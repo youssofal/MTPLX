@@ -43,6 +43,24 @@ def seed_entry(tier, name, *, blobs=130, shared=()):
     return metadata, tensors
 
 
+def test_read_along_keeps_disk_checkpoint_until_last_side_request_exits(tmp_path):
+    from mtplx.session_bank import SessionBank
+
+    tier = SessionBankColdTier(base_dir=tmp_path, mode="on")
+    try:
+        bank = SessionBank(cold_tier=tier)
+        metadata, _ = seed_entry(tier, "parent")
+        with bank.protect_read_along_parent("parent"):
+            with bank.protect_read_along_parent("parent"):
+                assert not tier._evict_until_room(1, cap_bytes=1)
+            assert not tier._evict_until_room(1, cap_bytes=1)
+            assert tier._entry_in_manifest(metadata["entry_id"])
+        tier._evict_until_room(1, cap_bytes=1)
+        assert not tier._entry_in_manifest(metadata["entry_id"])
+    finally:
+        tier.close()
+
+
 def test_eviction_pauses_on_arrival_without_holding_store_lock(tmp_path, monkeypatch):
     tier = SessionBankColdTier(base_dir=tmp_path, mode="on")
     busy = threading.Event()
